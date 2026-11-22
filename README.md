@@ -14,16 +14,17 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 
 
 
-> **当前状态（2026-11）：v1.3.0 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.3.0 完成三大核心管线升级：
+> **当前状态（2026-11）：v1.5.0 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.0 完成四大核心升级与全链路架构安全加固：
 > 1. **即点即看高清预览**：主窗口与快捷搜索 HUD 共享 32 页解码位图 LRU + 128 项热预览结果缓存、邻近页后台自动预取（`PrefetchPreview`）、PDF `MemoryRandomAccessStream` 零临时文件内存渲染及 `--preview-stdio` 崩溃单次透明重连；
 > 2. **增量索引与存储紧凑治理**：`ReadFileHeadersByPathsAsync` 路径级精准查询消除小批次全表扫描、未变更文件零重解析短路、AC 电源 + 5 分钟空闲自动触发后台向量回填（`RunIdleBackfillTickAsync`）、`ix_segments_pending_vec` 覆盖部分索引加速游标回填，以及 `VACUUM` + `wal_checkpoint(TRUNCATE)` 物理回收 `.sqlite` 与 `.sqlite-wal` 磁盘空间；
-> 3. **语义向量生成全链路强化**：`RyzenAI` / `IntelOpenVINO` 静态图 `>256` token 重叠滑窗（保留 16 token 提示词头、步长 192）加权池化对齐 `1..8192` token 契约、`LegacyQ4` 动态轴符号签名保障硬件 EP 持续生效、`IHostEmbeddingService` 已验证身份缓存将热态检索 IPC 往返从 3 次降至 1 次、`WindowsChildJob.SetInteractiveBoost` 交互查询动态提升至 `Normal` 优先级、`[ThreadStatic]` 静态缓冲消除多模态 LOH 分配、Intel OpenVINO 多模态会话按需延迟加载与闲置自动卸载。
+> 3. **语义向量生成全链路强化**：`RyzenAI` / `IntelOpenVINO` 静态图 `>256` token 重叠滑窗（保留 16 token 提示词头、步长 192）加权池化对齐 `1..8192` token 契约、`LegacyQ4` 动态轴符号签名保障硬件 EP 持续生效、`IHostEmbeddingService` 已验证身份缓存将热态检索 IPC 往返从 3 次降至 1 次、`WindowsChildJob.SetInteractiveBoost` 交互查询动态提升至 `Normal` 优先级、`[ThreadStatic]` 静态缓冲与 `MediaAudio.FillStaticAudioWindow` 静音尾帧掩码修复消除多模态 LOH 分配与尾部失真；
+> 4. **Phase 1–3 全量架构与安全加固（v1.5.0）**：收敛 ZIP/OOXML/ODF 真实解压封顶、精确收窄 `AllowUnsafeBlocks` 至 `SearchText` 调用方、`UpdateChecker` 直连防代理绕过 SSRF 拦截、`NativeLegacyOffice` IFilter STA/`TaskCompletionSource` 异步超时与代理对安全截断、`LegacyOffice` 重复 FAT/多 SST 边界防护、`RapidOcr` 顺序单核间线程策略、`DesktopBackend` 迁移/重构/压缩互斥序列化、`UiErrorGuard` 64 MiB 无锁位图预览、MCP 桥 `--pipe`/`--http-port` 互斥校验以及 Inno Setup 7 `INT_PTR`/`DWORD_PTR` 32/64 位自适应注册表 ABI 修复。
 > 采用 Inno Setup 7 标准交付统一形态 B 安装包（Shape B），自动感知 CPU 架构（`AuthenticAMD` vs `GenuineIntel`）按需条件安装。
 
-> **预览运行时与已知限制。** 本版本构建于 .NET 11 RC（`global.json` 与 `desktop/global.json` 锚定 `11.0.100-rc.2.26504.105` 并配置 `rollForward: latestFeature`，项目属性配置 `<RollForward>LatestPatch</RollForward>`）：在 .NET 11 正式版发布并完成升级验证之前，请按预览版使用；`docs/native-migration/status.json` 的 `releaseApproved` 仍为 `false`。
+> **预览运行时与已知限制。** 本版本构建于 .NET 11 RC（`global.json`、`desktop/global.json` 与 `inference/global.json` 锚定 `11.0.100-rc.2.26504.105` 并配置 `rollForward: latestFeature` / `allowPrerelease: true`，项目属性配置 `<RollForward>LatestPatch</RollForward>`）：在 .NET 11 正式版发布并完成升级验证之前，请按预览版使用；`docs/native-migration/status.json` 的 `releaseApproved` 仍为 `false`。
 > - **规模与内存**：向量引擎采用 64 槽位 LOH-free 分块 Int8 标量量化紧凑池（单块 49,152 B，脱离 .NET 大对象堆；支持 `Avx2.MultiplyAddAdjacent` 预量化 SIMD 内积与写前并发版本隔离）+ 按需 SQLite 主键回表水合（`HydrateSemanticHitsAsync`），并配备推理宿主多模态图闲置 5 分钟自动卸载与内存压力联动回收；索引期间单文档内联嵌入上限为 64 段，超长文档标为 `partial`，支持通过 `winsight-native backfill` CLI 命令、桌面端“一键后台补全向量”或 AC 空闲自动回填游标断点补齐（文本分段与回填统一 4,000 字符提示词上限）。
 > - **文档格式**：`.docx/.xlsx/.pptx/.odt/.rtf/.pdf/.txt/.csv/.html` 直接抽取正文；非 UTF-8 文本会按字节结构识别 GBK/GB18030。旧版 `.doc/.xls/.ppt`（及 `.dot/.xlt/.pot/.pps`）由隔离的推理宿主进程解析：只取正文、表格单元格与幻灯片/备注文字，加密文件会被跳过并说明原因。WPS 专有格式 `.wps/.et/.dps` 暂不抽取，仅可按文件名检索。
-> - **MCP 桥**：只读且不加载嵌入模型，`mode=hybrid` 与 `keyword` 同为词法检索；`index_directory` 需要先在应用的 MCP 控制台创建维护授权。强制执行 `SafeFile` 祖先重解析点（Junction/Symlink）穿透阻断、句柄级修改时间复核及环回 HTTP Chunked `1 MiB` 请求体上限（超限返回 `413`）；返回的文件内容一律视为不可信数据。
+> - **MCP 桥**：只读且不加载嵌入模型，`mode=hybrid` 与 `keyword` 同为词法检索；`index_directory` 需要先在应用的 MCP 控制台创建维护授权。强制执行 `--pipe` 与 `--http-port` 互斥校验（混用直接退出码 `2`）、`SafeFile` 祖先重解析点（Junction/Symlink）穿透阻断、句柄级修改时间复核及环回 HTTP Chunked `1 MiB` 请求体上限（超限返回 `413`）；返回的文件内容一律视为不可信数据。
 > - **USN 追赶**：需要卷读取权限；无权限或日志不可用时回退到 FileSystemWatcher + 定期对账，实际状态见“存储与模型”页的 `USN` 字段。
 
 ---
@@ -147,10 +148,10 @@ WinSight/
 ### 1. 终端用户安装使用
 
 * **现成安装包直接安装**：
-可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.3.0-x64-setup.exe`**](releases/WinSight-1.3.0-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.3.0-x64-setup.exe` 配合 `WinSight-1.3.0-x64-setup-1.bin` 单一数据卷，经跨宿主共享私有运行时、重复模型去重与固态流压缩优化后，5.32 GiB（484 文件）载荷压缩至 1.13 GiB / 1.22 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
+可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.5.0-x64-setup.exe`**](releases/WinSight-1.5.0-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.5.0-x64-setup.exe` 配合 `WinSight-1.5.0-x64-setup-1.bin` 单一数据卷，经跨宿主共享私有运行时、重复模型去重与固态流压缩优化后，5.32 GiB（5,447 MiB，484 文件）载荷压缩至 1.13 GiB / 1.22 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
 * **分卷校验和**：
-  * 主程序：`9230b511b4ecdb77f42dd91bf1c63a1b68d8d7dc53781264125debf6dfc4b3d0  WinSight-1.3.0-x64-setup.exe`
-  * 数据卷 1：`56365bff6de1ad40623ad11214b898637cc4476c1046461b6f3f381f8932a016  WinSight-1.3.0-x64-setup-1.bin`
+  * 主程序：`ba52d98e617ad46cc5b943734ce908c849f986f2b233012ca30dd8f6dd38aff3  WinSight-1.5.0-x64-setup.exe`
+  * 数据卷 1：`2c694f4b34eae860ad6a417cbab3c08bbc8a4d9f682282f674e6438ba390f63d  WinSight-1.5.0-x64-setup-1.bin`
 * **标准安装路径**：双击运行安装向导，默认安装至 **`C:\Program Files\WinSight`**。
 * **安装包特性与可选任务**：
 
@@ -179,7 +180,7 @@ cargo fetch --locked --manifest-path native/winsight-tokenizer/Cargo.toml
 ./scripts/build-native-tokenizer.ps1
 ```
 
-3. **锁定恢复、构建与运行合成测试套件**（仓库无单一 `.sln`，各组件与测试均为独立项目；完整 10 项 CI 矩阵见 `.github/workflows/ci.yml`）：
+3. **锁定恢复、构建与运行合成测试套件**（仓库采用 `WinSight.slnx` 统一组织方案，各组件与测试均为独立项目；完整 CI 矩阵见 `.github/workflows/ci.yml` 与 `scripts/Test-NativeCI.ps1`）：
 
 ```powershell
 # 示例：锁定还原并构建桌面主程序与 MCP 桥接器
@@ -198,9 +199,9 @@ dotnet run --project desktop/tests/WinSight.Bridge.Tests/WinSight.Bridge.Tests.c
 
 ```powershell
 # 准备完整发布目录 (包含全平台模型与固定 OCR 资产)
-./scripts/Prepare-NativeRelease.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.3.0" -IncludePlatformModels -OcrModelDirectory "<ocr-dir>"
+./scripts/Prepare-NativeRelease.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.5.0" -IncludePlatformModels -OcrModelDirectory "<ocr-dir>"
 # 生成统一 Shape B 安装包（支持 -Vendor all|amd|intel）
-./scripts/Build-NativeInstaller.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.3.0" -Vendor all -OutputDirectory "D:\projects\WinSight\releases"
+./scripts/Build-NativeInstaller.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.5.0" -Vendor all -OutputDirectory "D:\projects\WinSight\releases"
 ```
 
 ### 3. 原生 CLI 使用示例
@@ -251,24 +252,25 @@ winsight-native diagnostics --data-dir "C:\MyData" --out "C:\MyData\diag.zip"
 * **可选版本更新检查**：
 
   * 用户可配置私有 HTTPS JSON 规范源（`{"version":"x.y.z","url":"https://..."}`）；
-  * 点击“检查更新”仅做无痕只读拉取对比，绝不在后台静默下载或替换二进制。
+  * 内置 `SocketsHttpHandler.ConnectCallback` SSRF 防御与禁用代理直连（拦截环回、私网、CGNAT、链路本地、`::/96` 与 `64:ff9b:1::/48` 等非公网地址）；点击“检查更新”仅做无痕只读拉取对比，绝不在后台静默下载或替换二进制。
 
 ---
 
 ## 8. 自动化测试与质量门禁
 
-项目在 GitHub Actions (`.github/workflows/ci.yml`) 的每次推送与 PR 中，固定执行以下 10 项模型无关合成测试套件的自动化验证（全部测试均在无人工干预的隔离沙箱中跑通）：
+项目在 GitHub Actions (`.github/workflows/ci.yml`) 的每次推送与 PR 中，自动执行源码布局安全扫描（`check-windows-source.py` + Rust `winsight-tokenizer` 测试）、全部 7 个交付可执行目标的锁定 Release 构建验证，以及下列合成桌面与无模型媒体测试运行（本地全量发布前另结合 `scripts/Test-NativeCI.ps1` 与 `WinSight.NativeMedia.Tests` 覆盖共 14 套独立测试）：
 
 1. **`WinSight.DesktopPolicy.Tests`**：验证热键语法解析、注册防冲突回滚、命令行参数解析（`--autostart`、`--data-dir`）。
-2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、子进程 BelowNormal 优先级控制、崩溃优雅重连与取消结算。
-3. **`WinSight.Runtime.Tests`**：验证滚动日志轮转、崩溃脱敏导出、硬件提供程序退避与 Job 清理、开机自启纠偏、文件锁互斥、双库代码隔离（`code.sqlite`）防全盘回退、后台任务有界排空及 MCP 维护任务消费循环。
+2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、BelowNormal 优先级控制、崩溃优雅重连、取消结算、`TextWindowing` 滑窗对齐、`MediaAudio` SIMD 等价性与 `FillStaticAudioWindow` 静态掩码。
+3. **`WinSight.Runtime.Tests`**：验证滚动日志轮转、崩溃脱敏导出、`UpdateChecker` SSRF 阻断、硬件提供程序退避与 Job 清理、开机自启纠偏、文件锁互斥、设置持久化及 `MigrateIndexAsync` 序列化互斥。
 4. **`WinSight.Pause.Tests`**：验证索引暂停/恢复状态机、USN 日志补齐收敛、并发取消与句柄释放。
-5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与并发防陈旧缓存提升、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、终态死信封顶（`Attempts == 8`）与游标 `backfill`、多根同卷 USN 追赶、FTS 双虚拟表与中英文词法召回。
-6. **`WinSight.Indexing.Tests`**：验证 Token 估算预算切块、CJK 标点自适应重叠、Unicode 代理对安全与异常格式容错。
+5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与 `VACUUM` 读锁门控、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、`NeedsRebuild` 空指纹识别、死信封顶（`Attempts == 8`）与 `MIN(due_utc)` 回填调度。
+6. **`WinSight.Indexing.Tests`**：验证 Token 估算预算切块、CJK 标点自适应重叠、Unicode 代理对安全、OLE CFB/BIFF8/WordBinary 畸形边界与 Git 忽略过滤。
 7. **`WinSight.IndexingSettlement.Tests`**：验证任务队列状态机、注入故障结算与持久化。
 8. **`WinSight.DocumentSearch.Tests`**：验证 Office 结构化字段提取、Excel 单元格交集、Word 坐标定位。
 9. **`WinSight.DocumentSearch.Tests --review-cases`**：验证深层复杂富媒体排版回归。
-10. **`WinSight.Bridge.Tests`**：验证 MCP 客户端 Stdio 与命名管道协议契约、祖先重解析点（Junction）阻断、Chunked `1 MiB` 超限拦截（`413`）及只读 `PRAGMA mmap_size=0` 隔离。
+10. **`WinSight.Bridge.Tests`**：验证 MCP 客户端 Stdio 与命名管道协议契约、`JsonValueKind.Null`/数值校验、祖先重解析点（Junction）阻断、Chunked `1 MiB` 超限拦截（`413`）及只读 `PRAGMA mmap_size=0` 隔离。
+11. **无模型媒体合成套件（CI 4 项）**：`WinSight.MediaProcess.Tests`、`WinSight.MediaMetadata.Tests`、`WinSight.MediaIndexing.Tests`、`WinSight.MediaBackend.Tests`（验证独立媒体/Office 子进程启停、元数据协议及退避链路）。
 
 ---
 

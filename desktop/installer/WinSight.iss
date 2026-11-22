@@ -24,10 +24,10 @@
   #define SetupBaseName "WinSight-" + AppVersion + "-x64-setup"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.5.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.3.0.0"
+  #define NumericVersion "1.5.0.0"
 #endif
 #ifndef OutputDir
   #define OutputDir "."
@@ -107,17 +107,12 @@ const
   KEY_WOW64_64KEY = $0100;
   ERROR_SUCCESS = 0;
 
-#if Ver >= EncodeVer(7, 0, 0)
 type
-  TRegHandle = Int64;
-#else
-type
-  TRegHandle = Integer;
-#endif
+  TRegHandle = INT_PTR;
 
 function RegOpenKeyExW(hKey: TRegHandle; lpSubKey: string; ulOptions: Cardinal; samDesired: Cardinal; var phkResult: TRegHandle): Integer;
   external 'RegOpenKeyExW@advapi32.dll stdcall';
-function RegQueryValueExW(hKey: TRegHandle; lpValueName: string; lpReserved: TRegHandle; var lpType: Cardinal; lpData: TRegHandle; var lpcbData: Cardinal): Integer;
+function RegQueryValueExW(hKey: TRegHandle; lpValueName: string; lpReserved: DWORD_PTR; var lpType: Cardinal; lpData: DWORD_PTR; var lpcbData: Cardinal): Integer;
   external 'RegQueryValueExW@advapi32.dll stdcall';
 function RegCloseKey(hKey: TRegHandle): Integer;
   external 'RegCloseKey@advapi32.dll stdcall';
