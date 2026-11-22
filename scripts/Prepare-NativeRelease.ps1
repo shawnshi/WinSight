@@ -338,6 +338,16 @@ try {
     & dotnet publish (Join-Path $root 'inference/WinSight.OcrHost/WinSight.OcrHost.csproj') @ocrArgs *> (Join-Path $logs 'ocr.publish.log')
     if ($LASTEXITCODE -ne 0) { throw 'Isolated OCR publish failed; stage is incomplete.' }
 
+    # Optional Windows ML host (app\inference\winml\WinSight.WinMlHost.exe)
+    if ($IncludeWindowsMlHost) {
+        $winmlOut = Join-Path $inference 'winml'
+        & dotnet publish (Join-Path $root 'inference/WinSight.WinMlHost/WinSight.WinMlHost.csproj') `
+            --configuration $Configuration @(Get-SharedRuntimeArgs $winmlOut) --output $winmlOut *> (Join-Path $logs 'winml.publish.log')
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $winmlOut 'WinSight.WinMlHost.exe') -PathType Leaf)) {
+            throw 'Windows ML host publish failed; stage is incomplete.'
+        }
+    }
+
     # Optional Foundry Local host (retired from default release payload to save 126MB)
     if ($IncludeFoundryHost) {
         $foundryOut = Join-Path $stage 'app/foundry'
@@ -396,21 +406,25 @@ try {
         }
     }
 
-    if ($IncludePlatformModels) {
+    $stagePlatformModels = if ($PSBoundParameters.ContainsKey('IncludePlatformModels')) { [bool]$IncludePlatformModels } else { -not $AppOnlyPreview }
+    if ($stagePlatformModels) {
         $sourceModels = Join-Path $root 'models'
-        if (Test-Path $sourceModels) {
-            $srcRyzen = Join-Path $sourceModels 'RyzenAI'
-            if (Test-Path $srcRyzen) {
-                $dstRyzen = Join-Path $modelsOut 'RyzenAI'
-                New-Item -ItemType Directory -Path $dstRyzen -Force | Out-Null
-                Copy-Item (Join-Path $srcRyzen '*') $dstRyzen -Recurse -Force
-            }
-            $srcIntel = Join-Path $sourceModels 'IntelOpenVINO'
-            if (Test-Path $srcIntel) {
-                $dstIntel = Join-Path $modelsOut 'IntelOpenVINO'
-                New-Item -ItemType Directory -Path $dstIntel -Force | Out-Null
-                Copy-Item (Join-Path $srcIntel '*') $dstIntel -Recurse -Force
-            }
+        $srcRyzen = Join-Path $sourceModels 'RyzenAI'
+        $srcIntel = Join-Path $sourceModels 'IntelOpenVINO'
+        $hasRyzen = Test-Path -LiteralPath $srcRyzen -PathType Container
+        $hasIntel = Test-Path -LiteralPath $srcIntel -PathType Container
+        if ($PSBoundParameters.ContainsKey('IncludePlatformModels') -and (-not $hasRyzen -or -not $hasIntel)) {
+            throw 'Requested -IncludePlatformModels, but models/RyzenAI or models/IntelOpenVINO is missing.'
+        }
+        if ($hasRyzen) {
+            $dstRyzen = Join-Path $modelsOut 'RyzenAI'
+            New-Item -ItemType Directory -Path $dstRyzen -Force | Out-Null
+            Copy-Item (Join-Path $srcRyzen '*') $dstRyzen -Recurse -Force
+        }
+        if ($hasIntel) {
+            $dstIntel = Join-Path $modelsOut 'IntelOpenVINO'
+            New-Item -ItemType Directory -Path $dstIntel -Force | Out-Null
+            Copy-Item (Join-Path $srcIntel '*') $dstIntel -Recurse -Force
         }
     }
     Copy-Item (Join-Path $desktop 'THIRD-PARTY-NOTICES.txt') (Join-Path $stage 'app/THIRD-PARTY-NOTICES.txt')

@@ -28,11 +28,6 @@ try
     {
         case "probe":
         {
-            // Register already-available local providers into OrtEnv (takes ~300ms, offline)
-            // so DiscoverEps accurately reflects which execution providers are registered on this machine.
-            try { await manager.DownloadAndRegisterEpsAsync(static (_, _) => { }, CancellationToken.None); }
-            catch { /* probe is read-only best-effort */ }
-
             var eps = manager.DiscoverEps()
                 .Select(ep => new { name = ep.Name, registered = ep.IsRegistered })
                 .OrderBy(ep => ep.name, StringComparer.OrdinalIgnoreCase)
@@ -43,6 +38,21 @@ try
                 sdk = typeof(FoundryLocalManager).Assembly.GetName().Version?.ToString(),
                 deviceTypes = Enum.GetNames<DeviceType>().Where(t => t != "Invalid"),
                 providers = eps,
+                downloads = "not-allowed"
+            }, json));
+            return 0;
+        }
+        case "models":
+        {
+            var catalog = await manager.GetCatalogAsync(CancellationToken.None);
+            var cached = await catalog.GetCachedModelsAsync(CancellationToken.None);
+            var loaded = await catalog.GetLoadedModelsAsync(CancellationToken.None);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                protocol = 1,
+                catalog = catalog.Name,
+                cached = cached.Select(m => new { id = m.Id, alias = m.Alias, name = m.Info?.Name, task = m.Info?.Task }).ToArray(),
+                loaded = loaded.Select(m => new { id = m.Id, alias = m.Alias, name = m.Info?.Name, task = m.Info?.Task }).ToArray(),
                 downloads = "not-allowed"
             }, json));
             return 0;
@@ -76,5 +86,5 @@ try
 }
 finally
 {
-    // 1.2.x exposes no explicit shutdown; the process exit releases the runtime.
+    try { manager.Dispose(); } catch { }
 }

@@ -46,7 +46,7 @@ public sealed partial class DesktopBackend
             serverObj = new JsonObject
             {
                 ["command"] = bridge,
-                ["args"] = new JsonArray { "--index", indexPath, "--stdio" }
+                ["args"] = new JsonArray { "--index", indexPath, "--data-dir", dataDirectory, "--stdio" }
             };
         }
 
@@ -67,7 +67,8 @@ public sealed partial class DesktopBackend
     public async Task<ClientConfigPreview?> PreviewClientConfigAsync(string configPath, string transport = "stdio", int httpPort = 0, CancellationToken cancellationToken = default)
     {
         var bridge = Path.Combine(applicationDirectory, "bridge", "winsight-mcp.exe");
-        var plan = await new Configuration.ClientConfigAssistant().PreviewAsync(configPath, bridge, Parse(transport), httpPort, cancellationToken).ConfigureAwait(false);
+        var indexPath = Path.Combine(IndexDirectory, "index.sqlite");
+        var plan = await new Configuration.ClientConfigAssistant().PreviewAsync(configPath, bridge, Parse(transport), httpPort, cancellationToken, indexPath, dataDirectory).ConfigureAwait(false);
         return new ClientConfigPreview(plan.FileExists, plan.AlreadyConnected, plan.Blocked, plan.Summary, plan.BlockReason, plan.BackupPath);
     }
 
@@ -75,7 +76,8 @@ public sealed partial class DesktopBackend
     public async Task<ClientConfigPreview?> ApplyClientConfigAsync(string configPath, string transport = "stdio", int httpPort = 0, CancellationToken cancellationToken = default)
     {
         var bridge = Path.Combine(applicationDirectory, "bridge", "winsight-mcp.exe");
-        var plan = await new Configuration.ClientConfigAssistant().ApplyAsync(configPath, bridge, replaceExisting: false, Parse(transport), httpPort, cancellationToken).ConfigureAwait(false);
+        var indexPath = Path.Combine(IndexDirectory, "index.sqlite");
+        var plan = await new Configuration.ClientConfigAssistant().ApplyAsync(configPath, bridge, replaceExisting: false, Parse(transport), httpPort, cancellationToken, indexPath, dataDirectory).ConfigureAwait(false);
         return new ClientConfigPreview(plan.FileExists, plan.AlreadyConnected, plan.Blocked, plan.Summary, plan.BlockReason, plan.BackupPath);
     }
 

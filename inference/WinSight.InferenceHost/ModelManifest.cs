@@ -1,4 +1,6 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -112,22 +114,26 @@ internal sealed class ModelManifest : IDisposable
         {
             try
             {
+                ValidateNoReparseAncestors(Root);
+                ValidateNoReparseAncestors(PlatformDir);
+
                 OnnxDir = Directory.Exists(Path.Combine(PlatformDir, "onnx"))
                     ? Path.Combine(PlatformDir, "onnx")
                     : Directory.Exists(Path.Combine(Root, "onnx"))
                     ? Path.Combine(Root, "onnx")
                     : PlatformDir;
+                ValidateNoReparseAncestors(OnnxDir);
 
                 ConfigPath = File.Exists(Path.Combine(PlatformDir, "config.json"))
                     ? Path.Combine(PlatformDir, "config.json")
                     : Path.Combine(Root, "config.json");
 
-                var tokPath = File.Exists(Path.Combine(PlatformDir, "tokenizer.json"))
-                    ? Path.Combine(PlatformDir, "tokenizer.json")
-                    : Path.Combine(Root, "tokenizer.json");
-
+                var tokPath = Path.Combine(PlatformDir, "tokenizer.json");
+                if (!File.Exists(tokPath))
+                    tokPath = Path.Combine(Root, "tokenizer.json");
                 if (!File.Exists(tokPath))
                     throw new FileNotFoundException($"分词器配置文件未找到: '{tokPath}' (平台: {Platform}, 搜索目录: {PlatformDir})", tokPath);
+                ValidateNoReparseAncestors(tokPath);
 
                 // Hold FileShare.Read locks across tokenizer and lazy-loaded platform graphs to prevent TOCTOU tampering.
                 var tokStream = new FileStream(tokPath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -138,9 +144,26 @@ internal sealed class ModelManifest : IDisposable
 
                 if (IsRyzenAI)
                 {
-                    // Prefer the standard system ProgramData location (C:\ProgramData\RyzenAI\vaip_cache) which avoids spaces and driver parser issues
+                    var localPlatformCache = Path.Combine(PlatformDir, "vaip_cache");
+                    var localRootCache = Path.Combine(Root, "vaip_cache");
                     const string systemProgramDataCache = @"C:\ProgramData\RyzenAI\vaip_cache";
-                    if (Directory.Exists(systemProgramDataCache) && File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_140", "eg2_vis_140.rai")))
+                    if (Directory.Exists(localPlatformCache) && !HasReparseAncestor(localPlatformCache))
+                    {
+                        VaipCacheDir = localPlatformCache;
+                        VaiConfigFile = File.Exists(Path.Combine(PlatformDir, "vai_ep_config.json"))
+                            ? Path.Combine(PlatformDir, "vai_ep_config.json")
+                            : Path.Combine(Root, "vai_ep_config.json");
+                    }
+                    else if (Directory.Exists(localRootCache) && !HasReparseAncestor(localRootCache))
+                    {
+                        VaipCacheDir = localRootCache;
+                        VaiConfigFile = File.Exists(Path.Combine(PlatformDir, "vai_ep_config.json"))
+                            ? Path.Combine(PlatformDir, "vai_ep_config.json")
+                            : Path.Combine(Root, "vai_ep_config.json");
+                    }
+                    else if (Directory.Exists(systemProgramDataCache)
+                        && File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_140", "eg2_vis_140.rai"))
+                        && IsTrustedSystemCacheDirectory(systemProgramDataCache))
                     {
                         VaipCacheDir = systemProgramDataCache;
                         VaiConfigFile = File.Exists(Path.Combine(systemProgramDataCache, "vai_ep_config.json"))
@@ -149,26 +172,39 @@ internal sealed class ModelManifest : IDisposable
                     }
                     else
                     {
-                        VaiConfigFile = Path.Combine(File.Exists(Path.Combine(PlatformDir, "vai_ep_config.json")) ? PlatformDir : Root, "vai_ep_config.json");
-                        VaipCacheDir = Path.Combine(Directory.Exists(Path.Combine(PlatformDir, "vaip_cache")) ? PlatformDir : Root, "vaip_cache");
+                        VaipCacheDir = localPlatformCache;
+                        VaiConfigFile = File.Exists(Path.Combine(PlatformDir, "vai_ep_config.json"))
+                            ? Path.Combine(PlatformDir, "vai_ep_config.json")
+                            : Path.Combine(Root, "vai_ep_config.json");
                     }
+                }
+
+                var lockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(tokPath) };
+                var platformManifestFile = Path.Combine(PlatformDir, "platform-manifest.json");
+                string? activePlatformManifest = File.Exists(platformManifestFile)
+                    ? platformManifestFile
+                    : (manifestPath is not null && IsPlatformManifest(manifestPath, PlatformDir) ? manifestPath : null);
+                if (activePlatformManifest is not null)
+                {
+                    VerifyPlatformManifest(activePlatformManifest, PlatformDir, lockedPaths);
                 }
 
                 string[] modernGraphs = IsRyzenAI
                     ? ["model_text_s256.onnx", "model_image_s144.onnx", "model_audio_10s.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx"]
                     : ["model_text_d256.onnx", "model_text_q32.onnx", "model_image_140.onnx", "model_audio_10s.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx"];
-                var lockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(tokPath) };
                 foreach (var graphName in modernGraphs)
                 {
                     var graphPath = Graph(graphName);
                     foreach (var candidate in new[] { graphPath, graphPath + "_data", graphPath + ".data" })
+                        LockModelAsset(candidate, lockedPaths);
+                }
+
+                if (Directory.Exists(OnnxDir))
+                {
+                    foreach (var pattern in new[] { "*.onnx", "*.onnx_data", "*.data" })
                     {
-                        var full = Path.GetFullPath(candidate);
-                        if (!File.Exists(full) || !lockedPaths.Add(full)) continue;
-                        var graphLock = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        readLocks.Add(graphLock);
-                        if (graphLock.Length <= 0)
-                            throw new InvalidDataException($"Pinned modern platform model asset is empty: '{full}'.");
+                        foreach (var filePath in Directory.EnumerateFiles(OnnxDir, pattern, SearchOption.TopDirectoryOnly))
+                            LockModelAsset(filePath, lockedPaths);
                     }
                 }
                 return;
@@ -360,6 +396,207 @@ internal sealed class ModelManifest : IDisposable
         foreach (var asset in manifest!.Files.OrderBy(asset => asset.Path, StringComparer.Ordinal))
             descriptor.Append(asset.Path).Append('=').Append(asset.Sha256).Append('\n');
         return Hash(Encoding.UTF8.GetBytes(descriptor.ToString()));
+    }
+
+    private void LockModelAsset(string candidate, HashSet<string> lockedPaths)
+    {
+        var full = Path.GetFullPath(candidate);
+        if (!File.Exists(full) || !lockedPaths.Add(full)) return;
+        ValidateNoReparseAncestors(full);
+        var graphLock = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+        readLocks.Add(graphLock);
+        if (graphLock.Length <= 0)
+            throw new InvalidDataException($"Pinned modern platform model asset is empty: '{full}'.");
+    }
+
+    private static bool HasReparseAncestor(string path)
+    {
+        var current = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(current))
+        {
+            if ((File.Exists(current) || Directory.Exists(current))
+                && File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
+            {
+                return true;
+            }
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                break;
+            current = parent;
+        }
+        return false;
+    }
+
+    private static void ValidateNoReparseAncestors(string path)
+    {
+        var current = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(current))
+        {
+            if ((File.Exists(current) || Directory.Exists(current))
+                && File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
+            {
+                throw new IOException($"Refusing reparse point in model path: '{current}'.");
+            }
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                break;
+            current = parent;
+        }
+    }
+
+    private static bool IsTrustedSystemCacheDirectory(string dirPath)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            if (HasReparseAncestor(dirPath)) return false;
+            var markerFile = Path.Combine(dirPath, "eg2_vis_140", "eg2_vis_140.rai");
+            if (HasReparseAncestor(markerFile)) return false;
+
+            var security = new DirectoryInfo(dirPath).GetAccessControl();
+            if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner)
+                return false;
+
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var trustedInstaller = new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+            if (owner != admins && owner != system && owner != trustedInstaller)
+                return false;
+
+            var world = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+            var authenticated = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+            var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            const FileSystemRights DisallowedRights =
+                FileSystemRights.WriteData |
+                FileSystemRights.AppendData |
+                FileSystemRights.CreateFiles |
+                FileSystemRights.CreateDirectories |
+                FileSystemRights.WriteExtendedAttributes |
+                FileSystemRights.WriteAttributes |
+                FileSystemRights.Delete |
+                FileSystemRights.DeleteSubdirectoriesAndFiles |
+                FileSystemRights.ChangePermissions |
+                FileSystemRights.TakeOwnership |
+                FileSystemRights.Modify |
+                FileSystemRights.FullControl |
+                FileSystemRights.Write;
+
+            var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+            foreach (AuthorizationRule rawRule in rules)
+            {
+                if (rawRule is not FileSystemAccessRule rule || rule.AccessControlType != AccessControlType.Allow)
+                    continue;
+                if (rule.IdentityReference is SecurityIdentifier sid
+                    && (sid == world || sid == authenticated || sid == users)
+                    && (rule.FileSystemRights & DisallowedRights) != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsPlatformManifest(string manifestPath, string platformDir)
+    {
+        if (HasReparseAncestor(manifestPath) || HasReparseAncestor(platformDir))
+            return false;
+        if (string.Equals(Path.GetFileName(manifestPath), "platform-manifest.json", StringComparison.OrdinalIgnoreCase))
+            return true;
+        try
+        {
+            using var s = File.OpenRead(manifestPath);
+            if (s.Length <= 0 || s.Length > 262144) return false;
+            var candidate = JsonSerializer.Deserialize<Manifest>(s, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (candidate?.Files is null || candidate.Files.Length == 0) return false;
+            // Reject the embedded/default LegacyQ4 model-manifest.json even when a platform pack shares files like config.json/tokenizer.json.
+            if (candidate.Files.Any(f =>
+                string.Equals(f.Path, "onnx/model_q4.onnx", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(f.Path, "onnx/audio_encoder_q4.onnx", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+            var baseFull = Path.GetFullPath(platformDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            bool hasOnnx = false;
+            foreach (var f in candidate.Files)
+            {
+                if (string.IsNullOrWhiteSpace(f.Path)) return false;
+                var fullPath = Path.GetFullPath(Path.Combine(platformDir, f.Path));
+                if (!fullPath.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (f.Path.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+                    hasOnnx = true;
+            }
+            return hasOnnx;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void VerifyPlatformManifest(string manifestFile, string platformDir, HashSet<string> lockedPaths)
+    {
+        ValidateNoReparseAncestors(manifestFile);
+        var info = new FileInfo(manifestFile);
+        if (!info.Exists || info.Length <= 0 || info.Length > 262144)
+            throw new InvalidDataException($"Invalid platform manifest size: '{manifestFile}'.");
+        var manifestBytes = File.ReadAllBytes(manifestFile);
+        var manifestSha256 = Hash(manifestBytes);
+        var platManifest = JsonSerializer.Deserialize<Manifest>(manifestBytes, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new InvalidDataException($"Invalid platform manifest JSON: '{manifestFile}'.");
+        if (platManifest.Files is null || platManifest.Files.Length == 0)
+            throw new InvalidDataException($"Platform manifest contains no files: '{manifestFile}'.");
+
+        var baseFull = Path.GetFullPath(platformDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        var opened = new List<(Asset Asset, string FullPath, FileStream Stream)>(platManifest.Files.Length);
+        foreach (var asset in platManifest.Files)
+        {
+            if (string.IsNullOrWhiteSpace(asset.Path) || asset.Size <= 0 || string.IsNullOrWhiteSpace(asset.Sha256))
+                throw new InvalidDataException($"Malformed platform manifest entry in '{manifestFile}'.");
+            var fullPath = Path.GetFullPath(Path.Combine(platformDir, asset.Path));
+            if (!fullPath.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Platform manifest entry escapes platform directory: '{asset.Path}'.");
+            if (!File.Exists(fullPath))
+                throw new InvalidDataException($"Pinned platform model asset missing: '{asset.Path}'.");
+            ValidateNoReparseAncestors(fullPath);
+
+            var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            readLocks.Add(stream);
+            lockedPaths.Add(fullPath);
+            if (stream.Length != asset.Size)
+                throw new InvalidDataException($"Pinned platform model asset mismatch: {asset.Path} (expected {asset.Size} bytes, sha256 {asset.Sha256}).");
+            opened.Add((asset, fullPath, stream));
+        }
+
+        var fastStamp = Hash(Encoding.UTF8.GetBytes($"{manifestSha256}\n{ComputeFastStamp(opened)}"));
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData)) localAppData = Path.GetTempPath();
+        var stampPath = Path.Combine(localAppData, "WinSight", "cache", $"platform-manifest-verified-{manifestSha256[..16]}.stamp");
+        bool fastStampMatched = false;
+        try
+        {
+            if (File.Exists(stampPath))
+                fastStampMatched = string.Equals(File.ReadAllText(stampPath).Trim(), fastStamp, StringComparison.Ordinal);
+        }
+        catch { fastStampMatched = false; }
+
+        if (!fastStampMatched)
+        {
+            foreach (var (asset, _, stream) in opened)
+            {
+                stream.Position = 0;
+                if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), asset.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Pinned platform model asset mismatch: {asset.Path} (expected {asset.Size} bytes, sha256 {asset.Sha256}).");
+            }
+            TryWriteFastStamp(stampPath, fastStamp);
+        }
     }
 
     public void Dispose()

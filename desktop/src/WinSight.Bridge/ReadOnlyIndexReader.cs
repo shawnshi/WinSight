@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using WinSight.Core;
+using WinSight.Infrastructure.Configuration;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Search;
 using WinSight.Infrastructure.Storage;
@@ -10,18 +12,220 @@ namespace WinSight.Bridge;
 
 public sealed class ReadOnlyIndexReader : IDisposable
 {
+    private const int MaxSettingsBytes = 1024 * 1024;
+    private static readonly JsonSerializerOptions SettingsJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        MaxDepth = 16
+    };
+
     private readonly string databasePath;
+    private readonly string indexDirectory;
+    private readonly string? dataDirectory;
+    private readonly bool requireSettingsFile;
+    private readonly string httpStatus;
     private readonly AllowedFileRegistry registry;
     private readonly McpBridgeStateMachine stateMachine;
+    private readonly SemaphoreSlim queryGate = new(4, 4);
+    private readonly object policySync = new();
+    private (DateTime WriteUtc, long Length, AppSettings Settings)? cachedPolicy;
 
     public string DatabasePath => databasePath;
 
-    public ReadOnlyIndexReader(string databasePath, AllowedFileRegistry registry, McpBridgeStateMachine stateMachine)
+    public ReadOnlyIndexReader(string databasePath, AllowedFileRegistry registry, McpBridgeStateMachine stateMachine, string? dataDirectory = null, bool requireSettingsFile = false, string httpStatus = "disabled")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         this.databasePath = Path.GetFullPath(databasePath);
+        this.indexDirectory = Path.GetDirectoryName(this.databasePath) ?? this.databasePath;
+        this.dataDirectory = string.IsNullOrWhiteSpace(dataDirectory) ? null : Path.GetFullPath(dataDirectory);
+        this.requireSettingsFile = requireSettingsFile;
+        this.httpStatus = string.IsNullOrWhiteSpace(httpStatus) ? "disabled" : httpStatus;
         this.registry = registry ?? throw new ArgumentNullException(nameof(registry));
         this.stateMachine = stateMachine ?? throw new ArgumentNullException(nameof(stateMachine));
+    }
+
+    internal AppSettings? EnsureMcpEnabled()
+    {
+        var settings = TryLoadSettingsSnapshot();
+        if (settings is not null && !settings.EnableMcpServer)
+        {
+            throw new McpException(McpErrors.Unauthorized, "MCP server is disabled in WinSight settings.");
+        }
+        return settings;
+    }
+
+    private AppSettings? TryLoadSettingsSnapshot()
+    {
+        if (dataDirectory is null)
+        {
+            if (requireSettingsFile)
+                throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration (settings.json) is missing; MCP access denied.");
+            return null;
+        }
+        var settingsPath = Path.Combine(dataDirectory, "settings.json");
+        if (!File.Exists(settingsPath))
+        {
+            if (requireSettingsFile)
+                throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration (settings.json) is missing; MCP access denied.");
+            return null;
+        }
+
+        try
+        {
+            var fi = new FileInfo(settingsPath);
+            if (!fi.Exists)
+            {
+                if (requireSettingsFile)
+                    throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration (settings.json) is missing; MCP access denied.");
+                return null;
+            }
+            DateTime writeUtc = fi.LastWriteTimeUtc;
+            long length = fi.Length;
+
+            lock (policySync)
+            {
+                if (cachedPolicy is { } hit && hit.WriteUtc == writeUtc && hit.Length == length)
+                    return hit.Settings;
+            }
+
+            using var stream = new FileStream(settingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[MaxSettingsBytes + 1];
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int read = stream.Read(buffer, total, buffer.Length - total);
+                if (read == 0) break;
+                total += read;
+            }
+            if (total > MaxSettingsBytes)
+                throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration exceeds size limit.");
+
+            var payload = buffer.AsMemory(0, total);
+            using (var doc = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 }))
+            {
+                JsonSettingsStore.RejectDuplicateProperties(doc.RootElement);
+            }
+            var loaded = JsonSerializer.Deserialize<AppSettings>(payload.Span, SettingsJson)
+                ?? throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration is null.");
+            JsonSettingsStore.Validate(loaded);
+
+            lock (policySync)
+            {
+                cachedPolicy = (writeUtc, length, loaded);
+            }
+            return loaded;
+        }
+        catch (McpException) { throw; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            throw new McpException(McpErrors.Unauthorized, $"WinSight policy configuration is unreadable: {ex.Message}", ex);
+        }
+    }
+
+    private static string Canonical(string value) =>
+        Path.GetFullPath(value).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private static bool Within(string target, string root) =>
+        target.Equals(root, StringComparison.OrdinalIgnoreCase)
+        || (target.Length > root.Length && target.StartsWith(root, StringComparison.OrdinalIgnoreCase) && target[root.Length] is '\\' or '/');
+
+    private bool IsPathAuthorized(string path, AppSettings? settings)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string target;
+        try { target = Canonical(path); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
+
+        if (FilePolicy.IsSecret(target)) return false;
+
+        if (settings is null)
+        {
+            if (requireSettingsFile) return false;
+            var dbCanon = Canonical(databasePath);
+            if (target.Equals(dbCanon, StringComparison.OrdinalIgnoreCase)
+                || target.Equals(dbCanon + "-wal", StringComparison.OrdinalIgnoreCase)
+                || target.Equals(dbCanon + "-shm", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFileName(target), "maintenance-grant.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        if (Within(target, Canonical(indexDirectory))) return false;
+        if (dataDirectory is not null && Within(target, Canonical(dataDirectory))) return false;
+        if (settings.IndexDirectory is { Length: > 0 } configuredIndex && Within(target, Canonical(configuredIndex)))
+            return false;
+
+        var ext = FilePolicy.Extension(target);
+        if (settings.SkipTypes is { Count: > 0 })
+        {
+            foreach (var raw in settings.SkipTypes)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                foreach (var token in raw.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (string.Equals(token.TrimStart('*', '.'), ext, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+            }
+        }
+
+        static bool MatchesScope(string candidate, IReadOnlyList<string>? roots, IReadOnlyList<string>? skipped)
+        {
+            if (roots is null || roots.Count == 0) return false;
+            var canonSkips = skipped?.Where(s => !string.IsNullOrWhiteSpace(s)).Select(Canonical).ToArray() ?? [];
+            foreach (var rawRoot in roots)
+            {
+                if (string.IsNullOrWhiteSpace(rawRoot)) continue;
+                var root = Canonical(rawRoot);
+                if (!Within(candidate, root)) continue;
+                bool isSkipped = false;
+                foreach (var skip in canonSkips)
+                {
+                    if (Within(skip, root) && !skip.Equals(root, StringComparison.OrdinalIgnoreCase) && Within(candidate, skip))
+                    {
+                        isSkipped = true;
+                        break;
+                    }
+                }
+                if (!isSkipped) return true;
+            }
+            return false;
+        }
+
+        bool isCodeIndex = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        return isCodeIndex
+            ? MatchesScope(target, settings.CodeFolders, settings.CodeSkipped)
+            : MatchesScope(target, settings.Folders, settings.Skipped);
+    }
+
+    private sealed class ConnectionScope(SqliteConnection connection, SemaphoreSlim gate) : IDisposable
+    {
+        private int released;
+        internal SqliteConnection Connection { get; } = connection;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0) return;
+            try { Connection.Dispose(); }
+            finally { gate.Release(); }
+        }
+    }
+
+    private ConnectionScope OpenReadOnlyConnectionScope(CancellationToken ct)
+    {
+        queryGate.Wait(ct);
+        try
+        {
+            return new ConnectionScope(OpenReadOnlyConnection(), queryGate);
+        }
+        catch
+        {
+            queryGate.Release();
+            throw;
+        }
     }
 
     private SqliteConnection OpenReadOnlyConnection()
@@ -88,7 +292,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            using var connection = OpenReadOnlyConnection();
+            var policySettings = EnsureMcpEnabled();
+            using var scope = OpenReadOnlyConnectionScope(ct);
+            var connection = scope.Connection;
 
             string? nativeFormat = null;
             string? generationId = null;
@@ -109,69 +315,121 @@ public sealed class ReadOnlyIndexReader : IDisposable
             }
 
             int fileCount = 0;
-            var statusDistribution = new Dictionary<string, int>(StringComparer.Ordinal);
-            using (var cmd = connection.CreateCommand())
-            {
-                cmd.CommandText = "SELECT state, count(*) FROM files GROUP BY state";
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    string st = reader.IsDBNull(0) ? "unknown" : reader.GetString(0);
-                    int count = reader.GetInt32(1);
-                    statusDistribution[st] = count;
-                    fileCount += count;
-                }
-            }
-
             int chunkCount = 0;
-            if (fileCount > 500)
-            {
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "SELECT count(*) FROM fts_docsize";
-                chunkCount = Convert.ToInt32(cmd.ExecuteScalar());
-            }
-            if (chunkCount == 0 && fileCount > 0)
-            {
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "SELECT count(*) FROM segments";
-                chunkCount = Convert.ToInt32(cmd.ExecuteScalar());
-            }
-
+            int monitoredDirectoryCount = 0;
+            var statusDistribution = new Dictionary<string, int>(StringComparer.Ordinal);
             var modalities = new List<string>();
-            if (fileCount > 500)
+
+            if (policySettings is not null)
             {
-                var kinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "SELECT DISTINCT kind FROM files WHERE state IN ('done', 'partial')";
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                var authorizedIds = new HashSet<long>();
+                var driveRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var cmd = connection.CreateCommand())
                 {
-                    if (!reader.IsDBNull(0)) kinds.Add(reader.GetString(0));
+                    cmd.CommandText = "SELECT id, path, state FROM files";
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        long id = reader.GetInt64(0);
+                        string path = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                        if (!IsPathAuthorized(path, policySettings)) continue;
+
+                        authorizedIds.Add(id);
+                        string st = reader.IsDBNull(2) ? "unknown" : reader.GetString(2);
+                        statusDistribution[st] = statusDistribution.TryGetValue(st, out var existingCount) ? existingCount + 1 : 1;
+                        fileCount++;
+                        int sep = path.IndexOf('\\');
+                        if (sep >= 0) driveRoots.Add(path[..(sep + 1)]);
+                    }
                 }
-                if (kinds.Overlaps(["image", "screenshot"])) modalities.Add("image");
-                if (chunkCount > 0) modalities.Add("none");
-                if (kinds.Overlaps(["doc", "pdf", "code"])) modalities.Add("text");
-                if (kinds.Contains("audio")) modalities.Add("audio");
-                modalities.Sort(StringComparer.Ordinal);
+
+                monitoredDirectoryCount = driveRoots.Count;
+                if (monitoredDirectoryCount == 0 && fileCount > 0) monitoredDirectoryCount = 1;
+
+                if (authorizedIds.Count > 0)
+                {
+                    var modalitySet = new HashSet<string>(StringComparer.Ordinal);
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "SELECT file, modality FROM segments";
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (!authorizedIds.Contains(reader.GetInt64(0))) continue;
+                        chunkCount++;
+                        if (!reader.IsDBNull(1))
+                        {
+                            string mod = reader.GetString(1);
+                            if (mod.Length > 0) modalitySet.Add(mod);
+                        }
+                    }
+                    modalities.AddRange(modalitySet);
+                    modalities.Sort(StringComparer.Ordinal);
+                }
             }
             else
             {
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "SELECT DISTINCT modality FROM segments WHERE modality IS NOT NULL AND modality != '' ORDER BY modality";
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
+                using (var cmd = connection.CreateCommand())
                 {
-                    modalities.Add(reader.GetString(0));
+                    cmd.CommandText = "SELECT state, count(*) FROM files GROUP BY state";
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        string st = reader.IsDBNull(0) ? "unknown" : reader.GetString(0);
+                        int count = reader.GetInt32(1);
+                        statusDistribution[st] = count;
+                        fileCount += count;
+                    }
                 }
-            }
 
-            int monitoredDirectoryCount = 0;
-            using (var cmd = connection.CreateCommand())
-            {
-                cmd.CommandText = "SELECT count(DISTINCT substr(path, 1, instr(path, '\\'))) FROM files WHERE instr(path, '\\') > 0";
-                var res = cmd.ExecuteScalar();
-                monitoredDirectoryCount = res != null && res != DBNull.Value ? Convert.ToInt32(res) : 1;
-                if (monitoredDirectoryCount == 0 && fileCount > 0) monitoredDirectoryCount = 1;
+                if (fileCount > 500)
+                {
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "SELECT count(*) FROM fts_docsize";
+                    chunkCount = Convert.ToInt32(cmd.ExecuteScalar());
+                }
+                if (chunkCount == 0 && fileCount > 0)
+                {
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "SELECT count(*) FROM segments";
+                    chunkCount = Convert.ToInt32(cmd.ExecuteScalar());
+                }
+
+                if (fileCount > 500)
+                {
+                    var kinds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "SELECT DISTINCT kind FROM files WHERE state IN ('done', 'partial')";
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        if (!reader.IsDBNull(0)) kinds.Add(reader.GetString(0));
+                    }
+                    if (kinds.Overlaps(["image", "screenshot"])) modalities.Add("image");
+                    if (chunkCount > 0) modalities.Add("none");
+                    if (kinds.Overlaps(["doc", "pdf", "code"])) modalities.Add("text");
+                    if (kinds.Contains("audio")) modalities.Add("audio");
+                    modalities.Sort(StringComparer.Ordinal);
+                }
+                else
+                {
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "SELECT DISTINCT modality FROM segments WHERE modality IS NOT NULL AND modality != '' ORDER BY modality";
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        modalities.Add(reader.GetString(0));
+                    }
+                }
+
+                using (var cmd = connection.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT count(DISTINCT substr(path, 1, instr(path, '\\'))) FROM files WHERE instr(path, '\\') > 0";
+                    var res = cmd.ExecuteScalar();
+                    monitoredDirectoryCount = res != null && res != DBNull.Value ? Convert.ToInt32(res) : 1;
+                    if (monitoredDirectoryCount == 0 && fileCount > 0) monitoredDirectoryCount = 1;
+                }
             }
 
             bool lexicalDegraded = !NativeSegmenter.IsAvailable || lexiconSchema != IndexRebuildCoordinator.LexiconSchema;
@@ -184,7 +442,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 LexicalDegraded: lexicalDegraded,
                 RebuildGeneration: generationId ?? "initial",
                 MonitoredDirectoryCount: monitoredDirectoryCount,
-                Http: "disabled",
+                Http: httpStatus,
                 State: stateMachine.CurrentState.ToString()
             );
         }, ct);
@@ -231,7 +489,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'keyword' or 'hybrid'.");
             }
 
-            using var connection = OpenReadOnlyConnection();
+            var policySettings = EnsureMcpEnabled();
+            using var scope = OpenReadOnlyConnectionScope(ct);
+            var connection = scope.Connection;
 
             // Build FTS query using shared normalization so full-width/accented/case inputs match the indexed FTS5 terms.
             string trimmed = query.Trim();
@@ -248,12 +508,13 @@ public sealed class ReadOnlyIndexReader : IDisposable
             if (segmented.Length != 0) sourceList.Add(("fts_seg", segmented));
             var sources = sourceList.ToArray();
             var ranked = new List<List<LexicalRow>>();
+            int sqlScanLimit = policySettings is not null ? Math.Max(500, topK * 50) : Math.Max(50, topK * 10);
             foreach (var (table, pattern) in sources)
             {
                 var sql = new StringBuilder();
                 if (string.IsNullOrWhiteSpace(root))
                 {
-                    int cteLimit = Math.Max(150, topK * 25);
+                    int cteLimit = policySettings is not null ? Math.Max(500, topK * 50) : Math.Max(150, topK * 25);
                     sql.Append($@"
                         WITH top_matches AS (
                             SELECT rowid AS seg_id, bm25({table}) AS score
@@ -291,8 +552,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
                     // Bind the pattern of the current source: the segmented iteration must not receive the
                     // literal phrase, or the segmented index is queried with the wrong expression.
                     cmd.Parameters.AddWithValue("$ftsPattern", pattern);
-                    // Scan up to topK * 10 segments to allow file-level deduplication
-                    cmd.Parameters.AddWithValue("$scanLimit", Math.Max(50, topK * 10));
+                    // Scan extra segments to allow file-level deduplication and policy authorization filtering
+                    cmd.Parameters.AddWithValue("$scanLimit", sqlScanLimit);
 
                     if (!string.IsNullOrWhiteSpace(root))
                     {
@@ -307,6 +568,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                         ct.ThrowIfCancellationRequested();
 
                         string path = reader.GetString(8);
+                        if (!IsPathAuthorized(path, policySettings)) continue;
                         if (!seenInSource.Add(path)) continue;
 
                         double bm25 = reader.GetDouble(2);
@@ -402,10 +664,15 @@ public sealed class ReadOnlyIndexReader : IDisposable
             throw new McpException(McpErrors.ValidationError, "path parameter is required.");
         }
 
-        // 1. Must be registered by search_files in this session
+        // 1. Must be registered by search_files in this session and still authorized by current WinSight policy
+        var policySettings = EnsureMcpEnabled();
         if (!registry.IsAllowed(path, out var allowedInfo))
         {
             throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is not in the referenced search set for this session.");
+        }
+        if (!IsPathAuthorized(path, policySettings))
+        {
+            throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is excluded or outside authorized WinSight folders.");
         }
 
         // 2. Must exist in SQLite index
@@ -415,7 +682,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
         await Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            using var connection = OpenReadOnlyConnection();
+            using var scope = OpenReadOnlyConnectionScope(ct);
+            var connection = scope.Connection;
             using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT id, mtime, size FROM files WHERE path = $path";
             cmd.Parameters.AddWithValue("$path", path);
@@ -591,7 +859,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
         string currentVersion, bool indexStale, int maxByteLimit, CancellationToken ct) => Task.Run(() =>
     {
         ct.ThrowIfCancellationRequested();
-        using var connection = OpenReadOnlyConnection();
+        using var scope = OpenReadOnlyConnectionScope(ct);
+        var connection = scope.Connection;
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT kind, loc, excerpt FROM segments WHERE file = $fileId AND kind != 'name' AND excerpt IS NOT NULL ORDER BY id";
         cmd.Parameters.AddWithValue("$fileId", fileId);

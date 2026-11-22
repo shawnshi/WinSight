@@ -570,23 +570,26 @@ public sealed partial class RapidOcr : IDisposable
     /// number of threads.
     /// </summary>
     /// <remarks>The returned SessionOptions object has GraphOptimizationLevel set to
-    /// ORT_ENABLE_EXTENDED. Both InterOpNumThreads and IntraOpNumThreads are set to the value of
-    /// numThread.
+    /// ORT_ENABLE_EXTENDED, ExecutionMode set to ORT_SEQUENTIAL, InterOpNumThreads set to 1,
+    /// IntraOpNumThreads set to the specified thread count (or 1 when numThread &lt;= 0), and
+    /// session.intra_op.allow_spinning set to 0.
     /// <para>
     /// No value of <paramref name="numThread"/> weakens cancellation: it is built on
     /// <see cref="RunOptions.Terminate"/>, which the executor reads on whichever thread walks the
     /// graph, so even <c>numThread: 1</c> stays interruptible mid-inference.
     /// </para></remarks>
-    /// <param name="numThread">The number of threads to use for both inter- and intra-operation parallelism. If set to 0, the default
-    /// thread count is used.</param>
+    /// <param name="numThread">The number of intra-operation threads to use; defaults to 1 when set to 0 or less.</param>
     /// <returns>A SessionOptions instance with extended graph optimization enabled and thread counts set according to the
     /// specified value.</returns>
     public static SessionOptions GetDefaultSessionOptions(int numThread = 0)
     {
+        int intraThreads = numThread > 0 ? numThread : 1;
         var op = new SessionOptions();
         op.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
-        op.InterOpNumThreads = numThread;
-        op.IntraOpNumThreads = numThread;
+        op.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
+        op.InterOpNumThreads = 1;
+        op.IntraOpNumThreads = intraThreads;
+        op.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         return op;
     }
 }

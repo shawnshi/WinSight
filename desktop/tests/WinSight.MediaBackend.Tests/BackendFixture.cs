@@ -35,7 +35,7 @@ internal sealed class BackendFixture : IAsyncDisposable
         string host = InstallHost(mode:mode,native:native);
         if (fallback) File.Copy(host,Path.Combine(Path.GetDirectoryName(host)!,"WinSight.InferenceHost.exe"));
         // Runtimeconfig names follow the real apphost binary's embedded DLL name. Keep CompositeHost files alongside renamed exe.
-        Settings = new AppSettings { SetUp = setup, BackgroundIndexingEnabled = backgroundSetting, Folders = [Input], ProcessorOnly = false, CodeFolders = [Input],
+        Settings = new AppSettings { SetUp = setup, BackgroundIndexingEnabled = backgroundSetting, Folders = [Input], ProcessorOnly = false, Accelerator = "cpu", CodeFolders = [Input],
             InferenceExecutable = fallback ? null : hostEnabled ? host : Path.Combine(App,"missing.exe"), ModelDirectory = Models, ManifestPath = Manifest };
         File.WriteAllText(Path.Combine(Data,"settings.json"), JsonSerializer.Serialize(Settings,new JsonSerializerOptions { PropertyNamingPolicy=JsonNamingPolicy.CamelCase }));
         Backend = await DesktopBackend.CreateAsync(new DesktopOptions(Data,App,backgroundHost));
@@ -47,7 +47,7 @@ internal sealed class BackendFixture : IAsyncDisposable
         Evidence.Write(path+".fixture.synthetic",fixture??new()); return path;
     }
     internal async Task Index(bool code = false, CancellationToken token = default, IReadOnlyList<string>? excluded = null, IReadOnlyList<string>? skip = null, long max = 32L*1024*1024)
-        => await Backend.IndexAsync(new IndexRequest([Input],Excluded:excluded,SkipTypes:skip,Code:code,Force:true,MaxFileBytes:max),cancellationToken:token);
+        => await Backend.IndexAsync(new IndexRequest([Input],Excluded:excluded,SkipTypes:skip,Code:code,Force:true,MaxFileBytes:max,DeferComplexParse:false),cancellationToken:token);
     internal async Task<IndexedFile?> Row(string path, bool code = false)
     {
         await using var repository = new SqliteIndexRepository(Path.Combine(Data,"index",code?"code.sqlite":"index.sqlite"));

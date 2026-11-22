@@ -16,6 +16,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
     private readonly NativeMediaSamplingService? mediaSampling;
     private readonly NativeDocumentPages? documentPages;
     private readonly NativePresentationPages? presentationPages;
+    private readonly bool reportMissingMediaAsPartial;
     private EmbeddingInfo? cachedEmbeddingInfo;
 
     internal IndexingService(IIndexRepository repository, IContentExtractor extractor, IEmbeddingService? embeddings,
@@ -23,7 +24,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
     internal IndexingService(IIndexRepository repository, IContentExtractor extractor, IEmbeddingService? embeddings,
         NativeMediaSamplingService? mediaSampling, NativeDocumentPages? documentPages, NativePresentationPages? presentationPages,
-        bool allowDeferredStages = false) : this(repository, extractor, embeddings)
+        bool allowDeferredStages = false, bool reportMissingMediaAsPartial = false) : this(repository, extractor, embeddings)
     {
         // A service with no media/page stages is the deferred text-and-structure pass; it is only valid when
         // the caller asks for it explicitly, so a genuinely misconfigured caller still fails.
@@ -32,6 +33,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         this.mediaSampling = mediaSampling;
         this.documentPages = documentPages;
         this.presentationPages = presentationPages;
+        this.reportMissingMediaAsPartial = reportMissingMediaAsPartial;
     }
 
     private const int MaxWalkEntries = 250000;
@@ -358,6 +360,11 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             await repository.SetMetaAsync("indexing_fingerprint", fingerprint, token);
             if (await repository.GetMetaAsync("vector_encoding", token) is null)
                 await repository.SetMetaAsync("vector_encoding", "int8", token);
+            var storedDictionary = await repository.GetMetaAsync("dictionary_fingerprint", token);
+            if (string.IsNullOrEmpty(storedDictionary))
+            {
+                await repository.SetMetaAsync("dictionary_fingerprint", NativeSegmenter.Fingerprint(Array.Empty<string>()), token);
+            }
         }
         if (info is not null && (writeIfUnchanged || profile != info.ProfileId))
         {
@@ -488,6 +495,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                         return new([], "partial", $"Native media coverage incomplete: source exceeds {ContentExtractor.MaxBytes} byte limit.");
                     return await ProcessNativeMediaAsync(file, info, token);
                 }
+                if (reportMissingMediaAsPartial && !code && file.Kind is "audio" or "video" && FilePolicy.Kind(file.Path, false) == file.Kind)
+                    return new([], "partial", "Native media coverage incomplete: inference host not found.");
                 if (!extractor.CanExtract(file.Path, code)) return new([], "skipped", "Unsupported extractor type.");
                 var result = await extractor.ExtractAsync(file.Path, code, options, token);
                 token.ThrowIfCancellationRequested();

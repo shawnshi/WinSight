@@ -141,6 +141,20 @@ public class UsnJournalReader : IUsnJournalReader
         uint cchFilePath,
         uint dwFlags);
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumePathNameW(
+        string lpszFileName,
+        StringBuilder lpszVolumePathName,
+        uint cchBufferLength);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeNameForVolumeMountPointW(
+        string lpszVolumeMountPoint,
+        StringBuilder lpszVolumeName,
+        uint cchVolumeName);
+
     private readonly Func<string, SafeFileHandle>? handleOpener;
     private readonly ConcurrentDictionary<(string Volume, ulong Frn), string> parentPathCache = new();
     private long cacheGeneration;
@@ -182,8 +196,45 @@ public class UsnJournalReader : IUsnJournalReader
         return root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToUpperInvariant();
     }
 
+    public static string ResolveVolumeRoot(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("Volume path must be rooted.", nameof(path));
+
+        if (OperatingSystem.IsWindows())
+        {
+            var probe = path.Trim();
+            if (probe.Length == 2 && char.IsAsciiLetter(probe[0]) && probe[1] == ':')
+                probe += Path.DirectorySeparatorChar;
+            var volumePath = new StringBuilder(1024);
+            if (GetVolumePathNameW(probe, volumePath, (uint)volumePath.Capacity))
+            {
+                var resolved = volumePath.ToString();
+                if (!resolved.EndsWith(Path.DirectorySeparatorChar))
+                    resolved += Path.DirectorySeparatorChar;
+                return resolved;
+            }
+        }
+
+        var root = Path.GetPathRoot(path);
+        if (string.IsNullOrEmpty(root)) root = "C:\\";
+        if (!root.EndsWith(Path.DirectorySeparatorChar))
+            root += Path.DirectorySeparatorChar;
+        return root;
+    }
+
     public static string GetVolumeDevicePath(string volumePath)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            var mountRoot = ResolveVolumeRoot(volumePath);
+            var volumeGuid = new StringBuilder(128);
+            if (GetVolumeNameForVolumeMountPointW(mountRoot, volumeGuid, (uint)volumeGuid.Capacity))
+            {
+                return volumeGuid.ToString().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+
         var norm = NormalizeVolumePath(volumePath);
         return $@"\\.\{norm}";
     }
@@ -235,10 +286,7 @@ public class UsnJournalReader : IUsnJournalReader
 
         try
         {
-            var root = Path.GetPathRoot(volumePath);
-            if (string.IsNullOrEmpty(root)) root = "C:\\";
-            if (!root.EndsWith(Path.DirectorySeparatorChar.ToString()))
-                root += Path.DirectorySeparatorChar;
+            var root = ResolveVolumeRoot(volumePath);
 
             var fsBuffer = new StringBuilder(64);
             if (GetVolumeInformationW(root, null, 0, out uint serial, out _, out _, fsBuffer, (uint)fsBuffer.Capacity))
@@ -482,10 +530,11 @@ public class UsnJournalReader : IUsnJournalReader
 
     public virtual string? ResolvePath(string volumePath, ulong fileReferenceNumber, ulong parentFileReferenceNumber, string fileName, SafeFileHandle? volumeHandle)
     {
-        if (string.IsNullOrEmpty(fileName)) return null;
+        bool emptyFileName = string.IsNullOrEmpty(fileName);
+        if (emptyFileName && fileReferenceNumber == 0) return null;
 
         var cacheKey = (NormalizeVolumePath(volumePath), parentFileReferenceNumber);
-        if (parentPathCache.TryGetValue(cacheKey, out var cachedParent))
+        if (!emptyFileName && parentPathCache.TryGetValue(cacheKey, out var cachedParent))
         {
             return Path.Combine(cachedParent, fileName);
         }
@@ -512,6 +561,20 @@ public class UsnJournalReader : IUsnJournalReader
 
         try
         {
+            if (emptyFileName)
+            {
+                var fileDesc = new FILE_ID_DESCRIPTOR
+                {
+                    dwSize = (uint)Marshal.SizeOf<FILE_ID_DESCRIPTOR>(),
+                    Type = 0, // FileIdType
+                    FileId = fileReferenceNumber,
+                    FileIdHigh = 0
+                };
+                using var hFile = OpenFileById(handle, ref fileDesc, 0x00000080 /* FILE_READ_ATTRIBUTES */, 1 | 2 | 4, IntPtr.Zero, 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */);
+                if (hFile.IsInvalid) return null;
+                return TryGetCleanFinalPath(hFile);
+            }
+
             var desc = new FILE_ID_DESCRIPTOR
             {
                 dwSize = (uint)Marshal.SizeOf<FILE_ID_DESCRIPTOR>(),
@@ -524,25 +587,9 @@ public class UsnJournalReader : IUsnJournalReader
             using var hDir = OpenFileById(handle, ref desc, 0x00000080 /* FILE_READ_ATTRIBUTES */, 1 | 2 | 4, IntPtr.Zero, 0x02000000);
             if (!hDir.IsInvalid)
             {
-                var sb = new StringBuilder(1024);
-                uint len = GetFinalPathNameByHandleW(hDir, sb, (uint)sb.Capacity, 0);
-                if (len >= sb.Capacity)
+                var dirPath = TryGetCleanFinalPath(hDir);
+                if (dirPath is not null)
                 {
-                    sb = new StringBuilder(checked((int)len + 1));
-                    len = GetFinalPathNameByHandleW(hDir, sb, (uint)sb.Capacity, 0);
-                }
-                if (len > 0 && len < sb.Capacity)
-                {
-                    var dirPath = sb.ToString();
-                    if (dirPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-                    {
-                        dirPath = @"\\" + dirPath.Substring(8);
-                    }
-                    else if (dirPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
-                    {
-                        dirPath = dirPath.Substring(4);
-                    }
-
                     if (Volatile.Read(ref cacheGeneration) == gen)
                     {
                         if (parentPathCache.Count >= 16384)
@@ -561,6 +608,24 @@ public class UsnJournalReader : IUsnJournalReader
         {
             ownedHandle?.Dispose();
         }
+    }
+
+    private static string? TryGetCleanFinalPath(SafeFileHandle handle)
+    {
+        var sb = new StringBuilder(1024);
+        uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+        if (len >= sb.Capacity)
+        {
+            sb = new StringBuilder(checked((int)len + 1));
+            len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+        }
+        if (len == 0 || len >= sb.Capacity) return null;
+        var resolved = sb.ToString();
+        if (resolved.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return @"\\" + resolved.Substring(8);
+        if (resolved.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+            return resolved.Substring(4);
+        return resolved;
     }
 
     public static string MapWin32Error(int errorCode)

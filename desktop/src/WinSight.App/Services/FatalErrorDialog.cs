@@ -12,6 +12,7 @@ internal static class FatalErrorDialog
     private const uint MB_OK = 0x0, MB_ICONERROR = 0x10, MB_SETFOREGROUND = 0x10000;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int MessageBox(IntPtr window, string text, string caption, uint type);
 
     internal static string Compose(string summary, string? logDirectory)

@@ -279,7 +279,14 @@ internal static class EpQualificationChild
                     {
                         if (provider.ReadyState != Microsoft.Windows.AI.MachineLearning.ExecutionProviderReadyState.Ready) continue;
                         if (string.IsNullOrWhiteSpace(provider.LibraryPath)) continue;
-                        try { OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, provider.LibraryPath); }
+                        if (!ExecutionProviderManager.TryVerifyCatalogLibrarySignature(provider.LibraryPath, out var verifiedPath, out var untrustedReason, out var accessDenied))
+                        {
+                            childCatalogNote += accessDenied
+                                ? $"; {provider.Name} managed in WindowsApps container"
+                                : $"; {provider.Name} untrusted-signature ({untrustedReason})";
+                            continue;
+                        }
+                        try { OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, verifiedPath); }
                         catch (Exception inner) when (inner.Message.Contains("already registered", StringComparison.OrdinalIgnoreCase)) { }
                         catch (Exception inner) when (inner.Message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
                                                       (inner.InnerException?.Message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ?? false))

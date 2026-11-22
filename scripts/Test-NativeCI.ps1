@@ -163,9 +163,25 @@ try {
         foreach ($path in @('desktop/src/WinSight.App/packages.lock.json','desktop/src/WinSight.Cli/packages.lock.json','desktop/src/WinSight.Bridge/packages.lock.json','inference/WinSight.InferenceHost/packages.lock.json','native/winsight-tokenizer/Cargo.lock','native/winsight-segmenter/Cargo.lock','desktop/tests/WinSight.MediaBackend.Tests/packages.lock.json','desktop/tests/WinSight.MediaProcess.Tests/packages.lock.json')) {
             if (-not (Test-Path -LiteralPath (Join-Path $workspace $path))) { throw "Required frozen lock missing: $path" }
         }
+        $expectedSdk = $null
+        $expectedRollForward = $null
+        $expectedAllowPre = $null
         foreach ($sdkPath in @('desktop/global.json','inference/global.json')) {
             $sdk = Get-Content -LiteralPath (Join-Path $workspace $sdkPath) -Raw | ConvertFrom-Json
-            if ($sdk.sdk.version -ne '11.0.100-rc.2.26504.105') { throw "Unexpected SDK pin in $sdkPath" }
+            $verProp = if ($sdk.sdk) { $sdk.sdk.PSObject.Properties['version'] } else { $null }
+            $rfProp = if ($sdk.sdk) { $sdk.sdk.PSObject.Properties['rollForward'] } else { $null }
+            $apProp = if ($sdk.sdk) { $sdk.sdk.PSObject.Properties['allowPrerelease'] } else { $null }
+            $ver = if ($verProp) { [string]$verProp.Value } else { '' }
+            $rf = if ($rfProp) { [string]$rfProp.Value } else { 'disable' }
+            $allowPre = if ($apProp) { [bool]$apProp.Value } else { $true }
+            if ($ver -notmatch '^\d+\.\d+\.\d+') { throw "Invalid SDK version pin in $sdkPath" }
+            if ($null -eq $expectedSdk) {
+                $expectedSdk = $ver
+                $expectedRollForward = $rf
+                $expectedAllowPre = $allowPre
+            } elseif ($ver -cne $expectedSdk -or $rf -cne $expectedRollForward -or $allowPre -ne $expectedAllowPre) {
+                throw "SDK global.json mismatch in $sdkPath (expected '$expectedSdk' / '$expectedRollForward' / allowPrerelease=$expectedAllowPre, got '$ver' / '$rf' / allowPrerelease=$allowPre)."
+            }
         }
         $script:emptyFeed = Join-Path $out 'empty-feed'
         $null = New-Item -ItemType Directory -Path $emptyFeed
@@ -179,9 +195,64 @@ try {
     $script:dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
     $script:cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source
     Invoke-Gate 'Toolchain' {
+        function Test-SdkVersionMatches([string]$Actual, [string]$Expected, [string]$RollForward, [bool]$AllowPrerelease) {
+            $rx = '^(?<maj>\d+)\.(?<min>\d+)\.(?<pat>\d+)(?:-(?<pre>[0-9A-Za-z.-]+))?$'
+            if ($Actual -notmatch $rx) { throw "Actual dotnet SDK '$Actual' does not match SemVer." }
+            $am = $Matches
+            if ($Expected -notmatch $rx) { throw "Expected dotnet SDK '$Expected' does not match SemVer." }
+            $em = $Matches
+            $aMaj = [int]$am['maj']; $aMin = [int]$am['min']; $aPat = [int]$am['pat']; $aPre = $am['pre']
+            $eMaj = [int]$em['maj']; $eMin = [int]$em['min']; $ePat = [int]$em['pat']; $ePre = $em['pre']
+            $rf = if ([string]::IsNullOrWhiteSpace($RollForward)) { 'disable' } else { $RollForward.Trim().ToLowerInvariant() }
+            if (-not $AllowPrerelease -and -not [string]::IsNullOrEmpty($aPre)) { return $false }
+            if ($rf -eq 'disable') { return $Actual -eq $Expected }
+            $aBand = [int][Math]::Floor($aPat / 100)
+            $eBand = [int][Math]::Floor($ePat / 100)
+            switch ($rf) {
+                'patch' {
+                    if ($aMaj -ne $eMaj -or $aMin -ne $eMin -or $aPat -lt $ePat -or [int][Math]::Floor(($aPat % 100) / 10) -ne [int][Math]::Floor(($ePat % 100) / 10)) { return $false }
+                }
+                'latestpatch' {
+                    if ($aMaj -ne $eMaj -or $aMin -ne $eMin -or $aBand -ne $eBand) { return $false }
+                }
+                { $_ -in @('feature','latestfeature') } {
+                    if ($aMaj -ne $eMaj -or $aMin -ne $eMin -or $aBand -lt $eBand) { return $false }
+                }
+                { $_ -in @('minor','latestminor') } {
+                    if ($aMaj -ne $eMaj -or $aMin -lt $eMin) { return $false }
+                    if ($aMin -gt $eMin) { return $true }
+                }
+                default {
+                    if ($aMaj -lt $eMaj) { return $false }
+                    if ($aMaj -gt $eMaj) { return $true }
+                    if ($aMin -lt $eMin) { return $false }
+                    if ($aMin -gt $eMin) { return $true }
+                }
+            }
+            if ($aPat -ne $ePat) { return $aPat -gt $ePat }
+            if ([string]::IsNullOrEmpty($ePre)) { return [string]::IsNullOrEmpty($aPre) }
+            if ([string]::IsNullOrEmpty($aPre)) { return $true }
+            $ap = $aPre.Split('.'); $ep = $ePre.Split('.')
+            for ($i = 0; $i -lt [Math]::Min($ap.Length, $ep.Length); $i++) {
+                $an = 0; $en = 0
+                $isAn = [int]::TryParse($ap[$i], [ref]$an)
+                $isEn = [int]::TryParse($ep[$i], [ref]$en)
+                if ($isAn -and $isEn) { if ($an -ne $en) { return $an -gt $en } }
+                elseif ($isAn -ne $isEn) { return -not $isAn }
+                else { $cmp = [string]::CompareOrdinal($ap[$i], $ep[$i]); if ($cmp -ne 0) { return $cmp -gt 0 } }
+            }
+            return $ap.Length -ge $ep.Length
+        }
         foreach ($directory in @('desktop','inference')) {
+            $sdkJson = Get-Content -LiteralPath (Join-Path $workspace "$directory/global.json") -Raw | ConvertFrom-Json
+            $pinVer = [string]$sdkJson.sdk.version
+            $pinRf = if ($sdkJson.sdk.PSObject.Properties['rollForward']) { [string]$sdkJson.sdk.rollForward } else { 'disable' }
+            $pinAllowPre = if ($sdkJson.sdk.PSObject.Properties['allowPrerelease']) { [bool]$sdkJson.sdk.allowPrerelease } else { $true }
             $log = Dotnet @('--version') (Join-Path $workspace $directory)
-            if ([IO.File]::ReadAllText("$log.stdout.log").Trim() -ne '11.0.100-rc.2.26504.105') { throw 'Exact SDK 11.0.100-rc.2.26504.105 was not selected; no install/version fallback.' }
+            $actualSdk = [IO.File]::ReadAllText("$log.stdout.log").Trim()
+            if (-not (Test-SdkVersionMatches $actualSdk $pinVer $pinRf $pinAllowPre)) {
+                throw "Selected SDK '$actualSdk' does not satisfy $directory/global.json policy ('$pinVer', rollForward='$pinRf', allowPrerelease=$pinAllowPre)."
+            }
         }
         $null = Dotnet @('--info')
         $null = Run $cargo @('--version')

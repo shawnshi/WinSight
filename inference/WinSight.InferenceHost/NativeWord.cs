@@ -79,60 +79,70 @@ internal static partial class NativeMediaCommand
                 var com = new List<object>();
                 int resolvedPage = Math.Max(1, pageNumber);
                 int totalPages = 1;
+                using var messageFilter = RegisterStaMessageFilter();
+                IntPtr jobHandle = IntPtr.Zero;
+                object? appObj = null;
+                bool owned = false;
+                int ownedPid = 0;
                 try
                 {
-                    var activated = Activator.CreateInstance(wordType)!;
-                    com.Add(activated);
-                    var app = new OfficeObject(activated, com);
+                    (appObj, owned) = CreateOwnedOfficeApp("Word.Application", "WINWORD", "Documents", "Microsoft Word is not installed.", ref jobHandle, out ownedPid);
+                    com.Add(appObj);
+                    var app = new OfficeObject(appObj, com);
                     app.Set("Visible", false);
                     try { app.Set("DisplayAlerts", 0); } catch { } // wdAlertsNone
                     try { app.Set("AutomationSecurity", 3); } catch { } // msoAutomationSecurityForceDisable
 
                     var docs = app.Object("Documents");
-                    // Open(FileName, ConfirmConversions: false, ReadOnly: true, AddToRecentFiles: false, Visible: false)
-                    var doc = docs.Object("Open", true, copy, false, true, false, Type.Missing, Type.Missing, Type.Missing, Type.Missing, Type.Missing, false);
-
-                    if (paragraphNumber is > 0)
-                    {
-                        try
-                        {
-                            var paras = doc.Object("Paragraphs");
-                            int paraCount = paras.Get<int>("Count");
-                            if (paraCount > 0)
-                            {
-                                int targetPara = Math.Clamp(paragraphNumber.Value, 1, paraCount);
-                                var para = paras.Object("Item", true, targetPara);
-                                var range = para.Object("Range");
-                                // wdActiveEndPageNumber = 3
-                                int p = Convert.ToInt32(range.Get<object>("Information", 3));
-                                if (p >= 1) resolvedPage = p;
-                            }
-                        }
-                        catch { /* keep requested pageNumber */ }
-                    }
-
-                    // ExportAsFixedFormat(OutputFileName, ExportFormat, OpenAfterExport, OptimizeFor, Range, From, To)
-                    // wdExportFormatPDF = 17, wdExportOptimizeForOnScreen = 1, wdExportRangeFromTo = 3
+                    var doc = OpenWordReadOnlyNoDialogs(docs, copy);
                     try
                     {
-                        doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
-                        totalPages = resolvedPage;
-                    }
-                    catch when (resolvedPage > 1)
-                    {
-                        resolvedPage = 1;
-                        totalPages = 1;
-                        doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, 1, 1);
-                    }
+                        if (paragraphNumber is > 0)
+                        {
+                            try
+                            {
+                                var paras = doc.Object("Paragraphs");
+                                int paraCount = paras.Get<int>("Count");
+                                if (paraCount > 0)
+                                {
+                                    int targetPara = Math.Clamp(paragraphNumber.Value, 1, paraCount);
+                                    var para = paras.Object("Item", true, targetPara);
+                                    var range = para.Object("Range");
+                                    // wdActiveEndPageNumber = 3
+                                    int p = Convert.ToInt32(range.Get<object>("Information", 3));
+                                    if (p >= 1) resolvedPage = p;
+                                }
+                            }
+                            catch { /* keep requested pageNumber */ }
+                        }
 
-                    doc.Call("Close", false); // SaveChanges: false
-                    try { app.Call("Quit", false); } catch { }
+                        // ExportAsFixedFormat(OutputFileName, ExportFormat, OpenAfterExport, OptimizeFor, Range, From, To)
+                        // wdExportFormatPDF = 17, wdExportOptimizeForOnScreen = 1, wdExportRangeFromTo = 3
+                        try
+                        {
+                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
+                            totalPages = resolvedPage;
+                        }
+                        catch when (resolvedPage > 1)
+                        {
+                            resolvedPage = 1;
+                            totalPages = 1;
+                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, 1, 1);
+                        }
+                    }
+                    finally
+                    {
+                        try { doc.Call("Close", false); } catch { } // SaveChanges: false
+                    }
                 }
                 finally
                 {
                     for (int n = com.Count - 1; n >= 0; n--)
-                        if (Marshal.IsComObject(com[n])) Marshal.FinalReleaseComObject(com[n]);
+                        if (!ReferenceEquals(com[n], appObj) && Marshal.IsComObject(com[n]))
+                            Marshal.FinalReleaseComObject(com[n]);
                     com.Clear();
+                    ReleaseOwnedOfficeApp(ref appObj, ref jobHandle, owned, "Documents", saveFalseArg: true, waitForExitPid: ownedPid);
+                    CloseOfficeJobHandle(ref jobHandle);
                     try { File.Delete(copy); } catch { }
                 }
 

@@ -22,7 +22,14 @@ public static class IndexRebuildCoordinator
     /// <summary>True when the live database was built with a different lexicon or model identity.</summary>
     public static bool NeedsRebuild(string indexDirectory, string expectedProfile, string expectedDictionary)
     {
-        var database = Path.Combine(indexDirectory, "index.sqlite");
+        if (DatabaseNeedsRebuild(Path.Combine(indexDirectory, "index.sqlite"), expectedProfile, expectedDictionary))
+            return true;
+        var codeDb = Path.Combine(indexDirectory, "code.sqlite");
+        return File.Exists(codeDb) && DatabaseNeedsRebuild(codeDb, expectedProfile, expectedDictionary);
+    }
+
+    private static bool DatabaseNeedsRebuild(string database, string expectedProfile, string expectedDictionary)
+    {
         if (!File.Exists(database)) return false;
         try
         {
@@ -41,14 +48,35 @@ public static class IndexRebuildCoordinator
             if (!string.IsNullOrEmpty(storedProfile) && !FilePolicy.IsCompatibleProfile(expectedProfile, storedProfile)) return true;
             if (meta.GetValueOrDefault("lexicon_schema") != LexiconSchema) return true;
             var stored = meta.GetValueOrDefault("dictionary_fingerprint");
-            // An unset fingerprint on a database with content means the identity is unknown: rebuild once.
-            return !string.IsNullOrEmpty(stored) && stored != expectedDictionary;
+            if (string.IsNullOrEmpty(stored))
+            {
+                using var hasContent = connection.CreateCommand();
+                hasContent.CommandText = "SELECT EXISTS(SELECT 1 FROM segments LIMIT 1)";
+                return Convert.ToInt64(hasContent.ExecuteScalar() ?? 0L) != 0L;
+            }
+            return !string.Equals(stored, expectedDictionary, StringComparison.Ordinal);
         }
         catch (SqliteException)
         {
             // A database we cannot read is not a licence to overwrite it; the caller reports the fault.
             return false;
         }
+    }
+
+    private static void CheckpointTruncateIfPresent(string databasePath)
+    {
+        if (!File.Exists(databasePath)) return;
+        if (!File.Exists(databasePath + "-wal") && !File.Exists(databasePath + "-shm")) return;
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        command.ExecuteNonQuery();
     }
 
     /// <summary>
@@ -61,15 +89,28 @@ public static class IndexRebuildCoordinator
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(generation);
         var stagingRoot = Path.Combine(indexDirectory, "rebuild", generation);
-        var liveDatabase = Path.Combine(indexDirectory, "index.sqlite");
         var stagingDatabase = Path.Combine(stagingRoot, "index.sqlite");
+        var stagingCodeDatabase = Path.Combine(stagingRoot, "code.sqlite");
         try
         {
             if (Directory.Exists(stagingRoot)) Directory.Delete(stagingRoot, true);
             Directory.CreateDirectory(stagingRoot);
             await build(stagingRoot).ConfigureAwait(false);
             if (!File.Exists(stagingDatabase)) return new RebuildOutcome(false, null, null, "staging database was not produced");
-            var problem = await ValidateAsync(stagingDatabase, fixedQueryProbe, cancellationToken).ConfigureAwait(false);
+            bool hasCodeDb = File.Exists(stagingCodeDatabase);
+            var (docProblem, docSegments) = await ValidateAsync(stagingDatabase, fixedQueryProbe, cancellationToken, requireNonEmpty: !hasCodeDb).ConfigureAwait(false);
+            string? problem = docProblem;
+            long totalSegments = docSegments;
+            if (problem is null && hasCodeDb)
+            {
+                var (codeProblem, codeSegments) = await ValidateAsync(stagingCodeDatabase, fixedQueryProbe, cancellationToken, requireNonEmpty: false).ConfigureAwait(false);
+                problem = codeProblem;
+                totalSegments += codeSegments;
+            }
+            if (problem is null && totalSegments == 0)
+            {
+                problem = "staging database has no segments";
+            }
             // Pooled connections keep the staging file open; release them before any move.
             SqliteConnection.ClearAllPools();
             if (problem is not null) return new RebuildOutcome(false, generation, null, problem);
@@ -77,33 +118,81 @@ public static class IndexRebuildCoordinator
             Task<RebuildOutcome> PerformSwitchAsync()
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var dbNames = new List<string> { "index.sqlite" };
+                if (File.Exists(stagingCodeDatabase)) dbNames.Add("code.sqlite");
+
+                foreach (var dbName in dbNames)
+                {
+                    CheckpointTruncateIfPresent(Path.Combine(stagingRoot, dbName));
+                    CheckpointTruncateIfPresent(Path.Combine(indexDirectory, dbName));
+                }
                 SqliteConnection.ClearAllPools();
+
                 var previous = Path.Combine(indexDirectory, "pre-" + generation);
                 if (Directory.Exists(previous)) Directory.Delete(previous, true);
-                var moved = new List<string>();
-                foreach (var suffix in new[] { "", "-wal", "-shm" })
-                {
-                    var source = liveDatabase + suffix;
-                    if (!File.Exists(source)) continue;
-                    Directory.CreateDirectory(previous);
-                    File.Move(source, Path.Combine(previous, "index.sqlite" + suffix));
-                    moved.Add(suffix);
-                }
+                var movedToPrevious = new List<(string DbName, string Suffix)>();
+                var movedToLive = new List<(string DbName, string Suffix)>();
+                bool switched = false;
                 try
                 {
-                    foreach (var suffix in new[] { "", "-wal", "-shm" })
+                    foreach (var dbName in dbNames)
                     {
-                        var source = stagingDatabase + suffix;
-                        if (File.Exists(source)) File.Move(source, liveDatabase + suffix);
+                        var liveBase = Path.Combine(indexDirectory, dbName);
+                        foreach (var suffix in new[] { "", "-wal", "-shm" })
+                        {
+                            var source = liveBase + suffix;
+                            if (!File.Exists(source)) continue;
+                            Directory.CreateDirectory(previous);
+                            File.Move(source, Path.Combine(previous, dbName + suffix));
+                            movedToPrevious.Add((dbName, suffix));
+                        }
                     }
-                    Directory.Delete(stagingRoot, true);
-                    return Task.FromResult(new RebuildOutcome(true, generation, moved.Count == 0 ? null : previous, "switched"));
+
+                    foreach (var dbName in dbNames)
+                    {
+                        var stageBase = Path.Combine(stagingRoot, dbName);
+                        var liveBase = Path.Combine(indexDirectory, dbName);
+                        foreach (var suffix in new[] { "", "-wal", "-shm" })
+                        {
+                            var source = stageBase + suffix;
+                            if (!File.Exists(source)) continue;
+                            File.Move(source, liveBase + suffix);
+                            movedToLive.Add((dbName, suffix));
+                        }
+                    }
+
+                    switched = true;
                 }
-                catch (IOException error)
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
-                    foreach (var suffix in moved) File.Move(Path.Combine(previous, "index.sqlite" + suffix), liveDatabase + suffix);
+                    foreach (var (dbName, suffix) in movedToLive)
+                    {
+                        var liveFile = Path.Combine(indexDirectory, dbName + suffix);
+                        try { if (File.Exists(liveFile)) File.Delete(liveFile); } catch { }
+                    }
+                    foreach (var dbName in dbNames)
+                    {
+                        foreach (var suffix in new[] { "-wal", "-shm" })
+                        {
+                            var leftover = Path.Combine(indexDirectory, dbName + suffix);
+                            try { if (File.Exists(leftover)) File.Delete(leftover); } catch { }
+                        }
+                    }
+                    foreach (var (dbName, suffix) in movedToPrevious)
+                    {
+                        var prevFile = Path.Combine(previous, dbName + suffix);
+                        var liveFile = Path.Combine(indexDirectory, dbName + suffix);
+                        if (File.Exists(prevFile))
+                            File.Move(prevFile, liveFile, overwrite: true);
+                    }
                     return Task.FromResult(new RebuildOutcome(false, generation, null, "switch failed: " + error.Message));
                 }
+                if (switched)
+                {
+                    try { Directory.Delete(stagingRoot, true); } catch { }
+                    return Task.FromResult(new RebuildOutcome(true, generation, movedToPrevious.Count == 0 ? null : previous, "switched"));
+                }
+                return Task.FromResult(new RebuildOutcome(false, generation, null, "switch did not complete"));
             }
 
             return swapGuard is not null
@@ -116,25 +205,28 @@ public static class IndexRebuildCoordinator
         }
     }
 
-    private static async Task<string?> ValidateAsync(string database, Func<string, Task<IReadOnlyList<string>>> probe, CancellationToken cancellationToken)
+    private static async Task<(string? Problem, long Segments)> ValidateAsync(string database, Func<string, Task<IReadOnlyList<string>>> probe, CancellationToken cancellationToken, bool requireNonEmpty = true)
     {
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        if (Scalar(connection, "PRAGMA integrity_check") != "ok") return "integrity_check failed";
-        if (Scalar(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check") != "0") return "foreign_key_check failed";
+        if (Scalar(connection, "PRAGMA integrity_check") != "ok") return ("integrity_check failed", 0);
+        if (Scalar(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check") != "0") return ("foreign_key_check failed", 0);
         var files = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM files")!);
         var segments = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments")!);
-        if (segments == 0) return "staging database has no segments";
+        if (segments == 0)
+        {
+            return (requireNonEmpty ? "staging database has no segments" : null, 0);
+        }
         var orphans = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s LEFT JOIN files f ON f.id=s.file WHERE f.id IS NULL")!);
-        if (orphans != 0) return "orphan segments: " + orphans;
+        if (orphans != 0) return ("orphan segments: " + orphans, segments);
         var unindexed = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s LEFT JOIN fts ON fts.rowid=s.id WHERE fts.rowid IS NULL")!);
-        if (unindexed != 0) return "segments missing from the original FTS: " + unindexed;
+        if (unindexed != 0) return ("segments missing from the original FTS: " + unindexed, segments);
         var unsegmented = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s JOIN fts ON fts.rowid=s.id LEFT JOIN fts_seg ON fts_seg.rowid=s.id WHERE fts_seg.rowid IS NULL")!);
-        if (unsegmented != 0) return "segments missing from the segmented FTS: " + unsegmented;
+        if (unsegmented != 0) return ("segments missing from the segmented FTS: " + unsegmented, segments);
         // A fixed probe set must return at least one hit; the caller supplies queries that are known to match.
         var hits = await probe(database).ConfigureAwait(false);
-        if (hits.Count == 0) return "fixed query set returned no hits (files=" + files + ", segments=" + segments + ")";
-        return null;
+        if (hits.Count == 0) return ("fixed query set returned no hits (files=" + files + ", segments=" + segments + ")", segments);
+        return (null, segments);
     }
 
     private static string? Scalar(SqliteConnection connection, string sql)

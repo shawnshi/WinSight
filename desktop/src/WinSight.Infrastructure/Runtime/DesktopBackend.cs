@@ -77,6 +77,8 @@ private bool disposed;
 private readonly TimeSpan maintenancePoll;
 
 private Task? maintenanceLoop;
+private Task? rebuildTask;
+private int backgroundEmbeddingUnavailable;
 
 private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSettings settings)
     {
@@ -91,11 +93,12 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
 
 public static async Task<DesktopBackend> CreateAsync(DesktopOptions options, CancellationToken cancellationToken = default)
     {
+        MaintenanceJobStore.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
         if (!Path.IsPathFullyQualified(options.DataDirectory)) throw new ArgumentException("Data directory must be absolute.");
         var store = new JsonSettingsStore(Path.Combine(options.DataDirectory, "settings.json"));
         var settings = await store.LoadAsync(cancellationToken);
         var backend = new DesktopBackend(options, store, settings);
-        backend.ConfigureWatching();
+        await backend.ConfigureWatchingAsync().ConfigureAwait(false);
         if (options.EnableBackgroundIndexing) backend.StartMaintenanceLoop();
         return backend;
     }
@@ -117,35 +120,59 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         {
             ObjectDisposedException.ThrowIf(stopping != 0, this);
             await StopWatchingAsync();
-            await lifecycle.WaitAsync(cancellationToken);
-            try
-            {
-                ObjectDisposedException.ThrowIf(disposed, this);
-                bool structuralChange = !string.Equals(settings.IndexDirectory, updated.IndexDirectory, StringComparison.OrdinalIgnoreCase)
-                    || !settings.Folders.SequenceEqual(updated.Folders, StringComparer.OrdinalIgnoreCase)
-                    || !settings.CodeFolders.SequenceEqual(updated.CodeFolders, StringComparer.OrdinalIgnoreCase);
-
-                if (structuralChange && indexing.HasWork)
-                    throw new InvalidOperationException("Stop indexing before changing settings.");
-
-                await settingsStore.SaveAsync(updated, cancellationToken);
-                settings = await settingsStore.LoadAsync(cancellationToken);
-                if (structuralChange)
-                {
-                    await ReleaseResourcesAsync();
-                }
-                AppLog.Info("settings saved");
-                try { SettingsSaved?.Invoke(settings); }
-                catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException) { AppLog.Warn("settings side effect failed", error); }
-            }
-            finally { lifecycle.Release(); }
+            await SaveSettingsCoreLockedAsync(updated, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            if (stopping == 0) ConfigureWatching();
-            reconfiguration.Release();
+            try { if (stopping == 0) await ConfigureWatchingAsync().ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stopping != 0 || lifetimeStop.IsCancellationRequested) { }
+            finally { reconfiguration.Release(); }
         }
     }
+
+    /// <summary>Caller must hold <see cref="reconfiguration"/> and have already stopped background watching.</summary>
+    private async Task SaveSettingsCoreLockedAsync(AppSettings updated, CancellationToken cancellationToken)
+    {
+        JsonSettingsStore.Validate(updated);
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            bool requiresEngineReset = RequiresEngineReset(settings, updated);
+
+            if (indexing.IsUnsettled || (requiresEngineReset && indexing.HasWork))
+                throw new InvalidOperationException("Stop indexing before changing settings.");
+
+            await settingsStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
+            settings = await settingsStore.LoadAsync(CancellationToken.None).ConfigureAwait(false);
+            if (requiresEngineReset)
+            {
+                await ReleaseResourcesAsync().ConfigureAwait(false);
+            }
+            AppLog.Info("settings saved");
+            try { SettingsSaved?.Invoke(settings); }
+            catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException) { AppLog.Warn("settings side effect failed", error); }
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    private static bool RequiresEngineReset(AppSettings current, AppSettings updated) =>
+        !string.Equals(current.IndexDirectory, updated.IndexDirectory, StringComparison.OrdinalIgnoreCase)
+        || !(current.Folders ?? []).SequenceEqual(updated.Folders ?? [], StringComparer.OrdinalIgnoreCase)
+        || !(current.CodeFolders ?? []).SequenceEqual(updated.CodeFolders ?? [], StringComparer.OrdinalIgnoreCase)
+        || !(current.Skipped ?? []).SequenceEqual(updated.Skipped ?? [], StringComparer.OrdinalIgnoreCase)
+        || !(current.CodeSkipped ?? []).SequenceEqual(updated.CodeSkipped ?? [], StringComparer.OrdinalIgnoreCase)
+        || !(current.SkipTypes ?? []).SequenceEqual(updated.SkipTypes ?? [], StringComparer.OrdinalIgnoreCase)
+        || current.IncludeWordComments != updated.IncludeWordComments
+        || current.IncludeWordHeadersFooters != updated.IncludeWordHeadersFooters
+        || current.GeneratePageImages != updated.GeneratePageImages
+        || current.DeferComplexParse != updated.DeferComplexParse
+        || !string.Equals(current.InferenceExecutable, updated.InferenceExecutable, StringComparison.OrdinalIgnoreCase)
+        || !string.Equals(current.ModelDirectory, updated.ModelDirectory, StringComparison.OrdinalIgnoreCase)
+        || !string.Equals(current.ManifestPath, updated.ManifestPath, StringComparison.OrdinalIgnoreCase)
+        || current.ProcessorOnly != updated.ProcessorOnly
+        || !string.Equals(current.Accelerator, updated.Accelerator, StringComparison.OrdinalIgnoreCase)
+        || current.InstallExecutionProviders != updated.InstallExecutionProviders;
 
 // Memory pressure must free model, vector and preview caches, not merely halve concurrency.
     private async Task ReleaseCachesForMemoryPressureAsync(CancellationToken cancellationToken)
@@ -219,15 +246,17 @@ private async Task ReleaseResourcesAsync()
             cachedEmbeddingInfo = null;
             cachedEmbeddingInfoOwner = null;
         }
+        Volatile.Write(ref backgroundEmbeddingUnavailable, 0);
         try { if (currentEmbeddings is not null) await currentEmbeddings.DisposeAsync(); }
         catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0) throw new AggregateException("Backend resource cleanup failed.", failures);
     }
 
-private void ConfigureWatching()
+private Task ConfigureWatchingAsync()
     {
-        if (!enableBackgroundIndexing || !settings.BackgroundIndexingEnabled || !settings.SetUp || stopping != 0) return;
-        _ = StartWatchingAsync();
+        if (!enableBackgroundIndexing || !settings.BackgroundIndexingEnabled || !settings.SetUp || stopping != 0)
+            return Task.CompletedTask;
+        return StartWatchingAsync();
     }
 
 private async Task StartWatchingAsync()
@@ -243,6 +272,7 @@ private async Task StartWatchingAsync()
             await repository.ResetHangingTasksAsync(lifetimeStop.Token).ConfigureAwait(false);
             await codeRepository.ResetHangingTasksAsync(lifetimeStop.Token).ConfigureAwait(false);
 
+            var mediaHostPath = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
             background = new BackgroundIndexCoordinator(
                 settings,
                 async (request, token) =>
@@ -262,7 +292,8 @@ private async Task StartWatchingAsync()
                 repository: repository,
                 indexPaths: IndexPathsBackgroundAsync,
                 releaseCaches: ReleaseCachesForMemoryPressureAsync,
-                codeRepository: codeRepository);
+                codeRepository: codeRepository,
+                canUpgradeMediaSampling: () => Volatile.Read(ref backgroundEmbeddingUnavailable) == 0 && File.Exists(mediaHostPath));
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
@@ -309,6 +340,12 @@ public async ValueTask DisposeAsync()
         if (maintenanceLoop is not null)
         {
             try { await maintenanceLoop.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (Exception error) when (error is TimeoutException or OperationCanceledException) { failures.Add(error); }
+        }
+        var activeRebuild = Volatile.Read(ref rebuildTask);
+        if (activeRebuild is not null)
+        {
+            try { await activeRebuild.WaitAsync(TimeSpan.FromSeconds(10)); }
             catch (Exception error) when (error is TimeoutException or OperationCanceledException) { failures.Add(error); }
         }
         await reconfiguration.WaitAsync();

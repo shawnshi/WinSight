@@ -5,8 +5,10 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Win32;
+using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Media;
 
 namespace WinSight.InferenceHost;
@@ -51,7 +53,10 @@ internal static partial class NativeMediaCommand
         {
             if(word)
             {
-                using var data=zip.GetEntry("word/document.xml")!.Open();var xml=XDocument.Load(data);XNamespace w="http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+                using var raw=zip.GetEntry("word/document.xml")!.Open();
+                using var data=new BoundedReadStream(raw,16L*1024*1024,[32L*1024*1024]);
+                using var xmlReader=XmlReader.Create(data,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=16L*1024*1024});
+                var xml=XDocument.Load(xmlReader);XNamespace w="http://schemas.openxmlformats.org/wordprocessingml/2006/main";
                 var paragraphs=xml.Root!.Element(w+"body")!.Descendants(w+"p").Take(paragraph).ToArray();if(paragraphs.Length!=paragraph)throw new InvalidDataException("Indexed paragraph outside current source.");
                 expectedPrefix=ParagraphDigest(paragraphs.Select(p=>string.Concat(p.Descendants().Where(t=>t.Name==w+"t"||t.Name==w+"tab"||t.Name==w+"br"||t.Name==w+"cr").Where(t=>!t.Ancestors().Any(a=>a.Name==w+"del"||a.Name==w+"moveFrom")).Select(t=>t.Name==w+"t"?t.Value:t.Name==w+"tab"?"\t":"\n"))));
             }

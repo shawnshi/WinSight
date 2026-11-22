@@ -10,6 +10,9 @@ public sealed class McpStdioServer
     private readonly McpBridgeStateMachine stateMachine;
     private readonly McpToolsHandler toolsHandler;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> activeRequests = new();
+    private readonly ConcurrentDictionary<long, Task> inflightTasks = new();
+    private long nextTaskId;
+    private readonly SemaphoreSlim dispatchGate = new(8, 8);
     private readonly object writeGate = new();
 
     public McpStdioServer(McpBridgeStateMachine stateMachine, McpToolsHandler toolsHandler)
@@ -58,7 +61,29 @@ public sealed class McpStdioServer
                     continue;
                 }
 
-                _ = HandleLineAsync(lineResult.Line, EmitToStdout, cancellationToken);
+                long taskId = Interlocked.Increment(ref nextTaskId);
+                var task = TrackAndHandleLineAsync(taskId, lineResult.Line, cancellationToken);
+                inflightTasks[taskId] = task;
+                if (task.IsCompleted)
+                {
+                    inflightTasks.TryRemove(taskId, out _);
+                }
+            }
+
+            var pending = inflightTasks.Values.ToArray();
+            if (pending.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    Console.Error.WriteLine("[winsight-mcp] Shutdown drain timed out waiting for in-flight stdio requests.");
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                }
             }
         }
         catch (OperationCanceledException)
@@ -80,6 +105,25 @@ public sealed class McpStdioServer
         }
     }
 
+    private async Task TrackAndHandleLineAsync(long taskId, string line, CancellationToken globalCt)
+    {
+        try
+        {
+            await HandleLineAsync(line, EmitToStdout, globalCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (globalCt.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[winsight-mcp] Unhandled stdio request failure: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            inflightTasks.TryRemove(taskId, out _);
+        }
+    }
+
     private async Task HandleLineAsync(string line, Action<string> emit, CancellationToken globalCt)
     {
         JsonDocument doc;
@@ -94,7 +138,7 @@ public sealed class McpStdioServer
                 id: null,
                 code: -32700,
                 message: "parse_error: Invalid JSON-RPC 2.0 message",
-                emit: EmitToStdout,
+                emit: emit,
                 data: new { code = McpErrors.ParseError, detail = ex.Message }
             );
             return;
@@ -122,7 +166,8 @@ public sealed class McpStdioServer
             {
                 idValue = idProp.ValueKind switch
                 {
-                    JsonValueKind.Number => idProp.GetInt64(),
+                    JsonValueKind.Null => null,
+                    JsonValueKind.Number => idProp.TryGetInt64(out var intId) ? intId : idProp.GetRawText(),
                     JsonValueKind.String => idProp.GetString(),
                     _ => (object?)idProp.GetRawText()
                 };
@@ -173,14 +218,18 @@ public sealed class McpStdioServer
                 if (paramsElement.ValueKind == JsonValueKind.Object &&
                     paramsElement.TryGetProperty("requestId", out var reqIdProp))
                 {
-                    string reqId = reqIdProp.ValueKind == JsonValueKind.Number
-                        ? reqIdProp.GetInt64().ToString()
-                        : reqIdProp.GetString() ?? "";
+                    string reqId = reqIdProp.ValueKind switch
+                    {
+                        JsonValueKind.Number => reqIdProp.TryGetInt64(out var numReqId) ? numReqId.ToString() : reqIdProp.GetRawText(),
+                        JsonValueKind.String => reqIdProp.GetString() ?? "",
+                        _ => ""
+                    };
 
                     if (!string.IsNullOrEmpty(reqId) && activeRequests.TryGetValue(reqId, out var cts))
                     {
                         Console.Error.WriteLine($"[winsight-mcp] Cancelling request {reqId}.");
-                        cts.Cancel();
+                        try { cts.Cancel(); }
+                        catch (ObjectDisposedException) { }
                     }
                 }
                 break;
@@ -244,7 +293,16 @@ public sealed class McpStdioServer
                     string toolName = nameProp.GetString()!;
                     paramsElement.TryGetProperty("arguments", out var argsProp);
 
-                    var toolResult = await toolsHandler.CallToolAsync(toolName, argsProp, ct).ConfigureAwait(false);
+                    await dispatchGate.WaitAsync(ct).ConfigureAwait(false);
+                    object? toolResult;
+                    try
+                    {
+                        toolResult = await toolsHandler.CallToolAsync(toolName, argsProp, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        dispatchGate.Release();
+                    }
                     SendSuccessResponse(id, toolResult, emit);
                     break;
 

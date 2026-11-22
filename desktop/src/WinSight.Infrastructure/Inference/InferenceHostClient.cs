@@ -149,7 +149,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             {
                 var first = snapshot[from];
                 if (!identity!.Capabilities.Contains(first.Operation, StringComparer.Ordinal))
-                    throw new NotSupportedException($"Host does not advertise {first.Operation} capability.");
+                    throw new PreWireValidationException(new NotSupportedException($"Host does not advertise {first.Operation} capability."));
                 var maxBatch = !interactive && (Volatile.Read(ref interactiveWaiting) > 0
                     || (Interlocked.Read(ref lastInteractiveTick) is >= 0 and var tick && Environment.TickCount64 - tick < 500))
                     ? 4 : 32;
@@ -163,7 +163,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                     payload = JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget,
                         inputs = snapshot.Skip(from).Take(size).Select(item => item.Value).ToArray() });
                     if (payload.Length <= MaxLineBytes) break;
-                    if (size == 1) throw new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(inputs));
+                    if (size == 1) throw new PreWireValidationException(new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(inputs)));
                     size = Math.Max(1, size / 2);
                 }
                 using var reply = await ExchangeBytesAsync(payload, id, token).ConfigureAwait(false);
@@ -233,6 +233,11 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             if (interactive) session?.SetInteractiveBoost(true);
             return await action(shielded.Token).ConfigureAwait(false);
         }
+        catch (PreWireValidationException preWire)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(preWire.InnerException!).Throw();
+            throw;
+        }
         catch
         {
             if (acquired) Reset();
@@ -249,6 +254,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             Interlocked.Decrement(ref pending);
         }
     }
+
+    private sealed class PreWireValidationException(Exception inner) : Exception(inner.Message, inner);
 
     /// <summary>Bulk batches step aside while a user query is queued; the wait is capped so a typing burst cannot starve indexing.</summary>
     private async Task YieldToInteractiveAsync(CancellationToken token, long yieldDeadlineTick)

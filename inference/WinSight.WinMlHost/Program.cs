@@ -28,10 +28,17 @@ internal static class Program
                 {
                     if (provider.ReadyState != ExecutionProviderReadyState.Ready) continue;
                     if (string.IsNullOrWhiteSpace(provider.LibraryPath)) continue;
+                    if (!ExecutionProviderManager.TryVerifyCatalogLibrarySignature(provider.LibraryPath, out var verifiedPath, out var untrustedReason, out var accessDenied))
+                    {
+                        registrations.Add(accessDenied
+                            ? provider.Name + "=managed-by-os"
+                            : provider.Name + "=untrusted-signature:" + untrustedReason);
+                        continue;
+                    }
                     try
                     {
-                        OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, provider.LibraryPath);
-                        registrations.Add(provider.Name + "=" + provider.LibraryPath);
+                        OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, verifiedPath);
+                        registrations.Add(provider.Name + "=" + verifiedPath);
                     }
                     catch (Exception error) when (error.Message.Contains("already registered", StringComparison.OrdinalIgnoreCase))
                     {

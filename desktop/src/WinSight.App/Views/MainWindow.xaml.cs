@@ -74,25 +74,66 @@ public sealed partial class MainWindow : Window
         var saved = layoutStore?.MainWindowPlacement;
         if (saved is null)
         {
-            appWindow.Resize(new SizeInt32(1280, 820));
+            var area = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary);
+            int targetW = NativeMethods.ScaleDipToPhysical(windowHandle, 1280);
+            int targetH = NativeMethods.ScaleDipToPhysical(windowHandle, 820);
+            if (area != null)
+            {
+                int maxW = Math.Max(480, area.WorkArea.Width - 32);
+                int maxH = Math.Max(360, area.WorkArea.Height - 32);
+                targetW = Math.Clamp(targetW, Math.Min(720, maxW), maxW);
+                targetH = Math.Clamp(targetH, Math.Min(500, maxH), maxH);
+            }
+            appWindow.Resize(new SizeInt32(targetW, targetH));
             return;
         }
 
         try
         {
-            int w = Math.Clamp((int)Math.Round(saved.Width), 900, 3840);
-            int h = Math.Clamp((int)Math.Round(saved.Height), 620, 2160);
-            appWindow.Resize(new SizeInt32(w, h));
-
+            DisplayArea? area = null;
+            bool hasValidPos = false;
+            PointInt32 targetPos = default;
             if (saved.X.HasValue && saved.Y.HasValue)
             {
                 var pt = new PointInt32(saved.X.Value, saved.Y.Value);
-                var area = DisplayArea.GetFromPoint(pt, DisplayAreaFallback.Primary);
-                if (area != null && pt.X >= area.WorkArea.X - 40 && pt.Y >= area.WorkArea.Y - 20
-                    && pt.X < area.WorkArea.X + area.WorkArea.Width - 100 && pt.Y < area.WorkArea.Y + area.WorkArea.Height - 100)
+                var ptArea = DisplayArea.GetFromPoint(pt, DisplayAreaFallback.Primary);
+                if (ptArea != null && pt.X >= ptArea.WorkArea.X - 40 && pt.Y >= ptArea.WorkArea.Y - 20
+                    && pt.X < ptArea.WorkArea.X + ptArea.WorkArea.Width - 100 && pt.Y < ptArea.WorkArea.Y + ptArea.WorkArea.Height - 100)
                 {
-                    appWindow.Move(pt);
+                    area = ptArea;
+                    hasValidPos = true;
+                    targetPos = pt;
+                    // Move onto target monitor before Resize so PerMonitorV2 WM_DPICHANGED settles first.
+                    appWindow.Move(targetPos);
                 }
+            }
+            area ??= DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary);
+
+            int maxCapW = Math.Max(3840, NativeMethods.ScaleDipToPhysical(windowHandle, 2560));
+            int maxCapH = Math.Max(2160, NativeMethods.ScaleDipToPhysical(windowHandle, 1440));
+            int minCapW = NativeMethods.ScaleDipToPhysical(windowHandle, 720);
+            int minCapH = NativeMethods.ScaleDipToPhysical(windowHandle, 500);
+            if (area != null)
+            {
+                var work = area.WorkArea;
+                int cx = work.X + work.Width / 2;
+                int cy = work.Y + work.Height / 2;
+                minCapW = NativeMethods.ScaleDipToMonitorPoint(cx, cy, 720, windowHandle);
+                minCapH = NativeMethods.ScaleDipToMonitorPoint(cx, cy, 500, windowHandle);
+                maxCapW = Math.Min(Math.Max(3840, NativeMethods.ScaleDipToMonitorPoint(cx, cy, 2560, windowHandle)), Math.Max(480, work.Width - 32));
+                maxCapH = Math.Min(Math.Max(2160, NativeMethods.ScaleDipToMonitorPoint(cx, cy, 1440, windowHandle)), Math.Max(360, work.Height - 32));
+                minCapW = Math.Min(minCapW, maxCapW);
+                minCapH = Math.Min(minCapH, maxCapH);
+            }
+            int w = Math.Clamp((int)Math.Round(saved.Width), minCapW, maxCapW);
+            int h = Math.Clamp((int)Math.Round(saved.Height), minCapH, maxCapH);
+            appWindow.Resize(new SizeInt32(w, h));
+
+            if (hasValidPos && area != null)
+            {
+                int clampedX = Math.Clamp(targetPos.X, area.WorkArea.X, area.WorkArea.X + Math.Max(0, area.WorkArea.Width - w));
+                int clampedY = Math.Clamp(targetPos.Y, area.WorkArea.Y, area.WorkArea.Y + Math.Max(0, area.WorkArea.Height - h));
+                appWindow.Move(new PointInt32(clampedX, clampedY));
             }
 
             if (saved.Maximized && appWindow.Presenter is OverlappedPresenter presenter)
@@ -247,15 +288,11 @@ public sealed partial class MainWindow : Window
 
     private void OnFolderSettingsChanged(object? sender, EventArgs e) => _ = ViewModel.InitializeAsync();
 
-    private async void OnPauseIndexingClick(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.ToggleIndexingPauseAsync();
-    }
+    private async void OnPauseIndexingClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.ToggleIndexingPauseAsync(), "MainWindow.OnPauseIndexingClick");
 
-    private async void OnIndexNowClick(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.TriggerIndexNowAsync();
-    }
+    private async void OnIndexNowClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.TriggerIndexNowAsync(), "MainWindow.OnIndexNowClick");
 
     public string FormatStats(int done, int total) => ViewModel.StatsSummary;
     public bool Invert(bool value) => !value;

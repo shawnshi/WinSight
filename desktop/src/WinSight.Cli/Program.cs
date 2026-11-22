@@ -16,12 +16,13 @@ try
     if (args.Length == 0 || args[0] is "help" or "--help")
     {
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
-            + "Commands: configure, status, search, index, model-info, diagnostics\n"
+            + "Commands: configure, status, search, index, model-info, backfill, diagnostics\n"
             + "All require --data-dir ABSOLUTE_PATH. configure: --root PATH [--root PATH] [--code-root PATH]\n"
             + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
+            + "backfill: [--limit N] generates missing embeddings for indexed segments.\n"
             + "diagnostics: [--out FILE.zip] writes a redacted support bundle (logs, settings, file listing; no documents).\n"
-            + "Only explicit index/model-info/semantic requests start the inference host; no personal roots are inferred.");
+            + "Only explicit index/model-info/backfill/semantic requests start the inference host; no personal roots are inferred.");
         return 0;
     }
     var command = args[0];
@@ -63,11 +64,19 @@ try
     {
         case "configure":
             var settings = await backend.LoadSettingsAsync(stop.Token);
-            if (options.TryGetValue("--root", out var roots)) settings.Folders = roots;
-            if (options.TryGetValue("--code-root", out var codeRoots)) settings.CodeFolders = codeRoots;
-            settings.InferenceExecutable = One("--host") ?? settings.InferenceExecutable;
-            settings.ModelDirectory = One("--models") ?? settings.ModelDirectory;
-            settings.ManifestPath = One("--manifest") ?? settings.ManifestPath;
+            if (options.TryGetValue("--root", out var roots))
+            {
+                foreach (var root in roots) ValidateCliPath(root, "--root");
+                settings.Folders = roots;
+            }
+            if (options.TryGetValue("--code-root", out var codeRoots))
+            {
+                foreach (var codeRoot in codeRoots) ValidateCliPath(codeRoot, "--code-root");
+                settings.CodeFolders = codeRoots;
+            }
+            if (One("--host") is { } hostPath) settings.InferenceExecutable = ValidateCliPath(hostPath, "--host");
+            if (One("--models") is { } modelsPath) settings.ModelDirectory = ValidateCliPath(modelsPath, "--models");
+            if (One("--manifest") is { } manifestPath) settings.ManifestPath = ValidateCliPath(manifestPath, "--manifest");
             settings.SetUp = true;
             await backend.SaveSettingsAsync(settings, stop.Token);
             response = new { configured = true, backgroundIndexing = settings.BackgroundIndexingEnabled };
@@ -117,15 +126,29 @@ try
         if (values.Count != 1) throw new ArgumentException($"{key} may only be supplied once.");
         return values[0];
     }
+
+    static string ValidateCliPath(string path, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            throw new ArgumentException($"{optionName} must be an absolute path.");
+        if (path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\\?\GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"{optionName} cannot use a device path.");
+        return path;
+    }
 }
 catch (OperationCanceledException)
 {
     Console.Error.WriteLine(JsonSerializer.Serialize(new { error = "Canceled", canceled = true }, json));
     return 130;
 }
-catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-    or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException or JsonException or System.Data.Common.DbException)
+catch (ArgumentException error)
 {
     Console.Error.WriteLine(JsonSerializer.Serialize(new { error = error.GetType().Name, detail = error.Message }, json));
     return 2;
+}
+catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
+    or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException or JsonException or System.Data.Common.DbException or NotSupportedException)
+{
+    Console.Error.WriteLine(JsonSerializer.Serialize(new { error = error.GetType().Name, detail = error.Message }, json));
+    return 3;
 }

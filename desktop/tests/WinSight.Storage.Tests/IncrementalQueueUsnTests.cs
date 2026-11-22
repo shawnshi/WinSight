@@ -358,14 +358,116 @@ internal static class IncrementalQueueUsnTests
             if (nestedTask is null || nestedTask.Reason != "reconcile_backfill")
                 throw new Exception("Directory rename in USN must fall back to directory walk and backfill child files.");
         });
+
+        await test("SEC-P0-01 / IDX-P1-02 empty-filename USN delete degrades to walk and blocks partial checkpoint advance", async () =>
+        {
+            var rootA = FilePolicy.Normalize(Path.Combine(root, "usn-unpriv-a"));
+            var rootB = FilePolicy.Normalize(Path.Combine(root, "usn-unpriv-b"));
+            Directory.CreateDirectory(rootA);
+            Directory.CreateDirectory(rootB);
+            var existingOnDisk = Path.Combine(rootA, "keep.txt");
+            await File.WriteAllTextAsync(existingOnDisk, "keep");
+            var deletedOnDisk = FilePolicy.Normalize(Path.Combine(rootA, "deleted-without-name.txt"));
+            var now = DateTimeOffset.UtcNow;
+
+            await using var repo = new SqliteIndexRepository(Path.Combine(root, "s3-unpriv.sqlite"));
+            await repo.InitializeAsync();
+            await repo.SaveUsnCheckpointAsync("VOL_UNPRIV", "AABB001122334455", "1000", now.AddMinutes(-5));
+            await repo.UpsertFileAsync(new IndexedFile(0, FilePolicy.Normalize(existingOnDisk), "doc", 4, 1, "done", null, null, []));
+            await repo.UpsertFileAsync(new IndexedFile(0, deletedOnDisk, "doc", 10, 1, "done", null, null, []));
+
+            // Empty FileName delete record whose FRN cannot be resolved by unprivileged OpenFileById
+            var mockEmptyDelete = new MockUsnReader(
+                isNtfs: true,
+                volumeSerial: "VOL_UNPRIV",
+                queryResult: (true, new UsnJournalInfo(0xAABB001122334455UL, 100, 2500), null),
+                readResult: (true, [
+                    new UsnChangeRecord(1500, 999999UL, 10, UsnJournalReader.USN_REASON_FILE_DELETE | UsnJournalReader.USN_REASON_CLOSE, "", now)
+                ], 2000, null),
+                pathResolver: (_, _, _, _) => null
+            );
+
+            // Sub-test 1: Reconcile only [rootA] when AuthorizedRoots = [rootA, rootB] -> NOT coverAll -> checkpoint stays at 1000
+            await using var queuePartial = new IncrementalIndexQueue(repo, usnReader: mockEmptyDelete)
+            {
+                AuthorizedRoots = [rootA, rootB]
+            };
+            await queuePartial.InitializeAsync();
+            await queuePartial.ReconcileRootsAsync([rootA], code: false, force: false);
+            var delTask = await repo.GetTaskAsync(deletedOnDisk);
+            if (delTask is null || delTask.Kind != "Delete")
+                throw new Exception("Unprivileged empty-filename USN delete must degrade to walk and enqueue Delete task.");
+            var chkPartial = await repo.GetUsnCheckpointAsync("VOL_UNPRIV");
+            if (chkPartial?.NextUsn != "1000")
+                throw new Exception($"Partial-root fallback walk must NOT advance volume checkpoint (got {chkPartial?.NextUsn}).");
+
+            // Sub-test 2: Reconcile all AuthorizedRoots [rootA, rootB] cleanly -> checkpoint advances to pre-walk QueryJournal nextUsn (2500)
+            await queuePartial.ReconcileRootsAsync([rootA, rootB], code: false, force: true);
+            var chkFull = await repo.GetUsnCheckpointAsync("VOL_UNPRIV");
+            if (chkFull?.NextUsn != "2500")
+                throw new Exception($"Full-coverage fallback walk should save pre-walk NextUsn=2500 (got {chkFull?.NextUsn}).");
+        });
+
+        await test("P1-3 dirty single root on multi-root volume preserves sibling root USN events", async () =>
+        {
+            var rootA = FilePolicy.Normalize(Path.Combine(root, "usn-multi-a"));
+            var rootB = FilePolicy.Normalize(Path.Combine(root, "usn-multi-b"));
+            Directory.CreateDirectory(rootA);
+            Directory.CreateDirectory(rootB);
+            var fileA = Path.Combine(rootA, "a.txt");
+            var fileB = Path.Combine(rootB, "b.txt");
+            await File.WriteAllTextAsync(fileA, "alpha");
+            await File.WriteAllTextAsync(fileB, "beta");
+            var now = DateTimeOffset.UtcNow;
+
+            await using var repo = new SqliteIndexRepository(Path.Combine(root, "s4-multi-dirty.sqlite"));
+            await repo.InitializeAsync();
+            await repo.SaveUsnCheckpointAsync("VOL_MULTI", "1122334455667788", "1000", now.AddMinutes(-2));
+
+            long headUsn = 1000;
+            UsnChangeRecord[] pendingRecords = [];
+            var mockMulti = new MockUsnReader(
+                isNtfs: true,
+                volumeSerial: "VOL_MULTI",
+                queryFunc: () => (true, new UsnJournalInfo(0x1122334455667788UL, 100, headUsn), null),
+                readFunc: () => (true, pendingRecords, headUsn, null),
+                pathResolver: (_, frn, _, name) => frn == 101 ? fileA : frn == 102 ? fileB : null
+            );
+
+            await using var queue = new IncrementalIndexQueue(repo, usnReader: mockMulti, reconcileInterval: TimeSpan.FromHours(1))
+            {
+                AuthorizedRoots = [rootA, rootB]
+            };
+            await queue.InitializeAsync();
+            // Pass 1: clean initial USN catch-up (LastReconcileUtc is now fresh, checkpoint NextUsn=1000)
+            await queue.ReconcileRootsAsync([rootA, rootB], code: false, force: true);
+
+            // Now mark ONLY rootA dirty (directory delete marks dirtyRoots[rootA]) and advance journal with sibling rootB update
+            await queue.EnqueueEventAsync(Path.Combine(rootA, "deleted-subdir"), rootA, code: false, WatcherChangeTypes.Deleted);
+            headUsn = 2000;
+            pendingRecords = [
+                new UsnChangeRecord(1500, 101, 10, UsnJournalReader.USN_REASON_DATA_EXTEND | UsnJournalReader.USN_REASON_CLOSE, "a.txt", now),
+                new UsnChangeRecord(1600, 102, 20, UsnJournalReader.USN_REASON_DATA_EXTEND | UsnJournalReader.USN_REASON_CLOSE, "b.txt", now)
+            ];
+            await queue.ReconcileRootsAsync([rootA, rootB], code: false, force: false);
+            var taskA = await repo.GetTaskAsync(FilePolicy.Normalize(fileA));
+            var taskB = await repo.GetTaskAsync(FilePolicy.Normalize(fileB));
+            if (taskA is null || taskB is null)
+                throw new Exception($"Dirty single root on same volume dropped sibling rootB task (taskA={taskA != null}, taskB={taskB != null}).");
+            if (!queue.LastReconcileComplete)
+                throw new Exception("LastReconcileComplete should be true after complete volume USN catchup.");
+            var chkMulti = await repo.GetUsnCheckpointAsync("VOL_MULTI");
+            if (chkMulti?.NextUsn != "2000")
+                throw new Exception($"Multi-root volume catch-up should advance checkpoint to 2000 (got {chkMulti?.NextUsn}).");
+        });
     }
 
     private sealed class MockUsnReader : IUsnJournalReader
     {
         private readonly bool isNtfs;
         private readonly string volumeSerial;
-        private readonly (bool Success, UsnJournalInfo? Info, string? ErrorReason) queryResult;
-        private readonly (bool Success, IReadOnlyList<UsnChangeRecord> Records, long NextUsn, string? ErrorReason) readResult;
+        private readonly Func<(bool Success, UsnJournalInfo? Info, string? ErrorReason)> queryFunc;
+        private readonly Func<(bool Success, IReadOnlyList<UsnChangeRecord> Records, long NextUsn, string? ErrorReason)> readFunc;
         private readonly Func<string, ulong, ulong, string, string?>? pathResolver;
 
         public MockUsnReader(
@@ -374,11 +476,21 @@ internal static class IncrementalQueueUsnTests
             (bool Success, UsnJournalInfo? Info, string? ErrorReason) queryResult,
             (bool Success, IReadOnlyList<UsnChangeRecord> Records, long NextUsn, string? ErrorReason) readResult,
             Func<string, ulong, ulong, string, string?>? pathResolver = null)
+            : this(isNtfs, volumeSerial, () => queryResult, () => readResult, pathResolver)
+        {
+        }
+
+        public MockUsnReader(
+            bool isNtfs,
+            string volumeSerial,
+            Func<(bool Success, UsnJournalInfo? Info, string? ErrorReason)> queryFunc,
+            Func<(bool Success, IReadOnlyList<UsnChangeRecord> Records, long NextUsn, string? ErrorReason)> readFunc,
+            Func<string, ulong, ulong, string, string?>? pathResolver = null)
         {
             this.isNtfs = isNtfs;
             this.volumeSerial = volumeSerial;
-            this.queryResult = queryResult;
-            this.readResult = readResult;
+            this.queryFunc = queryFunc;
+            this.readFunc = readFunc;
             this.pathResolver = pathResolver;
         }
 
@@ -388,10 +500,10 @@ internal static class IncrementalQueueUsnTests
             return isNtfs;
         }
 
-        public (bool Success, UsnJournalInfo? Info, string? ErrorReason) QueryJournal(string volumePath) => queryResult;
+        public (bool Success, UsnJournalInfo? Info, string? ErrorReason) QueryJournal(string volumePath) => queryFunc();
 
         public (bool Success, IReadOnlyList<UsnChangeRecord> Records, long NextUsn, string? ErrorReason) ReadIncrements(
-            string volumePath, ulong journalId, long startUsn, int maxRecords = 5000) => readResult;
+            string volumePath, ulong journalId, long startUsn, int maxRecords = 5000) => readFunc();
 
         public string? ResolvePath(string volumePath, ulong fileReferenceNumber, ulong parentFileReferenceNumber, string fileName)
         {

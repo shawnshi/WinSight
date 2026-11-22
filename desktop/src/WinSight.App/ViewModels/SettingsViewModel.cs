@@ -159,6 +159,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             settings = await backend.LoadSettingsAsync();
             LoadFromSettings(settings);
             backgroundIndexingTouched = false;
+            await RefreshMcpConfigSnippetAsync();
         }
         catch (Exception ex)
         {
@@ -202,7 +203,6 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
         enableMcpServer = s.EnableMcpServer;
         OnPropertyChanged(nameof(EnableMcpServer));
-        UpdateMcpConfigSnippet();
     }
 
     public async Task<bool> SaveAsync()
@@ -576,7 +576,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public bool CanManageMaintenance => !maintenanceBusy;
 
     /// <summary>Creates the grant an MCP client must present before its index_directory request is accepted.</summary>
-    private async Task GrantMaintenanceAsync()
+    public async Task GrantMaintenanceAsync()
     {
         if (maintenanceBusy) return;
         maintenanceBusy = true;
@@ -594,7 +594,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         finally { maintenanceBusy = false; OnPropertyChanged(nameof(MaintenanceSummary)); OnPropertyChanged(nameof(CanManageMaintenance)); }
     }
 
-    private async Task RevokeMaintenanceAsync()
+    public async Task RevokeMaintenanceAsync()
     {
         if (maintenanceBusy) return;
         maintenanceBusy = true;
@@ -685,7 +685,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         {
             if (SetProperty(ref enableMcpServer, value))
             {
-                if (enableMcpServer) UpdateMcpConfigSnippet();
+                if (enableMcpServer) _ = RefreshMcpConfigSnippetAsync();
             }
         }
     }
@@ -702,55 +702,32 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         set => SetProperty(ref mcpCopyStatusMessage, value);
     }
 
-    public void UpdateMcpConfigSnippet()
+    public async Task RefreshMcpConfigSnippetAsync()
     {
-        var appDir = AppContext.BaseDirectory;
-        var bridge = Path.Combine(appDir, "bridge", "winsight-mcp.exe");
-        if (!File.Exists(bridge))
-        {
-            var defaultInstall = @"C:\Program Files\WinSight\bridge\winsight-mcp.exe";
-            if (File.Exists(defaultInstall)) bridge = defaultInstall;
-        }
-
-        var indexDir = "D:\\WinSightIndex";
         try
         {
-            var prop = backend.GetType().GetProperty("IndexDirectory");
-            if (prop?.GetValue(backend) is string dir && !string.IsNullOrWhiteSpace(dir))
-                indexDir = dir;
+            var snippet = await backend.GetMcpClientConfigSnippetAsync("stdio");
+            McpConfigSnippet = string.IsNullOrWhiteSpace(snippet) ? string.Empty : snippet;
         }
-        catch { }
-        var indexPath = Path.Combine(indexDir, "index.sqlite");
-
-        var doc = new JsonObject
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
         {
-            ["mcpServers"] = new JsonObject
-            {
-                ["winsight"] = new JsonObject
-                {
-                    ["command"] = bridge,
-                    ["args"] = new JsonArray
-                    {
-                        "--index",
-                        indexPath,
-                        "--stdio"
-                    }
-                }
-            }
-        };
-
-        McpConfigSnippet = doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            McpConfigSnippet = string.Empty;
+        }
     }
 
     public void CopyMcpConfig()
     {
-        if (string.IsNullOrWhiteSpace(mcpConfigSnippet)) UpdateMcpConfigSnippet();
+        if (string.IsNullOrWhiteSpace(mcpConfigSnippet))
+        {
+            McpCopyStatusMessage = "当前构建未生成 MCP 客户端配置片段。";
+            return;
+        }
 #if WINDOWS
-        var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        dataPackage.SetText(mcpConfigSnippet);
-        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
+        if (UiErrorGuard.TrySetClipboardText(mcpConfigSnippet, "SettingsViewModel.CopyMcpConfig", out var clipErr))
+            McpCopyStatusMessage = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至 Claude Desktop、Cursor 等客户端配置文件中。";
+        else
+            McpCopyStatusMessage = "写入剪贴板失败，请直接从配置面板复制：" + clipErr;
 #endif
-        McpCopyStatusMessage = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至 Claude Desktop、Cursor 等客户端配置文件中。";
     }
 
     /// <summary>Live view of the isolated Windows ML host: the devices it sees and the gate's own verdict text.</summary>

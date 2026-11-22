@@ -11,6 +11,7 @@ public static class Program
         Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         string? indexPath = null;
+        string? dataDirectory = null;
         string? pipeName = null;
         string? tokenEnvironment = null;
         var httpPort = 0;
@@ -20,6 +21,10 @@ public static class Program
             if ((args[i] == "--index" || args[i] == "-i") && i + 1 < args.Length)
             {
                 indexPath = args[++i];
+            }
+            else if ((args[i] == "--data-dir" || args[i] == "-d") && i + 1 < args.Length)
+            {
+                dataDirectory = args[++i];
             }
             else if (args[i] == "--pipe" && i + 1 < args.Length)
             {
@@ -33,56 +38,95 @@ public static class Program
             {
                 // HTTP stays off unless a port is given explicitly.
                 if (!int.TryParse(args[++i], out httpPort) || httpPort is < 1024 or > 65535)
-                    throw new ArgumentException("--http-port must be an integer between 1024 and 65535.");
+                {
+                    await Console.Error.WriteLineAsync("[winsight-mcp] --http-port must be an integer between 1024 and 65535.");
+                    return 2;
+                }
             }
+            else if (args[i] == "--stdio")
+            {
+                // Stdio is the default transport when neither --pipe nor --http-port is set.
+            }
+            else
+            {
+                await Console.Error.WriteLineAsync($"[winsight-mcp] Unknown or incomplete argument: '{args[i]}'.");
+                return 2;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(pipeName) && httpPort != 0)
+        {
+            await Console.Error.WriteLineAsync("[winsight-mcp] --pipe and --http-port cannot be used together.");
+            return 2;
         }
 
         if (string.IsNullOrWhiteSpace(indexPath))
         {
             indexPath = Environment.GetEnvironmentVariable("WINSIGHT_INDEX_PATH");
         }
+        bool explicitIndexArg = !string.IsNullOrWhiteSpace(indexPath);
+
+        if (string.IsNullOrWhiteSpace(dataDirectory))
+        {
+            dataDirectory = Environment.GetEnvironmentVariable("WINSIGHT_DATA_DIR");
+        }
+        bool explicitDataDirArg = !string.IsNullOrWhiteSpace(dataDirectory);
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var defaultDataDir = Path.Combine(localAppData, "WinSight", "NativePreview");
+        var defaultSettingsFile = Path.Combine(defaultDataDir, "settings.json");
 
         if (string.IsNullOrWhiteSpace(indexPath))
         {
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var settingsFile = Path.Combine(localAppData, "WinSight", "NativePreview", "settings.json");
-            if (File.Exists(settingsFile))
+            if (!string.IsNullOrWhiteSpace(dataDirectory))
             {
-                try
+                var scopedSettings = Path.Combine(Path.GetFullPath(dataDirectory), "settings.json");
+                if (File.Exists(scopedSettings))
                 {
-                    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(settingsFile));
-                    if (doc.RootElement.TryGetProperty("indexDirectory", out var dirProp) || doc.RootElement.TryGetProperty("IndexDirectory", out dirProp))
-                    {
-                        var dir = dirProp.GetString();
-                        if (!string.IsNullOrWhiteSpace(dir))
-                        {
-                            var candidate = Path.Combine(dir, "index.sqlite");
-                            if (File.Exists(candidate)) indexPath = candidate;
-                        }
-                    }
+                    indexPath = TryReadIndexPathFromSettings(scopedSettings) ?? Path.Combine(Path.GetFullPath(dataDirectory), "index", "index.sqlite");
                 }
-                catch { }
-            }
-            if (string.IsNullOrWhiteSpace(indexPath))
-            {
-                var candidates = new[]
+                else
                 {
-                    @"D:\WinSightIndex\index.sqlite",
-                    Path.Combine(localAppData, "WinSight", "NativePreview", "index", "index.sqlite"),
-                    Path.Combine(localAppData, "Programs", "WinSight Native Preview", "data", "index", "index.sqlite"),
-                    Path.Combine(localAppData, "WinSight", "data", "index", "index.sqlite")
-                };
-                indexPath = candidates.FirstOrDefault(File.Exists) ?? candidates[1];
+                    indexPath = Path.Combine(Path.GetFullPath(dataDirectory), "index", "index.sqlite");
+                }
+            }
+            else
+            {
+                if (File.Exists(defaultSettingsFile))
+                {
+                    indexPath = TryReadIndexPathFromSettings(defaultSettingsFile);
+                }
+                if (string.IsNullOrWhiteSpace(indexPath))
+                {
+                    var candidates = new[]
+                    {
+                        Path.Combine(localAppData, "WinSight", "NativePreview", "index", "index.sqlite"),
+                        Path.Combine(localAppData, "Programs", "WinSight Native Preview", "data", "index", "index.sqlite"),
+                        Path.Combine(localAppData, "WinSight", "data", "index", "index.sqlite")
+                    };
+                    indexPath = candidates.FirstOrDefault(File.Exists) ?? candidates[0];
+                }
             }
         }
+
+        indexPath = Path.GetFullPath(indexPath);
+        if (string.IsNullOrWhiteSpace(dataDirectory))
+        {
+            dataDirectory = ResolveDataDirectory(indexPath, defaultDataDir, defaultSettingsFile);
+        }
+        else
+        {
+            dataDirectory = Path.GetFullPath(dataDirectory);
+        }
+
+        bool requireSettingsFile = !explicitIndexArg || explicitDataDirArg;
 
         Console.Error.WriteLine($"[winsight-mcp] Selected index path: {indexPath}");
 
         var stateMachine = new McpBridgeStateMachine();
         var registry = new AllowedFileRegistry();
-        using var reader = new ReadOnlyIndexReader(indexPath, registry, stateMachine);
-        // Maintenance requests are handed to the desktop app; the bridge needs its data directory to do that.
-        var dataDirectory = Directory.GetParent(Directory.GetParent(indexPath)!.FullName)!.FullName;
+        string httpStatus = string.IsNullOrWhiteSpace(pipeName) && httpPort != 0 ? $"enabled (127.0.0.1:{httpPort})" : "disabled";
+        using var reader = new ReadOnlyIndexReader(indexPath, registry, stateMachine, dataDirectory, requireSettingsFile, httpStatus);
         var toolsHandler = new McpToolsHandler(reader, dataDirectory);
         var server = new McpStdioServer(stateMachine, toolsHandler);
 
@@ -146,5 +190,54 @@ public static class Program
             Console.Error.WriteLine($"[winsight-mcp] Fatal error: {ex}");
             return 1;
         }
+    }
+
+    private static string? TryReadIndexPathFromSettings(string settingsFile)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(settingsFile));
+            if (doc.RootElement.TryGetProperty("indexDirectory", out var dirProp) || doc.RootElement.TryGetProperty("IndexDirectory", out dirProp))
+            {
+                var dir = dirProp.GetString();
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    var fullDir = Path.GetFullPath(dir);
+                    var docDb = Path.Combine(fullDir, "index.sqlite");
+                    if (File.Exists(docDb)) return docDb;
+                    var codeDb = Path.Combine(fullDir, "code.sqlite");
+                    if (File.Exists(codeDb)) return codeDb;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string ResolveDataDirectory(string fullIndexPath, string defaultDataDir, string defaultSettingsFile)
+    {
+        var indexDir = Path.GetDirectoryName(fullIndexPath);
+        if (indexDir is not null && File.Exists(Path.Combine(indexDir, "settings.json")))
+            return indexDir;
+
+        var parentDir = indexDir is null ? null : Directory.GetParent(indexDir)?.FullName;
+        if (parentDir is not null && File.Exists(Path.Combine(parentDir, "settings.json")))
+            return parentDir;
+
+        if (indexDir is not null && File.Exists(defaultSettingsFile))
+        {
+            var configuredIndex = TryReadIndexPathFromSettings(defaultSettingsFile) is { } p
+                ? Path.GetDirectoryName(p)
+                : Path.Combine(defaultDataDir, "index");
+            if (configuredIndex is not null && string.Equals(
+                indexDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                configuredIndex.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return defaultDataDir;
+            }
+        }
+
+        return parentDir ?? indexDir ?? fullIndexPath;
     }
 }

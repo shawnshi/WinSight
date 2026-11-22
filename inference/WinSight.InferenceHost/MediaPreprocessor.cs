@@ -1,7 +1,6 @@
 namespace WinSight.InferenceHost;
 
 internal sealed record VisionInputs(float[] Pixels, long[] Positions, int PatchCount);
-internal sealed record AudioInputs(float[] Features, bool[] Mask, int FrameCount);
 
 internal static class MediaPreprocessor
 {

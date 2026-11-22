@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Xml;
 using Microsoft.Win32;
+using WinSight.Infrastructure.Extraction;
 
 namespace WinSight.Infrastructure.Media;
 
@@ -15,9 +16,15 @@ internal static class PowerPointPolicy
     {
         get
         {
-            // Do not block rendering simply because the user has an existing PowerPoint session open.
-            // Concurrency is safely coordinated via AutomationMutex and WithWindow=msoFalse.
-            return false;
+            var processes = Process.GetProcessesByName("POWERPNT");
+            try
+            {
+                return processes.Length > 0;
+            }
+            finally
+            {
+                foreach (var p in processes) p.Dispose();
+            }
         }
     }
     internal static string? InstalledPath()
@@ -67,21 +74,24 @@ internal static class PowerPointPolicy
             using var zip = new ZipArchive(source,ZipArchiveMode.Read,leaveOpen:true);
             if (zip.Entries.Count > 10000) throw new InvalidDataException("PowerPoint package entry bound exceeded.");
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase); long expanded = 0; int nodes = 0;
+            long[] packageBudget = [256L * 1024 * 1024];
             foreach (var entry in zip.Entries)
             {
                 token.ThrowIfCancellationRequested(); var name=entry.FullName; var low=name.ToLowerInvariant();
                 if (name.StartsWith('/') || name.Contains('\\') || name.Contains(':') || name.Contains('\0')
                     || name.Split('/').Any(p=>p is "." or "..") || !names.Add(name))
                     throw new InvalidDataException("Ambiguous PowerPoint package entry.");
+                if (entry.Length < 0) throw new InvalidDataException("PowerPoint package has negative entry length.");
                 expanded=checked(expanded+entry.Length);
-                if (strictContent && expanded > 256L*1024*1024) throw new InvalidDataException("PowerPoint package expansion bound exceeded.");
+                if (expanded > 256L*1024*1024) throw new InvalidDataException("PowerPoint package expansion bound exceeded.");
                 if (low.Contains("vbaproject.bin")) throw new NotSupportedException("Macro-enabled PowerPoint package is not rendered.");
                 if (strictContent && (low.Contains("vba") || low.Contains("activex") || low.Contains("/embeddings/") || low.StartsWith("customui/")))
                     throw new NotSupportedException("Active/embedded content is not supported by the safe PowerPoint render policy.");
                 if (!low.EndsWith(".xml") && !low.EndsWith(".rels")) continue;
-                if (!strictContent && low != "[content_types].xml") continue;
+                bool checkXml = strictContent || low == "[content_types].xml" || low.EndsWith(".rels") || low.Equals(expectedMainPart, StringComparison.OrdinalIgnoreCase);
+                if (!checkXml) continue;
                 if (entry.Length > 8L*1024*1024) throw new InvalidDataException("PowerPoint XML part bound exceeded.");
-                using var input=entry.Open();
+                using var input = new BoundedReadStream(entry.Open(), 8L*1024*1024, packageBudget);
                 using var reader=XmlReader.Create(input,new XmlReaderSettings { DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=8L*1024*1024 });
                 while(reader.Read())
                 {

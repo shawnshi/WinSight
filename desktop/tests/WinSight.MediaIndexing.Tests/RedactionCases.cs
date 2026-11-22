@@ -115,7 +115,7 @@ internal static class RedactionCases
                     // The legacy fake extractor deliberately supplies opaque Info containing a spoofed revision.
                     // Item failure preserves that Info; dependency failure persists the original pending row with null Info.
                     ConsumerHarness.State(row, "failed", !dependency);
-                    string? expectedInfo = dependency ? null : JsonSerializer.Serialize(new { artifactPath = (string?)null, native_media_revision = "native-media-sampling-v1" });
+                    string? expectedInfo = dependency ? null : JsonSerializer.Serialize(new { artifactPath = (string?)null, native_media_revision = "native-media-sampling-v1", indexRoot = root, lexicalRevision = "chinese-width-exact-v1" });
                     Check.That(ActualApi.Get<string?>(row, "Info") == expectedInfo, "Legacy opaque extractor metadata semantics changed");
                     string expected = dependency ? "Embedding service failed: IOException: " + message : "1 embedding errors: " + message;
                     Check.That(ActualApi.Get<string>(row, "Detail") == expected && ActualApi.Get<string>(row, "Path") == path, "Legacy exact message/path semantics changed");

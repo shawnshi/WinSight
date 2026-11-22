@@ -12,7 +12,7 @@ internal sealed class MediaTaskFiles
 {
     private SafeFile? source, host, workspace, task, request, output, artifact;
     private string? requestIdentity, taskIdentity, outputIdentity, artifactIdentity;
-    private bool presentation,navigation,navigationAcknowledged;
+    private bool presentation, navigation, navigationAcknowledged, officePreview;
     private readonly List<(string Path, SafeFile Pin, string Identity)> presentationFiles = [];
     internal string TaskDirectory { get; private set; } = string.Empty;
     internal string RequestPath => Path.Combine(TaskDirectory, "request.json");
@@ -61,12 +61,14 @@ internal sealed class MediaTaskFiles
     internal static MediaTaskFiles CreateWordPage(string hostPath, string workspacePath, NativeWordPageRequest input) =>
         CreateOwned(hostPath, workspacePath, input.SourcePath, files =>
         {
+            files.officePreview = true;
             files.ArtifactPath = Path.Combine(files.OutputDirectory, "page.png");
             return JsonSerializer.SerializeToUtf8Bytes(new { protocol = 1, inputPath = input.SourcePath, outputDirectory = files.OutputDirectory, pageNumber = input.PageNumber, maxEdge = input.MaxEdge, paragraphNumber = input.ParagraphNumber });
         }, PreviewMaxInputBytes);
     internal static MediaTaskFiles CreateExcelPage(string hostPath, string workspacePath, NativeExcelPageRequest input) =>
         CreateOwned(hostPath, workspacePath, input.SourcePath, files =>
         {
+            files.officePreview = true;
             files.ArtifactPath = Path.Combine(files.OutputDirectory, "page.png");
             return JsonSerializer.SerializeToUtf8Bytes(new { protocol = 1, inputPath = input.SourcePath, outputDirectory = files.OutputDirectory, pageNumber = input.PageNumber, maxEdge = input.MaxEdge, sheetName = input.SheetName });
         }, PreviewMaxInputBytes);
@@ -87,7 +89,7 @@ internal sealed class MediaTaskFiles
 
     internal void PinPresentationFile(string filename)
     {
-        if (!presentation || filename is not ("input.pptx" or "raw.png" or "page.png" or "bootstrap.docx" or "bootstrap.xlsx" or "handoff.json") && !Enumerable.Range(1,32).Any(n => filename == $"slide-{n:0000}.png"))
+        if (!(presentation || officePreview) || filename is not ("input.pptx" or "raw.png" or "page.png" or "bootstrap.docx" or "bootstrap.xlsx" or "handoff.json" or "slice.pdf" or "input.docx" or "input.doc" or "input.dot" or "input.xlsx" or "input.xls" or "input.xlt") && !Enumerable.Range(1,32).Any(n => filename == $"slide-{n:0000}.png"))
             throw new InvalidDataException("Not an owned presentation artifact.");
         if (presentationFiles.Any(p => string.Equals(Path.GetFileName(p.Path), filename, StringComparison.Ordinal))) return;
         if (output is null) { output = SafeFile.Open(OutputDirectory, directory:true); outputIdentity = output.Identity; }
@@ -151,7 +153,9 @@ internal sealed class MediaTaskFiles
         artifactIdentity = artifact.Identity;
     }
 
-    internal void Cleanup()
+    internal void Cleanup() => Cleanup(releaseSharedPinsOnFailure: false);
+
+    internal void Cleanup(bool releaseSharedPinsOnFailure)
     {
         try
         {
@@ -159,12 +163,15 @@ internal sealed class MediaTaskFiles
             if (TaskDirectory.Length != 0)
             {
                 if (task is null) throw new IOException("Task directory was created but could not be pinned; retained without deletion.");
-                if (presentation && Exists(OutputDirectory))
+                if ((presentation || officePreview) && Exists(OutputDirectory))
                 {
                     if(navigation&&!navigationAcknowledged&&Exists(Path.Combine(OutputDirectory,"handoff.json")))
                         throw new IOException("Office handoff may have completed; receipt and protections retained. Do not retry automatically.");
                     // Only these fixed owned leaves can be adopted after confirmed worker settlement.
-                    foreach (var name in Enumerable.Range(1,32).Select(n => $"slide-{n:0000}.png").Prepend("input.pptx").Prepend("raw.png").Prepend("page.png").Prepend("bootstrap.docx").Prepend("bootstrap.xlsx").Prepend("handoff.json"))
+                    IEnumerable<string> knownNames = presentation
+                        ? Enumerable.Range(1, 32).Select(n => $"slide-{n:0000}.png").Prepend("input.pptx").Prepend("raw.png").Prepend("page.png").Prepend("bootstrap.docx").Prepend("bootstrap.xlsx").Prepend("handoff.json")
+                        : ["slice.pdf", "input.docx", "input.doc", "input.dot", "input.xlsx", "input.xls", "input.xlt"];
+                    foreach (var name in knownNames)
                         if (Exists(Path.Combine(OutputDirectory,name))) PinPresentationFile(name);
                     while (presentationFiles.Count != 0)
                     {
@@ -212,6 +219,12 @@ internal sealed class MediaTaskFiles
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (releaseSharedPinsOnFailure)
+            {
+                workspace?.Dispose(); workspace = null;
+                host?.Dispose(); host = null;
+                source?.Dispose(); source = null;
+            }
             MediaRetention.Keep(this);
             throw new IOException($"Media task cleanup failed; remaining protections retained: {TaskDirectory}", ex);
         }

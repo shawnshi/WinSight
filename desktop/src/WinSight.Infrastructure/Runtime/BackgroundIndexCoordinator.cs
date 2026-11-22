@@ -97,7 +97,8 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         HostSignals? hostSignals = null,
         ResourceBudgetController? budgetController = null,
         Func<CancellationToken, Task>? releaseCaches = null,
-        IIndexRepository? codeRepository = null)
+        IIndexRepository? codeRepository = null,
+        Func<bool>? canUpgradeMediaSampling = null)
     {
         this.settings = settings;
         this.index = index;
@@ -116,16 +117,18 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var docExcluded = (settings.Skipped ?? []).Concat(this.ignoredRoots).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var codeExcluded = (settings.CodeSkipped ?? []).Concat(this.ignoredRoots).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var effectiveReconcile = reconcile ?? TimeSpan.FromMinutes(15);
         this.queue = queue ?? (repository != null
-            ? new IncrementalIndexQueue(repository, indexPaths, onError, reconcileInterval: reconcile)
+            ? new IncrementalIndexQueue(repository, indexPaths, onError, reconcileInterval: effectiveReconcile)
             {
                 AuthorizedRoots = settings.Folders,
                 ExcludedRoots = docExcluded,
-                SkipExtensions = skipExtensions
+                SkipExtensions = skipExtensions,
+                CanUpgradeMediaSampling = canUpgradeMediaSampling
             }
             : null);
         this.codeQueue = codeRepository != null
-            ? new IncrementalIndexQueue(codeRepository, indexPaths, onError, reconcileInterval: reconcile)
+            ? new IncrementalIndexQueue(codeRepository, indexPaths, onError, reconcileInterval: effectiveReconcile)
             {
                 AuthorizedRoots = settings.CodeFolders,
                 ExcludedRoots = codeExcluded,
@@ -474,7 +477,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                                 {
                                     await activeQueue.ReconcileRootsAsync(roots, code, force, policyStop.Token).ConfigureAwait(false);
                                 }
-                                if (AllowedNow() && indexingAllowed() && !policyStop.IsCancellationRequested)
+                                if (AllowedNow() && indexingAllowed() && !policyStop.IsCancellationRequested && activeQueue.LastReconcileComplete)
                                 {
                                     if (code) codeQueueReconciled = true;
                                     else queueReconciled = true;
@@ -499,9 +502,13 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                                         // Tasks inside their quiet window or waiting on stabilization must be re-checked after a short delay, never triggering a full corpus walk.
                                         ScheduleDelayedSignal(TimeSpan.FromMilliseconds(Math.Clamp(debounce.TotalMilliseconds, 100, 450)));
                                     }
-                                    else if (await activeQueue.CountRetryableFailedTasksAsync(policyStop.Token).ConfigureAwait(false) > 0)
+                                    else if (await activeQueue.GetNextRetryableDueUtcAsync(policyStop.Token).ConfigureAwait(false) is { } nextDueUtc)
                                     {
-                                        ScheduleDelayedSignal(TimeSpan.FromSeconds(5));
+                                        var remainingWait = nextDueUtc - DateTimeOffset.UtcNow;
+                                        var delay = remainingWait <= TimeSpan.FromMilliseconds(250)
+                                            ? TimeSpan.FromMilliseconds(250)
+                                            : (remainingWait > TimeSpan.FromMinutes(15) ? TimeSpan.FromMinutes(15) : remainingWait);
+                                        ScheduleDelayedSignal(delay);
                                     }
                                     shouldContinue = true;
                                 }

@@ -97,7 +97,7 @@ public sealed partial class SettingsPage : Page
     private async void OnAutoSaveToggled(object sender, RoutedEventArgs e)
     {
         if (isSyncingControls) return;
-        await ViewModel.SaveAsync();
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnAutoSaveToggled");
     }
 
     private async void OnScheduleTimeChanged(object sender, TimePickerValueChangedEventArgs e)
@@ -107,7 +107,7 @@ public sealed partial class SettingsPage : Page
             ViewModel.IndexHoursStart = (int)e.NewTime.TotalMinutes;
         else if (ReferenceEquals(sender, EndTimePicker))
             ViewModel.IndexHoursEnd = (int)e.NewTime.TotalMinutes;
-        await ViewModel.SaveAsync();
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnScheduleTimeChanged");
     }
 
     private void OnRecordHotkeyChecked(object sender, RoutedEventArgs e)
@@ -157,7 +157,7 @@ public sealed partial class SettingsPage : Page
         ViewModel.Hotkey = combo;
         HotkeyBox.Text = combo;
         RecordHotkeyButton.IsChecked = false;
-        await ViewModel.SaveAsync();
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnHotkeyBoxPreviewKeyDown");
     }
 
     private void OnOpenMcpConsoleClick(object sender, RoutedEventArgs e) => navigateToMcp?.Invoke();
@@ -214,7 +214,7 @@ public sealed partial class SettingsPage : Page
         var key = HotkeyBox.Text?.Trim();
         if (string.IsNullOrEmpty(key)) return;
         ViewModel.Hotkey = key;
-        await ViewModel.SaveAsync();
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnApplyHotkeyClick");
     }
 
     private async void OnThemeSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -224,7 +224,7 @@ public sealed partial class SettingsPage : Page
             string theme = (item.Tag as string) ?? "Default";
             ViewModel.Theme = theme;
             onThemeChanged?.Invoke(theme);
-            if (!isSyncingControls) await ViewModel.SaveAsync();
+            if (!isSyncingControls) await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnThemeSelectionChanged");
         }
     }
 
@@ -233,7 +233,7 @@ public sealed partial class SettingsPage : Page
         if (TrayClickComboBox.SelectedItem is ComboBoxItem item)
         {
             ViewModel.TrayClick = (item.Tag as string) ?? "panel";
-            if (!isSyncingControls) await ViewModel.SaveAsync();
+            if (!isSyncingControls) await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnTrayClickSelectionChanged");
         }
     }
 
@@ -242,7 +242,7 @@ public sealed partial class SettingsPage : Page
         if (CodeEditorComboBox.SelectedItem is ComboBoxItem item)
         {
             ViewModel.CodeEditor = (item.Tag as string) ?? "default";
-            if (!isSyncingControls) await ViewModel.SaveAsync();
+            if (!isSyncingControls) await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnCodeEditorSelectionChanged");
         }
     }
 
@@ -251,17 +251,22 @@ public sealed partial class SettingsPage : Page
         if (AcceleratorComboBox.SelectedItem is ComboBoxItem item)
         {
             ViewModel.Accelerator = (item.Tag as string) ?? "auto";
-            if (!isSyncingControls) await ViewModel.SaveAsync();
+            if (!isSyncingControls) await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnAcceleratorSelectionChanged");
         }
     }
 
-    private async void OnSaveSettingsClick(object sender, RoutedEventArgs e) => await ViewModel.SaveAsync();
+    private async void OnSaveSettingsClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnSaveSettingsClick");
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
     private async void OnProbeNpuClick(object sender, RoutedEventArgs e) { try { await ViewModel.ProbeNpuAsync(); } catch (Exception ex) { AppLog.Error("OnProbeNpuClick failed", ex); } }
     private async void OnRefreshModelsClick(object sender, RoutedEventArgs e) { try { await ViewModel.RefreshModelsAsync(); } catch (Exception ex) { AppLog.Error("OnRefreshModelsClick failed", ex); } }
     private async void OnRefreshRebuildClick(object sender, RoutedEventArgs e) { try { await ViewModel.RefreshRebuildStateAsync(); } catch (Exception ex) { AppLog.Error("OnRefreshRebuildClick failed", ex); } }
-    private async void OnStartRebuildClick(object sender, RoutedEventArgs e) => await ViewModel.StartRebuildAsync();
-    private async void OnInspectMigrationClick(object sender, RoutedEventArgs e) => await ViewModel.InspectMigrationAsync();
-    private async void OnMigrateIndexClick(object sender, RoutedEventArgs e) => await ViewModel.MigrateIndexAsync();
-    private async void OnMeasureVectorsClick(object sender, RoutedEventArgs e) => await ViewModel.RefreshVectorScaleAsync();
+    private async void OnStartRebuildClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.StartRebuildAsync(), "SettingsPage.OnStartRebuildClick");
+    private async void OnInspectMigrationClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.InspectMigrationAsync(), "SettingsPage.OnInspectMigrationClick");
+    private async void OnMigrateIndexClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.MigrateIndexAsync(), "SettingsPage.OnMigrateIndexClick");
+    private async void OnMeasureVectorsClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.RefreshVectorScaleAsync(), "SettingsPage.OnMeasureVectorsClick");
 }

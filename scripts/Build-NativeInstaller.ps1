@@ -25,10 +25,17 @@ param(
     [string]$OutputDirectory,
     [string]$CompilerPath,
     [string]$CertificateThumbprint,
-    [string]$PfxPath
+    [string]$PfxPath,
+    [string]$TimestampUrl = 'https://timestamp.digicert.com'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($TimestampUrl -notmatch '^https://[^\s"'']+$') { throw 'TimestampUrl must be an https:// RFC 3161 URL without spaces or quotes.' }
+$signing = [bool]($CertificateThumbprint -or $PfxPath)
+if ($signing) {
+    if ($CertificateThumbprint -and $CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'CertificateThumbprint must be a 40-character hex SHA-1 thumbprint.' }
+    if ($PfxPath -and -not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { throw "PFX not found: $PfxPath" }
+}
 $root = Split-Path $PSScriptRoot -Parent
 $Vendor = @($Vendor | Sort-Object -Unique)
 
@@ -99,7 +106,9 @@ $payloadRelSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Or
 foreach ($r in $records) { [void]$payloadRelSet.Add($r.Rel) }
 $runtimeNames = @(Get-ChildItem -LiteralPath $runtimeDir -Recurse -File | ForEach-Object Name | Sort-Object -Unique)
 $installDelete = [Collections.Generic.List[string]]::new()
-$installDelete.Add('Type: filesandordirs; Name: "{app}\inference\winml"')
+if (-not (Test-Path -LiteralPath (Join-Path $payload 'inference\winml\WinSight.WinMlHost.exe') -PathType Leaf)) {
+    $installDelete.Add('Type: filesandordirs; Name: "{app}\inference\winml"')
+}
 foreach ($hostDir in $hostDirs) {
     $relDir = if ($hostDir.Length -gt $payloadRoot.Length) { $hostDir.Substring($payloadRoot.Length + 1) } else { '' }
     foreach ($name in $runtimeNames) {
@@ -138,9 +147,8 @@ New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 
 # Signing rewrites payload binaries; the duplicate map above was taken first, so identical copies still
 # collapse to one (signed) canonical source.
-$signing = $CertificateThumbprint -or $PfxPath
 if ($signing) {
-    & (Join-Path $PSScriptRoot 'Sign-NativeArtifacts.ps1') -Path $payload -CertificateThumbprint $CertificateThumbprint -PfxPath $PfxPath
+    & (Join-Path $PSScriptRoot 'Sign-NativeArtifacts.ps1') -Path $payload -CertificateThumbprint $CertificateThumbprint -PfxPath $PfxPath -TimestampUrl $TimestampUrl
 }
 
 $issFile = Join-Path $root 'desktop/installer/WinSight.iss'
@@ -220,10 +228,14 @@ foreach ($v in $Vendor) {
         "/DFilesInclude=$filesInclude",
         "/DVendor=$v"
     )
-    if ($CertificateThumbprint) {
-        $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue)?.Source
-        if (-not $signtool) { throw 'signtool.exe must be on PATH to sign the installer itself.' }
-        $arguments += @('/DSignToolName=winsightsign', "/Swinsightsign=`"$signtool`" sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 $CertificateThumbprint `$f")
+    if ($signing) {
+        $pwshExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue)?.Source
+        if (-not $pwshExe) { $pwshExe = (Get-Process -Id $PID).Path }
+        $signScript = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'Sign-NativeArtifacts.ps1'))
+        $signCmd = "`"$pwshExe`" -NoProfile -ExecutionPolicy Bypass -File `"$signScript`" -Path `$f -TimestampUrl `"$TimestampUrl`""
+        if ($CertificateThumbprint) { $signCmd += " -CertificateThumbprint $CertificateThumbprint" }
+        else { $signCmd += " -PfxPath `"$([IO.Path]::GetFullPath($PfxPath))`"" }
+        $arguments += @('/DSignToolName=winsightsign', "/Swinsightsign=$signCmd")
     }
     & $iscc @arguments $issFile
     if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed for mode '$v' (exit $LASTEXITCODE)." }

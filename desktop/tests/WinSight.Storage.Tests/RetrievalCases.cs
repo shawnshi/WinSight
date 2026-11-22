@@ -72,6 +72,55 @@ internal static class RetrievalCases
             Require(hits.Count <= 5 && hits.Count < oldGate, $"noise hits {hits.Count} vs old gate {oldGate}");
         });
 
+        await Test("RET-P0-ZERO-VARIANCE homogeneous scores honor high-confidence floor and reject uniform noise", async () =>
+        {
+            await using var highRepo = new SqliteIndexRepository(Db("zero-var-high"));
+            await highRepo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            for (int i = 0; i < 10; i++)
+                await highRepo.UpsertFileAsync(File($"C:/zvh/{i}.txt", "text", Cosine(0.85)));
+            var highHits = (await new SearchService(highRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 20, Mode: SearchMode.Semantic))).Hits;
+            Require(highHits.Count == 10, $"Uniform 0.85 >= HighConfidenceCosineFloor must preserve all 10 hits, got {highHits.Count}");
+
+            await using var lowRepo = new SqliteIndexRepository(Db("zero-var-low"));
+            await lowRepo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            for (int i = 0; i < 10; i++)
+                await lowRepo.UpsertFileAsync(File($"C:/zvl/{i}.txt", "text", Cosine(0.10)));
+            var lowHits = (await new SearchService(lowRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 20, Mode: SearchMode.Semantic))).Hits;
+            Require(lowHits.Count == 0, $"Uniform 0.10 must return 0 hits, got {lowHits.Count}");
+        });
+
+        await Test("RET-P0-MAJORITY-RELEVANT >=40% relevant subset is preserved without statistical washout", async () =>
+        {
+            await using var repo40 = new SqliteIndexRepository(Db("pct40"));
+            await repo40.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            double[] s40 = [0.60, 0.60, 0.60, 0.60, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15];
+            for (int i = 0; i < s40.Length; i++)
+                await repo40.UpsertFileAsync(File($"C:/p40/{i}.txt", "text", Cosine(s40[i])));
+            var hits40 = (await new SearchService(repo40, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 20, Mode: SearchMode.Semantic))).Hits;
+            Require(hits40.Count == 4 && hits40.All(h => Path.GetFileName(h.Path) is "0.txt" or "1.txt" or "2.txt" or "3.txt"),
+                $"Expected exact 4 relevant hits under 40% relevance, got {hits40.Count}");
+
+            await using var repo60 = new SqliteIndexRepository(Db("pct60"));
+            await repo60.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            double[] s60 = [0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.10, 0.10, 0.10, 0.10];
+            for (int i = 0; i < s60.Length; i++)
+                await repo60.UpsertFileAsync(File($"C:/p60/{i}.txt", "text", Cosine(s60[i])));
+            var hits60 = (await new SearchService(repo60, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 20, Mode: SearchMode.Semantic))).Hits;
+            Require(hits60.Count == 6 && hits60.All(h => int.Parse(Path.GetFileNameWithoutExtension(h.Path)) < 6),
+                $"Expected exact 6 high-confidence hits under 60% relevance, got {hits60.Count}");
+        });
+
+        await Test("RET-P0-MICRO-VARIANCE-FLOOR sub-floor micro-variance noise rejects all hits", async () =>
+        {
+            await using var repo = new SqliteIndexRepository(Db("micro-var"));
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            for (int i = 0; i < 9; i++)
+                await repo.UpsertFileAsync(File($"C:/mv/{i}.txt", "text", Cosine(0.05)));
+            await repo.UpsertFileAsync(File("C:/mv/9.txt", "text", Cosine(0.06)));
+            var hits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 20, Mode: SearchMode.Semantic))).Hits;
+            Require(hits.Count == 0, $"Micro-variance sub-floor (0.05..0.06) must reject all hits, got {hits.Count}");
+        });
+
         await Test("RET-H1/H2 Chinese keyword candidates are scored before truncation and keep term frequency", async () =>
         {
             await using var repo = new SqliteIndexRepository(Db("cjk-rank"));

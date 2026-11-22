@@ -1,3 +1,7 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 
 namespace WinSight.Infrastructure.Indexing;
@@ -25,45 +29,131 @@ public sealed class MaintenanceJobStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(grantId);
+        Directory.CreateDirectory(jobsRoot);
+        RestrictToCurrentUser(jobsRoot, isDirectory: true);
         Directory.CreateDirectory(Inbox);
+        RestrictToCurrentUser(Inbox, isDirectory: true);
         var id = Guid.NewGuid().ToString("N");
         var request = new MaintenanceJobRequest(id, Path.GetFullPath(root), grantId, DateTime.UtcNow.ToString("o"), "pending");
         var target = Path.Combine(Inbox, id + ".json");
-        var temporary = target + ".tmp";
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(request), new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
-        File.Move(temporary, target, overwrite: false);
+        await WriteProtectedFileAsync(target, JsonSerializer.Serialize(request), overwrite: false, cancellationToken).ConfigureAwait(false);
         return request;
+    }
+
+    internal static async Task WriteProtectedFileAsync(string targetPath, string content, bool overwrite, CancellationToken cancellationToken = default)
+    {
+        var dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+            RestrictToCurrentUser(dir, isDirectory: true);
+        }
+        var temporary = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (File.Create(temporary)) { }
+            RestrictToCurrentUser(temporary, isDirectory: false);
+            var bytes = new UTF8Encoding(false).GetBytes(content);
+            await using (var stream = new FileStream(temporary, FileMode.Truncate, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+            {
+                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            File.Move(temporary, targetPath, overwrite: overwrite);
+            RestrictToCurrentUser(targetPath, isDirectory: false);
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+        }
+    }
+
+    internal static Action<string, Exception>? OnWarning { get; set; }
+
+    internal static void RestrictToCurrentUser(string path, bool isDirectory)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try { RestrictToCurrentUserWindows(path, isDirectory); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            var message = $"Failed to enforce user-only ACL on '{path}'";
+            System.Diagnostics.Trace.TraceWarning($"{message}: {ex.Message}");
+            OnWarning?.Invoke(message, ex);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void RestrictToCurrentUserWindows(string path, bool isDirectory)
+    {
+        var sid = WindowsIdentity.GetCurrent().User;
+        if (sid is null) return;
+        if (isDirectory)
+        {
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.SetAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            new DirectoryInfo(path).SetAccessControl(security);
+        }
+        else
+        {
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.SetAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+            new FileInfo(path).SetAccessControl(security);
+        }
     }
 
     /// <summary>Claims the oldest pending job; returns null when the inbox is empty.</summary>
     public MaintenanceJobRequest? ClaimNext()
     {
         if (!Directory.Exists(Inbox)) return null;
-        var next = Directory.GetFiles(Inbox, "*.json").OrderBy(path => path, StringComparer.Ordinal).FirstOrDefault();
-        if (next is null) return null;
         Directory.CreateDirectory(Claimed);
-        var claimed = Path.Combine(Claimed, Path.GetFileName(next));
-        File.Move(next, claimed, overwrite: true);
-        try
+        RestrictToCurrentUser(Claimed, isDirectory: true);
+        foreach (var next in Directory.GetFiles(Inbox, "*.json").OrderBy(path => path, StringComparer.Ordinal))
         {
-            return JsonSerializer.Deserialize<MaintenanceJobRequest>(File.ReadAllText(claimed));
+            var claimed = Path.Combine(Claimed, Path.GetFileName(next));
+            try
+            {
+                File.Move(next, claimed, overwrite: true);
+            }
+            catch (FileNotFoundException)
+            {
+                continue;
+            }
+            catch (IOException) when (!File.Exists(next))
+            {
+                continue;
+            }
+            RestrictToCurrentUser(claimed, isDirectory: false);
+            try
+            {
+                return JsonSerializer.Deserialize<MaintenanceJobRequest>(File.ReadAllText(claimed));
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
         }
-        catch (JsonException)
-        {
-            return null;
-        }
+        return null;
     }
 
     /// <summary>Records the outcome next to the claimed job so an operator can see why it did or did not run.</summary>
     public async Task CompleteAsync(MaintenanceJobRequest request, bool accepted, string detail, CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(Completed);
+        RestrictToCurrentUser(Completed, isDirectory: true);
         var source = Path.Combine(Claimed, request.Id + ".json");
-        if (File.Exists(source)) File.Move(source, Path.Combine(Completed, request.Id + ".json"), overwrite: true);
+        var archived = Path.Combine(Completed, request.Id + ".json");
+        if (File.Exists(source))
+        {
+            File.Move(source, archived, overwrite: true);
+            RestrictToCurrentUser(archived, isDirectory: false);
+        }
         var outcome = new { request.Id, request.Root, request.GrantId, accepted, detail, completedUtc = DateTime.UtcNow.ToString("o") };
-        await File.WriteAllTextAsync(Path.Combine(Completed, request.Id + ".result.json"),
+        await WriteProtectedFileAsync(Path.Combine(Completed, request.Id + ".result.json"),
             JsonSerializer.Serialize(outcome, new JsonSerializerOptions { WriteIndented = true }),
-            new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+            overwrite: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Reads the grant the user created explicitly; absent means maintenance is not authorized.</summary>

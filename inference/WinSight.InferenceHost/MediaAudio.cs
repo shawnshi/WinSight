@@ -2,6 +2,8 @@ using System.Numerics;
 
 namespace WinSight.InferenceHost;
 
+internal sealed record AudioInputs(float[] Features, bool[] Mask, int FrameCount);
+
 // Numerical contract: transformers.js 4.3.1 Gemma4/Gemma3n extractors and utils/audio.js,
 // using the daa72c5 processor_config.json (no dither, preemphasis, normalization or input scale).
 internal static class MediaAudio
@@ -17,7 +19,9 @@ internal static class MediaAudio
     [ThreadStatic] private static double[]? tlsImaginary;
     [ThreadStatic] private static float[]? tlsMagnitude;
 
-    internal static AudioInputs Extract(double[] waveform)
+    internal static AudioInputs Extract(double[] waveform) => Extract(waveform, useSimd: true);
+
+    internal static AudioInputs Extract(double[] waveform, bool useSimd)
     {
         int paddedSamples = checked((waveform.Length + 127) / 128 * 128);
         // Reference uses unfold(321,160) to select frames, but a 320-sample FFT window.
@@ -55,7 +59,7 @@ internal static class MediaAudio
                 var filterRow = filtersSpan.Slice(mel * Bins, Bins);
                 float sum = 0;
                 int bin = 0;
-                if (Vector.IsHardwareAccelerated)
+                if (useSimd && Vector.IsHardwareAccelerated)
                 {
                     var vSum = Vector<float>.Zero;
                     int limit = Bins - vecWidth;
@@ -141,6 +145,29 @@ internal static class MediaAudio
                 }
             }
             twiddleBase += half;
+        }
+    }
+
+    internal static void FillStaticAudioWindow(
+        ReadOnlySpan<float> features,
+        ReadOnlySpan<bool> mask,
+        Span<float> staticFeats,
+        Span<bool> staticMask)
+    {
+        staticFeats.Clear();
+        staticMask.Clear();
+
+        int maxFrames = Math.Min(staticMask.Length, staticFeats.Length / Mels);
+        int validFrames = Math.Min(Math.Min(mask.Length, features.Length / Mels), maxFrames);
+        int copyFloats = validFrames * Mels;
+        for (int i = 0; i < copyFloats; i++)
+        {
+            float v = features[i];
+            staticFeats[i] = float.IsFinite(v) ? v : 0f;
+        }
+        for (int f = 0; f < validFrames; f++)
+        {
+            staticMask[f] = mask[f];
         }
     }
 }

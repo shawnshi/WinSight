@@ -14,7 +14,7 @@ param(
     [Parameter(Mandatory)][string]$Path,
     [string]$CertificateThumbprint,
     [string]$PfxPath,
-    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+    [string]$TimestampUrl = 'https://timestamp.digicert.com',
     [string]$SignToolPath
 )
 $ErrorActionPreference = 'Stop'
@@ -23,15 +23,21 @@ Set-StrictMode -Version Latest
 if (-not (Test-Path -LiteralPath $Path)) { throw "Path not found: $Path" }
 $item = Get-Item -LiteralPath $Path
 $candidates = if ($item.PSIsContainer) {
-    Get-ChildItem -LiteralPath $item.FullName -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -match '^(?i)winsight' }
+    @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -match '^(?i)winsight' })
 } else { @($item) }
-if (-not @($candidates).Count) { throw 'No first-party WinSight binaries found to sign.' }
+if (-not $candidates.Count) { throw 'No first-party WinSight binaries found to sign.' }
 
+if ($CertificateThumbprint -and $PfxPath) {
+    throw 'Supply either -CertificateThumbprint or -PfxPath, not both.'
+}
 if (-not $CertificateThumbprint -and -not $PfxPath -and -not $WhatIfPreference) {
     throw 'Supply -CertificateThumbprint (certificate store) or -PfxPath (password in WINSIGHT_SIGN_PFX_PASSWORD).'
 }
-if ($PfxPath -and -not (Test-Path -LiteralPath $PfxPath)) { throw "PFX not found: $PfxPath" }
-if ($TimestampUrl -notmatch '^https?://') { throw 'TimestampUrl must be an http(s) RFC 3161 service.' }
+if ($CertificateThumbprint -and $CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+    throw 'CertificateThumbprint must be a 40-character hexadecimal SHA-1 thumbprint.'
+}
+if ($PfxPath -and -not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { throw "PFX file not found: $PfxPath" }
+if ($TimestampUrl -notmatch '^https://[^\s"'']+$') { throw 'TimestampUrl must be an https:// RFC 3161 URL without spaces or quotes.' }
 
 function Find-SignTool {
     if ($SignToolPath) { return $SignToolPath }

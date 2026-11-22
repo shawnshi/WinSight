@@ -184,6 +184,65 @@ internal static class RtfText
     }
 }
 
+internal sealed class BoundedReadStream(Stream inner, long maxEntryBytes, long[] remainingPackageBytes) : Stream
+{
+    private long entryRead;
+
+    public override bool CanRead => inner.CanRead;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => entryRead; set => throw new NotSupportedException(); }
+
+    public override void Flush() => inner.Flush();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    private void Consume(int count)
+    {
+        if (count <= 0) return;
+        if (count > maxEntryBytes - entryRead || count > remainingPackageBytes[0])
+            throw new InvalidDataException("Archive decompressed size limit exceeded.");
+        entryRead += count;
+        remainingPackageBytes[0] -= count;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        int n = inner.Read(buffer, offset, count);
+        Consume(n);
+        return n;
+    }
+
+    public override int Read(Span<byte> buffer)
+    {
+        int n = inner.Read(buffer);
+        Consume(n);
+        return n;
+    }
+
+    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        int n = await inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+        Consume(n);
+        return n;
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        int n = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        Consume(n);
+        return n;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) inner.Dispose();
+        base.Dispose(disposing);
+    }
+}
+
 internal static class OdfText
 {
     private const long MaxExpanded = 64L << 20;
@@ -200,6 +259,7 @@ internal static class OdfText
         foreach (var entry in zip.Entries)
         {
             token.ThrowIfCancellationRequested();
+            if (entry.Length < 0) throw new InvalidDataException("OpenDocument package has negative entry length.");
             expanded = checked(expanded + entry.Length);
             if (expanded > MaxExpanded || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                 || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
@@ -208,17 +268,19 @@ internal static class OdfText
         }
         if (content is null) throw new InvalidDataException("OpenDocument package has no content.xml.");
         if (content.Length > MaxContentBytes) throw new InvalidDataException("OpenDocument content.xml exceeds 32 MiB.");
+        long[] budget = [MaxExpanded];
         var mime = zip.GetEntry("mimetype");
         if (mime is not null)
         {
-            using var reader = new StreamReader(mime.Open(), Encoding.ASCII);
+            using var boundedMime = new BoundedReadStream(mime.Open(), 256, budget);
+            using var reader = new StreamReader(boundedMime, Encoding.ASCII);
             var value = reader.ReadToEnd();
             if (!value.StartsWith("application/vnd.oasis.opendocument.text", StringComparison.Ordinal))
                 throw new InvalidDataException("Not an OpenDocument text file.");
         }
         var output = new StringBuilder();
-        using var xml = content.Open();
-        using var xmlReader = XmlReader.Create(xml, new XmlReaderSettings
+        using var boundedXml = new BoundedReadStream(content.Open(), MaxContentBytes, budget);
+        using var xmlReader = XmlReader.Create(boundedXml, new XmlReaderSettings
         { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxContentBytes });
         long nodes = 0;
         var skipDepth = -1;

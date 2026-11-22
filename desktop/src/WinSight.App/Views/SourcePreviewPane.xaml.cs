@@ -107,17 +107,19 @@ public sealed partial class SourcePreviewPane : UserControl
         }
     }
 
-    private async void OnPrevPageClick(object sender, RoutedEventArgs e)
-    {
-        if (viewModel is not null && item is not null && currentPage > 1)
-            await ShowPageCoreAsync(viewModel, item, currentPage - 1);
-    }
+    private async void OnPrevPageClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (viewModel is not null && item is not null && currentPage > 1)
+                await ShowPageCoreAsync(viewModel, item, currentPage - 1);
+        }, "SourcePreviewPane.OnPrevPageClick", msg => Notice.Text = UiText.PreviewCleanupFailed(msg));
 
-    private async void OnNextPageClick(object sender, RoutedEventArgs e)
-    {
-        if (viewModel is not null && item is not null && totalPages is { } max && currentPage < max)
-            await ShowPageCoreAsync(viewModel, item, currentPage + 1);
-    }
+    private async void OnNextPageClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (viewModel is not null && item is not null && totalPages is { } max && currentPage < max)
+                await ShowPageCoreAsync(viewModel, item, currentPage + 1);
+        }, "SourcePreviewPane.OnNextPageClick", msg => Notice.Text = UiText.PreviewCleanupFailed(msg));
 
     private void ApplyFitZoom()
     {
@@ -177,10 +179,10 @@ public sealed partial class SourcePreviewPane : UserControl
                 if (lineIndex < OcrLines.Items.Count) OcrLines.SelectedIndex = lineIndex;
                 if (!string.IsNullOrWhiteSpace(region.Text))
                 {
-                    var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                    pkg.SetText(region.Text);
-                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
-                    BoxStatus.Text = $"已复制第 {region.Line + 1} 行文本到剪贴板";
+                    if (UiErrorGuard.TrySetClipboardText(region.Text, "SourcePreviewPane.CopyOcrLine", out var clipErr))
+                        BoxStatus.Text = $"已复制第 {region.Line + 1} 行文本到剪贴板";
+                    else
+                        BoxStatus.Text = $"写入剪贴板失败：{clipErr}";
                 }
             };
             Canvas.SetLeft(rect, box.X); Canvas.SetTop(rect, box.Y);
@@ -226,10 +228,11 @@ public sealed partial class SourcePreviewPane : UserControl
         finally { if (epoch == generation) ExactOpen.IsEnabled = preview?.SourceCurrent == true && preview.CanNavigate; }
     }
 
-    private async void OnOpenFile(object sender, RoutedEventArgs e)
-    {
-        if (viewModel is not null && item is not null) await viewModel.OpenHitAsync(item);
-    }
+    private async void OnOpenFile(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (viewModel is not null && item is not null) await viewModel.OpenHitAsync(item);
+        }, "SourcePreviewPane.OnOpenFile", msg => Notice.Text = msg);
 
     private async void OnClose(object sender, RoutedEventArgs e)
     {

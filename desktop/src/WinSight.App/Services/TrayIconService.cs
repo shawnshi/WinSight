@@ -36,8 +36,13 @@ public sealed class TrayIconService : IDisposable
 
     private void OnIndexingChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (!disposed && indexing is not null)
-            UpdateTooltip($"WinSight: {indexing.IndexingStateText}. {indexing.StatusMessage}");
+        if (disposed || indexing is null) return;
+        if (!string.IsNullOrEmpty(args.PropertyName)
+            && args.PropertyName is not (nameof(MainWindowViewModel.IndexingStateText) or nameof(MainWindowViewModel.StatusMessage)))
+        {
+            return;
+        }
+        UpdateTooltip($"WinSight: {indexing.IndexingStateText}. {indexing.StatusMessage}");
     }
 
     public event Action? QuickSearchRequested;
@@ -144,8 +149,10 @@ public sealed class TrayIconService : IDisposable
 
     public void UpdateTooltip(string tooltip)
     {
-        if (hWnd == IntPtr.Zero) return;
-        this.tooltip = tooltip.Length > 120 ? tooltip[..120] : tooltip;
+        if (disposed || hWnd == IntPtr.Zero || tooltip is null) return;
+        var next = tooltip.Length > 120 ? tooltip[..120] : tooltip;
+        if (string.Equals(this.tooltip, next, StringComparison.Ordinal)) return;
+        this.tooltip = next;
         var nid = new NativeMethods.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),

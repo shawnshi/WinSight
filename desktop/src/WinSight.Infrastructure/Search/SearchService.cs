@@ -150,15 +150,15 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             {
                 IReadOnlyDictionary<long, IndexedFile> semanticFiles = files;
                 HashSet<long>? allowedSegmentIds = null;
-                if (plan.HasFilters && !plan.HasSegmentLevelFilters)
+                if (plan.HasFilters && !plan.HasSemanticSegmentFilters)
                 {
                     var filtered = new Dictionary<long, IndexedFile>();
                     foreach (var kv in files)
-                        if (plan.Matches(kv.Value.Path, kv.Value.Info, null))
+                        if (plan.Matches(kv.Value.Path, kv.Value.Info, null, checkLiterals: false))
                             filtered[kv.Key] = kv.Value;
                     semanticFiles = filtered;
                 }
-                else if (plan.HasSegmentLevelFilters)
+                else if (plan.HasSemanticSegmentFilters)
                 {
                     allowedSegmentIds = await sqliteRepo.FilterVectorSegmentsAsync(files, plan, cancellationToken).ConfigureAwait(false);
                 }
@@ -430,6 +430,8 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     // units no statistic is meaningful, so the legacy absolute cosine floor applies.
     internal const int MinCalibratedUnits = 5;
     internal const double SmallSampleCosineFloor = 0.5;
+    internal const double MinCalibratedCosineFloor = 0.15;
+    internal const double HighConfidenceCosineFloor = 0.72;
     // Expected number of false positives per channel per query when the query matches nothing in the corpus.
     // Controlling the family-wise error instead of a fixed top percentile keeps the noise level independent of
     // corpus size (a fixed z>=2 admits ~2% of every channel, i.e. thousands of irrelevant units in a large index).
@@ -467,7 +469,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     private static void CalibrateCosineStats(
         IEnumerable<(long FileId, double Cosine)> items,
         int unitCount,
-        out double mean,
+        out double center,
         out double deviation,
         out double threshold,
         out bool small)
@@ -485,19 +487,53 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         small = popSize < MinCalibratedUnits;
         if (small || total == 0)
         {
-            mean = 0;
+            center = 0;
             deviation = 0;
             threshold = double.PositiveInfinity;
             return;
         }
-        IEnumerable<double> sample = usePerFile ? fileMax.Values : items.Select(x => x.Cosine);
-        double sum = 0;
-        foreach (var c in sample) sum += c;
-        mean = sum / popSize;
-        double variance = 0;
-        foreach (var c in sample) variance += (c - mean) * (c - mean);
-        deviation = Math.Sqrt(variance / popSize);
+        double[] values = usePerFile ? [.. fileMax.Values] : [.. items.Select(x => x.Cosine)];
+        Array.Sort(values);
+        center = MedianSorted(values);
+        var absDevs = new double[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            absDevs[i] = Math.Abs(values[i] - center);
+        Array.Sort(absDevs);
+        double robustDev = 1.4826 * MedianSorted(absDevs);
+        if (robustDev > 1e-6)
+        {
+            deviation = robustDev;
+        }
+        else
+        {
+            double variance = 0;
+            foreach (var c in values) variance += (c - center) * (c - center);
+            deviation = Math.Sqrt(variance / values.Length);
+        }
         threshold = SignificanceThreshold(popSize);
+    }
+
+    private static double MedianSorted(double[] sorted)
+    {
+        int n = sorted.Length;
+        if (n == 0) return 0;
+        return (n & 1) == 1 ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+    }
+
+    private static void EvaluateCalibratedScore(
+        double cosine, double center, double deviation, double threshold, bool small,
+        out double rank, out bool accepted)
+    {
+        if (small)
+        {
+            rank = cosine;
+            accepted = cosine >= SmallSampleCosineFloor;
+            return;
+        }
+        double z = deviation > 1e-12 ? (cosine - center) / deviation : 0;
+        bool highConfidence = cosine >= HighConfidenceCosineFloor;
+        accepted = (cosine >= MinCalibratedCosineFloor && deviation > 1e-12 && z >= threshold) || highConfidence;
+        rank = deviation > 1e-12 ? z : cosine;
     }
 
     private static IReadOnlyList<SemanticRow> Semantic(IEnumerable<IndexedFile> files, float[] query, DocumentSearchQuery plan, CancellationToken ct, bool validateVectors = true)
@@ -508,7 +544,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             foreach (var segment in file.Segments)
             {
                 ct.ThrowIfCancellationRequested();
-                if (segment.Vector is not { } vector || !plan.Matches(file.Path, file.Info, segment.Source, segment.Excerpt)) continue;
+                if (segment.Vector is not { } vector || !plan.Matches(file.Path, file.Info, segment.Source, segment.Excerpt, checkLiterals: plan.StrictLiterals.Length > 0, strictLiteralsOnly: true)) continue;
                 if (validateVectors) VectorContract.Validate(vector);
                 double cosine = VectorMath.Dot(vector, query);
                 var channel = segment.Source?.Channel ?? (segment.Modality == "image" ? "page-visual" : segment.Modality);
@@ -520,11 +556,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         foreach (var channel in best.Values.GroupBy(r => r.Channel))
         {
             var group = channel.ToArray();
-            CalibrateCosineStats(group.Select(r => (r.File.Id, r.Cosine)), group.Length, out double mean, out double deviation, out double threshold, out bool small);
+            CalibrateCosineStats(group.Select(r => (r.File.Id, r.Cosine)), group.Length, out double center, out double deviation, out double threshold, out bool small);
             foreach (var row in group)
             {
-                double rank = small ? row.Cosine : deviation > 1e-12 ? (row.Cosine - mean) / deviation : 0;
-                result.Add(row with { Rank = rank, Accepted = small ? row.Cosine >= SmallSampleCosineFloor : rank >= threshold, SmallSample = small });
+                EvaluateCalibratedScore(row.Cosine, center, deviation, threshold, small, out double rank, out bool accepted);
+                result.Add(row with { Rank = rank, Accepted = accepted, SmallSample = small });
             }
         }
         return result;
@@ -634,13 +670,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         foreach (var kv in byChannel)
         {
             var list = kv.Value;
-            CalibrateCosineStats(list.Select(item => (item.FileId, item.Cosine)), list.Count, out double mean, out double deviation, out double threshold, out bool small);
+            CalibrateCosineStats(list.Select(item => (item.FileId, item.Cosine)), list.Count, out double center, out double deviation, out double threshold, out bool small);
 
             var winners = new List<CompactWinner>();
             foreach (var item in list)
             {
-                double rank = small ? item.Cosine : deviation > 1e-12 ? (item.Cosine - mean) / deviation : 0;
-                bool accepted = small ? item.Cosine >= SmallSampleCosineFloor : rank >= threshold;
+                EvaluateCalibratedScore(item.Cosine, center, deviation, threshold, small, out double rank, out bool accepted);
                 if (accepted) winners.Add(new CompactWinner(item.SegmentId, item.FileId, rank));
             }
             if (winners.Count == 0) continue;

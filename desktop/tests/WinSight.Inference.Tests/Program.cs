@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using WinSight.Core;
+using WinSight.InferenceHost;
 using WinSight.Infrastructure.Inference;
 
 var testRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "synthetic-runs", Guid.NewGuid().ToString("N")));
@@ -367,6 +368,142 @@ await Test("child job lowers CPU priority only when asked", async () =>
         if (normal.PriorityClass != ProcessPriorityClass.Normal) throw new Exception("Default child changed priority to " + normal.PriorityClass);
     }
     finally { foreach (var p in new[] { normal, low }) { try { p.Kill(true); } catch (InvalidOperationException) { } } await Task.CompletedTask; }
+});
+await Test("PHASE3-TEXT-SLIDING-WINDOW", () =>
+{
+    var recorded256 = new List<(long[] Ids, long[] Mask)>();
+    var recorded32 = new List<(long[] Ids, long[] Mask)>();
+    float[] Run256(long[] ids, long[] mask)
+    {
+        recorded256.Add((ids.ToArray(), mask.ToArray()));
+        var vec = new float[8];
+        vec[0] = 1f;
+        vec[1] = recorded256.Count;
+        return vec;
+    }
+    float[] Run32(long[] ids, long[] mask)
+    {
+        recorded32.Add((ids.ToArray(), mask.ToArray()));
+        var vec = new float[8];
+        vec[2] = 1f;
+        return vec;
+    }
+
+    // <= 32 tokens prefers run32 when present
+    var shortVec = TextWindowing.RunStaticWindow(new long[] { 2, 10, 20, 1 }, 8, Run256, Run32);
+    Check(recorded32.Count == 1 && recorded256.Count == 0, "Expected q32 branch for <=32 tokens.");
+    Check(recorded32[0].Ids.Take(4).SequenceEqual(new long[] { 2, 10, 20, 1 }) && recorded32[0].Ids.Skip(4).All(x => x == 0), "q32 padding wrong.");
+    Check(recorded32[0].Mask.Take(4).All(m => m == 1) && recorded32[0].Mask.Skip(4).All(m => m == 0), "q32 mask wrong.");
+    Check(Math.Abs(shortVec.Sum(x => x * x) - 1.0f) < 1e-5f, "q32 output not unit norm.");
+
+    // <= 32 without run32 falls back to 256
+    recorded32.Clear(); recorded256.Clear();
+    _ = TextWindowing.RunStaticWindow(new long[] { 2, 10, 20, 1 }, 8, Run256, run32: null);
+    Check(recorded256.Count == 1 && recorded256[0].Mask.Count(m => m == 1) == 4, "256 fallback mask wrong.");
+
+    // >256 tokens with EOS (1) at tail triggers prefix-preserving overlapping windows
+    recorded256.Clear();
+    var longIds = Enumerable.Range(0, 600).Select(i => (long)(i + 100)).ToArray();
+    for (int i = 0; i < 16; i++) longIds[i] = i + 2;
+    longIds[^1] = 1;
+    var longVec = TextWindowing.RunStaticWindow(longIds, 8, Run256, Run32);
+    Check(recorded32.Count == 0 && recorded256.Count == 3, $"Expected 3 windows for 600 tokens, got {recorded256.Count}.");
+    Check(recorded256[0].Ids.SequenceEqual(longIds[..256]), "Window 0 slice mismatch.");
+    Check(recorded256[1].Ids[..16].SequenceEqual(longIds[..16]), "Window 1 did not preserve 16-token prefix.");
+    Check(recorded256[1].Ids[16..256].SequenceEqual(longIds[192..(192 + 240)]), "Window 1 stride 192 slice mismatch.");
+    Check(recorded256[2].Ids[..16].SequenceEqual(longIds[..16]), "Window 2 did not preserve 16-token prefix.");
+    int w2Take = 600 - 384; // 216 body + 16 prefix = 232 valid (last id already EOS=1)
+    Check(recorded256[2].Mask.Take(16 + w2Take).All(m => m == 1) && recorded256[2].Mask.Skip(16 + w2Take).All(m => m == 0), "Tail window mask wrong.");
+    Check(Math.Abs(longVec.Sum(x => x * x) - 1.0f) < 1e-5f, "Aggregated long-text output not unit norm.");
+
+    // Tail window shorter than 256 tokens preserves existing trailing EOS without duplicate padding
+    recorded256.Clear();
+    var noEosPrefixTail = Enumerable.Range(0, 300).Select(i => (long)(i + 10)).ToArray();
+    noEosPrefixTail[^1] = 1; // last is EOS, take = 300 - 192 = 108, ends with 1 already
+    _ = TextWindowing.RunStaticWindow(noEosPrefixTail, 8, Run256);
+    Check(recorded256.Count == 2 && recorded256[1].Ids[16 + 108 - 1] == 1 && recorded256[1].Mask.Count(m => m == 1) == 16 + 108, "300-token EOS preservation mismatch.");
+    return Task.CompletedTask;
+});
+await Test("PHASE3-AUDIO-STATIC-WINDOW-MASK", () =>
+{
+    const int validFrames = 5;
+    var features = new float[validFrames * 128];
+    for (int i = 0; i < features.Length; i++) features[i] = 0.25f;
+    features[0] = float.NaN;
+    features[129] = float.PositiveInfinity;
+    var mask = new bool[validFrames] { true, true, true, true, true };
+
+    var staticFeats = new float[999 * 128];
+    Array.Fill(staticFeats, 999f);
+    var staticMask = new bool[999];
+    Array.Fill(staticMask, true);
+
+    MediaAudio.FillStaticAudioWindow(features, mask, staticFeats, staticMask);
+    Check(staticFeats[0] == 0f && staticFeats[129] == 0f, "Non-finite audio feature was not sanitized.");
+    Check(staticFeats[1] == 0.25f, "Finite audio feature was corrupted.");
+    Check(staticMask.Take(validFrames).All(b => b), "Valid audio mask frames must remain true.");
+    Check(staticMask.Skip(validFrames).All(b => !b), "Padded tail audio mask frames must be false.");
+    Check(staticFeats.Skip(validFrames * 128).All(v => v == 0f), "Padded tail audio features must be zeroed.");
+    return Task.CompletedTask;
+});
+await Test("PHASE3-DYNAMIC-AXIS-SIGNATURE", () =>
+{
+    var dyn1 = InputSignature.Build("model_q4.onnx",
+        [("input_ids", 'i', [1, 17]), ("attention_mask", 'i', [1, 17]), ("image_features", 'f', [140, 512])], rows: 1);
+    var dyn2 = InputSignature.Build("model_q4.onnx",
+        [("input_ids", 'i', [1, 253]), ("attention_mask", 'i', [1, 253]), ("image_features", 'f', [8, 512])], rows: 24);
+    Check(dyn1 == dyn2, $"Dynamic graph signatures should match across lengths: '{dyn1}' vs '{dyn2}'.");
+    var dynZero = InputSignature.Build("model_q4.onnx",
+        [("input_ids", 'i', [1, 17]), ("attention_mask", 'i', [1, 17]), ("image_features", 'f', [0, 512])], rows: 0);
+    Check(dyn1 != dynZero, "Dynamic graph must distinguish empty vs populated feature rows.");
+
+    var stat1 = InputSignature.Build("model_text_s256.onnx",
+        [("input_ids", 'i', [1, 256]), ("attention_mask", 'i', [1, 256])], rows: 1);
+    var stat2 = InputSignature.Build("model_text_s256.onnx",
+        [("input_ids", 'i', [1, 32]), ("attention_mask", 'i', [1, 32])], rows: 1);
+    Check(stat1 != stat2 && !stat1.Contains('*'), "Static graph signatures must preserve exact dimensions.");
+    return Task.CompletedTask;
+});
+await Test("PHASE3-AUDIO-SIMD-EQUIVALENCE", () =>
+{
+    var emptySimd = MediaAudio.Extract(new double[100], useSimd: true);
+    var emptyScalar = MediaAudio.Extract(new double[100], useSimd: false);
+    Check(emptySimd.FrameCount == emptyScalar.FrameCount && emptySimd.Mask.SequenceEqual(emptyScalar.Mask), "Short wave frame/mask mismatch.");
+
+    var wave = new double[24000]; // 1.5s @ 16kHz
+    for (int i = 0; i < wave.Length; i++)
+        wave[i] = 0.4 * Math.Sin(2 * Math.PI * 440 * i / 16000.0) + 0.25 * Math.Cos(2 * Math.PI * 1320 * i / 16000.0);
+    var simd = MediaAudio.Extract(wave, useSimd: true);
+    var scalar = MediaAudio.Extract(wave, useSimd: false);
+    Check(simd.FrameCount == scalar.FrameCount && simd.Features.Length == scalar.Features.Length, "Audio feature length mismatch.");
+    Check(simd.Mask.SequenceEqual(scalar.Mask), "Audio frame mask mismatch.");
+    float maxDiff = 0;
+    for (int i = 0; i < simd.Features.Length; i++)
+    {
+        Check(float.IsFinite(simd.Features[i]) && float.IsFinite(scalar.Features[i]), "Non-finite audio feature.");
+        float diff = MathF.Abs(simd.Features[i] - scalar.Features[i]);
+        if (diff > maxDiff) maxDiff = diff;
+    }
+    Check(maxDiff < 1e-4f, $"Audio SIMD vs scalar max abs diff {maxDiff} exceeded 1e-4.");
+    return Task.CompletedTask;
+});
+await Test("PHASE3-PREWIRE-VALIDATION-PRESERVES-WARM-HOST", async () =>
+{
+    var directory = Scenario("text-only");
+    await using var client = NewClient(directory, fake);
+    var info = await client.GetInfoAsync();
+    Check(info.Capabilities.SequenceEqual(new[] { "text" }), "Expected text-only capabilities.");
+    var pidsBefore = Pids(directory);
+    Check(pidsBefore.Length == 1 && IsAlive(pidsBefore[0]), "Warm host process should be running.");
+
+    await Throws<NotSupportedException>(async () => await client.EmbedAsync([new("image", "synthetic-image")]));
+    await Throws<ArgumentException>(async () => await client.EmbedAsync([new("text", new string('a', InferenceHostClient.MaxLineBytes))]));
+
+    var pidsAfter = Pids(directory);
+    Check(pidsAfter.SequenceEqual(pidsBefore) && IsAlive(pidsBefore[0]), "Pre-wire validation error tore down warm host session.");
+    var followUp = await client.EmbedAsync(Items());
+    Check(followUp.Count == 1 && followUp[0].Vector is not null && Pids(directory).SequenceEqual(pidsBefore),
+        "Warm host did not serve follow-up request on original PID.");
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")

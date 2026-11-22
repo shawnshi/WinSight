@@ -60,7 +60,7 @@ internal static class Program
             phase = "engine";
             // Application runtime policy, not a change to the vendored recognition algorithm.
             // Bounded CPU threads scaled to physical/logical topology (4-8 threads) for high throughput on multi-core Zen/Core architectures.
-            int cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 4, 8);
+            int cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, Math.Min(8, Math.Max(1, Environment.ProcessorCount)));
             using var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
             options.AppendExecutionProvider_CPU(0);
             options.EnableMemoryPattern = true;

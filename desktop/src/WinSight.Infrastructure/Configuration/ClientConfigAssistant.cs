@@ -18,17 +18,19 @@ public sealed class ClientConfigAssistant
 {
     public const string ServerKey = "winsight";
 
-    public async Task<ClientConfigPlan> PreviewAsync(string configPath, string bridgePath, ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default)
+    public async Task<ClientConfigPlan> PreviewAsync(string configPath, string bridgePath, ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default,
+        string? indexPath = null, string? dataDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(configPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(bridgePath);
         var full = System.IO.Path.GetFullPath(configPath);
         var bridge = System.IO.Path.GetFullPath(bridgePath);
+        var expectedArgs = BuildStdioArgs(indexPath, dataDirectory);
         if (!File.Exists(bridge)) return Blocked(full, false, "The bridge executable does not exist at " + bridge + ".");
         if (transport == ClientTransport.Http && httpPort is < 1024 or > 65535)
             return Blocked(full, File.Exists(full), "An HTTP entry needs a port between 1024 and 65535.");
         if (!File.Exists(full)) return new ClientConfigPlan(full, false, false, false, "A new configuration file will be created.",
-            new[] { Entry(transport, bridge, httpPort) });
+            new[] { Entry(transport, bridge, httpPort, expectedArgs) });
 
         string text;
         try
@@ -40,7 +42,7 @@ public sealed class ClientConfigAssistant
             return Blocked(full, true, "The file cannot be read: " + error.Message);
         }
         if (string.IsNullOrWhiteSpace(text)) return new ClientConfigPlan(full, true, false, false, "The file is empty; one entry will be added.",
-            new[] { Entry(transport, bridge, httpPort) });
+            new[] { Entry(transport, bridge, httpPort, expectedArgs) });
 
         JsonNode? root;
         try
@@ -58,24 +60,27 @@ public sealed class ClientConfigAssistant
         var existing = servers?[ServerKey] as JsonObject;
         if (existing is null)
             return new ClientConfigPlan(full, true, false, false, "One entry will be added; existing entries are preserved.",
-                new[] { "add mcpServers." + ServerKey + " -> " + bridge + " --stdio" });
+                new[] { Entry(transport, bridge, httpPort, expectedArgs) });
 
         var command = existing["command"]?.GetValue<string>();
         var args = existing["args"] as JsonArray;
         var sameCommand = string.Equals(command, bridge, StringComparison.OrdinalIgnoreCase);
-        var sameArgs = args is { Count: 1 } && string.Equals(args[0]?.GetValue<string>(), "--stdio", StringComparison.Ordinal);
+        var sameArgs = args is not null && args.Count == expectedArgs.Length
+            && Enumerable.Range(0, expectedArgs.Length).All(i => string.Equals(args[i]?.GetValue<string>(), expectedArgs[i], StringComparison.Ordinal));
         if (sameCommand && sameArgs)
             return new ClientConfigPlan(full, true, true, false, "Already connected with this bridge; nothing to change.", Array.Empty<string>());
         return Blocked(full, true, "mcpServers." + ServerKey + " already points somewhere else (" + (command ?? "no command") + "); it will not be overwritten without an explicit decision.");
     }
 
     public async Task<ClientConfigPlan> ApplyAsync(string configPath, string bridgePath, bool replaceExisting = false,
-        ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default)
+        ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default,
+        string? indexPath = null, string? dataDirectory = null)
     {
-        var plan = await PreviewAsync(configPath, bridgePath, transport, httpPort, cancellationToken).ConfigureAwait(false);
+        var plan = await PreviewAsync(configPath, bridgePath, transport, httpPort, cancellationToken, indexPath, dataDirectory).ConfigureAwait(false);
         if (plan.Blocked || plan.AlreadyConnected) return plan;
         var full = plan.Path;
         var bridge = System.IO.Path.GetFullPath(bridgePath);
+        var expectedArgs = BuildStdioArgs(indexPath, dataDirectory);
 
         JsonObject document;
         if (!File.Exists(full))
@@ -94,6 +99,8 @@ public sealed class ClientConfigAssistant
         }
         if (servers[ServerKey] is JsonObject present && !replaceExisting)
             return Blocked(full, true, "mcpServers." + ServerKey + " already exists with different content; pass replaceExisting to overwrite.");
+        var argsArray = new JsonArray();
+        foreach (var arg in expectedArgs) argsArray.Add(arg);
         servers[ServerKey] = transport == ClientTransport.Http
             ? new JsonObject
             {
@@ -104,7 +111,7 @@ public sealed class ClientConfigAssistant
             : new JsonObject
             {
                 ["command"] = bridge,
-                ["args"] = new JsonArray("--stdio"),
+                ["args"] = argsArray,
             };
 
         string? backup = null;
@@ -120,10 +127,15 @@ public sealed class ClientConfigAssistant
         return new ClientConfigPlan(full, true, true, false, "Entry written; no token was stored.", Array.Empty<string>(), null, backup);
     }
 
-    private static string Entry(ClientTransport transport, string bridge, int httpPort) =>
+    private static string[] BuildStdioArgs(string? indexPath, string? dataDirectory) =>
+        !string.IsNullOrWhiteSpace(indexPath) && !string.IsNullOrWhiteSpace(dataDirectory)
+            ? ["--index", System.IO.Path.GetFullPath(indexPath), "--data-dir", System.IO.Path.GetFullPath(dataDirectory), "--stdio"]
+            : ["--stdio"];
+
+    private static string Entry(ClientTransport transport, string bridge, int httpPort, string[] stdioArgs) =>
         transport == ClientTransport.Http
             ? "add mcpServers." + ServerKey + " -> http://127.0.0.1:" + httpPort + "/mcp/ (Authorization from WINSIGHT_MCP_TOKEN)"
-            : "add mcpServers." + ServerKey + " -> " + bridge + " --stdio";
+            : "add mcpServers." + ServerKey + " -> " + bridge + " " + string.Join(' ', stdioArgs);
 
     private static ClientConfigPlan Blocked(string path, bool exists, string reason) =>
         new(path, exists, false, true, "Nothing will be written.", Array.Empty<string>(), reason);

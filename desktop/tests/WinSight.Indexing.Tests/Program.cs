@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Text;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -295,8 +296,250 @@ internal sealed partial class Suite
             await Throws<ArgumentOutOfRangeException>(() => index.IndexAsync(new([fixtures], MaxFileBytes: 0)));
             await index.IndexAsync(new([])); Check(repo.Writes == 0, "Invalid/empty roots wrote data.");
         });
+        await Test("SEC-P0-04 ZIP/ODF/OpenXML real decompressed size, mimetype & non-.xml relationship caps", async () =>
+        {
+            var root = Folder("sec-p0-04");
+
+            // 1. ODF with oversized mimetype (> 256 bytes)
+            var badOdt = Path.Combine(root, "oversized-mimetype.odt");
+            using (var zip = ZipFile.Open(badOdt, ZipArchiveMode.Create))
+            {
+                using (var s = zip.CreateEntry("mimetype").Open()) s.Write(Encoding.ASCII.GetBytes(new string('x', 1024)));
+                using (var s = zip.CreateEntry("content.xml").Open()) s.Write(Encoding.UTF8.GetBytes("<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\"><office:body><office:text><text:p xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">hello</text:p></office:text></office:body></office:document-content>"));
+            }
+            await Throws<InvalidDataException>(() => new ContentExtractor().ExtractAsync(badOdt, false));
+
+            // 2. OpenXML with obfuscated non-.xml relationship target exceeding XML nesting depth limit
+            var nestedDocx = Path.Combine(root, "obfuscated-rel.docx");
+            using (var zip = ZipFile.Open(nestedDocx, ZipArchiveMode.Create))
+            {
+                static void WriteEntry(ZipArchive arc, string name, string body)
+                {
+                    using var w = new StreamWriter(arc.CreateEntry(name).Open(), new UTF8Encoding(false));
+                    w.Write(body);
+                }
+                WriteEntry(zip, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/payload.bin\" ContentType=\"application/xml\"/></Types>");
+                WriteEntry(zip, "_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>");
+                WriteEntry(zip, "word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"payload.bin\"/></Relationships>");
+                WriteEntry(zip, "word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>");
+                var deep = new StringBuilder();
+                for (int i = 0; i < 600; i++) deep.Append("<x>");
+                for (int i = 0; i < 600; i++) deep.Append("</x>");
+                WriteEntry(zip, "word/payload.bin", deep.ToString());
+            }
+            await Throws<InvalidDataException>(() => new ContentExtractor().ExtractAsync(nestedDocx, false));
+
+            // 3. ZIP decompressed payload exceeding 64 MiB package budget without OOM
+            var bombDocx = Path.Combine(root, "bomb-66mib.docx");
+            using (var zip = ZipFile.Open(bombDocx, ZipArchiveMode.Create))
+            {
+                static void WriteEntry(ZipArchive arc, string name, string body)
+                {
+                    using var w = new StreamWriter(arc.CreateEntry(name).Open(), new UTF8Encoding(false));
+                    w.Write(body);
+                }
+                WriteEntry(zip, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>");
+                WriteEntry(zip, "_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>");
+                WriteEntry(zip, "word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>");
+                var zeros = new byte[1 << 20];
+                using var bombStream = zip.CreateEntry("word/media/bomb.bin", CompressionLevel.Fastest).Open();
+                for (int i = 0; i < 66; i++) bombStream.Write(zeros, 0, zeros.Length);
+            }
+            await Throws<InvalidDataException>(() => new ContentExtractor().ExtractAsync(bombDocx, false));
+
+            // 4. Interactive PowerPoint and OfficeNavigation validators reject DTD & oversized XML parts
+            var asm = typeof(ContentExtractor).Assembly;
+            var validateInteractive = asm.GetType("WinSight.Infrastructure.Media.PowerPointPolicy")!
+                .GetMethod("ValidateInteractivePackage", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            var validateOfficeNav = asm.GetType("WinSight.Infrastructure.Media.OfficeNavigationPolicy")!
+                .GetMethod("Validate", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            static void InvokeUnwrapped(System.Reflection.MethodInfo m, params object?[] args)
+            {
+                try { m.Invoke(null, args); }
+                catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException is not null)
+                { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw(); }
+            }
+            var dtdPptx = Path.Combine(root, "dtd-interactive.pptx");
+            using (var zip = ZipFile.Open(dtdPptx, ZipArchiveMode.Create))
+            {
+                static void WriteEntry(ZipArchive arc, string name, string body)
+                {
+                    using var w = new StreamWriter(arc.CreateEntry(name).Open(), new UTF8Encoding(false));
+                    w.Write(body);
+                }
+                WriteEntry(zip, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+                WriteEntry(zip, "_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>");
+                WriteEntry(zip, "ppt/presentation.xml", "<!DOCTYPE p [<!ENTITY e \"x\">]><p>&e;</p>");
+            }
+            await using (var s = File.OpenRead(dtdPptx))
+                await Throws<System.Xml.XmlException>(() => { InvokeUnwrapped(validateInteractive, s, CancellationToken.None); return Task.CompletedTask; });
+
+            var oversizedPptx = Path.Combine(root, "bigxml-interactive.pptx");
+            using (var zip = ZipFile.Open(oversizedPptx, ZipArchiveMode.Create))
+            {
+                using (var w = new StreamWriter(zip.CreateEntry("[Content_Types].xml").Open(), new UTF8Encoding(false)))
+                    w.Write("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+                using (var s = zip.CreateEntry("ppt/presentation.xml", CompressionLevel.Fastest).Open())
+                {
+                    var pad = Encoding.ASCII.GetBytes(new string(' ', 1 << 20));
+                    var head = Encoding.ASCII.GetBytes("<p>");
+                    s.Write(head, 0, head.Length);
+                    for (int i = 0; i < 9; i++) s.Write(pad, 0, pad.Length);
+                    var tail = Encoding.ASCII.GetBytes("</p>");
+                    s.Write(tail, 0, tail.Length);
+                }
+            }
+            await using (var s = File.OpenRead(oversizedPptx))
+                await Throws<InvalidDataException>(() => { InvokeUnwrapped(validateInteractive, s, CancellationToken.None); return Task.CompletedTask; });
+
+            var fieldDocx = Path.Combine(root, "nav-field.docx");
+            using (var zip = ZipFile.Open(fieldDocx, ZipArchiveMode.Create))
+            {
+                static void WriteEntry(ZipArchive arc, string name, string body)
+                {
+                    using var w = new StreamWriter(arc.CreateEntry(name).Open(), new UTF8Encoding(false));
+                    w.Write(body);
+                }
+                WriteEntry(zip, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+                WriteEntry(zip, "_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>");
+                WriteEntry(zip, "word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r></w:p></w:body></w:document>");
+            }
+            await using (var s = File.OpenRead(fieldDocx))
+                await Throws<NotSupportedException>(() => { InvokeUnwrapped(validateOfficeNav, s, true, CancellationToken.None); return Task.CompletedTask; });
+        });
         await ReviewRegressionsAsync();
         await ChunkingRegressionsAsync();
+        await Test("PHASE3-LEGACY-OFFICE-BOUNDS", () =>
+        {
+            static byte[] BuildCfb((string Name, byte[] Bytes)[] streams, int sectorSize = 512, Action<byte[], int>? mutate = null)
+            {
+                int totalStreamSectors = 0;
+                foreach (var (_, bytes) in streams)
+                    totalStreamSectors += Math.Max(1, (bytes.Length + sectorSize - 1) / sectorSize);
+                int totalSectors = 2 + totalStreamSectors; // 0=FAT, 1=Dir, 2..=Streams
+                var buf = new byte[(1 + totalSectors) * sectorSize];
+                BitConverter.TryWriteBytes(buf.AsSpan(0), 0xE11AB1A1E011CFD0UL);
+                BitConverter.TryWriteBytes(buf.AsSpan(0x18), sectorSize == 4096 ? (ushort)0x0004 : (ushort)0x0003);
+                BitConverter.TryWriteBytes(buf.AsSpan(0x1E), sectorSize == 4096 ? (ushort)12 : (ushort)9);
+                BitConverter.TryWriteBytes(buf.AsSpan(0x20), (ushort)6);
+                BitConverter.TryWriteBytes(buf.AsSpan(0x2C), (uint)1); // fatSectorCount
+                BitConverter.TryWriteBytes(buf.AsSpan(0x30), (uint)1); // dirStart
+                BitConverter.TryWriteBytes(buf.AsSpan(0x38), (uint)4096); // miniCutoff
+                BitConverter.TryWriteBytes(buf.AsSpan(0x3C), 0xFFFFFFFEu); // miniFatStart
+                BitConverter.TryWriteBytes(buf.AsSpan(0x44), 0xFFFFFFFEu); // nextDifat
+                BitConverter.TryWriteBytes(buf.AsSpan(0x48), (uint)0); // difatCount
+                BitConverter.TryWriteBytes(buf.AsSpan(0x4C), (uint)0); // difat[0] = FAT sector 0
+                for (int i = 1; i < 109; i++) BitConverter.TryWriteBytes(buf.AsSpan(0x4C + i * 4), 0xFFFFFFFFu);
+
+                // Sector 0: FAT
+                int fatOff = sectorSize;
+                for (int i = 0; i < sectorSize / 4; i++) BitConverter.TryWriteBytes(buf.AsSpan(fatOff + i * 4), 0xFFFFFFFFu);
+                BitConverter.TryWriteBytes(buf.AsSpan(fatOff + 0 * 4), 0xFFFFFFFDu); // FATSECT
+                BitConverter.TryWriteBytes(buf.AsSpan(fatOff + 1 * 4), 0xFFFFFFFEu); // Dir end
+
+                // Sector 1: Dir (Root + Streams)
+                int dirOff = 2 * sectorSize;
+                var rootName = Encoding.Unicode.GetBytes("Root Entry\0");
+                Buffer.BlockCopy(rootName, 0, buf, dirOff, rootName.Length);
+                BitConverter.TryWriteBytes(buf.AsSpan(dirOff + 0x40), (ushort)rootName.Length);
+                buf[dirOff + 0x42] = 5;
+                BitConverter.TryWriteBytes(buf.AsSpan(dirOff + 0x74), 0xFFFFFFFEu);
+
+                int nextSector = 2;
+                for (int idx = 0; idx < streams.Length; idx++)
+                {
+                    var (streamName, streamBytes) = streams[idx];
+                    int streamSectors = Math.Max(1, (streamBytes.Length + sectorSize - 1) / sectorSize);
+                    int startSector = nextSector;
+                    nextSector += streamSectors;
+
+                    for (int s = 0; s < streamSectors; s++)
+                    {
+                        uint next = (s == streamSectors - 1) ? 0xFFFFFFFEu : (uint)(startSector + s + 1);
+                        BitConverter.TryWriteBytes(buf.AsSpan(fatOff + (startSector + s) * 4), next);
+                    }
+
+                    int sDir = dirOff + (idx + 1) * 128;
+                    var sName = Encoding.Unicode.GetBytes(streamName + "\0");
+                    Buffer.BlockCopy(sName, 0, buf, sDir, sName.Length);
+                    BitConverter.TryWriteBytes(buf.AsSpan(sDir + 0x40), (ushort)sName.Length);
+                    buf[sDir + 0x42] = 2;
+                    BitConverter.TryWriteBytes(buf.AsSpan(sDir + 0x74), (uint)startSector);
+                    if (sectorSize == 4096)
+                        BitConverter.TryWriteBytes(buf.AsSpan(sDir + 0x78), (long)streamBytes.Length);
+                    else
+                        BitConverter.TryWriteBytes(buf.AsSpan(sDir + 0x78), (uint)streamBytes.Length);
+
+                    Buffer.BlockCopy(streamBytes, 0, buf, (1 + startSector) * sectorSize, streamBytes.Length);
+                }
+
+                mutate?.Invoke(buf, sectorSize);
+                return buf;
+            }
+
+            // 1. Corrupt difatCount = uint.MaxValue with DIFAT loop -> must fail closed as skipped quickly
+            var loopDoc = BuildCfb([("WordDocument", new byte[4096])], 512, (h, _) =>
+            {
+                BitConverter.TryWriteBytes(h.AsSpan(0x44), (uint)0);
+                BitConverter.TryWriteBytes(h.AsSpan(0x48), uint.MaxValue);
+            });
+            var loopRes = LegacyOffice.Extract(loopDoc, "doc");
+            Check(loopRes.State == "skipped", $"Expected skipped on DIFAT loop, got {loopRes.State}");
+
+            // 2. True v4 (4096-byte sector, sectorShift = 12) negative Int64 directory stream size -> must skip cleanly
+            var negDir = BuildCfb([("WordDocument", new byte[4096])], 4096, (h, sSize) =>
+            {
+                BitConverter.TryWriteBytes(h.AsSpan(2 * sSize + 128 + 0x78), -100L);
+            });
+            Check(LegacyOffice.Extract(negDir, "doc").State == "skipped", "Expected skipped on v4 negative Int64 entry.");
+
+            // 3. Duplicate DIFAT FAT-sector reference -> must reject duplicate FAT sector cleanly
+            var dupFat = BuildCfb([("WordDocument", new byte[4096])], 512, (h, _) =>
+            {
+                BitConverter.TryWriteBytes(h.AsSpan(0x2C), (uint)2); // fatSectorCount = 2
+                BitConverter.TryWriteBytes(h.AsSpan(0x4C), (uint)0); // difat[0] = 0
+                BitConverter.TryWriteBytes(h.AsSpan(0x50), (uint)0); // difat[1] = 0 (duplicate)
+            });
+            Check(LegacyOffice.Extract(dupFat, "doc").State == "skipped", "Expected skipped on duplicate DIFAT FAT sector.");
+
+            // 4. WordBinary negative cpStart in CLX piece table -> must skip cleanly
+            var wordStream = new byte[4096];
+            BitConverter.TryWriteBytes(wordStream.AsSpan(0), (ushort)0xA5EC);
+            BitConverter.TryWriteBytes(wordStream.AsSpan(0x0A), (ushort)0x0000); // uses 0Table
+            BitConverter.TryWriteBytes(wordStream.AsSpan(32), (ushort)0); // csw = 0
+            BitConverter.TryWriteBytes(wordStream.AsSpan(34), (ushort)4); // cslw = 4
+            BitConverter.TryWriteBytes(wordStream.AsSpan(36 + 12), 10); // ccpText = 10
+            BitConverter.TryWriteBytes(wordStream.AsSpan(52), (ushort)34); // cbRgFcLcb = 34
+            BitConverter.TryWriteBytes(wordStream.AsSpan(54 + 33 * 8), 0u); // fcClx
+            BitConverter.TryWriteBytes(wordStream.AsSpan(54 + 33 * 8 + 4), 21u); // lcbClx
+            var tableStream = new byte[4096];
+            tableStream[0] = 0x02;
+            BitConverter.TryWriteBytes(tableStream.AsSpan(1), 16u); // plcLength = 16 -> 1 piece
+            BitConverter.TryWriteBytes(tableStream.AsSpan(5), -5); // negative cpStart
+            BitConverter.TryWriteBytes(tableStream.AsSpan(9), 5);  // cpEnd
+            var negCpDoc = BuildCfb([("WordDocument", wordStream), ("0Table", tableStream)], 512);
+            Check(LegacyOffice.Extract(negCpDoc, "doc").State == "skipped", "Expected skipped on negative cpStart in Word piece table.");
+
+            // 5. Corrupt BIFF8 Workbook SST claiming 600,000 unique strings -> must skip cleanly without OOM
+            using var wb = new MemoryStream();
+            void WriteRecord(ushort id, byte[] payload)
+            {
+                wb.Write(BitConverter.GetBytes(id));
+                wb.Write(BitConverter.GetBytes((ushort)payload.Length));
+                wb.Write(payload);
+            }
+            WriteRecord(0x0809, [0x00, 0x06, 0x05, 0x00]); // Global BOF
+            var sstPayload = new byte[8];
+            BitConverter.TryWriteBytes(sstPayload.AsSpan(0), 600_000u);
+            BitConverter.TryWriteBytes(sstPayload.AsSpan(4), 600_000u);
+            WriteRecord(0x00FC, sstPayload);
+            WriteRecord(0x000A, []); // EOF
+            var wbBytes = new byte[Math.Max(4096, (int)wb.Length)];
+            Buffer.BlockCopy(wb.ToArray(), 0, wbBytes, 0, (int)wb.Length);
+            var xlsRes = LegacyOffice.Extract(BuildCfb([("Workbook", wbBytes)]), "xls");
+            Check(xlsRes.State == "skipped", $"Expected skipped on empty corrupt SST, got {xlsRes.State}");
+            return Task.CompletedTask;
+        });
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {
             Console.WriteLine($"RESULT {passed} passed; 0 failed. Synthetic fixtures retained at {fixtures}");

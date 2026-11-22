@@ -68,7 +68,8 @@ public static class FileActionService
                             var file = await StorageFile.GetFileFromPathAsync(path);
                             dp.SetStorageItems(new Windows.Storage.IStorageItem[] { file });
                         }
-                        Clipboard.SetContent(dp);
+                        if (!UiErrorGuard.TrySetClipboard(dp, "FileActionService.CopyPath", out var clipError))
+                            return new ActionResult(false, "写入剪贴板失败：" + clipError);
                     }
                     return new ActionResult(true, plan.NoticeMessage);
 

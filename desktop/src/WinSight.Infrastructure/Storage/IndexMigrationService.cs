@@ -24,7 +24,9 @@ public sealed class IndexMigrationService
         var preflight = Inspect(source, target);
         if (preflight.Phase == MigrationPhase.Refused) return preflight;
 
+        var sourceCodeDatabase = Path.Combine(source, "code.sqlite");
         var targetDatabase = Path.Combine(target, "index.sqlite");
+        var targetCodeDatabase = Path.Combine(target, "code.sqlite");
         try
         {
             Directory.CreateDirectory(target);
@@ -37,11 +39,31 @@ public sealed class IndexMigrationService
                 TryDelete(targetDatabase);
                 return new(MigrationPhase.Failed, source, target, validation);
             }
+
+            if (File.Exists(sourceCodeDatabase))
+            {
+                var exportedCode = await ExportAsync(sourceCodeDatabase, targetCodeDatabase, cancellationToken).ConfigureAwait(false);
+                if (exportedCode is not null)
+                {
+                    TryDelete(targetDatabase);
+                    TryDelete(targetCodeDatabase);
+                    return new(MigrationPhase.Failed, source, target, exportedCode);
+                }
+
+                var codeValidation = await ValidateAsync(sourceCodeDatabase, targetCodeDatabase, cancellationToken).ConfigureAwait(false);
+                if (codeValidation is not null)
+                {
+                    TryDelete(targetDatabase);
+                    TryDelete(targetCodeDatabase);
+                    return new(MigrationPhase.Failed, source, target, codeValidation);
+                }
+            }
             return new(MigrationPhase.Switched, source, target, "Exported and validated; the source is kept as the recovery point.");
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or SqliteException)
         {
             TryDelete(targetDatabase);
+            TryDelete(targetCodeDatabase);
             return new(MigrationPhase.Failed, source, target, error.GetType().Name + ": " + error.Message);
         }
     }

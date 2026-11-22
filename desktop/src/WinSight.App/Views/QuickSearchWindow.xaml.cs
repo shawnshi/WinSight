@@ -43,7 +43,9 @@ public sealed partial class QuickSearchWindow : Window
         }
         NativeMethods.ApplyRoundedWindowCorners(windowHandle);
 
-        appWindow.Resize(new SizeInt32(840, 540));
+        appWindow.Resize(new SizeInt32(
+            NativeMethods.ScaleDipToPhysical(windowHandle, 840),
+            NativeMethods.ScaleDipToPhysical(windowHandle, 540)));
         CenterOnActiveMonitor();
 
         // NM-UI-08: Intercept close (Alt+F4 / system close) to hide rather than destroy window
@@ -68,9 +70,14 @@ public sealed partial class QuickSearchWindow : Window
 
     public void Quit()
     {
-        quickPreviewCts?.Cancel();
-        quickPreviewCts?.Dispose();
+        if (isExiting) return;
         isExiting = true;
+        var cts = Interlocked.Exchange(ref quickPreviewCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            cts.Dispose();
+        }
         Close();
     }
 
@@ -86,17 +93,23 @@ public sealed partial class QuickSearchWindow : Window
         if (displayArea != null)
         {
             var workArea = displayArea.WorkArea;
-            int w = Math.Min(840, workArea.Width - 32);
-            int h = Math.Min(540, workArea.Height - 32);
-            appWindow.Resize(new SizeInt32(w, h));
+            int centerX = workArea.X + workArea.Width / 2;
+            int centerY = workArea.Y + workArea.Height / 2;
+            int scaledW = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 840, windowHandle);
+            int scaledH = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 540, windowHandle);
+            int w = Math.Min(scaledW, Math.Max(320, workArea.Width - 32));
+            int h = Math.Min(scaledH, Math.Max(240, workArea.Height - 32));
             int x = workArea.X + (workArea.Width - w) / 2;
             int y = workArea.Y + (workArea.Height - h) / 3; // vertically biased to upper third
+            appWindow.Move(new PointInt32(x, y));
+            appWindow.Resize(new SizeInt32(w, h));
             appWindow.Move(new PointInt32(x, y));
         }
     }
 
     public void ShowAndFocus()
     {
+        if (isExiting) return;
         CenterOnActiveMonitor();
         appWindow.Show();
         Activate();
@@ -106,12 +119,14 @@ public sealed partial class QuickSearchWindow : Window
 
     public void HidePanel()
     {
-        quickPreviewCts?.Cancel();
+        if (isExiting) return;
+        try { quickPreviewCts?.Cancel(); } catch (ObjectDisposedException) { }
         appWindow.Hide();
     }
 
     public void TogglePanel()
     {
+        if (isExiting) return;
         if (appWindow.IsVisible) HidePanel();
         else ShowAndFocus();
     }
@@ -131,6 +146,7 @@ public sealed partial class QuickSearchWindow : Window
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
+        if (isExiting) return;
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
             HidePanel();
@@ -187,59 +203,66 @@ public sealed partial class QuickSearchWindow : Window
                 // Ctrl+Shift+C: copy excerpt text
                 if (!string.IsNullOrEmpty(ViewModel.SelectedItem?.Excerpt))
                 {
-                    var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                    dataPackage.SetText(ViewModel.SelectedItem.Excerpt);
-                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
-                    ViewModel.StatusText = "已复制命中摘要到剪贴板";
+                    if (UiErrorGuard.TrySetClipboardText(ViewModel.SelectedItem.Excerpt, "QuickSearchWindow.CopyExcerpt", out var clipErr))
+                        ViewModel.StatusText = "已复制命中摘要到剪贴板";
+                    else
+                        ViewModel.StatusText = "写入剪贴板失败：" + clipErr;
                 }
             }
             else
             {
                 // Ctrl+C: consistent with SearchPage — copy full file path
-                _ = ViewModel.CopyCurrentAsync();
+                _ = UiErrorGuard.RunSafeAsync(() => ViewModel.CopyCurrentAsync(), "QuickSearchWindow.CopyCurrent", msg => ViewModel.StatusText = "复制失败：" + msg);
             }
             e.Handled = true;
         }
     }
 
-    private async void HandleOpenAction()
-    {
-        bool ctrlHeld = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        bool shiftHeld = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        if (ctrlHeld || shiftHeld)
+    private async void HandleOpenAction() =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.RevealCurrentAsync();
-        }
-        else
-        {
-            await ViewModel.OpenCurrentAsync();
-        }
-        HidePanel();
-    }
-
-    private async void OnItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is SearchItemViewModel item)
-        {
-            await ViewModel.OpenHitAsync(item);
+            bool ctrlHeld = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            bool shiftHeld = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (ctrlHeld || shiftHeld)
+            {
+                await ViewModel.RevealCurrentAsync();
+            }
+            else
+            {
+                await ViewModel.OpenCurrentAsync();
+            }
             HidePanel();
-        }
-    }
+        }, "QuickSearchWindow.HandleOpenAction", msg => ViewModel.StatusText = "打开失败：" + msg);
+
+    private async void OnItemClick(object sender, ItemClickEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (e.ClickedItem is SearchItemViewModel item)
+            {
+                await ViewModel.OpenHitAsync(item);
+                HidePanel();
+            }
+        }, "QuickSearchWindow.OnItemClick", msg => ViewModel.StatusText = "打开失败：" + msg);
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         Bindings.Update();
         SearchPage.ApplyQueryHighlights(QuickCanvasExcerptBlock, ViewModel.Query);
         SearchPage.ApplyQueryHighlights(QuickCodeExcerptBlock, ViewModel.Query);
-        _ = UpdateQuickPreviewAsync(ViewModel.SelectedItem);
+        _ = UiErrorGuard.RunSafeAsync(() => UpdateQuickPreviewAsync(ViewModel.SelectedItem), "QuickSearchWindow.UpdateQuickPreview");
     }
 
     private async Task UpdateQuickPreviewAsync(SearchItemViewModel? selected)
     {
-        quickPreviewCts?.Cancel();
-        quickPreviewCts?.Dispose();
-        quickPreviewCts = new CancellationTokenSource();
-        var ct = quickPreviewCts.Token;
+        if (isExiting) return;
+        var nextCts = new CancellationTokenSource();
+        var oldCts = Interlocked.Exchange(ref quickPreviewCts, nextCts);
+        if (oldCts is not null)
+        {
+            try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
+            oldCts.Dispose();
+        }
+        var ct = nextCts.Token;
 
         if (QuickDocumentRasterImage != null)
         {
@@ -255,11 +278,12 @@ public sealed partial class QuickSearchWindow : Window
         {
             try
             {
-                var bmp = new BitmapImage { DecodePixelWidth = 640 };
-                bmp.UriSource = new Uri(selected.Path);
-                if (QuickHeroImage != null) QuickHeroImage.Source = bmp;
+                var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 640, ct);
+                if (ct.IsCancellationRequested) return;
+                if (bmp is not null && QuickHeroImage != null) QuickHeroImage.Source = bmp;
             }
-            catch { }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) { WinSight.Core.Diagnostics.AppLog.Warn("QuickSearchWindow.UpdateQuickPreviewAsync", ex); }
             return;
         }
 
@@ -298,17 +322,19 @@ public sealed partial class QuickSearchWindow : Window
         }
     }
 
-    private async void OnQuickOpenHeroClick(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.OpenCurrentAsync();
-        HidePanel();
-    }
+    private async void OnQuickOpenHeroClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            await ViewModel.OpenCurrentAsync();
+            HidePanel();
+        }, "QuickSearchWindow.OnQuickOpenHeroClick", msg => ViewModel.StatusText = "打开失败：" + msg);
 
-    private async void OnQuickRevealClick(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.RevealCurrentAsync();
-        HidePanel();
-    }
+    private async void OnQuickRevealClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            await ViewModel.RevealCurrentAsync();
+            HidePanel();
+        }, "QuickSearchWindow.OnQuickRevealClick", msg => ViewModel.StatusText = "定位失败：" + msg);
 
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
     public Visibility SelectedToEmptyVisibility(object? item) => item == null ? Visibility.Visible : Visibility.Collapsed;

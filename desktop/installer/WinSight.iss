@@ -67,7 +67,7 @@ ChangesEnvironment=yes
 
 ; Graceful process termination across active WinSight execution roles
 CloseApplications=yes
-CloseApplicationsFilter=WinSight.App.exe,winsight-native.exe,winsight-mcp.exe,WinSight.InferenceHost.exe,WinSight.OcrHost.exe,WinSight.WinMlHost.exe
+CloseApplicationsFilter=WinSight.App.exe,winsight-native.exe,winsight-mcp.exe,WinSight.InferenceHost.exe,WinSight.OcrHost.exe,WinSight.WinMlHost.exe,WinSight.FoundryHost.exe
 RestartApplications=no
 
 #ifdef ExtraDiskSpace
@@ -101,6 +101,64 @@ const
   RunValue = 'WinSight';
   UserEnvKey = 'Environment';
   SystemEnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  REG_SZ = 1;
+  REG_EXPAND_SZ = 2;
+  KEY_QUERY_VALUE = $0001;
+  KEY_WOW64_64KEY = $0100;
+  ERROR_SUCCESS = 0;
+
+#if Ver >= EncodeVer(7, 0, 0)
+type
+  TRegHandle = Int64;
+#else
+type
+  TRegHandle = Integer;
+#endif
+
+function RegOpenKeyExW(hKey: TRegHandle; lpSubKey: string; ulOptions: Cardinal; samDesired: Cardinal; var phkResult: TRegHandle): Integer;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function RegQueryValueExW(hKey: TRegHandle; lpValueName: string; lpReserved: TRegHandle; var lpType: Cardinal; lpData: TRegHandle; var lpcbData: Cardinal): Integer;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+function RegCloseKey(hKey: TRegHandle): Integer;
+  external 'RegCloseKey@advapi32.dll stdcall';
+
+function GetRegValueType(const RootKey: Integer; const SubKey, ValueName, CurrentVal: String): Cardinal;
+var
+  Handle: TRegHandle;
+  Sam, RegType, DataSize: Cardinal;
+begin
+  if (RootKey = HKEY_LOCAL_MACHINE) or (Pos('%', CurrentVal) > 0) then
+    Result := REG_EXPAND_SZ
+  else
+    Result := REG_SZ;
+
+  Sam := KEY_QUERY_VALUE;
+  if Is64BitInstallMode then
+    Sam := Sam or KEY_WOW64_64KEY;
+  Handle := 0;
+  if RegOpenKeyExW(RootKey, SubKey, 0, Sam, Handle) = ERROR_SUCCESS then
+  begin
+    try
+      RegType := 0;
+      DataSize := 0;
+      if RegQueryValueExW(Handle, ValueName, 0, RegType, 0, DataSize) = ERROR_SUCCESS then
+      begin
+        if (RegType = REG_SZ) or (RegType = REG_EXPAND_SZ) then
+          Result := RegType;
+      end;
+    finally
+      RegCloseKey(Handle);
+    end;
+  end;
+end;
+
+procedure WritePathValue(const RootKey: Integer; const TargetKey, PathValue: String; const ValueType: Cardinal);
+begin
+  if ValueType = REG_EXPAND_SZ then
+    RegWriteExpandStringValue(RootKey, TargetKey, 'Path', PathValue)
+  else
+    RegWriteStringValue(RootKey, TargetKey, 'Path', PathValue);
+end;
 
 function GetCpuVendor(): String;
 var
@@ -157,10 +215,13 @@ end;
 
 procedure AddToPath();
 var
-  AppDir, OldPath, NewPath, TargetKey: String;
-  RootKey: Integer;
+  AppDir, NormAppDir, OldPath, NewPath, TargetKey, Rest, Segment: String;
+  RootKey, SepPos: Integer;
+  ValType: Cardinal;
+  AlreadyPresent: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
+  NormAppDir := RemoveBackslashUnlessRoot(AppDir);
   if IsAdminInstallMode then
   begin
     RootKey := HKEY_LOCAL_MACHINE;
@@ -174,13 +235,36 @@ begin
 
   if RegQueryStringValue(RootKey, TargetKey, 'Path', OldPath) then
   begin
-    if Pos(';' + Uppercase(AppDir) + ';', ';' + Uppercase(OldPath) + ';') = 0 then
+    ValType := GetRegValueType(RootKey, TargetKey, 'Path', OldPath);
+    AlreadyPresent := False;
+    Rest := OldPath;
+    while Length(Rest) > 0 do
+    begin
+      SepPos := Pos(';', Rest);
+      if SepPos > 0 then
+      begin
+        Segment := Copy(Rest, 1, SepPos - 1);
+        Delete(Rest, 1, SepPos);
+      end
+      else
+      begin
+        Segment := Rest;
+        Rest := '';
+      end;
+      Segment := RemoveBackslashUnlessRoot(Trim(Segment));
+      if (Length(Segment) > 0) and (CompareText(Segment, NormAppDir) = 0) then
+      begin
+        AlreadyPresent := True;
+        Break;
+      end;
+    end;
+    if not AlreadyPresent then
     begin
       if (Length(OldPath) > 0) and (OldPath[Length(OldPath)] <> ';') then
         NewPath := OldPath + ';' + AppDir
       else
         NewPath := OldPath + AppDir;
-      RegWriteExpandStringValue(RootKey, TargetKey, 'Path', NewPath);
+      WritePathValue(RootKey, TargetKey, NewPath, ValType);
     end;
   end
   else
@@ -189,10 +273,13 @@ end;
 
 procedure RemoveFromPath();
 var
-  AppDir, CurrentPath, P, TargetKey: String;
-  RootKey, StartPos: Integer;
+  AppDir, NormAppDir, CurrentPath, TargetKey, Rest, Segment, Rebuilt: String;
+  RootKey, SepPos: Integer;
+  ValType: Cardinal;
+  Removed: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
+  NormAppDir := RemoveBackslashUnlessRoot(AppDir);
   if IsAdminInstallMode then
   begin
     RootKey := HKEY_LOCAL_MACHINE;
@@ -206,15 +293,37 @@ begin
 
   if RegQueryStringValue(RootKey, TargetKey, 'Path', CurrentPath) then
   begin
-    P := ';' + CurrentPath + ';';
-    StartPos := Pos(';' + Uppercase(AppDir) + ';', Uppercase(P));
-    if StartPos > 0 then
+    ValType := GetRegValueType(RootKey, TargetKey, 'Path', CurrentPath);
+    Removed := False;
+    Rebuilt := '';
+    Rest := CurrentPath;
+    while Length(Rest) > 0 do
     begin
-      Delete(P, StartPos, Length(AppDir) + 1);
-      if (Length(P) > 0) and (P[1] = ';') then Delete(P, 1, 1);
-      if (Length(P) > 0) and (P[Length(P)] = ';') then Delete(P, Length(P), 1);
-      RegWriteExpandStringValue(RootKey, TargetKey, 'Path', P);
+      SepPos := Pos(';', Rest);
+      if SepPos > 0 then
+      begin
+        Segment := Trim(Copy(Rest, 1, SepPos - 1));
+        Delete(Rest, 1, SepPos);
+      end
+      else
+      begin
+        Segment := Trim(Rest);
+        Rest := '';
+      end;
+      if Length(Segment) = 0 then
+        Continue;
+      if CompareText(RemoveBackslashUnlessRoot(Segment), NormAppDir) = 0 then
+      begin
+        Removed := True;
+        Continue;
+      end;
+      if Length(Rebuilt) > 0 then
+        Rebuilt := Rebuilt + ';' + Segment
+      else
+        Rebuilt := Segment;
     end;
+    if Removed then
+      WritePathValue(RootKey, TargetKey, Rebuilt, ValType);
   end;
 end;
 
@@ -229,12 +338,32 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  DataDir, AppDir, NormAppDir, UserRunKey, RunCmd: String;
+  Subkeys: TArrayOfString;
+  I: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    AppDir := ExpandConstant('{app}');
+    NormAppDir := RemoveBackslashUnlessRoot(AppDir);
     { Purge login run item if registered }
     RegDeleteValue(HKEY_CURRENT_USER, RunKey, RunValue);
+    if RegGetSubkeyNames(HKEY_USERS, '', Subkeys) then
+    begin
+      for I := 0 to GetArrayLength(Subkeys) - 1 do
+      begin
+        if (CompareText(Subkeys[I], '.DEFAULT') = 0) or
+           (Pos('_CLASSES', Uppercase(Subkeys[I])) > 0) then
+          Continue;
+        UserRunKey := Subkeys[I] + '\' + RunKey;
+        if RegQueryStringValue(HKEY_USERS, UserRunKey, RunValue, RunCmd) then
+        begin
+          if (Pos(Uppercase(NormAppDir), Uppercase(RunCmd)) > 0) or
+             (Pos('WINSIGHT.APP.EXE', Uppercase(RunCmd)) > 0) then
+            RegDeleteValue(HKEY_USERS, UserRunKey, RunValue);
+        end;
+      end;
+    end;
     { Cleanly remove from PATH }
     RemoveFromPath();
   end;

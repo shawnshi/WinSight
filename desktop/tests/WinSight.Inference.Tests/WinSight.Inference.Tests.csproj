@@ -9,6 +9,9 @@
     <Compile Remove="FakeHost/**/*.cs" />
     <Compile Include="../../src/WinSight.Infrastructure/Inference/*.cs" Link="Production/%(Filename)%(Extension)" />
     <Compile Include="../../src/WinSight.Core/Contracts.cs" Link="Production/Contracts.cs" />
+    <Compile Include="../../../inference/WinSight.InferenceHost/TextWindowing.cs" Link="InferenceHost/TextWindowing.cs" />
+    <Compile Include="../../../inference/WinSight.InferenceHost/InputSignature.cs" Link="InferenceHost/InputSignature.cs" />
+    <Compile Include="../../../inference/WinSight.InferenceHost/MediaAudio.cs" Link="InferenceHost/MediaAudio.cs" />
     <ProjectReference Include="FakeHost/FakeHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

@@ -120,6 +120,7 @@ internal static partial class NativeMediaCommand
             using(var writer=new FileStream(copy,FileMode.CreateNew,FileAccess.Write,FileShare.None)) source.CopyTo(writer);
             using var copyPin=OpenPinnedFile(copy,maxBytes);
             token.ThrowIfCancellationRequested();if(PowerPointPolicy.Busy)return Deferred("powerpoint-busy");
+            using var messageFilter=RegisterStaMessageFilter();
             WindowsNativeMediaProcess? worker=null;Task<(string Output,string Error,uint ExitCode)>? monitor=null;
             var com=new List<object>();
             try
@@ -147,49 +148,56 @@ internal static partial class NativeMediaCommand
                 int security=app.Get<int>("AutomationSecurity");OfficeObject deck;
                 try{app.Set("AutomationSecurity",3);deck=decks.Object("Open",true,copy,-1,-1,0);}
                 finally{app.Set("AutomationSecurity",security);}
-                var slides=deck.Object("Slides");int count=slides.Get<int>("Count");
-                if(count is <1 or >5000)throw new InvalidDataException("Unsupported presentation slide count/request.");
-                if(singlePage && first>count)first=count;
-                else if(first>count)throw new InvalidDataException("Unsupported presentation slide count/request.");
-                var setup=deck.Object("PageSetup");double w=Convert.ToDouble(setup.Get<object>("SlideWidth")),h=Convert.ToDouble(setup.Get<object>("SlideHeight"));
-                if(!double.IsFinite(w)||!double.IsFinite(h)||w<=0||h<=0)throw new InvalidDataException("Invalid slide dimensions.");
-                double scale=edge/Math.Max(w,h);int width=Math.Max(1,(int)Math.Round(w*scale)),height=Math.Max(1,(int)Math.Round(h*scale));
-                var exported=new List<PresentationSlide>();long total=0;string reason="";
-                for(int number=first;number<=Math.Min(count,first+maxSlides-1);number++)
+                var exported=new List<PresentationSlide>();long total=0;string reason="";int count=0;
+                try
                 {
-                    token.ThrowIfCancellationRequested();CheckOwner();
-                    var slide=slides.Object("Item",true,number);var transition=slide.Object("SlideShowTransition");
-                    string artifact=singlePage?"page.png":$"slide-{number:0000}.png",path=Path.Combine(output,artifact);
-                    if(Path.Exists(path))throw new IOException("Slide output already exists.");
-                    var raw=Path.Combine(output,"raw.png");if(Path.Exists(raw))throw new IOException("Raw slide output already exists.");
-                    slide.Call("Export",raw,"PNG",width,height);
-                    if(singlePage)
+                    var slides=deck.Object("Slides");count=slides.Get<int>("Count");
+                    if(count is <1 or >5000)throw new InvalidDataException("Unsupported presentation slide count/request.");
+                    if(singlePage && first>count)first=count;
+                    else if(first>count)throw new InvalidDataException("Unsupported presentation slide count/request.");
+                    var setup=deck.Object("PageSetup");double w=Convert.ToDouble(setup.Get<object>("SlideWidth")),h=Convert.ToDouble(setup.Get<object>("SlideHeight"));
+                    if(!double.IsFinite(w)||!double.IsFinite(h)||w<=0||h<=0)throw new InvalidDataException("Invalid slide dimensions.");
+                    double scale=edge/Math.Max(w,h);int width=Math.Max(1,(int)Math.Round(w*scale)),height=Math.Max(1,(int)Math.Round(h*scale));
+                    for(int number=first;number<=Math.Min(count,first+maxSlides-1);number++)
                     {
-                        using var rawPin=OpenPinnedFile(raw,32L*1024*1024);
-                        var ihdr=new byte[24];
-                        if(rawPin.Read(ihdr)<24 || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(16,4))!=width || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(20,4))!=height)
+                        token.ThrowIfCancellationRequested();CheckOwner();
+                        var slide=slides.Object("Item",true,number);var transition=slide.Object("SlideShowTransition");
+                        string artifact=singlePage?"page.png":$"slide-{number:0000}.png",path=Path.Combine(output,artifact);
+                        if(Path.Exists(path))throw new IOException("Slide output already exists.");
+                        var raw=Path.Combine(output,"raw.png");if(Path.Exists(raw))throw new IOException("Raw slide output already exists.");
+                        slide.Call("Export",raw,"PNG",width,height);
+                        if(singlePage)
                         {
-                            rawPin.Dispose();
-                            CanonicalSlide(raw,path,width,height,token);
-                            File.Delete(raw);
+                            using var rawPin=OpenPinnedFile(raw,32L*1024*1024);
+                            var ihdr=new byte[24];
+                            if(rawPin.Read(ihdr)<24 || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(16,4))!=width || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(20,4))!=height)
+                            {
+                                rawPin.Dispose();
+                                CanonicalSlide(raw,path,width,height,token);
+                                File.Delete(raw);
+                            }
+                            else
+                            {
+                                rawPin.Dispose();
+                                File.Move(raw,path);
+                            }
                         }
                         else
                         {
-                            rawPin.Dispose();
-                            File.Move(raw,path);
+                            CanonicalSlide(raw,path,width,height,token);
+                            File.Delete(raw);
                         }
+                        using(var png=OpenPinnedFile(path,32L*1024*1024))total=checked(total+png.Length);
+                        if(total>64L*1024*1024){reason="png-byte-limit";break;}
+                        exported.Add(new(number,width,height,transition.Get<int>("Hidden")==-1,artifact));
                     }
-                    else
-                    {
-                        CanonicalSlide(raw,path,width,height,token);
-                        File.Delete(raw);
-                    }
-                    using(var png=OpenPinnedFile(path,32L*1024*1024))total=checked(total+png.Length);
-                    if(total>64L*1024*1024){reason="png-byte-limit";break;}
-                    exported.Add(new(number,width,height,transition.Get<int>("Hidden")==-1,artifact));
+                    if(!singlePage && reason.Length==0 && count>maxSlides)reason="slide-limit";
                 }
-                if(!singlePage && reason.Length==0 && count>maxSlides)reason="slide-limit";
-                deck.Call("Close");CheckOwner();app.Call("Quit");
+                finally
+                {
+                    try { deck.Call("Close"); } catch { }
+                    try { CheckOwner(); app.Call("Quit"); } catch { }
+                }
                 for(int n=com.Count-1;n>=0;n--)if(Marshal.IsComObject(com[n]))Marshal.FinalReleaseComObject(com[n]);com.Clear();
                 var end=monitor.GetAwaiter().GetResult();if(end.ExitCode!=0)throw new IOException("Owned PowerPoint exited unsuccessfully.");
                 return new(1,input,reason.Length==0?"done":"partial",reason,version,count,PowerPointPolicy.RenderPolicy,exported);

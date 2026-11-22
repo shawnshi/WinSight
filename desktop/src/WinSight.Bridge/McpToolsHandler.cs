@@ -176,9 +176,10 @@ public sealed class McpToolsHandler
             ? rootProp.GetString()
             : null;
         int topK = 8;
-        if (obj.TryGetProperty("topK", out var topKProp) && topKProp.ValueKind == JsonValueKind.Number)
+        if (obj.TryGetProperty("topK", out var topKProp) && topKProp.ValueKind != JsonValueKind.Null)
         {
-            topK = topKProp.GetInt32();
+            if (topKProp.ValueKind != JsonValueKind.Number || !topKProp.TryGetInt32(out topK))
+                throw new McpException(McpErrors.ValidationError, "'topK' must be a 32-bit integer.");
         }
         var hits = await reader.SearchFilesAsync(query, mode, root, topK, ct).ConfigureAwait(false);
         string summary = hits.Count == 0
@@ -204,12 +205,20 @@ public sealed class McpToolsHandler
             throw new McpException(McpErrors.ValidationError, "'path' string parameter is required.");
         }
         string path = pathProp.GetString()!;
-        int? startLine = obj.TryGetProperty("startLine", out var startProp) && startProp.ValueKind == JsonValueKind.Number
-            ? startProp.GetInt32()
-            : null;
-        int? lineCount = obj.TryGetProperty("lineCount", out var countProp) && countProp.ValueKind == JsonValueKind.Number
-            ? countProp.GetInt32()
-            : null;
+        int? startLine = null;
+        if (obj.TryGetProperty("startLine", out var startProp) && startProp.ValueKind != JsonValueKind.Null)
+        {
+            if (startProp.ValueKind != JsonValueKind.Number || !startProp.TryGetInt32(out var parsedStart))
+                throw new McpException(McpErrors.ValidationError, "'startLine' must be a 32-bit integer.");
+            startLine = parsedStart;
+        }
+        int? lineCount = null;
+        if (obj.TryGetProperty("lineCount", out var countProp) && countProp.ValueKind != JsonValueKind.Null)
+        {
+            if (countProp.ValueKind != JsonValueKind.Number || !countProp.TryGetInt32(out var parsedCount))
+                throw new McpException(McpErrors.ValidationError, "'lineCount' must be a 32-bit integer.");
+            lineCount = parsedCount;
+        }
         string? expectedVersion = obj.TryGetProperty("expectedVersion", out var verProp) && verProp.ValueKind == JsonValueKind.String
             ? verProp.GetString()
             : null;
@@ -236,6 +245,7 @@ public sealed class McpToolsHandler
     /// </summary>
     private async Task<McpCallToolResult> HandleIndexDirectoryAsync(JsonElement? args)
     {
+        reader.EnsureMcpEnabled();
         if (dataDirectory is null)
             throw new McpException(McpErrors.Unauthorized, "Maintenance authorization is unavailable: no data directory is bound.");
         string root = "";

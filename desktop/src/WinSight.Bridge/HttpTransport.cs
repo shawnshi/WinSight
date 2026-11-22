@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 
 namespace WinSight.Bridge;
 
@@ -10,12 +11,15 @@ namespace WinSight.Bridge;
 internal sealed class HttpTransport
 {
     private const int MaxBodyBytes = 1024 * 1024;
+    private const int MaxConcurrentRequests = 16;
+    private static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(15);
 
     internal static async Task<int> RunAsync(int port, string token, Func<string, Task<string?>> dispatch, CancellationToken cancellationToken)
     {
         using var listener = new HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{port}/mcp/");
         listener.Start();
+        var concurrency = new SemaphoreSlim(MaxConcurrentRequests, MaxConcurrentRequests);
         Log($"http listening on 127.0.0.1:{port}/mcp (loopback only)");
         try
         {
@@ -30,7 +34,12 @@ internal sealed class HttpTransport
                 {
                     break;
                 }
-                _ = Task.Run(() => HandleAsync(context, token, dispatch, cancellationToken), CancellationToken.None);
+                if (!concurrency.Wait(0))
+                {
+                    try { WriteError(context.Response, 503, "busy", "Server is busy; too many concurrent requests."); } catch { }
+                    continue;
+                }
+                _ = Task.Run(() => HandleAsync(context, token, dispatch, concurrency, cancellationToken), CancellationToken.None);
             }
         }
         finally
@@ -40,16 +49,13 @@ internal sealed class HttpTransport
         return 0;
     }
 
-    private static async Task HandleAsync(HttpListenerContext context, string token, Func<string, Task<string?>> dispatch, CancellationToken cancellationToken)
+    private static async Task HandleAsync(HttpListenerContext context, string token, Func<string, Task<string?>> dispatch, SemaphoreSlim concurrency, CancellationToken cancellationToken)
     {
         try
         {
             var request = context.Request;
             var response = context.Response;
-            void Reject(int status, string code, string message)
-            {
-                Write(response, status, $"{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{status},\"message\":\"{message}\",\"data\":{{\"category\":\"{code}\"}}}}}}");
-            }
+            void Reject(int status, string code, string message) => WriteError(response, status, code, message);
             if (!string.Equals(request.HttpMethod, "POST", StringComparison.Ordinal))
             {
                 Reject(405, "validation_error", "Only POST is allowed.");
@@ -74,19 +80,29 @@ internal sealed class HttpTransport
             }
             byte[] rawBuffer;
             using (var ms = new MemoryStream())
+            using (var bodyReadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
+                bodyReadCts.CancelAfter(BodyReadTimeout);
                 var chunk = new byte[Math.Min(16384, MaxBodyBytes + 1)];
                 int total = 0;
                 int read;
-                while ((read = await request.InputStream.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, MaxBodyBytes + 1 - total)), cancellationToken).ConfigureAwait(false)) > 0)
+                try
                 {
-                    total += read;
-                    if (total > MaxBodyBytes)
+                    while ((read = await request.InputStream.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, MaxBodyBytes + 1 - total)), bodyReadCts.Token).ConfigureAwait(false)) > 0)
                     {
-                        Reject(413, "validation_error", "Request body exceeds 1 MiB.");
-                        return;
+                        total += read;
+                        if (total > MaxBodyBytes)
+                        {
+                            Reject(413, "validation_error", "Request body exceeds 1 MiB.");
+                            return;
+                        }
+                        ms.Write(chunk, 0, read);
                     }
-                    ms.Write(chunk, 0, read);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    Reject(408, "timeout", "Request body read timed out.");
+                    return;
                 }
                 rawBuffer = ms.ToArray();
             }
@@ -103,9 +119,26 @@ internal sealed class HttpTransport
         catch (Exception error)
         {
             Log("http handler failed: " + error.GetType().Name + ": " + error.Message);
-            try { context.Response.StatusCode = 500; context.Response.Close(); } catch { }
+            try { WriteError(context.Response, 500, "internal", "Internal server error."); } catch { }
+        }
+        finally
+        {
+            concurrency.Release();
         }
     }
+
+    private static void WriteError(HttpListenerResponse response, int status, string code, string message) =>
+        Write(response, status, JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = (object?)null,
+            error = new
+            {
+                code = status,
+                message,
+                data = new { category = code }
+            }
+        }));
 
     private static bool OriginAllowed(string? origin)
     {

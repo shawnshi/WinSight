@@ -141,7 +141,12 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         if (thumbnailRequested || IsSecondary) return;
         thumbnailRequested = true;
-        var cts = thumbnailCts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref thumbnailCts, cts);
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+        }
         var token = cts.Token;
         try
         {
@@ -173,13 +178,21 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
         }
         catch (OperationCanceledException) { }
         catch (Exception) { /* a missing or unreadable file simply keeps the type badge */ }
+        finally
+        {
+            Interlocked.CompareExchange(ref thumbnailCts, null, cts);
+        }
     }
 
     /// <summary>Called when the row container is recycled so scrolled-past rows stop queuing shell work.</summary>
     public void CancelThumbnail()
     {
         if (thumbnail is not null) return;
-        thumbnailCts?.Cancel();
+        var cts = Interlocked.Exchange(ref thumbnailCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
         thumbnailRequested = false;
     }
 

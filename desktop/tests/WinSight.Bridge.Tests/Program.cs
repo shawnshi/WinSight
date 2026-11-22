@@ -116,6 +116,29 @@ await using (var stdio = new StdioBridge(bridge, database))
     Check("stdio stdout carried only JSON", stdio.Output.All(line => line.Trim().Length == 0 || Parses(line)));
     stdioSignature = Signature(await stdio.Tool("search_files", new { query = corpus[0].Query, topK = 3 }));
 }
+using (var batch = Process.Start(new ProcessStartInfo(bridge)
+{
+    UseShellExecute = false,
+    RedirectStandardInput = true,
+    RedirectStandardOutput = true,
+    RedirectStandardError = true,
+    ArgumentList = { "--index", database },
+})!)
+{
+    batch.ErrorDataReceived += (_, _) => { };
+    batch.BeginErrorReadLine();
+    await batch.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 11, method = "initialize", @params = new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "batch-eof", version = "1" } } }));
+    await batch.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 12, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } }));
+    await batch.StandardInput.FlushAsync();
+    batch.StandardInput.Close();
+    var allStdout = await batch.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    var exited = batch.WaitForExit(10000);
+    if (!exited) { try { batch.Kill(true); } catch { } }
+    var outLines = allStdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+    Check("stdio drains in-flight tools/call reply on immediate stdin EOF",
+        exited && batch.ExitCode == 0 && outLines.Length == 2 && outLines.All(Parses) && outLines.Any(l => l.Contains("\"id\":12", StringComparison.Ordinal)),
+        $"exited={exited},code={(exited ? batch.ExitCode : -1)},lines={outLines.Length}");
+}
 
 var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 var pipeName = "winsight-mcp-fixture-" + Guid.NewGuid().ToString("N");
@@ -130,25 +153,51 @@ pipeStart.Environment["WINSIGHT_MCP_FIXTURE_TOKEN"] = token;
 using var pipeProcess = Process.Start(pipeStart)!;
 pipeProcess.ErrorDataReceived += (_, e) => { if (e.Data is not null) Console.Error.WriteLine("[bridge] " + e.Data); };
 pipeProcess.BeginErrorReadLine();
-using (var wrong = Connect(pipeName))
+try
 {
-    Frame(wrong, "not-the-token");
-    Check("pipe refuses a wrong token", Category(Read(wrong)) == "unauthorized", Category(Read(wrong)));
+    using (var wrong = Connect(pipeName))
+    {
+        Frame(wrong, "not-the-token");
+        Check("pipe refuses a wrong token", Category(Read(wrong)) == "unauthorized", Category(Read(wrong)));
+    }
+    using (var client = Connect(pipeName))
+    {
+        Frame(client, token);
+        Check("pipe authenticates the session token", Read(client)?.Contains("\"authenticated\":true", StringComparison.Ordinal) == true);
+        Frame(client, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } }));
+        var reply = Read(client)!;
+        using var document = JsonDocument.Parse(reply);
+        var pipeSignature = Signature(document.RootElement);
+        Check("pipe returns the same hits as stdio", pipeSignature.SequenceEqual(stdioSignature), string.Join("|", pipeSignature) + " vs " + string.Join("|", stdioSignature));
+        Frame(client, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call", @params = new { name = "index_directory", arguments = new { root = docs } } }));
+        using var maintenance = JsonDocument.Parse(Read(client)!);
+        Check("pipe accepts a maintenance request", Code(maintenance.RootElement) is null, Code(maintenance.RootElement));
+    }
+    using (var wrongEscaped = Connect(pipeName))
+    {
+        Frame(wrongEscaped, "bad\"token\\test");
+        var wrongReply = Read(wrongEscaped);
+        Check("pipe error with quotes and backslashes is valid JSON unauthorized",
+            wrongReply is not null && Parses(wrongReply) && Category(wrongReply) == "unauthorized", wrongReply ?? "null");
+    }
+    using (var silentClient = Connect(pipeName))
+    using (var concurrentClient = Connect(pipeName))
+    {
+        Frame(concurrentClient, token);
+        var authLine = Read(concurrentClient);
+        Check("silent idle pipe connection does not block concurrent auth",
+            authLine?.Contains("\"authenticated\":true", StringComparison.Ordinal) == true, authLine ?? "null");
+        Frame(concurrentClient, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 3, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } }));
+        var concurrentTask = Task.Run(() => Read(concurrentClient));
+        var concurrentReply = await concurrentTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Check("concurrent pipe client receives valid search reply despite silent connection",
+            concurrentReply is not null && Parses(concurrentReply), concurrentReply ?? "null");
+    }
 }
-using (var client = Connect(pipeName))
+finally
 {
-    Frame(client, token);
-    Check("pipe authenticates the session token", Read(client)?.Contains("\"authenticated\":true", StringComparison.Ordinal) == true);
-    Frame(client, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } }));
-    var reply = Read(client)!;
-    using var document = JsonDocument.Parse(reply);
-    var pipeSignature = Signature(document.RootElement);
-    Check("pipe returns the same hits as stdio", pipeSignature.SequenceEqual(stdioSignature), string.Join("|", pipeSignature) + " vs " + string.Join("|", stdioSignature));
-    Frame(client, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call", @params = new { name = "index_directory", arguments = new { root = docs } } }));
-    using var maintenance = JsonDocument.Parse(Read(client)!);
-    Check("pipe accepts a maintenance request", Code(maintenance.RootElement) is null, Code(maintenance.RootElement));
+    try { if (!pipeProcess.HasExited) pipeProcess.Kill(true); } catch { }
 }
-pipeProcess.Kill(true);
 
 // --- loopback HTTP ---
 const int httpPort = 18791;
@@ -163,40 +212,59 @@ httpStart.Environment["WINSIGHT_MCP_FIXTURE_TOKEN"] = token;
 using var httpProcess = Process.Start(httpStart)!;
 httpProcess.ErrorDataReceived += (_, _) => { };
 httpProcess.BeginErrorReadLine();
-using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-var endpoint = new Uri("http://127.0.0.1:" + httpPort + "/mcp/");
-var searchBody = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } });
-var ready = DateTime.UtcNow.AddSeconds(20);
-while (DateTime.UtcNow < ready)
+try
 {
-    try { using var probe = await http.PostAsync(endpoint, new StringContent(searchBody, Encoding.UTF8, "application/json")); break; }
-    catch (HttpRequestException) { await Task.Delay(250); }
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+    var endpoint = new Uri("http://127.0.0.1:" + httpPort + "/mcp/");
+    var searchBody = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = "search_files", arguments = new { query = corpus[0].Query, topK = 3 } } });
+    var ready = DateTime.UtcNow.AddSeconds(20);
+    while (DateTime.UtcNow < ready)
+    {
+        try { using var probe = await http.PostAsync(endpoint, new StringContent(searchBody, Encoding.UTF8, "application/json")); break; }
+        catch (HttpRequestException) { await Task.Delay(250); }
+    }
+    using (var anonymous = await http.PostAsync(endpoint, new StringContent(searchBody, Encoding.UTF8, "application/json")))
+        Check("http refuses a request without a token", (int)anonymous.StatusCode == 401, ((int)anonymous.StatusCode).ToString());
+    using (var foreign = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+    {
+        foreign.Headers.Add("Authorization", "Bearer " + token);
+        foreign.Headers.Add("Origin", "https://evil.example");
+        using var reply = await http.SendAsync(foreign);
+        Check("http refuses a foreign origin", (int)reply.StatusCode == 403, ((int)reply.StatusCode).ToString());
+    }
+    using (var authorized = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+    {
+        authorized.Headers.Add("Authorization", "Bearer " + token);
+        using var reply = await http.SendAsync(authorized);
+        using var document = JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
+        var overHttp = Signature(document.RootElement);
+        Check("http returns the same hits as stdio", overHttp.SequenceEqual(stdioSignature), string.Join("|", overHttp));
+    }
+    using (var statusReq = new HttpRequestMessage(HttpMethod.Post, endpoint)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call", @params = new { name = "get_index_status", arguments = new { } } }), Encoding.UTF8, "application/json")
+    })
+    {
+        statusReq.Headers.Add("Authorization", "Bearer " + token);
+        using var reply = await http.SendAsync(statusReq);
+        using var doc = JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
+        var httpField = doc.RootElement.GetProperty("result").GetProperty("status").GetProperty("http").GetString();
+        Check("PHASE3-BRIDGE-HTTP-STATUS-REPORTED",
+            httpField is not null && httpField.StartsWith($"enabled (127.0.0.1:{httpPort})", StringComparison.Ordinal),
+            httpField ?? "null");
+    }
+    using (var chunked = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StreamContent(new NonSeekablePayloadStream(Encoding.UTF8.GetBytes(new string('A', (1024 * 1024) + 64)))) })
+    {
+        chunked.Headers.TransferEncodingChunked = true;
+        chunked.Headers.Add("Authorization", "Bearer " + token);
+        using var reply = await http.SendAsync(chunked);
+        Check("http rejects oversized chunked body with 413 without crashing", (int)reply.StatusCode == 413 && !httpProcess.HasExited, ((int)reply.StatusCode).ToString());
+    }
 }
-using (var anonymous = await http.PostAsync(endpoint, new StringContent(searchBody, Encoding.UTF8, "application/json")))
-    Check("http refuses a request without a token", (int)anonymous.StatusCode == 401, ((int)anonymous.StatusCode).ToString());
-using (var foreign = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+finally
 {
-    foreign.Headers.Add("Authorization", "Bearer " + token);
-    foreign.Headers.Add("Origin", "https://evil.example");
-    using var reply = await http.SendAsync(foreign);
-    Check("http refuses a foreign origin", (int)reply.StatusCode == 403, ((int)reply.StatusCode).ToString());
+    try { if (!httpProcess.HasExited) httpProcess.Kill(true); } catch { }
 }
-using (var authorized = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
-{
-    authorized.Headers.Add("Authorization", "Bearer " + token);
-    using var reply = await http.SendAsync(authorized);
-    using var document = JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
-    var overHttp = Signature(document.RootElement);
-    Check("http returns the same hits as stdio", overHttp.SequenceEqual(stdioSignature), string.Join("|", overHttp));
-}
-using (var chunked = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StreamContent(new NonSeekablePayloadStream(Encoding.UTF8.GetBytes(new string('A', (1024 * 1024) + 64)))) })
-{
-    chunked.Headers.TransferEncodingChunked = true;
-    chunked.Headers.Add("Authorization", "Bearer " + token);
-    using var reply = await http.SendAsync(chunked);
-    Check("http rejects oversized chunked body with 413 without crashing", (int)reply.StatusCode == 413 && !httpProcess.HasExited, ((int)reply.StatusCode).ToString());
-}
-httpProcess.Kill(true);
 
 // --- maintenance request hand-off ---
 var jobReply = await Exchange(bridge, database, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 7, method = "tools/call", @params = new { name = "index_directory", arguments = new { path = docs } } }));
@@ -212,6 +280,137 @@ if (claimed is not null)
 }
 Check("the index file is untouched", Hash(database) == hashBefore);
 if (File.Exists(grantPath)) File.Delete(grantPath);
+
+// --- settings.json policy enforcement, live reload, and CLI strict flags ---
+var policyRoot = Path.Combine(root, "policy-case");
+var policyAllowed = Path.Combine(policyRoot, "allowed");
+var policySkipped = Path.Combine(policyAllowed, "skipped-sub");
+var policyData = Path.Combine(root, "policy-data");
+Directory.CreateDirectory(policySkipped);
+Directory.CreateDirectory(Path.Combine(policyData, "index"));
+var policyKeep = Path.Combine(policyAllowed, "keep.txt");
+var policySkipType = Path.Combine(policyAllowed, "ignored.log");
+var policySkippedFile = Path.Combine(policySkipped, "secret.txt");
+var policyOutside = Path.Combine(policyRoot, "outside.txt");
+foreach (var p in new[] { policyKeep, policySkipType, policySkippedFile, policyOutside })
+    await File.WriteAllTextAsync(p, "POLICYNEEDLE2026 line one\nline two", new UTF8Encoding(false));
+var policyDb = Path.Combine(policyData, "index", "index.sqlite");
+await using (var repo = new SqliteIndexRepository(policyDb))
+{
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "bridge-fixture-profile");
+    await repo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+    await using var embeddings = new FixtureEmbeddings();
+    await new IndexingService(repo, new ContentExtractor(), embeddings).IndexAsync(new IndexRequest([policyRoot]));
+}
+var policySettingsPath = Path.Combine(policyData, "settings.json");
+var camelJson = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+await File.WriteAllTextAsync(policySettingsPath, JsonSerializer.Serialize(new AppSettings
+{
+    EnableMcpServer = false,
+    Folders = [policyAllowed],
+    IndexDirectory = Path.Combine(policyData, "index")
+}, camelJson), new UTF8Encoding(false));
+await using (var disabledBridge = new StdioBridge(bridge, policyDb, policyData, explicitStdio: true))
+{
+    await disabledBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-disabled", version = "1" } });
+    Check("mcp disabled blocks get_index_status", Code(await disabledBridge.Tool("get_index_status", new { })) == "unauthorized");
+    Check("mcp disabled blocks search_files", Code(await disabledBridge.Tool("search_files", new { query = "POLICYNEEDLE2026" })) == "unauthorized");
+    Check("mcp disabled blocks read_file_context", Code(await disabledBridge.Tool("read_file_context", new { path = policyKeep })) == "unauthorized");
+    Check("mcp disabled blocks index_directory", Code(await disabledBridge.Tool("index_directory", new { path = policyAllowed })) == "unauthorized");
+}
+await File.WriteAllTextAsync(policySettingsPath, JsonSerializer.Serialize(new AppSettings
+{
+    EnableMcpServer = true,
+    Folders = [policyAllowed],
+    Skipped = [policySkipped],
+    SkipTypes = ["log"],
+    IndexDirectory = Path.Combine(policyData, "index")
+}, camelJson), new UTF8Encoding(false));
+File.SetLastWriteTimeUtc(policySettingsPath, DateTime.UtcNow.AddSeconds(2));
+await using (var policyBridge = new StdioBridge(bridge, policyDb, policyData, explicitStdio: true))
+{
+    await policyBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-enabled", version = "1" } });
+    var policyStatus = (await policyBridge.Tool("get_index_status", new { })).GetProperty("result").GetProperty("status");
+    Check("mcp policy status counts only authorized files", policyStatus.GetProperty("fileCount").GetInt32() == 1, policyStatus.ToString());
+    var policyHits = Hits(await policyBridge.Tool("search_files", new { query = "POLICYNEEDLE2026", topK = 10 }));
+    Check("mcp policy search enforces Folders/Skipped/SkipTypes", policyHits.Length == 1 && Path.GetFileName(policyHits[0].GetProperty("path").GetString()!) == "keep.txt", policyHits.Length.ToString());
+    Check("mcp policy read allows kept file", Code(await policyBridge.Tool("read_file_context", new { path = policyKeep })) is null);
+    Check("mcp policy read blocks outside root", Code(await policyBridge.Tool("read_file_context", new { path = policyOutside })) == "excluded_file");
+    Check("mcp policy read blocks SkipTypes", Code(await policyBridge.Tool("read_file_context", new { path = policySkipType })) == "excluded_file");
+    Check("mcp policy read blocks Skipped subdir", Code(await policyBridge.Tool("read_file_context", new { path = policySkippedFile })) == "excluded_file");
+
+    await File.WriteAllTextAsync(policySettingsPath, JsonSerializer.Serialize(new AppSettings
+    {
+        EnableMcpServer = true,
+        Folders = [policyAllowed],
+        Skipped = [policySkipped],
+        SkipTypes = ["log"],
+        CodeFolders = [policyRoot],
+        IndexDirectory = Path.Combine(policyData, "index")
+    }, camelJson), new UTF8Encoding(false));
+    File.SetLastWriteTimeUtc(policySettingsPath, DateTime.UtcNow.AddSeconds(3));
+    Check("mcp cross-scope CodeFolders does not bypass doc Skipped", Code(await policyBridge.Tool("read_file_context", new { path = policySkippedFile })) == "excluded_file");
+    Check("mcp cross-scope CodeFolders does not bypass doc root", Code(await policyBridge.Tool("read_file_context", new { path = policyOutside })) == "excluded_file");
+
+    await File.WriteAllTextAsync(policySettingsPath, JsonSerializer.Serialize(new AppSettings
+    {
+        EnableMcpServer = true,
+        Folders = [],
+        IndexDirectory = Path.Combine(policyData, "index")
+    }, camelJson), new UTF8Encoding(false));
+    File.SetLastWriteTimeUtc(policySettingsPath, DateTime.UtcNow.AddSeconds(5));
+    var revokedHits = Hits(await policyBridge.Tool("search_files", new { query = "POLICYNEEDLE2026", topK = 10 }));
+    Check("mcp policy live reload immediately blocks revoked root", revokedHits.Length == 0, revokedHits.Length.ToString());
+}
+var emptyPolicyData = Path.Combine(root, "policy-missing-settings-data");
+Directory.CreateDirectory(emptyPolicyData);
+await using (var missingSettingsBridge = new StdioBridge(bridge, policyDb, emptyPolicyData, explicitStdio: true))
+{
+    await missingSettingsBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-missing", version = "1" } });
+    Check("mcp missing settings.json with --data-dir fails closed", Code(await missingSettingsBridge.Tool("search_files", new { query = "POLICYNEEDLE2026" })) == "unauthorized");
+    Check("mcp missing settings.json blocks status", Code(await missingSettingsBridge.Tool("get_index_status", new { })) == "unauthorized");
+}
+await File.WriteAllTextAsync(policySettingsPath, "{\"enableMcpServer\":false,\"enableMcpServer\":true,\"folders\":[]}", new UTF8Encoding(false));
+File.SetLastWriteTimeUtc(policySettingsPath, DateTime.UtcNow.AddSeconds(8));
+await using (var dupBridge = new StdioBridge(bridge, policyDb, policyData, explicitStdio: true))
+{
+    await dupBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-dup", version = "1" } });
+    Check("mcp duplicate JSON properties in settings.json fails closed", Code(await dupBridge.Tool("search_files", new { query = "POLICYNEEDLE2026" })) == "unauthorized");
+}
+using (var badCli = Process.Start(new ProcessStartInfo(bridge)
+{
+    UseShellExecute = false,
+    RedirectStandardOutput = true,
+    RedirectStandardError = true,
+    ArgumentList = { "--index", policyDb, "--unknown-flag" }
+})!)
+{
+    var stdoutDrain = badCli.StandardOutput.ReadToEndAsync();
+    var stderrDrain = badCli.StandardError.ReadToEndAsync();
+    var exited = badCli.WaitForExit(10000);
+    if (!exited) { try { badCli.Kill(true); } catch { } }
+    else { _ = await Task.WhenAll(stdoutDrain, stderrDrain); }
+    Check("bridge rejects unknown CLI option non-zero", exited && badCli.ExitCode != 0, exited ? badCli.ExitCode.ToString() : "timed-out");
+}
+await using (var p3Bridge = new StdioBridge(bridge, database, explicitStdio: true))
+{
+    await p3Bridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "phase3-edge", version = "1" } });
+    var overflowTopK = await Exchange(bridge, database, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 101, method = "tools/call", @params = new { name = "search_files", arguments = new { query = "医保", topK = 999999999999L } } }));
+    using (var d1 = JsonDocument.Parse(overflowTopK!))
+        Check("PHASE3-BRIDGE-OVERFLOW-VALIDATION-ERROR topK", Code(d1.RootElement) == "validation_error", overflowTopK);
+    var overflowLine = await Exchange(bridge, database, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 102, method = "tools/call", @params = new { name = "read_file_context", arguments = new { path = Path.Combine(docs, corpus[0].Name), startLine = 999999999999L } } }));
+    using (var d2 = JsonDocument.Parse(overflowLine!))
+        Check("PHASE3-BRIDGE-OVERFLOW-VALIDATION-ERROR startLine", Code(d2.RootElement) == "validation_error", overflowLine);
+
+    int outBefore = p3Bridge.Output.Count;
+    await p3Bridge.SendRawAsync("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/initialized\"}");
+    await p3Bridge.SendRawAsync("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":{\"bad\":true}}}");
+    var followStatus = await p3Bridge.Tool("get_index_status", new { });
+    Check("PHASE3-BRIDGE-NULL-ID-AND-BAD-CANCEL",
+        Code(followStatus) is null && p3Bridge.Output.Count == outBefore + 1,
+        $"outputCount={p3Bridge.Output.Count}, before={outBefore}");
+}
 
 var failed = checks.Count(c => !c.Pass);
 var result = new { scope = "synthetic corpus; both transports end to end", passed = checks.Count - failed, failed, checks = checks.Select(c => new { name = c.Name, pass = c.Pass, detail = c.Detail }) };
@@ -310,21 +509,34 @@ internal sealed class StdioBridge : IAsyncDisposable
     private int sequence;
     public IReadOnlyList<string> Output => output;
 
-    public StdioBridge(string executable, string database)
+    public StdioBridge(string executable, string database, string? dataDirectory = null, bool explicitStdio = false)
     {
-        process = Process.Start(new ProcessStartInfo(executable)
+        var startInfo = new ProcessStartInfo(executable)
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             ArgumentList = { "--index", database },
-        })!;
+        };
+        if (dataDirectory is not null)
+        {
+            startInfo.ArgumentList.Add("--data-dir");
+            startInfo.ArgumentList.Add(dataDirectory);
+        }
+        if (explicitStdio) startInfo.ArgumentList.Add("--stdio");
+        process = Process.Start(startInfo)!;
         process.ErrorDataReceived += (_, _) => { };
         process.BeginErrorReadLine();
     }
 
     public Task<JsonElement> Tool(string tool, object arguments) => Call("tools/call", new { name = tool, arguments });
+
+    public async Task SendRawAsync(string jsonLine)
+    {
+        await process.StandardInput.WriteLineAsync(jsonLine);
+        await process.StandardInput.FlushAsync();
+    }
 
     public async Task<JsonElement> Call(string method, object parameters)
     {

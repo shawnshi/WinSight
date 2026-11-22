@@ -25,7 +25,7 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       RUSTUP_AUTO_INSTALL: '0'
     steps:
-      # Official tag-to-commit/action metadata provenance: docs/native-migration/native-ci-handoff.md.
+      # Official tag-to-commit/action metadata provenance: scripts/native-ci/Test-NativeCI.Contract.ps1.
       - name: Checkout source without persisted credentials
         timeout-minutes: 2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -46,112 +46,36 @@ jobs:
           }
           $paths = @($variables.DOTNET_CLI_HOME, $variables.NUGET_PACKAGES, $variables.CARGO_HOME)
           New-Item -ItemType Directory -Path $paths -Force | Out-Null
-      - name: Provision exact public SDK (ephemeral runner only)
+      - name: Provision SDK matching global.json (ephemeral runner only)
         timeout-minutes: 2
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
-          dotnet-version: '11.0.100-rc.2.26504.105'
+          global-json-file: desktop/global.json
           cache: false
       - name: Validate deterministic CI script behavior
         run: ./scripts/native-ci/Invoke-NativeCIContract.ps1 -Suite Original
       - name: Validate bounded checkpoint protocol without product builds
         run: ./scripts/native-ci/Invoke-NativeCIContract.ps1 -Suite Checkpoint
-      # Finite plan: 5 toolchain + 4 Rust + 8 production + 15 core + 15 media.
-      # At most one new command per invocation, 47 total. No polling/batching.
-      - name: Advance native checkpoint 01 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1 -Start
-      - name: Advance native checkpoint 02 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 03 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 04 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 05 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 06 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 07 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 08 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 09 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 10 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 11 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 12 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 13 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 14 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 15 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 16 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 17 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 18 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 19 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 20 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 21 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 22 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 23 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 24 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 25 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 26 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 27 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 28 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 29 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 30 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 31 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 32 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 33 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 34 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 35 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 36 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 37 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 38 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 39 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 40 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 41 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 42 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 43 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 44 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 45 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 46 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
-      - name: Advance native checkpoint 47 of 47
-        run: ./scripts/native-ci/Advance-NativeCIHosted.ps1
+      - name: Advance native checkpoints (bounded loop, max 64 steps)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $leaf = '.dev/native-migration/native-ci/run-{0}-{1}' -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT
+          $root = Join-Path $env:GITHUB_WORKSPACE $leaf
+          $completed = $false
+          for ($step = 1; $step -le 64; $step++) {
+            Write-Output "=== Native CI checkpoint step $step / 64 ==="
+            & ./scripts/native-ci/Invoke-NativeCICheckpoint.ps1 `
+              -DependencyMode PublicHosted -ArtifactRoot $root `
+              -NuGetPackageRoot $env:NUGET_PACKAGES `
+              -CargoCacheRoot $env:CARGO_HOME -Resume:($step -gt 1)
+            $code = $LASTEXITCODE
+            if ($code -eq 0) { $completed = $true; break }
+            if ($code -ne 2) { exit $code }
+          }
+          if (-not $completed) {
+            Write-Error 'Native CI checkpoint loop exhausted 64 steps without reaching passed state.'
+            exit 1
+          }
       - name: Require complete native validation and revalidated candidate
         run: |
           $leaf = '.dev/native-migration/native-ci/run-{0}-{1}' -f (

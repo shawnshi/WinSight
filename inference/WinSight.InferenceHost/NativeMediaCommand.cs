@@ -264,7 +264,7 @@ internal static partial class NativeMediaCommand
         return fullPath;
     }
 
-    private static void ValidateAncestors(string path, bool includeLeaf)
+    internal static void ValidateAncestors(string path, bool includeLeaf)
     {
         var current = includeLeaf ? path : Path.GetDirectoryName(path);
         while (current is not null)

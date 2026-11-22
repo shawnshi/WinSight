@@ -87,7 +87,10 @@ public sealed partial class SearchPage : Page
     private async void OnCopyAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        if (ViewModel.SelectedItem is { } item) await ViewModel.CopyHitAsync(item);
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (ViewModel.SelectedItem is { } item) await ViewModel.CopyHitAsync(item);
+        }, "SearchPage.OnCopyAccelerator", ShowPreviewError);
     }
 
     private void OnRevealAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -132,10 +135,10 @@ public sealed partial class SearchPage : Page
     {
         if (heroStageInitialized && !previewSessionOpen && ReferenceEquals(currentHeroItem, selected))
             return;
-        LoadHeroStageAsync(selected, overridePage: null);
+        _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, overridePage: null), "SearchPage.LoadHeroStageAsync", ShowPreviewError);
     }
 
-    private async void LoadHeroStageAsync(SearchItemViewModel? selected, int? overridePage)
+    private async Task LoadHeroStageAsync(SearchItemViewModel? selected, int? overridePage)
     {
         heroStageInitialized = true;
         currentHeroItem = previewSessionOpen ? null : selected;
@@ -183,12 +186,16 @@ public sealed partial class SearchPage : Page
         {
             try
             {
-                var bmp = new BitmapImage { DecodePixelWidth = 800 };
-                bmp.UriSource = new Uri(selected.Path);
-                if (HeroPreviewImage != null) HeroPreviewImage.Source = bmp;
-                return;
+                var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 800, ct);
+                if (ct.IsCancellationRequested) return;
+                if (bmp is not null && HeroPreviewImage != null)
+                {
+                    HeroPreviewImage.Source = bmp;
+                    return;
+                }
             }
-            catch { }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) { WinSight.Core.Diagnostics.AppLog.Warn("SearchPage.UpdateHeroPreviewAsync", ex); }
         }
         if (HeroPreviewImage != null) HeroPreviewImage.Source = null;
 
@@ -299,13 +306,13 @@ public sealed partial class SearchPage : Page
     private void OnHeroPrevPageClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.SelectedItem is { } selected && heroCurrentPage > 1)
-            LoadHeroStageAsync(selected, heroCurrentPage - 1);
+            _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, heroCurrentPage - 1), "SearchPage.OnHeroPrevPageClick", ShowPreviewError);
     }
 
     private void OnHeroNextPageClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.SelectedItem is { } selected && heroTotalPages is { } max && heroCurrentPage < max)
-            LoadHeroStageAsync(selected, heroCurrentPage + 1);
+            _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, heroCurrentPage + 1), "SearchPage.OnHeroNextPageClick", ShowPreviewError);
     }
 
     private void OnDocumentRasterScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
@@ -322,13 +329,14 @@ public sealed partial class SearchPage : Page
         }
     }
 
-    private async void OnDocumentRasterImageTapped(object sender, TappedRoutedEventArgs e)
-    {
-        if (ViewModel.SelectedItem is { } selected)
+    private async void OnDocumentRasterImageTapped(object sender, TappedRoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ShowPreviewAsync(selected, keyboard: false);
-        }
-    }
+            if (ViewModel.SelectedItem is { } selected)
+            {
+                await ShowPreviewAsync(selected, keyboard: false);
+            }
+        }, "SearchPage.OnDocumentRasterImageTapped", ShowPreviewError);
 
     internal static void ApplyQueryHighlights(TextBlock? block, string? rawQuery)
     {
@@ -409,9 +417,13 @@ public sealed partial class SearchPage : Page
                 }
                 if (storageFiles.Count > 0) request.SetData(storageFiles);
             }
+            catch (Exception ex)
+            {
+                AppLog.Warn("SearchPage.DragItemsStarting.SetDataProvider", ex);
+            }
             finally
             {
-                deferral.Complete();
+                try { deferral.Complete(); } catch { }
             }
         });
     }
@@ -429,22 +441,24 @@ public sealed partial class SearchPage : Page
         if (CommandTarget(args) is { } item) _ = ViewModel.RevealHitAsync(item);
     }
 
-    private async void OnPreviewCommand(XamlUICommand sender, ExecuteRequestedEventArgs args)
-    {
-        if (CommandTarget(args) is { } item) await ShowPreviewAsync(item, keyboard: false);
-    }
+    private async void OnPreviewCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (CommandTarget(args) is { } item) await ShowPreviewAsync(item, keyboard: false);
+        }, "SearchPage.OnPreviewCommand", ShowPreviewError);
 
-    private async void OnCopyPathCommand(XamlUICommand sender, ExecuteRequestedEventArgs args)
-    {
-        if (CommandTarget(args) is { } item) await ViewModel.CopyHitAsync(item);
-    }
+    private async void OnCopyPathCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (CommandTarget(args) is { } item) await ViewModel.CopyHitAsync(item);
+        }, "SearchPage.OnCopyPathCommand", ShowPreviewError);
 
     private void OnCopyExcerptCommand(XamlUICommand sender, ExecuteRequestedEventArgs args)
     {
         if (CommandTarget(args) is not { } item) return;
-        var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        package.SetText(!string.IsNullOrWhiteSpace(item.Excerpt) ? item.Excerpt : item.Path);
-        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        string text = !string.IsNullOrWhiteSpace(item.Excerpt) ? item.Excerpt : item.Path;
+        if (!UiErrorGuard.TrySetClipboardText(text, "SearchPage.CopyExcerpt", out var clipErr))
+            ShowPreviewError("写入剪贴板失败：" + clipErr);
     }
 
     public void SetInitialQuery(string query, string? kind = null)
@@ -553,8 +567,7 @@ public sealed partial class SearchPage : Page
         {
             e.Handled = true;
             ViewModel.SelectedIndex = 0;
-            try { await FocusSelectedResultAsync(); }
-            catch (Exception error) { ShowPreviewError(UiText.FocusFailed(error.Message)); }
+            await UiErrorGuard.RunSafeAsync(() => FocusSelectedResultAsync(), "SearchPage.OnSearchBoxKeyDown", msg => ShowPreviewError(UiText.FocusFailed(msg)));
         }
         else if (e.Key == VirtualKey.Enter)
         {
@@ -595,13 +608,14 @@ public sealed partial class SearchPage : Page
         }
     }
 
-    private async void OnPreviewSelectedClick(object sender, RoutedEventArgs e)
-    {
-        if (ViewModel.SelectedItem is { } selected)
+    private async void OnPreviewSelectedClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ShowPreviewAsync(selected, keyboard: false);
-        }
-    }
+            if (ViewModel.SelectedItem is { } selected)
+            {
+                await ShowPreviewAsync(selected, keyboard: false);
+            }
+        }, "SearchPage.OnPreviewSelectedClick", ShowPreviewError);
 
     private void OnOpenItemClick(object sender, RoutedEventArgs e)
     {
@@ -619,13 +633,14 @@ public sealed partial class SearchPage : Page
         }
     }
 
-    private async void OnCopyItemClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is SearchItemViewModel item)
+    private async void OnCopyItemClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.CopyHitAsync(item);
-        }
-    }
+            if ((sender as Button)?.Tag is SearchItemViewModel item)
+            {
+                await ViewModel.CopyHitAsync(item);
+            }
+        }, "SearchPage.OnCopyItemClick", ShowPreviewError);
 
     // ---- adaptive layout: draggable list width, two-level navigation when narrow ----
 
@@ -702,7 +717,8 @@ public sealed partial class SearchPage : Page
         UpdateColumns();
     }
 
-    private async void OnBackToListClick(object sender, RoutedEventArgs e) => await ReturnToListAsync();
+    private async void OnBackToListClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ReturnToListAsync(), "SearchPage.OnBackToListClick", ShowPreviewError);
 
     private async Task ReturnToListAsync()
     {
@@ -711,13 +727,14 @@ public sealed partial class SearchPage : Page
         await FocusSelectedResultAsync();
     }
 
-    private async void OnPageLoaded(object sender, RoutedEventArgs e)
-    {
-        UpdateColumns();
-        if (!FirstRunTipEnabled || layout.TipSeen) return;
-        await Task.Delay(900); // let the window settle and the user see the page first
-        if (IsLoaded && !layout.TipSeen) FirstRunTip.IsOpen = true;
-    }
+    private async void OnPageLoaded(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            UpdateColumns();
+            if (!FirstRunTipEnabled || layout.TipSeen) return;
+            await Task.Delay(900); // let the window settle and the user see the page first
+            if (IsLoaded && !layout.TipSeen) FirstRunTip.IsOpen = true;
+        }, "SearchPage.OnPageLoaded");
 
     private void OnFirstRunTipClosed(TeachingTip sender, TeachingTipClosedEventArgs args) => layout.TipSeen = true;
 
@@ -733,25 +750,25 @@ public sealed partial class SearchPage : Page
         {
             e.Handled = true;
             ViewModel.ToggleGroup(closed);
-            await FocusSelectedResultAsync();
+            await UiErrorGuard.RunSafeAsync(() => FocusSelectedResultAsync(), "SearchPage.OnResultsPreviewKeyDown", ShowPreviewError);
             return;
         }
         if (e.Key == VirtualKey.Left && ViewModel.SelectedItem is { } open && (open.IsSecondary || open.GroupExpanded))
         {
             e.Handled = true;
             ViewModel.CollapseGroupOf(open);
-            await FocusSelectedResultAsync();
+            await UiErrorGuard.RunSafeAsync(() => FocusSelectedResultAsync(), "SearchPage.OnResultsPreviewKeyDown", ShowPreviewError);
             return;
         }
         if (e.Key == VirtualKey.Space && ViewModel.SelectedItem is { } selected)
         {
             e.Handled = true;
-            await ShowPreviewAsync(selected, keyboard: true);
+            await UiErrorGuard.RunSafeAsync(() => ShowPreviewAsync(selected, keyboard: true), "SearchPage.OnResultsPreviewKeyDown", ShowPreviewError);
         }
         else if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
-            await ViewModel.OpenCurrentAsync();
+            await UiErrorGuard.RunSafeAsync(() => ViewModel.OpenCurrentAsync(), "SearchPage.OnResultsPreviewKeyDown", ShowPreviewError);
         }
     }
 
@@ -773,19 +790,20 @@ public sealed partial class SearchPage : Page
         if (e.Key == VirtualKey.Escape && compact && showingDetail && !previewSessionOpen && !HasKeyModifier())
         {
             e.Handled = true;
-            await ReturnToListAsync();
+            await UiErrorGuard.RunSafeAsync(() => ReturnToListAsync(), "SearchPage.OnPagePreviewKeyDown", ShowPreviewError);
             return;
         }
         if (e.Key != VirtualKey.Escape || !previewSessionOpen || HasKeyModifier()) return;
         e.Handled = true;
-        await ClosePreviewAsync(restoreFocus: true);
+        await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPagePreviewKeyDown", ShowPreviewError);
     }
 
-    private async void OnPreviewItemClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: SearchItemViewModel selected } button)
-            await ShowPreviewAsync(selected, button.FocusState == FocusState.Keyboard);
-    }
+    private async void OnPreviewItemClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (sender is Button { Tag: SearchItemViewModel selected } button)
+                await ShowPreviewAsync(selected, button.FocusState == FocusState.Keyboard);
+        }, "SearchPage.OnPreviewItemClick", ShowPreviewError);
 
     /// <summary>Lets the stage page image fly into the drawer so opening the preview reads as one object growing, not a swap.</summary>
     private void PrepareRasterHandoff()
@@ -887,9 +905,12 @@ public sealed partial class SearchPage : Page
     }
 
     private void OnPreviewHostSizeChanged(object sender, SizeChangedEventArgs e) => UpdatePreviewLayout();
-    private async void OnPreviewCloseRequested(object? sender, EventArgs e) => await ClosePreviewAsync(restoreFocus: true);
-    private async void OnPreviewPaneClosed(SplitView sender, object args) => await ClosePreviewAsync(restoreFocus: true);
-    private async void OnPageUnloaded(object sender, RoutedEventArgs e) => await ClosePreviewAsync(restoreFocus: false);
+    private async void OnPreviewCloseRequested(object? sender, EventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPreviewCloseRequested", ShowPreviewError);
+    private async void OnPreviewPaneClosed(SplitView sender, object args) =>
+        await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPreviewPaneClosed", ShowPreviewError);
+    private async void OnPageUnloaded(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: false), "SearchPage.OnPageUnloaded");
     internal bool IsPreviewOpen => PreviewHost.IsPaneOpen;
     internal SourcePreviewPane PreviewControl => SourcePreview;
 

@@ -22,7 +22,7 @@ public sealed class JsonSettingsStore(string settingsPath) : ISettingsStore
         {
             if (!File.Exists(SettingsPath)) return new AppSettings();
             await using var stream = new FileStream(SettingsPath, FileMode.Open, FileAccess.Read,
-                FileShare.Read, 4096, FileOptions.Asynchronous);
+                FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous);
             var buffer = new byte[MaxBytes + 1];
             var length = 0;
             while (length < buffer.Length)
@@ -114,7 +114,7 @@ public sealed class JsonSettingsStore(string settingsPath) : ISettingsStore
             throw new InvalidDataException($"Unsupported accelerator '{settings.Accelerator}'. Allowed values: auto, discrete-gpu, npu, gpu, cpu.");
     }
 
-    private static void RejectDuplicateProperties(JsonElement element)
+    internal static void RejectDuplicateProperties(JsonElement element)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {

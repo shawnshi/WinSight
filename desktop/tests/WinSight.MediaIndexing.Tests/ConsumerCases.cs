@@ -25,6 +25,8 @@ internal sealed class ConsumerHarness
         "get_DatabasePath" => "synthetic-in-memory-only",
         "InitializeAsync" => Task.CompletedTask,
         "ReadFilesAsync" => Completed(method, TestProxy.ArrayOf(api.Type("IndexedFile"), Files.Values)),
+        "ReadFileHeadersAsync" => Completed(method, TestProxy.ArrayOf(api.Type("IndexedFile"), Files.Values)),
+        "CountVectorsAsync" => Completed(method, (long)Files.Values.Sum(f => ((System.Collections.ICollection)ActualApi.Get(f, "Segments")!).Count)),
         "GetFileAsync" => Completed(method, Files.GetValueOrDefault(Path.GetFullPath((string)args[0]!))),
         "GetMetaAsync" => Completed(method, Metadata.GetValueOrDefault((string)args[0]!)),
         "UpsertFileAsync" => WriteFile(args[0]!),
@@ -150,7 +152,11 @@ internal static class ConsumerCases
         foreach (string revision in new[] { "absent", "old", "current" })
             await run.Case("actual/index/revision/" + revision, dir => With(api, fake, dir, "audio", new(2), async (h, consumer, path, _) =>
             {
-                h.Seed(path, "audio", revision == "absent" ? null : JsonSerializer.Serialize(new { native_media_revision = revision == "current" ? "native-media-sampling-v1" : "old" }));
+                h.Seed(path, "audio", revision == "absent" ? null : JsonSerializer.Serialize(new
+                {
+                    native_media_revision = revision == "current" ? "native-media-sampling-v1" : "old",
+                    lexicalRevision = "chinese-width-exact-v1"
+                }));
                 await ConsumerHarness.Index(consumer, h.Request(Path.GetDirectoryName(path)!));
                 Check.That((h.EmbeddingCalls > 0) == (revision != "current"), "Only stale media done records must reprocess"); ConsumerHarness.State(h.Row(path), "done", true);
             }));
@@ -187,7 +193,7 @@ internal static class ConsumerCases
         await run.Case("actual/index/doc-unchanged", async dir =>
         {
             string root = Path.Combine(dir, "input"); Directory.CreateDirectory(root); string path = Path.Combine(root, "s.txt"); File.WriteAllText(path, "synthetic unchanged prose");
-            var client = api.Client(fake, Path.Combine(dir, "w")); var h = new ConsumerHarness(api); h.Seed(path, "doc", null);
+            var client = api.Client(fake, Path.Combine(dir, "w")); var h = new ConsumerHarness(api); h.Seed(path, "doc", JsonSerializer.Serialize(new { lexicalRevision = "chinese-width-exact-v1" }));
             try { await ConsumerHarness.Index(h.Consumer(api.Sampler(client)), h.Request(root)); Check.That(h.ExtractCalls == 0 && h.Inputs.Count == 0 && !h.Writes.Any(w => w.StartsWith("file:", StringComparison.Ordinal)), "Native revision incorrectly invalidated unchanged doc"); }
             finally { await ActualApi.Dispose(client); }
         });

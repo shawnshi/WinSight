@@ -321,10 +321,10 @@ internal sealed class NativeMediaSuite(string root, string? host)
         });
         var legacy = new (string Name, string[] Arguments, string Error)[]
         {
-            ("no-arguments", [], "Usage:"), ("incomplete-inspect", ["inspect"], "Usage:"),
+            ("unknown-command", ["unknown-command"], "Usage:"), ("incomplete-inspect", ["inspect"], "Usage:"),
             ("incomplete-embed", ["embed-tokens"], "Usage:"), ("stdio-missing-required", ["--stdio"], "Usage:"),
             ("stdio-unknown", ["--stdio", "--unknown"], "Unknown or incomplete host option:"),
-            ("stdio-invalid-device", ["--stdio", "--models", Path.Combine(root, "no-models"), "--manifest", Path.Combine(root, "no-manifest.json"), "--device", "invalid"], "device must be auto or cpu")
+            ("stdio-invalid-device", ["--stdio", "--models", Path.Combine(root, "no-models"), "--manifest", Path.Combine(root, "no-manifest.json"), "--device", "invalid"], "device must be auto, discrete-gpu, npu, gpu or cpu")
         };
         foreach (var (name, arguments, error) in legacy)
             await Case("cli-legacy-" + name, async () =>

@@ -21,7 +21,38 @@ internal sealed class ActualApi
         Core = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName("WinSight.Core"));
     }
     internal Type Type(string name) => Infrastructure.GetType("WinSight.Infrastructure." + name) ?? Core.GetType("WinSight.Core." + name, true)!;
-    internal object New(string name, params object?[] args) => Unwrap(() => Activator.CreateInstance(Type(name), All, null, args, null)!)!;
+    internal object New(string name, params object?[] args) => Unwrap(() =>
+    {
+        var type = Type(name);
+        foreach (var ctor in type.GetConstructors(All).OrderBy(c => c.GetParameters().Length))
+        {
+            var parameters = ctor.GetParameters();
+            if (args.Length > parameters.Length) continue;
+            if (!parameters.Skip(args.Length).All(p => p.IsOptional)) continue;
+            bool match = true;
+            for (int i = 0; i < args.Length; i++)
+            {
+                var pt = parameters[i].ParameterType;
+                if (args[i] is null)
+                {
+                    if (pt.IsValueType && Nullable.GetUnderlyingType(pt) is null) { match = false; break; }
+                }
+                else if (!pt.IsInstanceOfType(args[i]))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            if (args.Length == parameters.Length) return ctor.Invoke(args);
+            var fullArgs = new object?[parameters.Length];
+            Array.Copy(args, fullArgs, args.Length);
+            for (int i = args.Length; i < parameters.Length; i++)
+                fullArgs[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : global::System.Type.Missing;
+            return ctor.Invoke(fullArgs);
+        }
+        return Activator.CreateInstance(type, All, null, args, null)!;
+    })!;
     internal static object? Get(object target, string name) => target.GetType().GetProperty(name, All)!.GetValue(target);
     internal static T Get<T>(object target, string name) => (T)Get(target, name)!;
     internal static object? Call(object target, string method, params object?[] args) => Unwrap(() => target.GetType().GetMethods(All).Single(m => m.Name == method && m.GetParameters().Length == args.Length).Invoke(target, args));
@@ -54,7 +85,9 @@ internal sealed class ActualApi
         var needed = new[] { "Media.NativeMediaSource", "Media.NativeMediaSamplingService", "Media.NativeMediaSamplingSession", "Media.NativeMediaSample" };
         var missing = needed.Where(n => Infrastructure.GetType("WinSight.Infrastructure." + n) is null).ToList();
         var service = Infrastructure.GetType("WinSight.Infrastructure.Media.NativeMediaSamplingService");
-        if (service is not null && !Type("Indexing.IndexingService").GetConstructors(All).Any(c => c.GetParameters().Length == 4 && c.GetParameters()[3].ParameterType == service)) missing.Add("IndexingService internal four-argument constructor");
+        if (service is not null && !Type("Indexing.IndexingService").GetConstructors(All).Any(c =>
+            c.GetParameters().Length >= 4 && c.GetParameters()[3].ParameterType == service && c.GetParameters().Skip(4).All(p => p.IsOptional)))
+            missing.Add("IndexingService internal four-argument constructor");
         return missing.ToArray();
     }
     internal void AssertShape()

@@ -26,6 +26,8 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
+        if (Volatile.Read(ref migrationRunning) != 0)
+            throw new InvalidOperationException("Stop or wait for index migration before starting indexing.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
         cancellationToken = linked.Token;
 
@@ -35,6 +37,8 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
 
         await indexing.RunAsync(async token =>
         {
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before starting indexing.");
             // One indexing run per data directory across processes (app, CLI, maintenance); SQLite alone only serializes commits.
             using var runLock = AcquireRunLock()
                 ?? throw new InvalidOperationException("Another WinSight process is indexing this data directory (the app, the CLI or a maintenance request). Wait for it to finish, or pause it first.");
@@ -53,19 +57,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                 repository = stores[request.Code ? 1 : 0];
                 model = GetEmbeddings();
                 mediaHost = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
-                approved = request with
-                {
-                    GeneratePageImages = request.GeneratePageImages || settings.GeneratePageImages,
-                    Excluded = (request.Excluded ?? []).Concat(request.Code ? settings.CodeSkipped : settings.Skipped)
-                        .Append(dataDirectory).Append(IndexDirectory).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                    SkipTypes = (request.SkipTypes ?? []).Concat(settings.SkipTypes)
-                        .SelectMany(s => s.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-                        .Select(s => s.TrimStart('*', '.'))
-                        .Where(s => !string.IsNullOrWhiteSpace(s))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToArray(),
-                    Documents = request.Documents ?? new DocumentExtractionOptions(settings.IncludeWordComments, settings.IncludeWordHeadersFooters)
-                };
+                approved = BuildApprovedIndexRequest(request);
             }
             finally { lifecycle.Release(); }
 
@@ -76,9 +68,11 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
             try
             {
                 info = await model.GetInfoAsync(token).ConfigureAwait(false);
+                Volatile.Write(ref backgroundEmbeddingUnavailable, 0);
             }
             catch (Exception modelError) when (modelError is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception)
             {
+                Volatile.Write(ref backgroundEmbeddingUnavailable, 1);
                 AppLog.Warn("Embedding model host unavailable during indexing; falling back to lexical-only indexing", modelError);
                 backgroundError = "Embedding model unavailable; lexical/keyword indexing only: " + modelError.Message;
             }
@@ -128,7 +122,8 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
                     pages ? new NativeDocumentPages(mediaClient!) : null,
                     pages ? new NativePresentationPages(mediaClient!) : null,
-                    allowDeferredStages: !pages);
+                    allowDeferredStages: !pages,
+                    reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null);
                 if (!defer)
                 {
                     await service.IndexAsync(approved, progress, token);
@@ -245,6 +240,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
         await indexing.RunAsync(async token =>
         {
+            if (Volatile.Read(ref migrationRunning) != 0) return;
             using var runLock = AcquireRunLock()
                 ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
             IIndexRepository repository;
@@ -274,6 +270,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
             finally { lifecycle.Release(); }
 
             NativeMediaProcessClient? mediaClient = null;
+            Exception? batchFailure = null;
             try
             {
                 bool needsNativeHost = !code && approvedPaths.Any(p =>
@@ -302,6 +299,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                     try
                     {
                         info = await model.GetInfoAsync(token).ConfigureAwait(false);
+                        Volatile.Write(ref backgroundEmbeddingUnavailable, 0);
                         lock (embeddingsSync)
                         {
                             if (ReferenceEquals(embeddings, model))
@@ -313,6 +311,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                     }
                     catch (Exception modelError) when (modelError is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception)
                     {
+                        Volatile.Write(ref backgroundEmbeddingUnavailable, 1);
                         AppLog.Warn("Embedding model host unavailable during background indexing; falling back to lexical-only indexing", modelError);
                         backgroundError = "Embedding model unavailable; lexical/keyword indexing only: " + modelError.Message;
                     }
@@ -321,11 +320,13 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                 try
                 {
                     var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
-                        null, null, null, allowDeferredStages: true);
+                        !code && mediaClient is not null && info is not null ? new NativeMediaSamplingService(mediaClient) : null,
+                        null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && mediaClient is null);
                     await service.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (info is not null && ex is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException)
                 {
+                    Volatile.Write(ref backgroundEmbeddingUnavailable, 1);
                     lock (embeddingsSync)
                     {
                         if (ReferenceEquals(cachedEmbeddingInfoOwner, model))
@@ -336,11 +337,19 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                     }
                     AppLog.Warn("Cached embedding host failed during background batch; degrading batch to lexical-only indexing", ex);
                     backgroundError = "Embedding model unavailable; lexical/keyword indexing only: " + ex.Message;
-                    var lexicalFallback = new IndexingService(repository, new ContentExtractor(mediaClient), null,
-                        null, null, null, allowDeferredStages: true);
-                    await lexicalFallback.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
+                    try
+                    {
+                        var lexicalFallback = new IndexingService(repository, new ContentExtractor(mediaClient), null,
+                            null, null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && mediaClient is null);
+                        await lexicalFallback.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
+                    }
+                    catch (Exception fallbackEx)
+                    {
+                        batchFailure = fallbackEx;
+                        throw;
+                    }
                 }
-                catch
+                catch (Exception ex)
                 {
                     lock (embeddingsSync)
                     {
@@ -350,13 +359,28 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                             cachedEmbeddingInfoOwner = null;
                         }
                     }
+                    batchFailure = ex;
                     throw;
                 }
+            }
+            catch (Exception ex)
+            {
+                batchFailure ??= ex;
+                throw;
             }
             finally
             {
                 if (mediaClient is not null)
-                    await mediaClient.DisposeAsync().ConfigureAwait(false);
+                {
+                    try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
+                    catch (Exception cleanup)
+                    {
+                        indexing.ReportUnsettled(cleanup);
+                        if (batchFailure is not null)
+                            throw new AggregateException("Background indexing and native media shutdown failed.", batchFailure, cleanup);
+                        throw;
+                    }
+                }
             }
         }, linked.Token).ConfigureAwait(false);
     }
@@ -426,22 +450,29 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
         finally { lifecycle.Release(); }
     }
 
-public async Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default)
-{
-await lifecycle.WaitAsync(cancellationToken);
-try
-{
-ObjectDisposedException.ThrowIf(disposed, this);
-var stores = await GetRepositoriesAsync(cancellationToken);
-var reset = 0;
-foreach (var store in stores)
-{
-reset += await store.ResetFailedFilesAsync(cancellationToken);
-}
-return reset;
-}
-finally { lifecycle.Release(); }
-}
+    public async Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default)
+    {
+        await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+                if (Volatile.Read(ref migrationRunning) != 0)
+                    throw new InvalidOperationException("Stop or wait for index migration before resetting failed files.");
+                var stores = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+                var reset = 0;
+                foreach (var store in stores)
+                {
+                    reset += await store.ResetFailedFilesAsync(cancellationToken).ConfigureAwait(false);
+                }
+                return reset;
+            }
+            finally { lifecycle.Release(); }
+        }
+        finally { reconfiguration.Release(); }
+    }
 
 /// <summary>
 /// Reports the vector corpus size. The measured warm semantic latency grew from ~32 ms at 20k segments to
@@ -483,6 +514,9 @@ finally { lifecycle.Release(); }
                     IEmbeddingService model;
                     string mediaHost;
                     string[] rebuildRoots;
+                    string[] codeRoots;
+                    IndexRequest docTemplateRequest;
+                    IndexRequest codeRebuildRequest;
                     await lifecycle.WaitAsync(token).ConfigureAwait(false);
                     try
                     {
@@ -493,16 +527,22 @@ finally { lifecycle.Release(); }
                         rebuildRoots = (settings.Folders ?? new List<string>())
                             .Where(root => IsAuthorizedResult(root, false))
                             .ToArray();
+                        codeRoots = (settings.CodeFolders ?? new List<string>())
+                            .Where(root => IsAuthorizedResult(root, true))
+                            .ToArray();
+                        var rawDoc = rebuildRoots.Length != 0 ? request with { Roots = rebuildRoots, Code = false } : request with { Roots = Array.Empty<string>(), Code = false };
+                        docTemplateRequest = BuildApprovedIndexRequest(rawDoc);
+                        codeRebuildRequest = BuildApprovedIndexRequest(new IndexRequest(codeRoots, Code: true, DeferComplexParse: request.DeferComplexParse, Force: true, MaxFileBytes: request.MaxFileBytes));
                     }
                     finally { lifecycle.Release(); }
 
                     var info = await model.GetInfoAsync(token).ConfigureAwait(false);
                     if (!IndexRebuildCoordinator.NeedsRebuild(IndexDirectory, info.ProfileId, dictionary)) return;
 
-                    var rebuildRequest = rebuildRoots.Length != 0 ? request with { Roots = rebuildRoots, Code = false } : request with { Code = false };
+                    var rebuildRequest = docTemplateRequest;
+                    var stageCodeDb = codeRoots.Length > 0 || File.Exists(Path.Combine(IndexDirectory, "code.sqlite"));
                     var generation = info.ProfileId[..Math.Min(12, info.ProfileId.Length)] + "-" + dictionary[..8] + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
                     backgroundError = "正在为新模型与分词词典重建索引（后台运行中，完成后将自动替换旧库）...";
-                    var defer = rebuildRequest.DeferComplexParse;
                     NativeMediaProcessClient? mediaClient = null;
                     Exception? rebuildFailure = null;
                     try
@@ -522,27 +562,26 @@ finally { lifecycle.Release(); }
 
                         var outcome = await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, async stagingRoot =>
                         {
-                            await using var staging = new SqliteIndexRepository(Path.Combine(stagingRoot, "index.sqlite"));
-                            await staging.InitializeAsync(token).ConfigureAwait(false);
-                            await staging.SetMetaAsync("profile_id", info.ProfileId, token).ConfigureAwait(false);
-                            await staging.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema, token).ConfigureAwait(false);
-                            await staging.SetMetaAsync(IndexRebuildCoordinator.DictionaryKey, dictionary, token).ConfigureAwait(false);
-                            await staging.SetMetaAsync(IndexRebuildCoordinator.GenerationKey, generation, token).ConfigureAwait(false);
-                            var builder = new IndexingService(staging, new ContentExtractor(mediaClient), model,
-                                defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                                defer ? null : new NativeDocumentPages(mediaClient),
-                                defer ? null : new NativePresentationPages(mediaClient),
-                                allowDeferredStages: defer);
-                            await builder.IndexAsync(rebuildRequest, progress, token).ConfigureAwait(false);
+                            await StageDatabaseAsync(Path.Combine(stagingRoot, "index.sqlite"), rebuildRequest, runIndexer: rebuildRoots.Length > 0,
+                                info, dictionary, generation, model, mediaClient, progress, token).ConfigureAwait(false);
+                            if (stageCodeDb)
+                            {
+                                await StageDatabaseAsync(Path.Combine(stagingRoot, "code.sqlite"), codeRebuildRequest, runIndexer: codeRoots.Length > 0,
+                                    info, dictionary, generation, model, mediaClient: null, progress, token).ConfigureAwait(false);
+                            }
                         }, async database =>
                         {
+                            bool isCodeDb = string.Equals(Path.GetFileName(database), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+                            if (!isCodeDb && rebuildRoots.Length == 0) return new[] { "empty-doc-scope" };
+                            if (isCodeDb && codeRoots.Length == 0) return new[] { "empty-code-scope" };
                             // The probe must come from the staged data itself: a hardcoded word would fail whenever the
                             // corpus simply does not contain it, blocking a perfectly good rebuild.
                             await using var probe = new SqliteIndexRepository(database);
                             await probe.InitializeAsync(token).ConfigureAwait(false);
                             var files = await probe.ReadFileHeadersAsync(token).ConfigureAwait(false);
+                            if (files.Count == 0) return Array.Empty<string>();
                             var sample = files.FirstOrDefault(file => file.State == "done");
-                            if (sample is null) return Array.Empty<string>();
+                            if (sample is null) return new[] { "files:" + files.Count };
                             var term = Path.GetFileNameWithoutExtension(sample.Path);
                             if (term.Length < 2) return new[] { "files:" + files.Count };
                             var hits = await probe.KeywordSearchAsync(term, 3, token).ConfigureAwait(false);
@@ -578,8 +617,9 @@ finally { lifecycle.Release(); }
         }
         finally
         {
-            if (stopping == 0) ConfigureWatching();
-            reconfiguration.Release();
+            try { if (stopping == 0) await ConfigureWatchingAsync().ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stopping != 0 || lifetimeStop.IsCancellationRequested) { }
+            finally { reconfiguration.Release(); }
         }
     }
 }

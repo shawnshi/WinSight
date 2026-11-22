@@ -339,9 +339,22 @@ public sealed partial class DesktopBackend
     public Task<ISourcePreview> PreviewSourcePageAsync(SearchHit hit, int pageNumber, bool code = false, CancellationToken cancellationToken = default) =>
         PreviewSourceCoreAsync(hit, Math.Max(1, pageNumber), code, cancellationToken);
 
+    private CancellationTokenSource LinkSourceOperationTokens(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token, sourceOperationsStop.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new OperationCanceledException("Source operations are stopping.", cancellationToken);
+        }
+    }
+
     private async Task<ISourcePreview> PreviewSourceCoreAsync(SearchHit hit, int? overridePage, bool code, CancellationToken cancellationToken)
     {
-        using var linked=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,lifetimeStop.Token,sourceOperationsStop.Token);var token=linked.Token;
+        using var linked = LinkSourceOperationTokens(cancellationToken);
+        var token = linked.Token;
         var source=await SourceSnapshotAsync(hit,code,token);
         SafeFile? pin=null;IAsyncDisposable? artifact=null;
         try
@@ -432,11 +445,15 @@ public sealed partial class DesktopBackend
                             {
                                 notice=$"演示文稿幻灯片渲染不可用 ({ex.GetType().Name})。";
                             }
-                            if(raster is null && await TryExtractOoxmlThumbnailAsync(source.File.Path,workspace,client,token) is {} thumb)
+                            if (raster is null)
                             {
-                                isFallbackThumbnail = true;
-                                artifact=thumb;raster=thumb.ArtifactPath;width=thumb.PixelWidth;height=thumb.PixelHeight;
-                                notice=$"已呈现演示文稿内置缩略图（因文件结构受限或 PowerPoint 未就绪，第 {targetPage} 页实时渲染已暂缓）。";
+                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
+                                if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                {
+                                    isFallbackThumbnail = true;
+                                    artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
+                                    notice = $"已呈现演示文稿内置缩略图（因文件结构受限或 PowerPoint 未就绪，第 {targetPage} 页实时渲染已暂缓）。";
+                                }
                             }
                         }
                         else if(extension is "docx" or "doc")
@@ -450,6 +467,7 @@ public sealed partial class DesktopBackend
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
+                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
                                 if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                 {
                                     isFallbackThumbnail = true;
@@ -472,6 +490,7 @@ public sealed partial class DesktopBackend
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
+                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
                                 if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                 {
                                     isFallbackThumbnail = true;
@@ -567,7 +586,8 @@ public sealed partial class DesktopBackend
     }
     public async Task<SourceNavigationResult> NavigateSourceAsync(SearchHit hit,bool code=false,CancellationToken cancellationToken=default)
     {
-        using var linked=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,lifetimeStop.Token,sourceOperationsStop.Token);var token=linked.Token;
+        using var linked = LinkSourceOperationTokens(cancellationToken);
+        var token = linked.Token;
         var snapshot=await SourceSnapshotAsync(hit,code,token);
         var location=snapshot.Anchor?.Location??throw new NotSupportedException("No exact indexed location exists for this result.");
         await sourceOperationsGate.WaitAsync(token);
@@ -588,36 +608,63 @@ public sealed partial class DesktopBackend
     private static async Task<NativeRasterPreviewLease?> TryExtractOoxmlThumbnailAsync(
         string filePath, string workspace, PreviewServerClient client, CancellationToken token)
     {
+        const long MaxThumbnailBytes = 16L * 1024 * 1024;
+        string? extracted = null;
         try
         {
-            string? extracted = null;
             using (var zip = ZipFile.OpenRead(filePath))
             {
                 var entry = zip.Entries.FirstOrDefault(e =>
                     string.Equals(e.FullName, "docProps/thumbnail.jpeg", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(e.FullName, "docProps/thumbnail.jpg", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(e.FullName, "docProps/thumbnail.png", StringComparison.OrdinalIgnoreCase));
-                if (entry is null || entry.Length <= 0 || entry.Length > 16L * 1024 * 1024) return null;
+                if (entry is null || entry.Length <= 0 || entry.Length > MaxThumbnailBytes) return null;
                 var ext = Path.GetExtension(entry.FullName).ToLowerInvariant();
                 extracted = Path.Combine(workspace, $"ooxml-thumb-{Guid.NewGuid():N}{ext}");
-                entry.ExtractToFile(extracted, overwrite: true);
+                long totalRead = 0;
+                bool exceeded = false;
+                await using (var entryStream = entry.Open())
+                await using (var outStream = new FileStream(extracted, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+                {
+                    var buffer = new byte[81920];
+                    int read;
+                    while ((read = await entryStream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                    {
+                        totalRead += read;
+                        if (totalRead > MaxThumbnailBytes)
+                        {
+                            exceeded = true;
+                            break;
+                        }
+                        await outStream.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    }
+                }
+                if (exceeded || totalRead == 0)
+                {
+                    try { File.Delete(extracted); } catch { }
+                    return null;
+                }
             }
             if (extracted is not null && File.Exists(extracted))
             {
-                try
-                {
-                    return await client.RenderRasterPreviewAsync(new(extracted), token);
-                }
-                finally
-                {
-                    try { File.Delete(extracted); } catch { }
-                }
+                return await client.RenderRasterPreviewAsync(new(extracted), token).ConfigureAwait(false);
             }
             return null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
             return null;
+        }
+        finally
+        {
+            if (extracted is not null)
+            {
+                try { if (File.Exists(extracted)) File.Delete(extracted); } catch { }
+            }
         }
     }
 

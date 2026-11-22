@@ -7,7 +7,6 @@
     <SelfContained>true</SelfContained>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RollForward>Disable</RollForward>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
@@ -21,7 +20,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(HostSource)/EmbeddingEngine.cs" Link="Shared/EmbeddingEngine.cs" />
+    <Compile Include="$(HostSource)/TextWindowing.cs" Link="Shared/TextWindowing.cs" />
     <Compile Include="$(HostSource)/ExecutionProviderManager.cs" Link="Shared/ExecutionProviderManager.cs" />
+    <Compile Include="$(HostSource)/InputSignature.cs" Link="Shared/InputSignature.cs" />
     <Compile Include="$(HostSource)/EpQualificationChild.cs" Link="Shared/EpQualificationChild.cs" />
     <Compile Include="$(HostSource)/ModelManifest.cs" Link="Shared/ModelManifest.cs" />
     <Compile Include="$(HostSource)/NativeTokenizer.cs" Link="Shared/NativeTokenizer.cs" />

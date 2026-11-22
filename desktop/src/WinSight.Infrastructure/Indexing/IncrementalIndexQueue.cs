@@ -34,8 +34,10 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
     public int DroppedCount => Volatile.Read(ref overflowDropped);
     public DateTimeOffset? LastReconcileUtc => lastReconcileUtc;
     public string UsnState { get; private set; } = "not-attempted";
+    public bool LastReconcileComplete { get; private set; }
     // Optional budget signal: the coordinator sets this so queue-side work can honour battery state.
     public Func<bool>? IsBattery { get; set; }
+    public Func<bool>? CanUpgradeMediaSampling { get; init; }
 
     private IReadOnlyList<string> excludedRoots = Array.Empty<string>();
     public IReadOnlyList<string> ExcludedRoots
@@ -97,27 +99,40 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         return false;
     }
 
-    private bool ShouldQueuePath(string normPath, string normRoot, bool code)
+    private string ResolveEffectiveRoot(string normPath, string normRoot)
     {
-        if (IsTemporaryFile(normPath)) return false;
-        if (FilePolicy.Kind(normPath, code) is null) return false;
-        if (skipExtensions.Count > 0 && skipExtensions.Contains(FilePolicy.Extension(normPath))) return false;
         var effectiveRoot = normRoot;
         foreach (var authRoot in authorizedRoots)
         {
             if (authRoot.Length > effectiveRoot.Length && FilePolicy.Under(normPath, authRoot))
                 effectiveRoot = authRoot;
         }
+        return effectiveRoot;
+    }
+
+    private bool IsExcludedSubtree(string normPath, string effectiveRoot, bool code)
+    {
         foreach (var ex in excludedRoots)
         {
-            if (FilePolicy.Under(normPath, ex) && !FilePolicy.Under(effectiveRoot, ex)) return false;
+            if (FilePolicy.Under(normPath, ex) && !FilePolicy.Under(effectiveRoot, ex)) return true;
         }
+        if (FilePolicy.SkipFolder(normPath, code)) return true;
         var dir = Path.GetDirectoryName(normPath);
         while (!string.IsNullOrEmpty(dir) && dir.Length > effectiveRoot.Length && FilePolicy.Inside(dir, effectiveRoot))
         {
-            if (FilePolicy.SkipFolder(dir, code)) return false;
+            if (FilePolicy.SkipFolder(dir, code)) return true;
             dir = Path.GetDirectoryName(dir);
         }
+        return false;
+    }
+
+    private bool ShouldQueuePath(string normPath, string normRoot, bool code)
+    {
+        if (IsTemporaryFile(normPath)) return false;
+        if (FilePolicy.Kind(normPath, code) is null) return false;
+        if (skipExtensions.Count > 0 && skipExtensions.Contains(FilePolicy.Extension(normPath))) return false;
+        var effectiveRoot = ResolveEffectiveRoot(normPath, normRoot);
+        if (IsExcludedSubtree(normPath, effectiveRoot, code)) return false;
         return true;
     }
 
@@ -133,7 +148,16 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
 
         if (changeType == WatcherChangeTypes.Deleted)
         {
-            if (!ShouldQueuePath(normPath, normRoot, code)) return;
+            if (!ShouldQueuePath(normPath, normRoot, code))
+            {
+                // Directory deletes carry no extension; mark root dirty so child paths are reconciled cleanly.
+                if (Path.GetExtension(normPath).Length == 0 && !IsTemporaryFile(normPath)
+                    && !IsExcludedSubtree(normPath, ResolveEffectiveRoot(normPath, normRoot), code))
+                {
+                    dirtyRoots[root] = true;
+                }
+                return;
+            }
             var fileId = FileIdentityResolver.GetFileId(normPath);
             pendingDeletes[normPath] = (normPath, now, fileId);
             var task = new IndexTask(normPath, root, code, "Delete", null, "Stabilizing", 0, now + TimeSpan.FromSeconds(2), now);
@@ -146,7 +170,16 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             var normOld = FilePolicy.Normalize(oldPath);
             bool oldValid = ShouldQueuePath(normOld, normRoot, code);
             bool newValid = ShouldQueuePath(normPath, normRoot, code);
-            if (!oldValid && !newValid) return;
+            if (!oldValid && !newValid)
+            {
+                if (Directory.Exists(normPath)
+                    || (Path.GetExtension(normOld).Length == 0 && !IsTemporaryFile(normOld)
+                        && !IsExcludedSubtree(normOld, ResolveEffectiveRoot(normOld, normRoot), code)))
+                {
+                    dirtyRoots[root] = true;
+                }
+                return;
+            }
 
             var moveKey = normOld + "->" + normPath;
             if (recentMoves.TryGetValue(moveKey, out var moveTime) && (now - moveTime).TotalSeconds < 2)
@@ -441,80 +474,195 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             .Where(Directory.Exists)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        if (validRoots.Length == 0) return false;
+        if (validRoots.Length == 0)
+        {
+            LastReconcileComplete = true;
+            return false;
+        }
 
         var due = lastReconcileUtc is null || DateTimeOffset.UtcNow - lastReconcileUtc.Value >= reconcileInterval;
         var activeRoots = (force || due)
             ? validRoots
             : validRoots.Where(r => dirtyRoots.ContainsKey(r)).ToArray();
-        if (activeRoots.Length == 0) return false;
+        if (activeRoots.Length == 0)
+        {
+            LastReconcileComplete = true;
+            return false;
+        }
+
+        LastReconcileComplete = false;
+        var allNormRoots = validRoots.Select(FilePolicy.Normalize)
+            .Concat(authorizedRoots)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var scopeRoots = authorizedRoots.Count > 0 ? authorizedRoots : allNormRoots;
 
         var ntfsByVolume = new Dictionary<string, List<(string RawRoot, string NormRoot)>>(StringComparer.OrdinalIgnoreCase);
         var fallbackRoots = new List<(string RawRoot, string NormRoot)>();
-
-        foreach (var root in activeRoots)
+        var fallbackSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddFallback(string rawRoot, string normRoot)
         {
-            var normRoot = FilePolicy.Normalize(root);
-            if (!upgradePageImages && repository is IUsnCheckpointRepository)
+            if (fallbackSeen.Add(normRoot)) fallbackRoots.Add((rawRoot, normRoot));
+        }
+
+        if (!upgradePageImages && repository is IUsnCheckpointRepository)
+        {
+            var validNtfsByVolume = new Dictionary<string, List<(string RawRoot, string NormRoot)>>(StringComparer.OrdinalIgnoreCase);
+            var rootVolumeMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var root in validRoots)
             {
+                var normRoot = FilePolicy.Normalize(root);
                 if (usnReader.IsNtfsVolume(normRoot, out var volumeSerial) && !string.IsNullOrEmpty(volumeSerial))
                 {
-                    if (!ntfsByVolume.TryGetValue(volumeSerial, out var list))
+                    rootVolumeMap[normRoot] = volumeSerial;
+                    if (!validNtfsByVolume.TryGetValue(volumeSerial, out var list))
                     {
                         list = [];
-                        ntfsByVolume[volumeSerial] = list;
+                        validNtfsByVolume[volumeSerial] = list;
                     }
                     list.Add((root, normRoot));
+                }
+            }
+
+            foreach (var root in activeRoots)
+            {
+                var normRoot = FilePolicy.Normalize(root);
+                if (rootVolumeMap.TryGetValue(normRoot, out var volumeSerial))
+                {
+                    if (!ntfsByVolume.ContainsKey(volumeSerial))
+                        ntfsByVolume[volumeSerial] = [.. validNtfsByVolume[volumeSerial]];
                 }
                 else
                 {
                     UsnState = "usn_unavailable(not-ntfs)";
-                    fallbackRoots.Add((root, normRoot));
+                    AddFallback(root, normRoot);
                 }
             }
-            else
-            {
-                if (!upgradePageImages && repository is not IUsnCheckpointRepository)
-                {
-                    UsnState = "usn_unavailable(no-checkpoint-store)";
-                }
-                fallbackRoots.Add((root, normRoot));
-            }
+        }
+        else
+        {
+            if (!upgradePageImages && repository is not IUsnCheckpointRepository)
+                UsnState = "usn_unavailable(no-checkpoint-store)";
+            foreach (var root in activeRoots)
+                AddFallback(root, FilePolicy.Normalize(root));
         }
 
         bool anyReconciled = false;
+        bool reconcileComplete = true;
         foreach (var (volumeSerial, volumeRoots) in ntfsByVolume)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await TryUsnCatchUpVolumeAsync(volumeSerial, volumeRoots, code, cancellationToken).ConfigureAwait(false))
+            var coveredNorms = volumeRoots.Select(r => r.NormRoot).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool coverAllVolumeScope = scopeRoots
+                .Where(Directory.Exists)
+                .Where(r => usnReader.IsNtfsVolume(FilePolicy.Normalize(r), out var s) && string.Equals(s, volumeSerial, StringComparison.OrdinalIgnoreCase))
+                .All(r => coveredNorms.Contains(FilePolicy.Normalize(r)));
+
+            if (await TryUsnCatchUpVolumeAsync(volumeSerial, volumeRoots, code, coverAllVolumeScope, cancellationToken).ConfigureAwait(false))
             {
                 anyReconciled = true;
             }
             else
             {
-                fallbackRoots.AddRange(volumeRoots);
+                foreach (var (rawRoot, normRoot) in volumeRoots) AddFallback(rawRoot, normRoot);
             }
         }
 
         if (fallbackRoots.Count > 0)
         {
-            var allNormRoots = validRoots.Select(FilePolicy.Normalize)
-                .Concat(authorizedRoots)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            var volumeSnapshots = new Dictionary<string, (bool CoverAll, UsnJournalInfo? Info, string? ErrorReason, List<(string RawRoot, string NormRoot)> Roots)>(StringComparer.OrdinalIgnoreCase);
+            var fallbackByVolume = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            if (repository is IUsnCheckpointRepository)
+            {
+                foreach (var item in fallbackRoots)
+                {
+                    if (usnReader.IsNtfsVolume(item.NormRoot, out var volumeSerial) && !string.IsNullOrEmpty(volumeSerial))
+                    {
+                        fallbackByVolume[item.NormRoot] = volumeSerial;
+                        if (!volumeSnapshots.TryGetValue(volumeSerial, out var entry))
+                        {
+                            entry = (false, null, null, []);
+                            volumeSnapshots[volumeSerial] = entry;
+                        }
+                        entry.Roots.Add(item);
+                    }
+                }
+
+                foreach (var volumeSerial in volumeSnapshots.Keys.ToArray())
+                {
+                    var entry = volumeSnapshots[volumeSerial];
+                    var coveredNorms = entry.Roots.Select(r => r.NormRoot).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    bool coverAll = scopeRoots
+                        .Where(Directory.Exists)
+                        .Where(r => usnReader.IsNtfsVolume(FilePolicy.Normalize(r), out var s) && string.Equals(s, volumeSerial, StringComparison.OrdinalIgnoreCase))
+                        .All(r => coveredNorms.Contains(FilePolicy.Normalize(r)));
+
+                    UsnJournalInfo? info = null;
+                    string? queryErr = null;
+                    if (coverAll)
+                    {
+                        usnReader.ClearCache();
+                        var (ok, qInfo, err) = usnReader.QueryJournal(entry.Roots[0].NormRoot);
+                        if (ok) info = qInfo;
+                        else queryErr = err;
+                    }
+                    volumeSnapshots[volumeSerial] = (coverAll, info, queryErr, entry.Roots);
+                }
+            }
+
+            var incompleteVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var existingFiles = await repository.ReadFileHeadersAsync(cancellationToken).ConfigureAwait(false);
             foreach (var (rawRoot, normRoot) in fallbackRoots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await ReconcileSingleFallbackRootAsync(rawRoot, normRoot, code, requireStabilization, upgradePageImages, allNormRoots, existingFiles, cancellationToken).ConfigureAwait(false);
+                bool complete = await ReconcileSingleFallbackRootAsync(rawRoot, normRoot, code, requireStabilization, upgradePageImages, allNormRoots, existingFiles, cancellationToken).ConfigureAwait(false);
+                if (!complete)
+                {
+                    reconcileComplete = false;
+                    if (fallbackByVolume.TryGetValue(normRoot, out var vol))
+                        incompleteVolumes.Add(vol);
+                }
                 anyReconciled = true;
+            }
+
+            if (repository is IUsnCheckpointRepository checkpointRepo)
+            {
+                foreach (var (volumeSerial, snap) in volumeSnapshots)
+                {
+                    if (!snap.CoverAll || incompleteVolumes.Contains(volumeSerial)) continue;
+                    if (snap.Info is null)
+                    {
+                        if (UsnState is "usn_unavailable(missing-checkpoint)" or "not-attempted")
+                            UsnState = $"usn_unavailable({snap.ErrorReason ?? "query-failed"})";
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await checkpointRepo.SaveUsnCheckpointAsync(
+                                volumeSerial,
+                                snap.Info.JournalId.ToString("X16"),
+                                snap.Info.NextUsn.ToString(),
+                                DateTimeOffset.UtcNow,
+                                cancellationToken).ConfigureAwait(false);
+                            if (UsnState is "not-attempted" or "starting" or "manual-mode")
+                                UsnState = "active";
+                        }
+                        catch (Exception ex)
+                        {
+                            onError?.Invoke(ex);
+                        }
+                    }
+                }
             }
         }
 
+        LastReconcileComplete = reconcileComplete;
         return anyReconciled;
     }
 
-    private async Task ReconcileSingleFallbackRootAsync(
+    private async Task<bool> ReconcileSingleFallbackRootAsync(
         string rawRoot,
         string normRoot,
         bool code,
@@ -552,7 +700,6 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             .Where(f => FilePolicy.Under(f.Path, normRoot) && !IsDelegatedToNestedRoot(f.Path))
             .ToDictionary(f => FilePolicy.Normalize(f.Path), StringComparer.OrdinalIgnoreCase);
 
-        var diskPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pending = new List<IndexTask>();
         int totalEnqueued = 0;
         // A manual pass enumerates settled files; marking them Ready avoids a 300 ms probe per file.
@@ -569,7 +716,6 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             var norm = FilePolicy.Normalize(file.FullName);
-            diskPaths.Add(norm);
 
             double mtime = file.Mtime;
             if (indexMap.TryGetValue(norm, out var indexed))
@@ -586,10 +732,17 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                          || indexed.Detail?.Contains("no embedding service", StringComparison.OrdinalIgnoreCase) == true)));
                 bool needsHostRetry = indexed.State == "skipped" &&
                     indexed.Detail?.Contains("because the isolated reader host is unavailable", StringComparison.OrdinalIgnoreCase) == true;
+                bool allowMediaUpgrade = CanUpgradeMediaSampling?.Invoke() ?? true;
+                bool needsMediaSamplingUpgrade = allowMediaUpgrade && requireStabilization && !code && indexed.Kind is "audio" or "video"
+                    && indexed.State is "skipped" or "partial"
+                    && indexed.Info?.Contains("\"native_media_revision\":\"native-media-sampling-v1\"", StringComparison.Ordinal) != true
+                    && (indexed.Detail?.Contains("Media sampling is disabled", StringComparison.OrdinalIgnoreCase) == true
+                        || indexed.Detail?.Contains("native audio windows/video frame extraction", StringComparison.OrdinalIgnoreCase) == true
+                        || indexed.Detail?.Contains("inference host not found", StringComparison.OrdinalIgnoreCase) == true);
                 bool needsOfficeRevisionUpgrade = !code &&
                     FilePolicy.Extension(norm) is "docx" or "pptx" or "xlsx" &&
                     indexed.Info?.Contains("\"sourceRevision\":\"office-source-units-v1", StringComparison.Ordinal) == true;
-                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsOfficeRevisionUpgrade && indexed.State != "failed" && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.001)
+                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsMediaSamplingUpgrade && !needsOfficeRevisionUpgrade && indexed.State != "failed" && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.001)
                 {
                     continue;
                 }
@@ -610,22 +763,26 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             await FlushAsync(false).ConfigureAwait(false);
         }
 
-        await TryRecordUsnCheckpointAsync(normRoot, cancellationToken).ConfigureAwait(false);
-
         await FlushAsync(true).ConfigureAwait(false);
+        int dropped = 0;
         if (totalEnqueued > 0)
         {
-            var dropped = await repository.TrimTasksAsync(maxQueueTasks, cancellationToken).ConfigureAwait(false);
+            dropped = await repository.TrimTasksAsync(maxQueueTasks, cancellationToken).ConfigureAwait(false);
             if (dropped > 0) Interlocked.Add(ref overflowDropped, dropped);
         }
-        dirtyRoots.TryRemove(rawRoot, out _);
+        if (dropped == 0)
+        {
+            dirtyRoots.TryRemove(rawRoot, out _);
+        }
         lastReconcileUtc = DateTimeOffset.UtcNow;
+        return dropped == 0;
     }
 
     private async Task<bool> TryUsnCatchUpVolumeAsync(
         string volumeSerial,
         IReadOnlyList<(string RawRoot, string NormRoot)> volumeRoots,
         bool code,
+        bool allowCheckpointSave,
         CancellationToken cancellationToken)
     {
         if (repository is not IUsnCheckpointRepository checkpointRepo)
@@ -736,8 +893,22 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             foreach (var record in allRecords)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                bool emptyName = string.IsNullOrEmpty(record.FileName);
+                if (emptyName && (record.Reason & (UsnJournalReader.USN_REASON_FILE_DELETE | UsnJournalReader.USN_REASON_RENAME_OLD_NAME)) != 0)
+                {
+                    UsnState = "usn_unavailable(unprivileged-empty-filename)";
+                    return false;
+                }
                 var resolvedPath = usnReader.ResolvePath(probeRoot, record.FileReferenceNumber, record.ParentFileReferenceNumber, record.FileName, volumeHandle);
-                if (resolvedPath == null) continue;
+                if (resolvedPath == null)
+                {
+                    if (emptyName)
+                    {
+                        UsnState = "usn_unavailable(unprivileged-unresolved-frn)";
+                        return false;
+                    }
+                    continue;
+                }
 
                 var normPath = FilePolicy.Normalize(resolvedPath);
                 string? matchedRoot = null;
@@ -754,6 +925,11 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
 
                 string kind;
                 if ((record.Reason & UsnJournalReader.USN_REASON_FILE_DELETE) != 0)
+                {
+                    kind = "Delete";
+                }
+                else if ((record.Reason & UsnJournalReader.USN_REASON_RENAME_OLD_NAME) != 0
+                    && (record.Reason & (UsnJournalReader.USN_REASON_RENAME_NEW_NAME | UsnJournalReader.USN_REASON_FILE_CREATE)) == 0)
                 {
                     kind = "Delete";
                 }
@@ -775,20 +951,29 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             }
 
             var batch = byPath.Values.ToList();
+            int dropped = 0;
             if (batch.Count > 0)
             {
                 await repository.EnqueueIndexTasksAsync(batch, cancellationToken).ConfigureAwait(false);
-                var dropped = await repository.TrimTasksAsync(maxQueueTasks, cancellationToken).ConfigureAwait(false);
+                dropped = await repository.TrimTasksAsync(maxQueueTasks, cancellationToken).ConfigureAwait(false);
                 if (dropped > 0) Interlocked.Add(ref overflowDropped, dropped);
             }
-
-            try
+            if (dropped > 0)
             {
-                await checkpointRepo.SaveUsnCheckpointAsync(volumeSerial, currentJournalIdHex, nextUsn.ToString(), now, cancellationToken).ConfigureAwait(false);
+                UsnState = "usn_partial(queue-overflow)";
+                return false;
             }
-            catch (Exception ex)
+
+            if (allowCheckpointSave)
             {
-                onError?.Invoke(ex);
+                try
+                {
+                    await checkpointRepo.SaveUsnCheckpointAsync(volumeSerial, currentJournalIdHex, nextUsn.ToString(), now, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    onError?.Invoke(ex);
+                }
             }
 
             foreach (var (rawRoot, _) in volumeRoots)
@@ -802,44 +987,6 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         finally
         {
             usnReader.ClearCache();
-        }
-    }
-
-    private async Task TryRecordUsnCheckpointAsync(string normRoot, CancellationToken cancellationToken)
-    {
-        try
-        {
-            usnReader.ClearCache();
-            if (repository is IUsnCheckpointRepository checkpointRepo &&
-                usnReader.IsNtfsVolume(normRoot, out var volumeSerial) &&
-                !string.IsNullOrEmpty(volumeSerial))
-            {
-                var (queryOk, queryInfo, queryError) = usnReader.QueryJournal(normRoot);
-                if (!queryOk || queryInfo is null)
-                {
-                    // Opening a volume for USN reads needs administrator rights (verified: a standard-user token gets ERROR_ACCESS_DENIED),
-                    // so no checkpoint can ever be recorded. Report the real cause instead of a perpetual "missing-checkpoint".
-                    if (UsnState is "usn_unavailable(missing-checkpoint)" or "not-attempted")
-                        UsnState = $"usn_unavailable({queryError ?? "query-failed"})";
-                }
-                else
-                {
-                    await checkpointRepo.SaveUsnCheckpointAsync(
-                        volumeSerial,
-                        queryInfo.JournalId.ToString("X16"),
-                        queryInfo.NextUsn.ToString(),
-                        DateTimeOffset.UtcNow,
-                        cancellationToken).ConfigureAwait(false);
-                    if (UsnState is "not-attempted" or "starting" or "manual-mode")
-                    {
-                        UsnState = "active";
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            onError?.Invoke(ex);
         }
     }
 
@@ -1103,6 +1250,9 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
 
     public Task<int> CountRetryableFailedTasksAsync(CancellationToken cancellationToken = default) =>
         repository.CountRetryableFailedTasksAsync(cancellationToken);
+
+    public Task<DateTimeOffset?> GetNextRetryableDueUtcAsync(CancellationToken cancellationToken = default) =>
+        repository.GetNextRetryableDueUtcAsync(cancellationToken);
 
     public async Task<IndexingQueueStatus> GetIndexingQueueStatusAsync(
         IReadOnlyList<IndexBudgetState>? budgets = null,

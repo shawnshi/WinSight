@@ -58,6 +58,7 @@ public partial class App : Application
                 concrete.SettingsSaved += saved =>
                 {
                     ApplyAutostart(saved.OpenAtLogin);
+                    dispatcherQueue?.TryEnqueue(() => quickSearchWindow?.ApplyTheme(saved.Theme));
                     _ = ProvisionExecutionProvidersAsync(saved.InstallExecutionProviders);
                 };
             // Downloads components over the network, so it is gated by the user's setting and backs off after failures.

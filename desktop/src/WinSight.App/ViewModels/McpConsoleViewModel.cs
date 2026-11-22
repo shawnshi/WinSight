@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using WinSight.App.Services;
 using WinSight.Core;
 
 namespace WinSight.App.ViewModels;
@@ -24,6 +25,11 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     private string selectedClient = "claude";
     private string clientPathHint = @"%APPDATA%\Claude\claude_desktop_config.json";
     private string bridgeHealthStatus = "";
+    private string rawStdioSnippet = "";
+    private bool hasMaintenanceGrant;
+    private string maintenanceGrantStatus = "正在读取维护授权状态…";
+    private string serviceBadgeText = "正在检查 MCP 状态…";
+    private bool isServiceEnabled;
 
     public McpConsoleViewModel(IMcpBackend backend)
     {
@@ -36,6 +42,12 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     public IReadOnlyList<string> Notes => notes;
     public string ActionResult => actionResult;
     public bool CanDrain => !busy;
+    public bool CanManageGrant => !busy;
+    public bool HasMaintenanceGrant => hasMaintenanceGrant;
+    public string MaintenanceGrantStatus => maintenanceGrantStatus;
+    public string ServiceBadgeText => serviceBadgeText;
+    public bool IsServiceEnabled => isServiceEnabled;
+    public bool IsServiceNotEnabled => !isServiceEnabled;
     public string ConfigSnippet => configSnippet;
     public string CopyFeedback => copyFeedback;
     public string ClientPathHint => clientPathHint;
@@ -63,46 +75,38 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
 
     public void UpdateSnippet()
     {
-        var appDir = AppContext.BaseDirectory;
-        var bridge = Path.Combine(appDir, "bridge", "winsight-mcp.exe");
-        if (!File.Exists(bridge))
+        if (string.IsNullOrWhiteSpace(rawStdioSnippet))
         {
-            var defaultInstall = @"C:\Program Files\WinSight\bridge\winsight-mcp.exe";
-            if (File.Exists(defaultInstall)) bridge = defaultInstall;
+            configSnippet = "// 正在从活跃后台读取真实索引与数据目录配置…";
+            Raise(nameof(ConfigSnippet));
+            return;
         }
 
-        var indexDir = "D:\\WinSightIndex";
-        try
+        if (string.Equals(selectedClient, "vscode", StringComparison.Ordinal))
         {
-            var prop = backend.GetType().GetProperty("IndexDirectory");
-            if (prop?.GetValue(backend) is string dir && !string.IsNullOrWhiteSpace(dir))
-                indexDir = dir;
+            try
+            {
+                var parsed = JsonNode.Parse(rawStdioSnippet) as JsonObject;
+                if (parsed?["mcpServers"]?["winsight"] is JsonObject entry)
+                {
+                    var cloned = entry.DeepClone().AsObject();
+                    cloned["type"] = "stdio";
+                    var doc = new JsonObject
+                    {
+                        ["servers"] = new JsonObject
+                        {
+                            ["winsight"] = cloned
+                        }
+                    };
+                    configSnippet = doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                    Raise(nameof(ConfigSnippet));
+                    return;
+                }
+            }
+            catch (JsonException) { }
         }
-        catch { }
-        var indexPath = Path.Combine(indexDir, "index.sqlite");
 
-        var rootKey = selectedClient == "vscode" ? "servers" : "mcpServers";
-        var entry = new JsonObject
-        {
-            ["command"] = bridge,
-            ["args"] = new JsonArray
-            {
-                "--index",
-                indexPath,
-                "--stdio"
-            }
-        };
-        if (selectedClient == "vscode") entry["type"] = "stdio";
-
-        var doc = new JsonObject
-        {
-            [rootKey] = new JsonObject
-            {
-                ["winsight"] = entry
-            }
-        };
-
-        configSnippet = doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        configSnippet = rawStdioSnippet;
         Raise(nameof(ConfigSnippet));
     }
 
@@ -126,15 +130,32 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         Raise(nameof(BridgeHealthStatus));
     }
 
+    public async Task CopyConfigAsync()
+    {
+        if (string.IsNullOrWhiteSpace(rawStdioSnippet))
+        {
+            await RefreshAsync();
+        }
+        CopyConfig();
+    }
+
     public void CopyConfig()
     {
+        if (string.IsNullOrWhiteSpace(rawStdioSnippet))
+        {
+            copyFeedback = "配置仍在加载中，请稍候再试。";
+            Raise(nameof(CopyFeedback));
+            return;
+        }
         if (string.IsNullOrWhiteSpace(configSnippet)) UpdateSnippet();
 #if WINDOWS
-        var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        dataPackage.SetText(configSnippet);
-        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
+        if (UiErrorGuard.TrySetClipboardText(configSnippet, "McpConsoleViewModel.CopyConfig", out var clipErr))
+            copyFeedback = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至客户端配置文件中。";
+        else
+            copyFeedback = "写入剪贴板失败，请直接从上方文本框复制：" + clipErr;
+#else
+        copyFeedback = "✓ 已生成最新 MCP 配置。";
 #endif
-        copyFeedback = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至 Claude Desktop 或 Cursor 配置文件中。";
         Raise(nameof(CopyFeedback));
     }
 
@@ -142,6 +163,37 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     {
         try
         {
+            var snippet = await backend.GetMcpClientConfigSnippetAsync("stdio");
+            if (!string.IsNullOrWhiteSpace(snippet))
+            {
+                rawStdioSnippet = snippet;
+                UpdateSnippet();
+            }
+
+            var bridgeFound = new[]
+            {
+                Path.Combine(AppContext.BaseDirectory, "bridge", "winsight-mcp.exe"),
+                @"C:\Program Files\WinSight\bridge\winsight-mcp.exe"
+            }.Any(File.Exists);
+            bool mcpEnabled = backend is ISettingsBackend settingsBackend
+                && (await settingsBackend.LoadSettingsAsync()).EnableMcpServer;
+            isServiceEnabled = bridgeFound && mcpEnabled;
+            serviceBadgeText = !bridgeFound
+                ? "未检测到桥接程序"
+                : mcpEnabled
+                    ? "MCP 服务已启用"
+                    : "MCP 服务已禁用（设置中开启）";
+            Raise(nameof(IsServiceEnabled));
+            Raise(nameof(IsServiceNotEnabled));
+            Raise(nameof(ServiceBadgeText));
+
+            var grant = await backend.GetMaintenanceGrantAsync();
+            var grantPreview = string.IsNullOrWhiteSpace(grant) ? null : grant.Trim();
+            hasMaintenanceGrant = grantPreview is not null;
+            maintenanceGrantStatus = grantPreview is not null
+                ? $"✓ 已签发维护授权（{grantPreview[..Math.Min(8, grantPreview.Length)]}…）：外部智能体可对已授权目录提交维护请求。"
+                : "未签发维护授权（只读模式：index_directory 请求将被拒绝）。";
+
             var status = await backend.GetMcpConsoleStatusAsync();
             if (status is null) { summary = "当前构建未启用 MCP 桥接状态查询。"; recent = Array.Empty<string>(); notes = Array.Empty<string>(); }
             else
@@ -162,12 +214,49 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
             summary = "Reading the MCP state failed: " + error.Message;
         }
         Raise(nameof(Summary)); Raise(nameof(Recent)); Raise(nameof(Notes));
+        Raise(nameof(HasMaintenanceGrant)); Raise(nameof(MaintenanceGrantStatus)); Raise(nameof(CanManageGrant));
+    }
+
+    public async Task GrantMaintenanceAsync()
+    {
+        if (busy) return;
+        busy = true; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant));
+        try
+        {
+            var id = await backend.GrantMaintenanceAsync();
+            actionResult = id is null
+                ? "当前构建不支持签发维护授权。"
+                : $"已创建维护授权（{id[..Math.Min(8, id.Length)]}…），权限已限制为仅当前用户独占读写。";
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            actionResult = "签发维护授权失败：" + error.Message;
+        }
+        finally { busy = false; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant)); Raise(nameof(ActionResult)); }
+        await RefreshAsync();
+    }
+
+    public async Task RevokeMaintenanceAsync()
+    {
+        if (busy) return;
+        busy = true; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant));
+        try
+        {
+            await backend.RevokeMaintenanceAsync();
+            actionResult = "已吊销维护授权，所有待处理及后续维护请求将被拒绝。";
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            actionResult = "吊销维护授权失败：" + error.Message;
+        }
+        finally { busy = false; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant)); Raise(nameof(ActionResult)); }
+        await RefreshAsync();
     }
 
     public async Task DrainAsync()
     {
         if (busy) return;
-        busy = true; Raise(nameof(CanDrain));
+        busy = true; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant));
         try
         {
             var outcomes = await backend.DrainMaintenanceJobsAsync();
@@ -177,7 +266,7 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         {
             actionResult = "处理维护请求失败：" + error.Message;
         }
-        finally { busy = false; Raise(nameof(CanDrain)); Raise(nameof(ActionResult)); }
+        finally { busy = false; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant)); Raise(nameof(ActionResult)); }
         await RefreshAsync();
     }
 

@@ -389,15 +389,17 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             throw new InvalidDataException("Native format marker changed; refusing writes.");
         var touchedPaths = action(connection, tx);
         ct.ThrowIfCancellationRequested();
+        VectorEffect effectiveEffect = effect == VectorEffect.None && touchedPaths.Count > 0 ? VectorEffect.Files : effect;
+        bool effectiveInvalidatesLexical = invalidatesLexical || (effect == VectorEffect.None && touchedPaths.Count > 0);
         // Gate concurrent WAL readers against any vector/header commit window (R2-BLK-01):
         // mark write-in-flight and advance vectorWriteSeq BEFORE tx.Commit(), then finalize dirty state AFTER Commit.
-        if (effect != VectorEffect.None)
+        if (effectiveEffect != VectorEffect.None)
         {
             lock (vectorCacheSync)
             {
                 inflightVectorWrites++;
                 vectorWriteSeq++;
-                if (invalidatesLexical)
+                if (effectiveInvalidatesLexical)
                 {
                     lexicalWriteSeq++;
                     lastWordEvidence = null;
@@ -412,25 +414,25 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         finally
         {
-            if (effect != VectorEffect.None)
+            if (effectiveEffect != VectorEffect.None)
             {
                 lock (vectorCacheSync)
                 {
                     inflightVectorWrites--;
                     vectorWriteSeq++;
-                    if (invalidatesLexical)
+                    if (effectiveInvalidatesLexical)
                     {
                         lexicalWriteSeq++;
                         lastWordEvidence = null;
                     }
-                    if (!committed || effect == VectorEffect.All)
+                    if (!committed || effectiveEffect == VectorEffect.All)
                     {
                         vectorCache = null;
                         vectorCacheSeq = vectorWriteSeq;
                         dirtyVectorPaths.Clear();
                         dirtyVectorSeqs.Clear();
                     }
-                    else if (effect == VectorEffect.Files && vectorCache is not null)
+                    else if (effectiveEffect == VectorEffect.Files && vectorCache is not null)
                     {
                         foreach (var path in touchedPaths)
                         {
@@ -450,13 +452,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => ReadFiles(db, tx, true, cancellationToken)), cancellationToken);
 
     public Task<IReadOnlyList<IndexedFile>> ReadFileHeadersAsync(CancellationToken cancellationToken = default) =>
-        RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => (IReadOnlyList<IndexedFile>)ReadHeaders(db, tx, cancellationToken, includeInfo: false)), cancellationToken);
+        RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => (IReadOnlyList<IndexedFile>)ReadHeaders(db, tx, cancellationToken, includeInfo: true, stripAnchors: true)), cancellationToken);
 
     public Task<IReadOnlyList<IndexedFile>> ReadFileHeadersByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(paths);
         if (paths.Count == 0) return Task.FromResult<IReadOnlyList<IndexedFile>>([]);
-        return RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => (IReadOnlyList<IndexedFile>)ReadHeaders(db, tx, cancellationToken, includeInfo: true, paths: paths)), cancellationToken);
+        return RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => (IReadOnlyList<IndexedFile>)ReadHeaders(db, tx, cancellationToken, includeInfo: true, paths: paths, stripAnchors: true)), cancellationToken);
     }
 
     public Task<IndexedFile?> GetFileAsync(string path, CancellationToken cancellationToken = default)
@@ -498,14 +500,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     }
 
     private static List<IndexedFile> ReadHeaders(SqliteConnection db, SqliteTransaction tx, CancellationToken ct,
-        string? path = null, IReadOnlyCollection<long>? ids = null, bool includeInfo = true, IReadOnlyCollection<string>? paths = null)
+        string? path = null, IReadOnlyCollection<long>? ids = null, bool includeInfo = true, IReadOnlyCollection<string>? paths = null,
+        bool stripAnchors = false)
     {
         var files = new List<IndexedFile>();
         string scope = path != null ? " WHERE path=$path"
             : ids != null ? " WHERE id IN (SELECT value FROM json_each($ids))"
             : paths != null ? " WHERE path IN (SELECT value FROM json_each($paths))"
             : "";
-        string infoCol = includeInfo ? "info" : "NULL";
+        string infoCol = !includeInfo
+            ? "NULL"
+            : stripAnchors
+                ? "CASE WHEN info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND json_valid(info) THEN NULLIF(json_remove(info, '$._sourceAnchorsV1'), '{}') ELSE info END"
+                : "info";
         using var cmd = Command(db, tx, "SELECT id,path,kind,size,mtime,state,detail," + infoCol + " FROM files" + scope + " ORDER BY id",
             ("$path", path),
             ("$ids", ids == null ? null : JsonSerializer.Serialize(ids)),
@@ -579,9 +586,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return RunAsync(() =>
         {
             if (isPendingMarkerOnly)
-                Write(cancellationToken, (db, tx) => { UpsertFileInternal(db, tx, file, cancellationToken); return Array.Empty<string?>(); }, VectorEffect.None, invalidatesLexical: false);
+                Write(cancellationToken, (db, tx) => UpsertFileInternal(db, tx, file, cancellationToken), VectorEffect.None, invalidatesLexical: false);
             else
-                Write(cancellationToken, (db, tx) => UpsertFileInternal(db, tx, file, cancellationToken), VectorEffect.Files, file.Path);
+                Write(cancellationToken, (db, tx) =>
+                {
+                    var deletedDuplicates = UpsertFileInternal(db, tx, file, cancellationToken);
+                    if (deletedDuplicates.Count == 0) return [file.Path];
+                    deletedDuplicates.Add(file.Path);
+                    return deletedDuplicates;
+                }, VectorEffect.Files);
             return 0;
         }, cancellationToken);
     }
@@ -604,18 +617,33 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             fields.Count > 0 ? fields : null);
     }
 
-    private static void UpsertFileInternal(SqliteConnection db, SqliteTransaction tx, IndexedFile file, CancellationToken ct)
+    private static List<string> UpsertFileInternal(SqliteConnection db, SqliteTransaction tx, IndexedFile file, CancellationToken ct)
     {
         if (file.Segments.Any(s => s.Vector != null) && string.IsNullOrWhiteSpace(Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string))
             throw new InvalidDataException("Set profile_id before storing any vectors.");
+        var deletedCaseDuplicates = new List<string>();
         var existing = Scalar(db, tx, "SELECT id FROM files WHERE path=$path", ("$path", file.Path));
         if (file.Id != 0 && (existing == null || Convert.ToInt64(existing) != file.Id)) throw new InvalidDataException("File ID does not belong to this path.");
+        if (file.Id == 0 && existing is null)
+        {
+            using (var dupCmd = Command(db, tx, "SELECT path FROM files WHERE path COLLATE WINSIGHT_PATH = $path AND path <> $path", ("$path", file.Path)))
+            using (var dupRows = dupCmd.ExecuteReader())
+            {
+                while (dupRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    deletedCaseDuplicates.Add(dupRows.GetString(0));
+                }
+            }
+            foreach (var dupPath in deletedCaseDuplicates)
+                DeleteFileInternal(db, tx, dupPath);
+        }
         if (file.State == "pending" && file.Detail is null && file.Info is null && file.Segments.Count == 0)
         {
             Execute(db, tx, "INSERT INTO files(path,kind,size,mtime,inode,device,state,detail,info,indexed_at) VALUES($path,$kind,$size,$mtime,0,0,$state,$detail,$info,$now) " +
                 "ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime=excluded.mtime,state=excluded.state,detail=excluded.detail,info=coalesce(excluded.info,files.info),indexed_at=excluded.indexed_at",
                 ("$path", file.Path), ("$kind", file.Kind), ("$size", file.Size), ("$mtime", file.ModifiedTime), ("$state", file.State), ("$detail", file.Detail), ("$info", file.Info), ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0));
-            return;
+            return deletedCaseDuplicates;
         }
         Execute(db, tx, "INSERT INTO files(path,kind,size,mtime,inode,device,state,detail,info,indexed_at) VALUES($path,$kind,$size,$mtime,0,0,$state,$detail,$info,$now) " +
             "ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime=excluded.mtime,state=excluded.state,detail=excluded.detail,info=excluded.info,indexed_at=excluded.indexed_at",
@@ -697,6 +725,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             if (anchors.Count != 0) metadata.Add("_sourceAnchorsV1", JsonSerializer.SerializeToNode(anchors, CompactAnchorJson));
             Execute(db, tx, "UPDATE files SET info=$info WHERE id=$id", ("$info", metadata.ToJsonString()), ("$id", id));
         }
+        return deletedCaseDuplicates;
     }
 
     public Task DeleteFileAsync(string path, CancellationToken cancellationToken = default)
@@ -1021,14 +1050,18 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             Write(cancellationToken, (db, tx) =>
             {
-                if (!string.IsNullOrEmpty(tombstone) && !string.Equals(tombstone, file.Path, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(tombstone) && !string.Equals(tombstone, file.Path, StringComparison.Ordinal))
                 {
                     DeleteFileInternal(db, tx, tombstone);
                     Execute(db, tx, "DELETE FROM index_tasks WHERE path=$tombstone", ("$tombstone", tombstone));
                 }
-                UpsertFileInternal(db, tx, file, cancellationToken);
+                var deletedDuplicates = UpsertFileInternal(db, tx, file, cancellationToken);
                 Execute(db, tx, "DELETE FROM index_tasks WHERE path=$taskPath", ("$taskPath", taskPath));
-            }, VectorEffect.Files, file.Path, tombstone);
+                if (deletedDuplicates.Count == 0) return [file.Path, tombstone];
+                deletedDuplicates.Add(file.Path);
+                if (!string.IsNullOrEmpty(tombstone)) deletedDuplicates.Add(tombstone);
+                return deletedDuplicates;
+            }, VectorEffect.Files);
             return 0;
         }, cancellationToken);
     }
@@ -1099,6 +1132,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     public Task<int> CountRetryableFailedTasksAsync(CancellationToken cancellationToken = default) =>
         RunAuxReadAsync((db, tx) =>
             Convert.ToInt32(Scalar(db, tx, "SELECT COUNT(*) FROM index_tasks WHERE state IN ('Failed', 'Deferred') AND attempts < 8") ?? 0), cancellationToken);
+
+    public Task<DateTimeOffset?> GetNextRetryableDueUtcAsync(CancellationToken cancellationToken = default) =>
+        RunAuxReadAsync((db, tx) =>
+        {
+            var raw = Scalar(db, tx, "SELECT MIN(due_utc) FROM index_tasks WHERE state IN ('Failed', 'Deferred') AND attempts < 8") as string;
+            return !string.IsNullOrWhiteSpace(raw) && DateTimeOffset.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var due)
+                ? (DateTimeOffset?)due
+                : null;
+        }, cancellationToken);
 
     public Task<IReadOnlyDictionary<string, int>> GetTaskCountsAsync(CancellationToken cancellationToken = default)
     {
@@ -1657,7 +1699,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private long TryGetConnDataVersion()
     {
         if (Volatile.Read(ref connection) is null) return -1;
-        if (!gate.Wait(50)) return -2;
+        if (!gate.Wait(0)) return -2;
         try
         {
             var conn = Volatile.Read(ref connection);
@@ -1747,8 +1789,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             if (cachedSnapshot is { } cached && cached.ReadVersion == version && dirtySnapshot.Length == 0)
             {
                 compactIndex = cached.Index;
-                if (connVersion < 0 && cached.ConnVersion >= 0 && TryGetConnDataVersion() == cached.ConnVersion)
-                    connVersion = cached.ConnVersion;
+                if (connVersion < 0 && cached.ConnVersion >= 0)
+                {
+                    long probeConnVersion = connVersionAtPin == -2 ? TryGetConnDataVersion() : connVersionAtPin;
+                    if (probeConnVersion == cached.ConnVersion
+                        || (probeConnVersion == -2 && IsVectorSeqUnchanged(seqBefore)))
+                        connVersion = cached.ConnVersion;
+                }
             }
             else if (cachedSnapshot is { } cachedDirty && dirtySnapshot.Length != 0
                 && cachedDirty.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == cachedDirty.ConnVersion)
@@ -1888,15 +1935,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
 
             Dictionary<long, IndexedFile> remainingFiles = pathEligibleFiles;
-            if (!hasNonPathFilter && plan.Literals.Length > 0)
+            if (!hasNonPathFilter && plan.StrictLiterals.Length > 0)
             {
-                long fullMask = plan.Literals.Length >= 64 ? -1L : (1L << plan.Literals.Length) - 1;
+                long fullMask = plan.StrictLiterals.Length >= 64 ? -1L : (1L << plan.StrictLiterals.Length) - 1;
                 var pathMatchedFids = new List<long>();
                 remainingFiles = new Dictionary<long, IndexedFile>();
                 bool anyPartialPathMatch = false;
                 foreach (var kv in pathEligibleFiles)
                 {
-                    long pMask = DocumentSearchQuery.PathLiteralMask(kv.Value.Path, plan.Literals);
+                    long pMask = DocumentSearchQuery.PathLiteralMask(kv.Value.Path, plan.StrictLiterals);
                     if (pMask == fullMask)
                         pathMatchedFids.Add(kv.Key);
                     else
@@ -1921,10 +1968,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 }
                 if (remainingFiles.Count == 0) return allowed;
 
-                var litSubTokens = SearchText.Words(string.Join(' ', plan.Literals));
+                var litSubTokens = SearchText.Words(string.Join(' ', plan.StrictLiterals));
                 if (litSubTokens.Length > 0)
                 {
-                    string litOp = anyPartialPathMatch && plan.Literals.Length > 1 ? " OR " : " ";
+                    string litOp = anyPartialPathMatch && plan.StrictLiterals.Length > 1 ? " OR " : " ";
                     string litQuery = string.Join(litOp, litSubTokens.Select(SearchText.Quote));
                     using var ftsLitCmd = Command(db, tx,
                         "SELECT s.id, s.file, s.excerpt FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH $litQ AND s.vec IS NOT NULL",
@@ -1937,7 +1984,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         long fid = ftsLitRows.GetInt64(1);
                         if (!remainingFiles.TryGetValue(fid, out var file)) continue;
                         string? excerpt = Text(ftsLitRows, 2);
-                        if (DocumentSearchQuery.LiteralMask(excerpt, file.Path, plan.Literals) == fullMask)
+                        if (DocumentSearchQuery.LiteralMask(excerpt, file.Path, plan.StrictLiterals) == fullMask)
                             allowed.Add(segId);
                     }
                     return allowed;
@@ -1945,7 +1992,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
 
             var anchorsCache = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>();
-            bool needAnchorInfo = hasNonPathFilter || plan.Literals.Length > 0;
+            bool needAnchorInfo = hasNonPathFilter || plan.StrictLiterals.Length > 0;
             bool useTargetedFileScope = remainingFiles.Count < scopedFiles.Count || remainingFiles.Count <= 2048;
             if (needAnchorInfo)
             {
@@ -1979,7 +2026,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (!remainingFiles.TryGetValue(fid, out var file)) continue;
                 string? excerpt = Text(rows, 2);
                 SourceAnchor? source = anchorsCache.TryGetValue(fid, out var map) ? map.GetValueOrDefault(segId) : null;
-                if (plan.Matches(file.Path, file.Info, source, excerpt))
+                if (plan.Matches(file.Path, file.Info, source, excerpt, strictLiteralsOnly: true))
                     allowed.Add(segId);
             }
             return allowed;
@@ -2758,8 +2805,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }, VectorEffect.All, invalidatesLexical: migratedFtsSeg);
 
             // Full VACUUM repacks partially-empty B-tree pages left behind by in-place vec/c2/info updates,
-            // which PRAGMA incremental_vacuum alone cannot compact.
-            Execute(connection, null, "VACUUM;");
+            // which PRAGMA incremental_vacuum alone cannot compact. Acquire reader gates in canonical lock order
+            // (gate -> readGate -> auxReadGate) so read/aux connections cannot contend on schema/file locks during VACUUM.
+            bool readAcquired = false;
+            bool auxAcquired = false;
+            try
+            {
+                readGate.Wait(cancellationToken);
+                readAcquired = true;
+                auxReadGate.Wait(cancellationToken);
+                auxAcquired = true;
+                Execute(connection, null, "VACUUM;");
+            }
+            finally
+            {
+                if (auxAcquired) auxReadGate.Release();
+                if (readAcquired) readGate.Release();
+            }
             long pagesAfter = Convert.ToInt64(Scalar(connection, null, "PRAGMA page_count"));
             long freelistAfter = Convert.ToInt64(Scalar(connection, null, "PRAGMA freelist_count"));
             long reclaimedPages = Math.Max(0, pagesBefore - pagesAfter);

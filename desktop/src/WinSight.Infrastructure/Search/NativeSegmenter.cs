@@ -35,7 +35,7 @@ public static class NativeSegmenter
         };
         foreach (var candidate in candidates)
             if (File.Exists(candidate)) return NativeLibrary.Load(candidate);
-        return 0;
+        throw new DllNotFoundException($"Pinned native library '{Library}.dll' not found under '{AppContext.BaseDirectory}'.");
     }
 
     public static bool IsAvailable
@@ -43,7 +43,7 @@ public static class NativeSegmenter
         get
         {
             try { _ = Handle.Value; return true; }
-            catch (Exception error) when (error is DllNotFoundException or FileNotFoundException or EntryPointNotFoundException or SegmenterUnavailableException) { return false; }
+            catch (Exception error) when (error is DllNotFoundException or FileNotFoundException or EntryPointNotFoundException or BadImageFormatException or SegmenterUnavailableException) { return false; }
         }
     }
 
@@ -103,7 +103,7 @@ public static class NativeSegmenter
         {
             lock (Gate) { return Handle.Value; }
         }
-        catch (Exception error) when (error is DllNotFoundException or FileNotFoundException or EntryPointNotFoundException or SegmenterUnavailableException)
+        catch (Exception error) when (error is DllNotFoundException or FileNotFoundException or EntryPointNotFoundException or BadImageFormatException or SegmenterUnavailableException)
         {
             throw new SegmenterUnavailableException("The Chinese segmenter library is not available.", error);
         }
@@ -118,15 +118,19 @@ public static class NativeSegmenter
         return handle;
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ws_segment_new(byte[] dictJsonUtf8, nuint length, out IntPtr handle);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern int ws_segment_text_ex(IntPtr handle, byte[] textUtf8, nuint length, uint mode, out IntPtr tokens, out nuint tokenLength);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ws_segment_free_tokens(IntPtr tokens, nuint length);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory)]
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ws_segment_free(IntPtr handle);
 }

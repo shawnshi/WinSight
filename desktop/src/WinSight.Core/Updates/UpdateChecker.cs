@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 
 namespace WinSight.Core.Updates;
@@ -22,7 +23,7 @@ public static class UpdateChecker
         if (!SemanticVersion.TryParse(currentVersion, out var current)) return Fail("The installed version could not be read: " + currentVersion);
         try
         {
-            using var owned = handler is null ? new SocketsHttpHandler { AllowAutoRedirect = true, MaxAutomaticRedirections = 3 } : null;
+            using var owned = handler is null ? CreateSafeHandler() : null;
             using var client = new HttpClient(handler ?? owned!, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(15) };
             using var request = new HttpRequestMessage(HttpMethod.Get, feedUrl);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
@@ -56,6 +57,114 @@ public static class UpdateChecker
     }
 
     public static bool IsHttpsUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host);
+
+    internal static SocketsHttpHandler CreateSafeHandler() => new()
+    {
+        AllowAutoRedirect = true,
+        MaxAutomaticRedirections = 3,
+        UseProxy = false,
+        Proxy = null,
+        ConnectCallback = async (context, cancellationToken) =>
+        {
+            var host = context.DnsEndPoint.Host;
+            IPAddress[] addresses = IPAddress.TryParse(host, out var literal)
+                ? [literal]
+                : await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+            if (addresses.Length == 0)
+                throw new HttpRequestException("Host did not resolve to any IP address.");
+            foreach (var addr in addresses)
+            {
+                if (IsBlockedAddress(addr))
+                    throw new HttpRequestException("Refused connection to loopback, private, link-local, or non-routable IP address.");
+            }
+
+            Exception? lastError = null;
+            foreach (var addr in addresses)
+            {
+                var target = addr.IsIPv4MappedToIPv6 ? addr.MapToIPv4() : addr;
+                var socket = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(target, context.DnsEndPoint.Port), cancellationToken).ConfigureAwait(false);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch (SocketException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    socket.Dispose();
+                    lastError = ex;
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+            throw lastError ?? new HttpRequestException("Failed to connect to update host.");
+        }
+    };
+
+    internal static bool IsBlockedAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address)
+            || address.Equals(IPAddress.Any)
+            || address.Equals(IPAddress.IPv6Any)
+            || address.Equals(IPAddress.Broadcast)
+            || address.Equals(IPAddress.None))
+        {
+            return true;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var bytes = address.GetAddressBytes();
+            return bytes[0] == 0
+                || bytes[0] == 10
+                || (bytes[0] == 100 && (bytes[1] & 0xC0) == 64)
+                || bytes[0] == 127
+                || (bytes[0] == 169 && bytes[1] == 254)
+                || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+                || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0)
+                || (bytes[0] == 192 && bytes[1] == 168)
+                || (bytes[0] == 198 && (bytes[1] & 0xFE) == 18)
+                || bytes[0] >= 224;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast || address.IsIPv6Teredo)
+                return true;
+            var bytes = address.GetAddressBytes();
+            if ((bytes[0] & 0xFE) == 0xFC) return true; // fc00::/7 ULA
+            // Deprecated IPv4-compatible IPv6 prefix ::/96
+            if (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+                && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+                && bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0)
+            {
+                return true;
+            }
+            // Local NAT64 prefix 64:ff9b:1::/48 (RFC 8215)
+            if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4] == 0x00 && bytes[5] == 0x01)
+            {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+                && bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0)
+            {
+                return IsBlockedAddress(new IPAddress(bytes.AsSpan(12, 4)));
+            }
+            // 6to4 prefix 2002::/16
+            if (bytes[0] == 0x20 && bytes[1] == 0x02)
+            {
+                return IsBlockedAddress(new IPAddress(bytes.AsSpan(2, 4)));
+            }
+        }
+
+        return false;
+    }
 }
 
 /// <summary>Minimal SemVer 2 precedence: numeric core, a release outranks its prerelease, prerelease identifiers compare piecewise.</summary>

@@ -36,7 +36,7 @@ internal static class Program
             h.Media(); await h.Open(); Evidence.Assert(h.Events().Length==0,"Init launched a child");
             await h.Backend.GetStatusAsync(); await h.Backend.SearchAsync(new SearchRequest("synthetic",Mode:SearchMode.Keyword));
             Evidence.Assert(h.Events().Length==0 && !Directory.Exists(Path.Combine(h.Data,"media-tasks")),"Status/keyword search launched or made media workspace");
-            await Evidence.Throws(()=>h.Backend.SearchAsync(new SearchRequest("synthetic",Mode:SearchMode.Semantic)),e=>e is InvalidDataException && e.Message=="Index has no profile_id; legacy vectors cannot be assumed compatible. Reindex separately.");
+            await Evidence.Throws(()=>h.Backend.SearchAsync(new SearchRequest("synthetic",Mode:SearchMode.Semantic)),e=>e is InvalidDataException && e.Message=="Index has no profile_id; reindex separately.");
             Evidence.Assert(h.MediaEvents().Length==0 && !Directory.Exists(Path.Combine(h.Data,"media-tasks")),"Rejected empty-index semantic search launched media helper");
         });
         await Case("backend/code-and-document-regression-no-cli",async h=>

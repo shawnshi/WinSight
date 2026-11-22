@@ -1,8 +1,20 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using WinSight.Core;
+using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Configuration;
+using WinSight.Infrastructure.Extraction;
+using WinSight.Infrastructure.Indexing;
 using WinSight.Infrastructure.Runtime;
 using WinSight.Infrastructure.Storage;
+
+if (args.Length >= 1 && args[0] == "--preview-stdio")
+{
+    return await RunFakePreviewWorkerAsync(args);
+}
 
 var root = Path.Combine(Path.GetTempPath(), "WinSight.Native.Runtime.Tests", Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
@@ -213,6 +225,281 @@ try
     await OperabilityRegressions.RunAsync(Test, root);
     await SettingsRevisionRegressions.RunAsync(Test, root);
     await WsRegressions.RunAsync(Test, root, args.FirstOrDefault());
+    await Test("PHASE1-REBUILD-HONORS-EXCLUSIONS", async () =>
+    {
+        var rbRoot = Path.Combine(root, "p1-rebuild");
+        var data = Path.Combine(rbRoot, "data");
+        var docs = Path.Combine(rbRoot, "docs");
+        var skippedDir = Path.Combine(docs, "excluded");
+        Directory.CreateDirectory(skippedDir);
+        var allowed = FilePolicy.Normalize(Path.Combine(docs, "allowed.txt"));
+        var skipped = FilePolicy.Normalize(Path.Combine(skippedDir, "secret.txt"));
+        var ignoredExt = FilePolicy.Normalize(Path.Combine(docs, "ignored.log"));
+        await File.WriteAllTextAsync(allowed, "allowed rebuild token");
+        await File.WriteAllTextAsync(skipped, "excluded secret token");
+        await File.WriteAllTextAsync(ignoredExt, "ignored extension token");
+
+        await using (var seed = new SqliteIndexRepository(Path.Combine(data, "index", "index.sqlite")))
+        {
+            await seed.InitializeAsync();
+            await seed.SetMetaAsync("profile_id", "stale-profile");
+            await seed.UpsertFileAsync(new IndexedFile(0, allowed, "doc", 21, 1, "done", null, null, [new("chunk", "none", 1, null, "old")]));
+        }
+
+        var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false));
+        try
+        {
+            typeof(DesktopBackend).GetField("embeddings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .SetValue(backend, new Phase1FakeEmbeddings("fresh-profile"));
+            await backend.SaveSettingsAsync(new AppSettings
+            {
+                Folders = [docs],
+                Skipped = [skippedDir],
+                SkipTypes = ["log"],
+                SetUp = true,
+                BackgroundIndexingEnabled = false,
+                ProcessorOnly = false
+            });
+            Check(await backend.RebuildNeededAsync(), "Stale profile must require rebuild before StartRebuildAsync.");
+            await backend.StartRebuildAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (!timeout.IsCancellationRequested && (await backend.RebuildNeededAsync() || backend.RebuildStatus.StartsWith("running", StringComparison.OrdinalIgnoreCase)))
+                await Task.Delay(25, timeout.Token);
+            Check(!await backend.RebuildNeededAsync(), $"Rebuild did not complete cleanly (status={backend.RebuildStatus}).");
+            var allowedHits = await backend.SearchAsync(new SearchRequest("allowed", Mode: SearchMode.Keyword));
+            var skippedHits = await backend.SearchAsync(new SearchRequest("secret", Mode: SearchMode.Keyword));
+            var ignoredHits = await backend.SearchAsync(new SearchRequest("ignored", Mode: SearchMode.Keyword));
+            Check(allowedHits.Hits.Any(h => string.Equals(h.Path, allowed, StringComparison.OrdinalIgnoreCase)), "Rebuild lost allowed document.");
+            Check(skippedHits.Hits.Count == 0, "Rebuild indexed Skipped directory content.");
+            Check(ignoredHits.Hits.Count == 0, "Rebuild indexed SkipTypes extension content.");
+        }
+        finally
+        {
+            await backend.DisposeAsync();
+        }
+    });
+    await Test("PHASE1-MCP-SNIPPET-REAL-PATHS", async () =>
+    {
+        var mcpRoot = Path.Combine(root, "p1-mcp-snippet");
+        var data = Path.Combine(mcpRoot, "data");
+        var customIdx = Path.Combine(mcpRoot, "custom-idx");
+        Directory.CreateDirectory(customIdx);
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false));
+        await backend.SaveSettingsAsync(new AppSettings
+        {
+            Folders = [mcpRoot],
+            IndexDirectory = customIdx,
+            EnableMcpServer = true,
+            BackgroundIndexingEnabled = false,
+            SetUp = true
+        });
+        var snippet = await backend.GetMcpClientConfigSnippetAsync("stdio");
+        Check(!snippet.Contains("WinSightIndex", StringComparison.OrdinalIgnoreCase), "Snippet leaked hardcoded WinSightIndex placeholder: " + snippet);
+        Check(snippet.Contains(customIdx.Replace("\\", "\\\\"), StringComparison.OrdinalIgnoreCase) || snippet.Contains(customIdx, StringComparison.OrdinalIgnoreCase), "Snippet missing configured IndexDirectory: " + snippet);
+        Check(snippet.Contains(data.Replace("\\", "\\\\"), StringComparison.OrdinalIgnoreCase) || snippet.Contains(data, StringComparison.OrdinalIgnoreCase), "Snippet missing --data-dir path: " + snippet);
+        Check(snippet.Contains("--stdio", StringComparison.Ordinal), "Snippet missing --stdio flag: " + snippet);
+    });
+    await Test("PHASE1-BG-RECONCILE-MEDIA-UPGRADE", async () =>
+    {
+        var medRoot = Path.Combine(root, "p1-media-upgrade");
+        Directory.CreateDirectory(medRoot);
+        var wav = FilePolicy.Normalize(Path.Combine(medRoot, "clip.wav"));
+        var mp4 = FilePolicy.Normalize(Path.Combine(medRoot, "clip.mp4"));
+        var doc = FilePolicy.Normalize(Path.Combine(medRoot, "note.txt"));
+        await File.WriteAllBytesAsync(wav, new byte[64]);
+        await File.WriteAllBytesAsync(mp4, new byte[64]);
+        await File.WriteAllTextAsync(doc, "unchanged doc");
+        double wavMtime = (new FileInfo(wav).LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds;
+        double mp4Mtime = (new FileInfo(mp4).LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds;
+        double docMtime = (new FileInfo(doc).LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds;
+
+        await using var repo = new SqliteIndexRepository(Path.Combine(medRoot, "upgrade.sqlite"));
+        await repo.InitializeAsync();
+        await repo.UpsertFileAsync(new IndexedFile(0, wav, "audio", 64, wavMtime, "skipped", "Media sampling is disabled; metadata only.", null, []));
+        await repo.UpsertFileAsync(new IndexedFile(0, mp4, "video", 64, mp4Mtime, "skipped", "Unsupported: native audio windows/video frame extraction is not implemented; no whole-file or filename-only semantic fallback.", null, []));
+        await repo.UpsertFileAsync(new IndexedFile(0, doc, "doc", 13, docMtime, "done", null, null, []));
+
+        await using var queue = new IncrementalIndexQueue(repo) { AuthorizedRoots = [medRoot] };
+        await queue.InitializeAsync();
+        await queue.ReconcileRootsAsync([medRoot], code: false, force: false, requireStabilization: true);
+        Check(await repo.GetTaskAsync(wav) is not null, "Background reconcile must enqueue legacy skipped audio row needing media sampling upgrade.");
+        Check(await repo.GetTaskAsync(mp4) is not null, "Background reconcile must enqueue deferred ContentExtractor skipped video row needing media sampling upgrade.");
+        Check(await repo.GetTaskAsync(doc) is null, "Unchanged doc row must not be needlessly re-enqueued.");
+    });
+    await Test("PHASE1-PREVIEW-CLIENT-CONCURRENT-RESET-AND-STALE-READLOOP", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-reset-ws");
+        Directory.CreateDirectory(previewWs);
+        await using var client = new PreviewServerClient(hostExe, previewWs);
+
+        int pid1 = ParsePidPayload(await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)), "ok:");
+        Check(IsProcessAlive(pid1), $"Worker {pid1} should be alive after startup.");
+
+        var unexpected = new ConcurrentBag<Exception>();
+        int stopHammer = 0;
+        int startedCount = 0;
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hammerTasks = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            bool signaled = false;
+            while (Volatile.Read(ref stopHammer) == 0)
+            {
+                if (!signaled)
+                {
+                    signaled = true;
+                    if (Interlocked.Increment(ref startedCount) == 8)
+                        allStarted.TrySetResult();
+                }
+                try
+                {
+                    await client.InvokeForTestAsync("slow-ping", "req", TimeSpan.FromSeconds(5));
+                }
+                catch (IOException)
+                {
+                    // Expected across the reset boundary.
+                }
+                catch (Exception ex)
+                {
+                    unexpected.Add(ex);
+                    break;
+                }
+            }
+        })).ToArray();
+
+        await allStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(30);
+        await Throws<TimeoutException>(() => client.InvokeForTestAsync("hang", "req", TimeSpan.FromMilliseconds(250)));
+        await Task.Delay(100);
+        Volatile.Write(ref stopHammer, 1);
+        await Task.WhenAll(hammerTasks);
+
+        if (!unexpected.IsEmpty)
+            throw new InvalidOperationException($"Concurrent preview reset threw unexpected exception(s): {string.Join("; ", unexpected.Select(e => $"{e.GetType().Name}: {e.Message}"))}");
+        Check(!IsProcessAlive(pid1), $"Timed-out preview worker {pid1} should have exited before reset returned.");
+
+        var postReset = await Task.WhenAll(Enumerable.Range(0, 8)
+            .Select(_ => client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5))));
+        var postPids = postReset.Select(p => ParsePidPayload(p, "ok:")).ToArray();
+        Check(postPids.All(p => p != pid1 && p == postPids[0]),
+            $"All 8 post-reset calls must succeed on a single replacement worker (old={pid1}, got={string.Join(",", postPids)}).");
+
+        await client.DisposeAsync();
+        Check(!IsProcessAlive(postPids[0]), $"Replacement worker {postPids[0]} leaked after DisposeAsync.");
+    });
+    await Test("PHASE1-PREVIEW-CLIENT-CONCURRENT-DISPOSE-NO-RACE", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-dispose-ws");
+        Directory.CreateDirectory(previewWs);
+        var client = new PreviewServerClient(hostExe, previewWs);
+
+        int pid1 = ParsePidPayload(await client.InvokeForTestAsync("slow-quit-arm", "req", TimeSpan.FromSeconds(5)), "armed:");
+        Check(IsProcessAlive(pid1), $"Armed worker {pid1} should be alive.");
+
+        var unexpected = new ConcurrentBag<Exception>();
+        int stopHammer = 0;
+        int startedCount = 0;
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var loops = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            bool signaled = false;
+            while (Volatile.Read(ref stopHammer) == 0)
+            {
+                if (!signaled)
+                {
+                    signaled = true;
+                    if (Interlocked.Increment(ref startedCount) == 8)
+                        allStarted.TrySetResult();
+                }
+                try
+                {
+                    await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5));
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Clean shutdown rejection.
+                }
+                catch (IOException)
+                {
+                    // Clean teardown rejection for in-flight calls.
+                }
+                catch (Exception ex)
+                {
+                    unexpected.Add(ex);
+                    break;
+                }
+            }
+        })).ToArray();
+
+        await allStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(30);
+        var disposeTask = client.DisposeAsync().AsTask();
+        await Task.Delay(250);
+        Volatile.Write(ref stopHammer, 1);
+        await Task.WhenAll(loops);
+        await disposeTask;
+
+        if (!unexpected.IsEmpty)
+            throw new InvalidOperationException($"Concurrent preview dispose threw unexpected exception(s): {string.Join("; ", unexpected.Select(e => $"{e.GetType().Name}: {e.Message}"))}");
+        await Throws<ObjectDisposedException>(() => client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)));
+        Check(!IsProcessAlive(pid1), $"Worker {pid1} still alive after DisposeAsync.");
+    });
+    await Test("PHASE1-PREVIEW-CLIENT-UNEXPECTED-EXIT-RECOVERY", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-crash-ws");
+        Directory.CreateDirectory(previewWs);
+        await using var client = new PreviewServerClient(hostExe, previewWs);
+
+        int pid1 = ParsePidPayload(await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)), "ok:");
+        await Throws<IOException>(() => client.InvokeForTestAsync("malformed-ok", "req", TimeSpan.FromSeconds(2)));
+        await Throws<IOException>(() => client.InvokeForTestAsync("crash", "req", TimeSpan.FromSeconds(5)));
+        Check(await WaitForProcessExitAsync(pid1, 3000), $"Crashed worker {pid1} failed to exit.");
+
+        int pid2 = ParsePidPayload(await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)), "ok:");
+        Check(pid2 != pid1 && IsProcessAlive(pid2), $"Client did not recover cleanly onto a new worker after crash (old={pid1}, new={pid2}).");
+
+        await client.DisposeAsync();
+        Check(!IsProcessAlive(pid2), $"Recovered worker {pid2} leaked after DisposeAsync.");
+    });
+    await Test("PHASE1-PREVIEW-CLIENT-STARTUP-HANG-DISPOSE-NO-DEADLOCK", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-hang-dispose-ws");
+        Directory.CreateDirectory(previewWs);
+        var pidFile = Path.Combine(previewWs, "hung.pid");
+        var client = new PreviewServerClient(hostExe, previewWs, TimeSpan.FromSeconds(15), ["--hang-startup", pidFile]);
+
+        var invokeTask = client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(15));
+        var deadline = Environment.TickCount64 + 3000;
+        while (!File.Exists(pidFile) && Environment.TickCount64 < deadline)
+            await Task.Delay(15);
+        Check(File.Exists(pidFile), "Hung startup worker never created pidFile.");
+        int hungPid = int.Parse(await File.ReadAllTextAsync(pidFile), CultureInfo.InvariantCulture);
+        Check(IsProcessAlive(hungPid), $"Hung startup worker {hungPid} should be alive before DisposeAsync.");
+
+        await Task.Delay(50);
+        var d1 = client.DisposeAsync().AsTask();
+        var d2 = client.DisposeAsync().AsTask();
+        await Task.WhenAll(d1, d2).WaitAsync(TimeSpan.FromSeconds(4));
+
+        await Throws<ObjectDisposedException>(() => invokeTask);
+        Check(!IsProcessAlive(hungPid), $"Hung startup worker {hungPid} leaked after DisposeAsync.");
+    });
+    await Test("PHASE1-PREVIEW-CLIENT-STARTUP-TIMEOUT-THROWS-TIMEOUTEXCEPTION", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-hang-timeout-ws");
+        Directory.CreateDirectory(previewWs);
+        var pidFile = Path.Combine(previewWs, "hung-timeout.pid");
+        await using var client = new PreviewServerClient(hostExe, previewWs, TimeSpan.FromMilliseconds(350), ["--hang-startup", pidFile]);
+
+        await Throws<TimeoutException>(() => client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)).WaitAsync(TimeSpan.FromSeconds(4)));
+        Check(File.Exists(pidFile), "Hung timeout worker never created pidFile.");
+        int hungPid = int.Parse(await File.ReadAllTextAsync(pidFile), CultureInfo.InvariantCulture);
+        Check(!IsProcessAlive(hungPid), $"Timed-out startup worker {hungPid} leaked.");
+    });
     await Test("VECTOR-CONTRACT", () =>
     {
         var valid = new float[768]; valid[0] = 1;
@@ -222,6 +509,199 @@ try
         valid[0] = float.NaN; ExpectInvalid(valid);
         valid[0] = 5; ExpectInvalid(valid);
         return Task.CompletedTask;
+    });
+    await Test("PHASE2-DIAGNOSTICS-REDACT-UNICODE-AND-SHORT-CJK", () =>
+    {
+        var sample = "profile=\"C:\\Users\\张伟\\docs\" escaped=\"C:\\\\Users\\\\\\u5f20\\u4f1f\\\\docs\" upper=\"\\u5F20\\u4F1F\" machine=\"WORKSTATION-01\"";
+        var redacted = DiagnosticsBundle.Redact(sample, @"C:\Users\张伟", "张伟", "WORKSTATION-01");
+        Check(!redacted.Contains("张伟", StringComparison.Ordinal), "Raw 2-char CJK user name leaked: " + redacted);
+        Check(!redacted.Contains("\\u5f20", StringComparison.OrdinalIgnoreCase), "Escaped CJK user name leaked: " + redacted);
+        Check(!redacted.Contains("WORKSTATION-01", StringComparison.OrdinalIgnoreCase), "Machine name leaked: " + redacted);
+        return Task.CompletedTask;
+    });
+    await Test("PHASE2-WATCHING-RECONFIG-AWAITED", async () =>
+    {
+        var caseDir = Path.Combine(root, "watching-reconfig");
+        var dataDir = Path.Combine(caseDir, "data");
+        var folder = Path.Combine(caseDir, "docs");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(folder);
+        var store = new JsonSettingsStore(Path.Combine(dataDir, "settings.json"));
+        await store.SaveAsync(new AppSettings
+        {
+            Folders = [folder],
+            IndexDirectory = Path.Combine(caseDir, "index"),
+            SetUp = true,
+            BackgroundIndexingEnabled = true
+        });
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: true));
+        var s1 = await backend.LoadSettingsAsync();
+        s1.Theme = "Dark";
+        await backend.SaveSettingsAsync(s1);
+        var s2 = await backend.LoadSettingsAsync();
+        s2.Theme = "Light";
+        await backend.SaveSettingsAsync(s2);
+        var loaded = await backend.LoadSettingsAsync();
+        Check(loaded.Theme == "Light", "Consecutive reconfig did not persist cleanly.");
+        var queueStatus = await backend.GetIndexingQueueStatusAsync();
+        Check(queueStatus.UsnState != "background-disabled", $"Watching did not re-arm cleanly after consecutive reconfig: {queueStatus.UsnState}");
+    });
+    await Test("PHASE3-UPDATECHECKER-SSRF-BLOCK", async () =>
+    {
+        var blocked = new[]
+        {
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+            "::1", "::", "::127.0.0.1", "::0.0.0.0", "fe80::1", "fc00::1", "fd12::1",
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+            "64:ff9b::10.0.0.1", "64:ff9b:1::1", "2002:0a00:0001::1"
+        };
+        foreach (var raw in blocked)
+        {
+            var addr = System.Net.IPAddress.Parse(raw);
+            Check(WinSight.Core.Updates.UpdateChecker.IsBlockedAddress(addr), $"Expected blocked IP {raw}");
+        }
+        var allowed = new[] { "1.1.1.1", "93.184.216.34", "2606:2800:220:1::1" };
+        foreach (var raw in allowed)
+        {
+            var addr = System.Net.IPAddress.Parse(raw);
+            Check(!WinSight.Core.Updates.UpdateChecker.IsBlockedAddress(addr), $"Public IP unexpectedly blocked: {raw}");
+        }
+        using var handler = WinSight.Core.Updates.UpdateChecker.CreateSafeHandler();
+        Check(!handler.UseProxy && handler.Proxy is null, "UpdateChecker handler must disable proxies to avoid bypassing ConnectCallback.");
+        var res = await WinSight.Core.Updates.UpdateChecker.CheckAsync("https://127.0.0.1:44444/feed.json", "1.3.0");
+        Check(!res.Checked && !res.UpdateAvailable, "Loopback HTTPS check should fail safely.");
+    });
+    await Test("PHASE3-JSON-SETTINGS-CONCURRENT-READ-REPLACE", async () =>
+    {
+        var caseDir = Path.Combine(root, "settings-fileshare");
+        Directory.CreateDirectory(caseDir);
+        var settingsPath = Path.Combine(caseDir, "settings.json");
+        var store = new JsonSettingsStore(settingsPath);
+        await store.SaveAsync(new AppSettings { Theme = "Dark" });
+
+        // Open a read handle matching JsonSettingsStore.LoadAsync (FileShare.Read | FileShare.Delete)
+        using var heldReader = new FileStream(settingsPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        var next = await store.LoadAsync();
+        next.Theme = "Light";
+        await store.SaveAsync(next);
+        var updated = await store.LoadAsync();
+        Check(updated.Theme == "Light" && updated.Revision == 2, "Settings replace failed while reader held delete-shared handle.");
+    });
+    await Test("PHASE3-SAVE-SETTINGS-ENGINE-RESET-ACCELERATOR", async () =>
+    {
+        var caseDir = Path.Combine(root, "accel-reset");
+        Directory.CreateDirectory(caseDir);
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(caseDir, EnableBackgroundIndexing: false));
+        AppSettings? eventSettings = null;
+        backend.SettingsSaved += s => eventSettings = s;
+
+        // Open repositories via CountFolderFilesAsync so engine reset must physically close/clear open handles.
+        _ = await backend.CountFolderFilesAsync(caseDir);
+        var reposField = typeof(DesktopBackend).GetField("repositories", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var repos = (System.Collections.IList)reposField.GetValue(backend)!;
+        Check(repos.Count > 0, "Expected open repository before engine reset.");
+
+        // While indexing controller has active work, engine-reset settings changes must fail closed.
+        var indexingField = typeof(DesktopBackend).GetField("indexing", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var controller = (IndexingController)indexingField.GetValue(backend)!;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeWork = controller.RunConcurrentAsync(async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        }, CancellationToken.None);
+        await entered.Task;
+        var sBlocked = await backend.LoadSettingsAsync();
+        sBlocked.Accelerator = "cpu";
+        await Throws<InvalidOperationException>(() => backend.SaveSettingsAsync(sBlocked));
+        release.TrySetResult();
+        await activeWork;
+
+        var s = await backend.LoadSettingsAsync();
+        s.Accelerator = "cpu";
+        await backend.SaveSettingsAsync(s);
+        var loaded = await backend.LoadSettingsAsync();
+        var embeddingsField = typeof(DesktopBackend).GetField("embeddings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        Check(loaded.Accelerator == "cpu" && eventSettings?.Accelerator == "cpu", "Accelerator update did not persist or notify cleanly.");
+        Check(repos.Count == 0 && embeddingsField.GetValue(backend) is null, "Accelerator change did not release repositories/embeddings.");
+        _ = await backend.CountFolderFilesAsync(caseDir);
+        Check(repos.Count > 0, "Backend failed to reopen repositories cleanly after engine reset.");
+    });
+    await Test("PHASE3-MIGRATE-INDEX-SERIALIZED", async () =>
+    {
+        var caseDir = Path.Combine(root, "migrate-serialized");
+        var dataDir = Path.Combine(caseDir, "data");
+        var oldIndex = Path.Combine(caseDir, "index-old");
+        var newIndex = Path.Combine(caseDir, "index-new");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(oldIndex);
+        await using (var repo = new SqliteIndexRepository(Path.Combine(oldIndex, "index.sqlite")))
+        {
+            await repo.InitializeAsync();
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/mig/doc.txt", "doc", 10, 1, "done", null, null,
+                [new("chunk", "none", 1, null, "migration content")]));
+        }
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        var store = new JsonSettingsStore(Path.Combine(dataDir, "settings.json"));
+        await store.SaveAsync(new AppSettings { IndexDirectory = oldIndex, SetUp = true, BackgroundIndexingEnabled = false });
+
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: false));
+
+        // Simulate in-flight migration flag and verify all mutating paths fail closed without racing.
+        var migField = typeof(DesktopBackend).GetField("migrationRunning", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        migField.SetValue(backend, 1);
+        try
+        {
+            var nested = await backend.MigrateIndexAsync(newIndex);
+            Check(nested is { Phase: "Refused" }, $"Expected Refused for concurrent MigrateIndexAsync, got {nested?.Phase}");
+            await Throws<InvalidOperationException>(() => backend.IndexAsync(new IndexRequest([caseDir])));
+            await Throws<InvalidOperationException>(() => backend.ResetFailedFilesAsync());
+            await Throws<InvalidOperationException>(() => backend.CompactDatabaseAsync());
+            await Throws<InvalidOperationException>(() => backend.BackfillMissingEmbeddingsAsync());
+        }
+        finally
+        {
+            migField.SetValue(backend, 0);
+        }
+
+        var outcome = await backend.MigrateIndexAsync(newIndex);
+        Check(outcome is { Phase: "Switched" }, $"Expected Switched outcome, got {outcome?.Phase}: {outcome?.Detail}");
+        var after = await backend.LoadSettingsAsync();
+        Check(string.Equals(after.IndexDirectory, newIndex, StringComparison.OrdinalIgnoreCase),
+            $"Settings IndexDirectory did not update to {newIndex}: {after.IndexDirectory}");
+    });
+    await Test("PHASE2-SECOND-FULL-INDEX-SHORTCIRCUITS-WITH-STRIPPED-HEADERS", async () =>
+    {
+        var caseDir = Path.Combine(root, "idx-shortcircuit");
+        var docsDir = Path.Combine(caseDir, "docs");
+        Directory.CreateDirectory(docsDir);
+        await File.WriteAllTextAsync(Path.Combine(docsDir, "alpha.txt"), "First indexed document about clinical workflow.");
+        await File.WriteAllTextAsync(Path.Combine(docsDir, "beta.txt"), "Second indexed document about hospital integration.");
+
+        var dbPath = Path.Combine(caseDir, "index.sqlite");
+        await using var repo = new SqliteIndexRepository(dbPath);
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", "phase2-idx-profile");
+
+        var extractor = new Phase2CountingAnchorExtractor(new ContentExtractor());
+        await using var embeddings = new Phase1FakeEmbeddings("phase2-idx-profile");
+        var indexing = new IndexingService(repo, extractor, embeddings);
+
+        await indexing.IndexAsync(new IndexRequest([docsDir], DeferComplexParse: false));
+        Check(extractor.Calls == 2, $"Expected 2 extractor calls on initial pass, got {extractor.Calls}.");
+
+        var headers = await repo.ReadFileHeadersAsync();
+        Check(headers.Count == 2, $"Expected 2 headers, got {headers.Count}.");
+        foreach (var h in headers)
+        {
+            Check(h.Info is not null && !h.Info.Contains("_sourceAnchorsV1", StringComparison.Ordinal),
+                "Header Info missing or still contains _sourceAnchorsV1.");
+        }
+
+        await indexing.IndexAsync(new IndexRequest([docsDir], DeferComplexParse: false));
+        Check(extractor.Calls == 2, $"Expected 2nd pass to short-circuit with stripped headers, got Calls={extractor.Calls}.");
     });
 }
 finally
@@ -256,4 +736,160 @@ static void ExpectInvalid(float[] vector)
     try { VectorContract.Validate(vector); }
     catch (InvalidDataException) { return; }
     throw new InvalidOperationException("Invalid vector accepted.");
+}
+static string ResolveSelfHostExecutable()
+{
+    var procPath = Environment.ProcessPath;
+    if (!string.IsNullOrEmpty(procPath)
+        && !string.Equals(Path.GetFileNameWithoutExtension(procPath), "dotnet", StringComparison.OrdinalIgnoreCase)
+        && File.Exists(procPath))
+    {
+        return procPath;
+    }
+    var appHost = Path.Combine(AppContext.BaseDirectory, "WinSight.Runtime.Tests.exe");
+    if (File.Exists(appHost))
+        return appHost;
+    throw new FileNotFoundException("Unable to resolve WinSight.Runtime.Tests apphost executable.", appHost);
+}
+static int ParsePidPayload(string payload, string prefix)
+{
+    Check(payload.StartsWith(prefix, StringComparison.Ordinal), $"Unexpected worker payload '{payload}'.");
+    int pid = int.Parse(payload[prefix.Length..], System.Globalization.CultureInfo.InvariantCulture);
+    Check(pid > 0, $"Invalid PID in payload '{payload}'.");
+    return pid;
+}
+static bool IsProcessAlive(int pid)
+{
+    try
+    {
+        using var proc = Process.GetProcessById(pid);
+        return !proc.HasExited;
+    }
+    catch (ArgumentException) { return false; }
+    catch (InvalidOperationException) { return false; }
+}
+static async Task<bool> WaitForProcessExitAsync(int pid, int timeoutMs)
+{
+    var deadline = Environment.TickCount64 + timeoutMs;
+    while (Environment.TickCount64 < deadline)
+    {
+        if (!IsProcessAlive(pid)) return true;
+        await Task.Delay(15);
+    }
+    return !IsProcessAlive(pid);
+}
+static async Task<int> RunFakePreviewWorkerAsync(string[] workerArgs)
+{
+    Console.InputEncoding = new UTF8Encoding(false);
+    Console.OutputEncoding = new UTF8Encoding(false);
+    if (workerArgs is ["--preview-stdio", "--hang-startup", var pidFile])
+    {
+        var tmpPid = pidFile + ".tmp";
+        await File.WriteAllTextAsync(tmpPid, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        File.Move(tmpPid, pidFile, overwrite: true);
+        await Task.Delay(Timeout.InfiniteTimeSpan);
+        return 0;
+    }
+    using var stdoutGate = new SemaphoreSlim(1, 1);
+    await Console.Out.WriteLineAsync("{\"ready\":true}");
+    await Console.Out.FlushAsync();
+
+    int quitDelayMs = 0;
+    int pid = Environment.ProcessId;
+    var inflight = new ConcurrentBag<Task>();
+
+    string? line;
+    while ((line = await Console.In.ReadLineAsync()) is not null)
+    {
+        if (string.IsNullOrWhiteSpace(line)) continue;
+        using var doc = JsonDocument.Parse(line);
+        var root = doc.RootElement;
+        long id = root.TryGetProperty("id", out var idEl) ? idEl.GetInt64() : 0;
+        string op = root.TryGetProperty("op", out var opEl) ? opEl.GetString() ?? string.Empty : string.Empty;
+
+        switch (op)
+        {
+            case "quit":
+                if (quitDelayMs > 0) await Task.Delay(quitDelayMs);
+                return 0;
+            case "crash":
+                return 1;
+            case "hang":
+                break;
+            case "malformed-ok":
+                await WriteRawAsync(stdoutGate, JsonSerializer.Serialize(new { id, ok = true }));
+                break;
+            case "slow-quit-arm":
+                quitDelayMs = 600;
+                await WriteReplyAsync(stdoutGate, id, $"armed:{pid}");
+                break;
+            case "slow-ping":
+                inflight.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(50);
+                        await WriteReplyAsync(stdoutGate, id, $"ok:{pid}");
+                    }
+                    catch { }
+                }));
+                break;
+            default:
+                inflight.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        await WriteReplyAsync(stdoutGate, id, $"ok:{pid}");
+                    }
+                    catch { }
+                }));
+                break;
+        }
+    }
+    return 0;
+
+    static Task WriteReplyAsync(SemaphoreSlim gate, long replyId, string payload) =>
+        WriteRawAsync(gate, JsonSerializer.Serialize(new { id = replyId, ok = true, payload }));
+
+    static async Task WriteRawAsync(SemaphoreSlim gate, string json)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            await Console.Out.WriteLineAsync(json);
+            await Console.Out.FlushAsync();
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+}
+
+internal sealed class Phase1FakeEmbeddings(string profileId) : IEmbeddingService
+{
+    public Task<EmbeddingInfo> GetInfoAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(new EmbeddingInfo(profileId, 768, "test", "fake-model", "rev1", "cpu", "ok", ["text"]));
+    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<EmbeddingResult>>(inputs.Select(_ =>
+        {
+            var vec = new float[768];
+            vec[0] = 1f;
+            return new EmbeddingResult(vec);
+        }).ToArray());
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+internal sealed class Phase2CountingAnchorExtractor(IContentExtractor inner) : IContentExtractor
+{
+    internal int Calls { get; private set; }
+    public bool CanExtract(string path, bool code) => inner.CanExtract(path, code);
+    public async Task<ExtractionResult> ExtractAsync(string path, bool code, CancellationToken cancellationToken = default)
+    {
+        Calls++;
+        var res = await inner.ExtractAsync(path, code, cancellationToken);
+        var anchor = new SourceAnchor(new SourceLocation("pdf-page", Page: 1), "body", [new SearchField("project", "PRJ-1")]);
+        var stamped = res.Segments.Select(s => s with { Source = anchor }).ToArray();
+        return res with { Segments = stamped };
+    }
 }

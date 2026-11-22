@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
@@ -50,31 +51,173 @@ internal static class OfficeDocumentExtractor
 
     private static void GuardPackage(Stream stream, CancellationToken token)
     {
+        const long MaxPackageBytes = 64L << 20;
+        const long MaxXmlPartBytes = 8L << 20;
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true))
         {
             if (zip.Entries.Count > 10000) throw new InvalidDataException("Office package exceeds 10000 entries.");
-            long expanded = 0, nodes = 0;
+            long declaredExpanded = 0, nodes = 0;
             var names = new HashSet<string>(StringComparer.Ordinal);
+            var controlEntries = new List<ZipArchiveEntry>();
+            var otherEntries = new List<ZipArchiveEntry>();
+
             foreach (var entry in zip.Entries)
             {
                 token.ThrowIfCancellationRequested();
-                expanded = checked(expanded + entry.Length);
-                if (expanded > 64L << 20 || !names.Add(entry.FullName) || entry.FullName.Length > 1024
+                if (entry.Length < 0) throw new InvalidDataException("Office package has negative entry length.");
+                declaredExpanded = checked(declaredExpanded + entry.Length);
+                if (declaredExpanded > MaxPackageBytes || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                     || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
                     throw new InvalidDataException("Office package has ambiguous entries or exceeds 64 MiB expanded.");
                 if (entry.FullName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Macro-bearing packages are not supported.");
-                if (!entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
-                    && !entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)) continue;
-                if (entry.Length > 8L << 20) throw new InvalidDataException("Office XML part exceeds 8 MiB.");
-                using var xml = entry.Open();
-                using var reader = XmlReader.Create(xml, new XmlReaderSettings
-                { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 8L << 20 });
+
+                if (entry.FullName.Equals("[Content_Types].xml", StringComparison.OrdinalIgnoreCase)
+                    || entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
+                {
+                    controlEntries.Add(entry);
+                }
+                else
+                {
+                    otherEntries.Add(entry);
+                }
+            }
+
+            long[] packageBudget = [MaxPackageBytes];
+            var xmlTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var xmlExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".xml", ".rels" };
+
+            static string ResolvePartTarget(string relsFullName, string target)
+            {
+                var relNorm = relsFullName.Replace('\\', '/');
+                // _rels/.rels sits at package root; xl/_rels/workbook.xml.rels owns xl/
+                int relsIdx = relNorm.LastIndexOf("/_rels/", StringComparison.OrdinalIgnoreCase);
+                string baseDir = relsIdx >= 0 ? relNorm[..(relsIdx + 1)] : string.Empty;
+                if (target.StartsWith('/')) return target.TrimStart('/');
+                var combined = (baseDir + target).Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var stack = new Stack<string>();
+                foreach (var seg in combined)
+                {
+                    if (seg == ".") continue;
+                    if (seg == "..")
+                    {
+                        if (stack.Count == 0) throw new InvalidDataException("Office relationship target escapes package root.");
+                        stack.Pop();
+                        continue;
+                    }
+                    stack.Push(seg);
+                }
+                return string.Join('/', stack.Reverse());
+            }
+
+            static bool IsXmlContentType(string? contentType) =>
+                !string.IsNullOrEmpty(contentType)
+                && (contentType.Contains("xml", StringComparison.OrdinalIgnoreCase)
+                    || contentType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase));
+
+            static bool IsKnownBinaryRelationshipType(string? relType) =>
+                !string.IsNullOrEmpty(relType)
+                && (relType.EndsWith("/image", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/audio", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/video", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/thumbnail", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/oleObject", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/package", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/printerSettings", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/control", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/font", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/customProperty", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/media", StringComparison.OrdinalIgnoreCase));
+
+            var nonXmlOverrideTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void ParseXmlEntry(ZipArchiveEntry entry, bool collectTargets)
+            {
+                if (entry.Length > MaxXmlPartBytes) throw new InvalidDataException("Office XML part exceeds 8 MiB.");
+                using var bounded = new BoundedReadStream(entry.Open(), MaxXmlPartBytes, packageBudget);
+                using var reader = XmlReader.Create(bounded, new XmlReaderSettings
+                { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxXmlPartBytes });
+                bool isContentTypes = collectTargets && entry.FullName.Equals("[Content_Types].xml", StringComparison.OrdinalIgnoreCase);
+                bool isRels = collectTargets && entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
                 while (reader.Read())
                 {
                     if (++nodes > 1_000_000 || reader.Depth > 128) throw new InvalidDataException("Office XML node/depth limit exceeded.");
                     if (nodes % 1024 == 0) token.ThrowIfCancellationRequested();
+                    if (reader.NodeType != XmlNodeType.Element) continue;
+                    if (isContentTypes)
+                    {
+                        var contentType = reader.GetAttribute("ContentType");
+                        if (reader.LocalName == "Override" && reader.GetAttribute("PartName") is { Length: > 0 } partName)
+                        {
+                            var normalized = partName.TrimStart('/');
+                            if (IsXmlContentType(contentType)) xmlTargets.Add(normalized);
+                            else if (!string.IsNullOrEmpty(contentType)) nonXmlOverrideTargets.Add(normalized);
+                        }
+                        else if (reader.LocalName == "Default"
+                            && IsXmlContentType(contentType)
+                            && reader.GetAttribute("Extension") is { Length: > 0 } extName)
+                        {
+                            xmlExtensions.Add("." + extName.TrimStart('.'));
+                        }
+                    }
+                    else if (isRels && reader.LocalName == "Relationship")
+                    {
+                        var targetMode = reader.GetAttribute("TargetMode");
+                        if (!string.Equals(targetMode, "External", StringComparison.OrdinalIgnoreCase)
+                            && reader.GetAttribute("Target") is { Length: > 0 } target
+                            && !IsKnownBinaryRelationshipType(reader.GetAttribute("Type")))
+                        {
+                            var resolved = ResolvePartTarget(entry.FullName, target);
+                            var relType = reader.GetAttribute("Type") ?? string.Empty;
+                            bool isCoreXmlRel = relType.EndsWith("/officeDocument", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/worksheet", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/slide", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/sharedStrings", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/styles", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/comments", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/header", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/footer", StringComparison.OrdinalIgnoreCase)
+                                || relType.EndsWith("/notesSlide", StringComparison.OrdinalIgnoreCase);
+                            if (isCoreXmlRel || !nonXmlOverrideTargets.Contains(resolved))
+                                xmlTargets.Add(resolved);
+                        }
+                    }
                 }
+            }
+
+            // Process [Content_Types].xml first so Override ContentTypes inform .rels target classification.
+            foreach (var entry in controlEntries.OrderByDescending(e => e.FullName.Equals("[Content_Types].xml", StringComparison.OrdinalIgnoreCase)))
+            {
+                token.ThrowIfCancellationRequested();
+                ParseXmlEntry(entry, collectTargets: true);
+            }
+
+            var drainBuffer = ArrayPool<byte>.Shared.Rent(16384);
+            try
+            {
+                foreach (var entry in otherEntries)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (entry.FullName.EndsWith('/')) continue; // ZIP directory entry
+                    var ext = Path.GetExtension(entry.FullName);
+                    bool isXmlPart = xmlExtensions.Contains(ext) || xmlTargets.Contains(entry.FullName);
+                    if (isXmlPart)
+                    {
+                        ParseXmlEntry(entry, collectTargets: false);
+                    }
+                    else
+                    {
+                        using var bounded = new BoundedReadStream(entry.Open(), MaxPackageBytes, packageBudget);
+                        while (bounded.Read(drainBuffer, 0, drainBuffer.Length) > 0)
+                        {
+                            token.ThrowIfCancellationRequested();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(drainBuffer);
             }
         }
         stream.Position = 0;

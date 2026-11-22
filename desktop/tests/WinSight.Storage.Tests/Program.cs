@@ -124,6 +124,91 @@ await Test("generation rebuild switches only when the data-derived probe succeed
     await reopened.DisposeAsync();
 });
 
+await Test("SEC-P0-03 / IDX-P0-03 rebuild & migration handle code.sqlite atomically with WAL cleanup", async () =>
+{
+    var dir = Path.Combine(root, "rebuild-code-wal");
+    Directory.CreateDirectory(dir);
+
+    var liveDoc = new SqliteIndexRepository(Path.Combine(dir, "index.sqlite"));
+    await liveDoc.InitializeAsync();
+    await liveDoc.SetMetaAsync("profile_id", "old-doc");
+    await liveDoc.UpsertFileAsync(SampleFile(Path.Combine(root, "doc-v1.txt"), "old doc needle"));
+    await liveDoc.DisposeAsync();
+
+    var liveCode = new SqliteIndexRepository(Path.Combine(dir, "code.sqlite"));
+    await liveCode.InitializeAsync();
+    await liveCode.SetMetaAsync("profile_id", "old-code");
+    await liveCode.UpsertFileAsync(new IndexedFile(0, Path.Combine(root, "code-v1.cs"), "code", 10, 0, "done", null, null,
+        [new IndexSegment("lines", "none", 1, 1, "old code needle")]));
+    await liveCode.DisposeAsync();
+    SqliteConnection.ClearAllPools();
+
+    // Leave realistic WAL sidecar files before switch and verify rollback if probe rejects
+    await File.WriteAllBytesAsync(Path.Combine(dir, "code.sqlite-wal"), [1, 2, 3, 4]);
+    var refused = await IndexRebuildCoordinator.RebuildAsync(dir, "code-gen-fail", async staging =>
+    {
+        var sDoc = new SqliteIndexRepository(Path.Combine(staging, "index.sqlite"));
+        await sDoc.InitializeAsync();
+        await sDoc.SetMetaAsync("profile_id", "bad-doc");
+        await sDoc.DisposeAsync();
+        var sCode = new SqliteIndexRepository(Path.Combine(staging, "code.sqlite"));
+        await sCode.InitializeAsync();
+        await sCode.SetMetaAsync("profile_id", "bad-code");
+        await sCode.DisposeAsync();
+    }, _ => Task.FromResult<IReadOnlyList<string>>([]));
+    Check(!refused.Switched, "Refused probe must not switch.");
+    var liveCodeAfterFail = new SqliteIndexRepository(Path.Combine(dir, "code.sqlite"));
+    await liveCodeAfterFail.InitializeAsync();
+    Check(await liveCodeAfterFail.GetMetaAsync("profile_id") == "old-code", "Live code.sqlite must survive failed rebuild.");
+    await liveCodeAfterFail.DisposeAsync();
+    SqliteConnection.ClearAllPools();
+
+    var switched = await IndexRebuildCoordinator.RebuildAsync(dir, "code-gen-ok", async staging =>
+    {
+        var sDoc = new SqliteIndexRepository(Path.Combine(staging, "index.sqlite"));
+        await sDoc.InitializeAsync();
+        await sDoc.SetMetaAsync("profile_id", "new-doc");
+        await sDoc.UpsertFileAsync(SampleFile(Path.Combine(root, "doc-v2.txt"), "new doc needle"));
+        await sDoc.DisposeAsync();
+        var sCode = new SqliteIndexRepository(Path.Combine(staging, "code.sqlite"));
+        await sCode.InitializeAsync();
+        await sCode.SetMetaAsync("profile_id", "new-code");
+        await sCode.UpsertFileAsync(new IndexedFile(0, Path.Combine(root, "code-v2.cs"), "code", 10, 0, "done", null, null,
+            [new IndexSegment("lines", "none", 1, 1, "new code needle")]));
+        await sCode.DisposeAsync();
+    }, async db =>
+    {
+        var probe = new SqliteIndexRepository(db);
+        await probe.InitializeAsync();
+        var hits = await probe.KeywordSearchAsync("new", 3);
+        await probe.DisposeAsync();
+        return hits.Count == 0 ? [] : ["keyword:" + hits.Count];
+    });
+    Check(switched.Switched, "Valid rebuild with code.sqlite must switch: " + switched.Detail);
+    SqliteConnection.ClearAllPools();
+
+    var reopenedDoc = new SqliteIndexRepository(Path.Combine(dir, "index.sqlite"));
+    await reopenedDoc.InitializeAsync();
+    Check(await reopenedDoc.GetMetaAsync("profile_id") == "new-doc", "New index.sqlite must carry new-doc.");
+    await reopenedDoc.DisposeAsync();
+
+    var reopenedCode = new SqliteIndexRepository(Path.Combine(dir, "code.sqlite"));
+    await reopenedCode.InitializeAsync();
+    Check(await reopenedCode.GetMetaAsync("profile_id") == "new-code", "New code.sqlite must switch atomically alongside index.sqlite.");
+    await reopenedCode.DisposeAsync();
+    SqliteConnection.ClearAllPools();
+
+    // Migration carries code.sqlite alongside index.sqlite
+    var migratedDir = Path.Combine(root, "rebuild-code-migrated");
+    var migResult = await new IndexMigrationService().MigrateAsync(dir, migratedDir);
+    Check(migResult.Phase == MigrationPhase.Switched, "Migration with code.sqlite must switch: " + migResult.Detail);
+    Check(File.Exists(Path.Combine(migratedDir, "code.sqlite")), "Migrated target must include code.sqlite.");
+    var migCode = new SqliteIndexRepository(Path.Combine(migratedDir, "code.sqlite"));
+    await migCode.InitializeAsync();
+    Check(await migCode.GetMetaAsync("profile_id") == "new-code", "Migrated code.sqlite must preserve data/profile.");
+    await migCode.DisposeAsync();
+});
+
 await Test("maintenance requests round-trip through the bridge store", async () =>
 {
     var data = Path.Combine(root, "maintenance-store");
@@ -745,6 +830,177 @@ await Test("BACKFILL ix_segments_pending_vec partial covering index and ReadOnly
         Check(pendingLegacy.Count == 1 && pendingLegacy[0].Path == "/legacy/alpha.txt",
             "Read-only legacy pending query failed.");
     }
+});
+
+await Test("PHASE2-READ-FILE-HEADERS-STRIPS-ANCHORS-KEEPS-INFO", async () =>
+{
+    var dbPath = Db("phase2-headers");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var info = JsonSerializer.Serialize(new { indexRoot = "C:/docs", contentHash = "abc123", sourceRevision = "rev1" });
+    var anchor = new SourceAnchor(new SourceLocation("pdf-page", Page: 2), "ocr", [new SearchField("project", "PRJ-1")]);
+    var filePath = "C:/docs/sample.pdf";
+    await repo.UpsertFileAsync(new IndexedFile(0, filePath, "pdf", 123, 1, "done", null, info,
+        [new IndexSegment("page", "none", 2, 2, "Sample text", Source: anchor)]));
+
+    var allHeaders = await repo.ReadFileHeadersAsync();
+    Check(allHeaders.Count == 1 && allHeaders[0].Info is not null, "Header Info should not be null.");
+    Check(!allHeaders[0].Info!.Contains("_sourceAnchorsV1", StringComparison.Ordinal), "ReadFileHeadersAsync must strip _sourceAnchorsV1.");
+    Check(allHeaders[0].Info!.Contains("abc123", StringComparison.Ordinal) && allHeaders[0].Info!.Contains("rev1", StringComparison.Ordinal),
+        "ReadFileHeadersAsync must keep lightweight metadata.");
+
+    var byPaths = await repo.ReadFileHeadersByPathsAsync([filePath]);
+    Check(byPaths.Count == 1 && byPaths[0].Info is not null && !byPaths[0].Info!.Contains("_sourceAnchorsV1", StringComparison.Ordinal),
+        "ReadFileHeadersByPathsAsync must strip _sourceAnchorsV1.");
+    Check(byPaths[0].Info!.Contains("abc123", StringComparison.Ordinal), "ReadFileHeadersByPathsAsync must keep lightweight metadata.");
+
+    var full = await repo.GetFileAsync(filePath);
+    Check(full is not null && full.Segments.Any(s => s.Source?.Location.Page == 2 && s.Source.Fields?.Any(f => f.Value == "PRJ-1") == true),
+        "GetFileAsync must preserve full SourceAnchor.");
+});
+
+await Test("PHASE2-SEMANTIC-NATURAL-VS-STRICT-LITERALS-AND-CJK-CAP", async () =>
+{
+    Check(!DocumentSearchQuery.IsStrictIdentifierLiteral("5"), "'5' should be natural numeric.");
+    Check(!DocumentSearchQuery.IsStrictIdentifierLiteral("30"), "'30' should be natural numeric.");
+    Check(!DocumentSearchQuery.IsStrictIdentifierLiteral("2025"), "'2025' should be natural numeric.");
+    Check(DocumentSearchQuery.IsStrictIdentifierLiteral("PRJ-2026-001"), "'PRJ-2026-001' must be strict.");
+    Check(DocumentSearchQuery.IsStrictIdentifierLiteral("HT2026"), "'HT2026' must be strict.");
+    Check(DocumentSearchQuery.IsStrictIdentifierLiteral("v2.1"), "'v2.1' must be strict.");
+    Check(DocumentSearchQuery.IsStrictIdentifierLiteral("20260401"), "'20260401' must be strict.");
+
+    var manyCjk = string.Join("，", Enumerable.Range(1, 110).Select(i => $"词条{(char)('甲' + (i % 10))}{(char)('子' + (i / 10))}"));
+    var (_, cjkTerms) = SearchText.LexicalTerms(manyCjk);
+    Check(cjkTerms.Length > 0 && cjkTerms.Length <= 64, $"Expected 1..64 CJK query terms, got {cjkTerms.Length}.");
+    var mixedTerms = SearchText.LexicalTerms("alpha beta gamma " + manyCjk);
+    Check(mixedTerms.Latin.Length > 0 && mixedTerms.Latin.Length + mixedTerms.Cjk.Length <= 64,
+        $"Expected mixed Latin+CJK query terms <= 64, got {mixedTerms.Latin.Length + mixedTerms.Cjk.Length}.");
+
+    var dbPath = Db("phase2-semantic-literals");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.UpsertFileAsync(new IndexedFile(0, "C:/docs/slide1.png", "image", 50, 1, "done", null, null,
+        [new IndexSegment("page", "image", 1, null, null, Unit(0))]));
+    for (int i = 0; i < 6; i++)
+    {
+        await repo.UpsertFileAsync(new IndexedFile(0, $"C:/docs/noise{i}.txt", "doc", 50, 1, "done", null, null,
+            [new IndexSegment("chunk", "text", 1, null, $"unrelated note {i}", Unit(1))]));
+    }
+    var search = new SearchService(repo, new FakeEmbedding());
+    var naturalRes = await search.SearchAsync(new SearchRequest("2025年人工智能计划", Mode: SearchMode.Semantic));
+    Check(naturalRes.Hits.Any(h => h.Path == "C:/docs/slide1.png"), "Natural numeric semantic query must not drop visual image vectors.");
+    var strictRes = await search.SearchAsync(new SearchRequest("PRJ-2026-001", Mode: SearchMode.Semantic));
+    Check(strictRes.Hits.Count == 0, "Strict identifier literal in semantic query must filter out non-matching segments.");
+});
+
+await Test("PHASE2-CASE-ONLY-RENAME-NO-DUPLICATE", async () =>
+{
+    var dbPath = Db("phase2-case-rename");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+    var old1 = "C:/rename/Report.txt";
+    var new1 = "C:/rename/report.txt";
+    await repo.EnqueueIndexTaskAsync(new IndexTask(old1, "C:/rename", false, "doc", null, "Pending", 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+    await repo.UpsertFileAsync(new IndexedFile(0, old1, "doc", 10, 1, "done", null, null,
+        [new IndexSegment("chunk", "text", 1, null, "case rename one", Unit(0))]));
+    await repo.AckTaskWithUpsertAsync(
+        new IndexedFile(0, new1, "doc", 12, 2, "done", null, null, [new IndexSegment("chunk", "text", 1, null, "case rename one updated", Unit(0))]),
+        old1, tombstone: old1);
+
+    var old2 = "C:/rename/Second.txt";
+    var new2 = "C:/rename/second.txt";
+    await repo.UpsertFileAsync(new IndexedFile(0, old2, "doc", 10, 1, "done", null, null,
+        [new IndexSegment("chunk", "text", 1, null, "case rename two", Unit(0))]));
+    await repo.UpsertFileAsync(new IndexedFile(0, new2, "doc", 14, 2, "done", null, null,
+        [new IndexSegment("chunk", "text", 1, null, "case rename two updated", Unit(0))]));
+
+    var headers = await repo.ReadFileHeadersAsync();
+    Check(headers.Count == 2, $"Expected 2 rows after two case-only renames, got {headers.Count}.");
+    Check(headers.Any(h => string.Equals(h.Path, new1, StringComparison.Ordinal)), "Updated casing missing for report.txt.");
+    Check(headers.Any(h => string.Equals(h.Path, new2, StringComparison.Ordinal)), "Updated casing missing for second.txt.");
+    Check(!headers.Any(h => string.Equals(h.Path, old1, StringComparison.Ordinal) || string.Equals(h.Path, old2, StringComparison.Ordinal)),
+        "Old casing rows remained behind.");
+
+    // Warm search and confirm semantic search sees updated paths cleanly
+    var hits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(new SearchRequest("updated", Mode: SearchMode.Semantic))).Hits;
+    Check(hits.All(h => string.Equals(h.Path, new1, StringComparison.Ordinal) || string.Equals(h.Path, new2, StringComparison.Ordinal)),
+        "Stale casing leaked into semantic hits.");
+});
+
+await Test("PHASE3-NEEDS-REBUILD-EMPTY-FINGERPRINT-WITH-CONTENT", async () =>
+{
+    var dir = Path.Combine(root, "rebuild-empty-fp");
+    Directory.CreateDirectory(dir);
+    var dbPath = Path.Combine(dir, "index.sqlite");
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", "profile-a");
+        await repo.UpsertFileAsync(SampleFile("C:/fp/doc.txt", "clinical text content", Unit(0)));
+        Check(await repo.GetMetaAsync(IndexRebuildCoordinator.DictionaryKey) == "", "Expected initial empty dictionary fingerprint.");
+    }
+    SqliteConnection.ClearAllPools();
+    Check(IndexRebuildCoordinator.NeedsRebuild(dir, "profile-a", "dict-expected"),
+        "Populated index with empty dictionary_fingerprint must require rebuild.");
+
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.SetMetaAsync(IndexRebuildCoordinator.DictionaryKey, "dict-expected");
+    }
+    SqliteConnection.ClearAllPools();
+    Check(!IndexRebuildCoordinator.NeedsRebuild(dir, "profile-a", "dict-expected"),
+        "Index with matching dictionary_fingerprint must not require rebuild.");
+});
+
+await Test("PHASE3-NEXT-RETRYABLE-DUE-UTC", async () =>
+{
+    await using var repo = new SqliteIndexRepository(Db("next-due"));
+    await repo.InitializeAsync();
+    Check(await repo.GetNextRetryableDueUtcAsync() is null, "Expected null due_utc on empty queue.");
+
+    var now = DateTimeOffset.UtcNow;
+    var sooner = now.AddSeconds(45);
+    await repo.EnqueueIndexTaskAsync(new IndexTask("C:/due/later.txt", "C:/due", false, "Update", null, "Deferred", 2, now.AddSeconds(180), now, "later"));
+    await repo.EnqueueIndexTaskAsync(new IndexTask("C:/due/sooner.txt", "C:/due", false, "Update", null, "Failed", 3, sooner, now, "sooner"));
+    await repo.EnqueueIndexTaskAsync(new IndexTask("C:/due/exhausted.txt", "C:/due", false, "Update", null, "Failed", 8, now.AddSeconds(5), now, "exhausted"));
+
+    var nextDue = await repo.GetNextRetryableDueUtcAsync();
+    Check(nextDue.HasValue && Math.Abs((nextDue.Value - sooner).TotalSeconds) < 1.0,
+        $"Expected nextDue near {sooner:o}, got {nextDue?.ToString("o") ?? "null"}.");
+});
+
+await Test("PHASE3-COMPACT-VACUUM-WITH-CONCURRENT-READERS", async () =>
+{
+    await using var repo = new SqliteIndexRepository(Db("compact-concurrent"));
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    for (int i = 0; i < 20; i++)
+    {
+        await repo.UpsertFileAsync(SampleFile($"C:/vac/f{i}.txt", $"clinical document {i} vacuum concurrency needle", Unit(i % 16)));
+    }
+    for (int i = 0; i < 10; i++)
+    {
+        await repo.DeleteFileAsync($"C:/vac/f{i}.txt");
+    }
+
+    using var cts = new CancellationTokenSource();
+    var readerLoop = Task.Run(async () =>
+    {
+        for (int i = 0; i < 15 && !cts.IsCancellationRequested; i++)
+        {
+            _ = await repo.GetStatusAsync(cts.Token);
+            _ = await repo.KeywordSearchAsync("vacuum", 5, cts.Token);
+            await Task.Delay(5, cts.Token);
+        }
+    }, cts.Token);
+
+    _ = await repo.CompactStorageAsync(cancellationToken: cts.Token);
+    await readerLoop;
+    var status = await repo.GetStatusAsync();
+    Check(status.Done == 10, $"Expected 10 remaining done files after compaction, got {status.Done}.");
 });
 
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");

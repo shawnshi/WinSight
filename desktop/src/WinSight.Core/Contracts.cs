@@ -130,6 +130,7 @@ public interface IIndexRepository : IAsyncDisposable
     Task<int> TrimTasksAsync(int maxTasks = 50000, CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> CountRetryableFailedTasksAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
+    Task<DateTimeOffset?> GetNextRetryableDueUtcAsync(CancellationToken cancellationToken = default) => Task.FromResult<DateTimeOffset?>(null);
     Task<IReadOnlyDictionary<string, int>> GetTaskCountsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyDictionary<string, int>>(new Dictionary<string, int>());
     /// <summary>Counts indexed files at or below <paramref name="root"/> without materialising segments or vectors.</summary>
     async Task<int> CountFilesUnderAsync(string root, CancellationToken cancellationToken = default)

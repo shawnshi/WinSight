@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Configuration;
@@ -17,6 +18,7 @@ public sealed partial class DesktopBackend
 private volatile string rebuildStatus = "idle";
 
 private int rebuildRunning;
+private int migrationRunning;
 
 /// <summary>
     /// Lists everything that must be idle before an export: an indexing pass, a generation rebuild, or
@@ -28,11 +30,12 @@ private int rebuildRunning;
         return blockers.Count == 0 ? Array.Empty<string>() : blockers;
     }
 
-private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken cancellationToken)
+private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken cancellationToken, bool includeMigration = true)
     {
         var blockers = new List<string>();
         if (indexing.HasWork) blockers.Add("indexing is running");
         if (Volatile.Read(ref rebuildRunning) != 0) blockers.Add("a generation rebuild is running");
+        if (includeMigration && Volatile.Read(ref migrationRunning) != 0) blockers.Add("an index migration is running");
         var store = JobStore;
         if (Directory.Exists(store.Inbox) && Directory.GetFiles(store.Inbox, "*.json").Length != 0) blockers.Add("maintenance requests are waiting to be drained");
         if (Directory.Exists(store.Claimed) && Directory.GetFiles(store.Claimed, "*.json").Length != 0) blockers.Add("a maintenance request is in progress");
@@ -53,25 +56,48 @@ private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken can
     /// </summary>
     public async Task<IndexMigrationResult?> MigrateIndexAsync(string targetDirectory, CancellationToken cancellationToken = default)
     {
-        // The export reads the live database; running it while a pass is writing would copy a moving target.
-        var blockers = await MigrationHostileWorkAsync(cancellationToken).ConfigureAwait(false);
-        if (blockers.Count != 0)
-            return new IndexMigrationResult("Refused", IndexDirectory, targetDirectory, "Blocked: " + string.Join("; ", blockers) + ".");
-        var outcome = await new IndexMigrationService().MigrateAsync(IndexDirectory, targetDirectory, cancellationToken).ConfigureAwait(false);
-        if (outcome.Phase != MigrationPhase.Switched)
-            return new IndexMigrationResult(outcome.Phase.ToString(), outcome.Source, outcome.Target, outcome.Detail);
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        if (Interlocked.CompareExchange(ref migrationRunning, 1, 0) != 0)
+            return new IndexMigrationResult("Refused", IndexDirectory, targetDirectory, "Blocked: an index migration is already running.");
+
+        bool acquiredReconfig = false;
         try
         {
-            var current = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-            current.IndexDirectory = outcome.Target;
-            await SaveSettingsAsync(current, cancellationToken).ConfigureAwait(false);
-            return new IndexMigrationResult(outcome.Phase.ToString(), outcome.Source, outcome.Target,
-                outcome.Detail + " The app now uses the new location; the previous directory can be removed once verified.");
+            await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+            acquiredReconfig = true;
+            ObjectDisposedException.ThrowIf(stopping != 0, this);
+            await StopWatchingAsync().ConfigureAwait(false);
+
+            // The export reads the live database; running it while a pass is writing would copy a moving target.
+            var blockers = await MigrationHostileWorkAsync(cancellationToken, includeMigration: false).ConfigureAwait(false);
+            if (blockers.Count != 0)
+                return new IndexMigrationResult("Refused", IndexDirectory, targetDirectory, "Blocked: " + string.Join("; ", blockers) + ".");
+            var outcome = await new IndexMigrationService().MigrateAsync(IndexDirectory, targetDirectory, cancellationToken).ConfigureAwait(false);
+            if (outcome.Phase != MigrationPhase.Switched)
+                return new IndexMigrationResult(outcome.Phase.ToString(), outcome.Source, outcome.Target, outcome.Detail);
+            try
+            {
+                var current = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+                current.IndexDirectory = outcome.Target;
+                await SaveSettingsCoreLockedAsync(current, cancellationToken).ConfigureAwait(false);
+                return new IndexMigrationResult(outcome.Phase.ToString(), outcome.Source, outcome.Target,
+                    outcome.Detail + " The app now uses the new location; the previous directory can be removed once verified.");
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                return new IndexMigrationResult("ExportedNotSwitched", outcome.Source, outcome.Target,
+                    "The export succeeded but the settings pointer could not change: " + error.Message);
+            }
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+        finally
         {
-            return new IndexMigrationResult("ExportedNotSwitched", outcome.Source, outcome.Target,
-                "The export succeeded but the settings pointer could not change: " + error.Message);
+            Interlocked.Exchange(ref migrationRunning, 0);
+            if (acquiredReconfig)
+            {
+                try { if (stopping == 0) await ConfigureWatchingAsync().ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stopping != 0 || lifetimeStop.IsCancellationRequested) { }
+                finally { reconfiguration.Release(); }
+            }
         }
     }
 
@@ -86,6 +112,41 @@ private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken can
 
 public string RebuildStatus => rebuildStatus;
 
+    private IndexRequest BuildApprovedIndexRequest(IndexRequest request) => request with
+    {
+        GeneratePageImages = request.GeneratePageImages || settings.GeneratePageImages,
+        Excluded = (request.Excluded ?? []).Concat(request.Code ? settings.CodeSkipped : settings.Skipped)
+            .Append(dataDirectory).Append(IndexDirectory).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+        SkipTypes = (request.SkipTypes ?? []).Concat(settings.SkipTypes)
+            .SelectMany(s => s.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            .Select(s => s.TrimStart('*', '.'))
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray(),
+        Documents = request.Documents ?? new DocumentExtractionOptions(settings.IncludeWordComments, settings.IncludeWordHeadersFooters)
+    };
+
+    private async Task StageDatabaseAsync(string databasePath, IndexRequest request, bool runIndexer, EmbeddingInfo info,
+        string dictionary, string generation, IEmbeddingService model, NativeMediaProcessClient? mediaClient,
+        IProgress<IndexProgress>? progress, CancellationToken token)
+    {
+        await using var staging = new SqliteIndexRepository(databasePath);
+        await staging.InitializeAsync(token).ConfigureAwait(false);
+        await staging.SetMetaAsync("profile_id", info.ProfileId, token).ConfigureAwait(false);
+        await staging.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema, token).ConfigureAwait(false);
+        await staging.SetMetaAsync(IndexRebuildCoordinator.DictionaryKey, dictionary, token).ConfigureAwait(false);
+        await staging.SetMetaAsync(IndexRebuildCoordinator.GenerationKey, generation, token).ConfigureAwait(false);
+        if (!runIndexer || request.Roots.Count == 0) return;
+        bool defer = request.DeferComplexParse;
+        bool pages = request.GeneratePageImages && mediaClient is not null;
+        var builder = new IndexingService(staging, new ContentExtractor(mediaClient), model,
+            request.Code || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
+            request.Code || !pages ? null : new NativeDocumentPages(mediaClient!),
+            request.Code || !pages ? null : new NativePresentationPages(mediaClient!),
+            allowDeferredStages: !pages);
+        await builder.IndexAsync(request, progress, token).ConfigureAwait(false);
+    }
+
 /// <summary>
     /// Starts a generation rebuild in the background and returns immediately. The request covers every
     /// authorized root because a generation is the whole corpus; progress is visible through RebuildStatus.
@@ -93,6 +154,7 @@ public string RebuildStatus => rebuildStatus;
     public async Task<string> StartRebuildAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
+        if (Volatile.Read(ref migrationRunning) != 0) return "blocked: index migration is running";
         if (Interlocked.CompareExchange(ref rebuildRunning, 1, 0) != 0) return "already running";
         bool handedOff = false;
         try
@@ -110,12 +172,13 @@ public string RebuildStatus => rebuildStatus;
             if (roots.Length == 0) return "no authorized folders";
             rebuildStatus = "running: staging " + roots.Length + " root(s)";
             handedOff = true;
-            _ = Task.Run(async () =>
+            var task = Task.Run(async () =>
             {
-                var stopToken = lifetimeStop.Token;
+                CancellationToken stopToken = CancellationToken.None;
                 bool acquiredReconfig = false;
                 try
                 {
+                    stopToken = lifetimeStop.Token;
                     await reconfiguration.WaitAsync(stopToken).ConfigureAwait(false);
                     acquiredReconfig = true;
                     await StopWatchingAsync().ConfigureAwait(false);
@@ -132,13 +195,19 @@ public string RebuildStatus => rebuildStatus;
                         try
                         {
                             string[] currentRoots;
+                            string[] codeRoots;
                             IEmbeddingService currentService;
+                            IndexRequest approvedDocRequest;
+                            IndexRequest approvedCodeRequest;
                             await lifecycle.WaitAsync(workToken).ConfigureAwait(false);
                             try
                             {
                                 ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
                                 currentRoots = (settings.Folders ?? new List<string>()).Where(root => IsAuthorizedResult(root, false)).ToArray();
+                                codeRoots = (settings.CodeFolders ?? new List<string>()).Where(root => IsAuthorizedResult(root, true)).ToArray();
                                 currentService = GetEmbeddings();
+                                approvedDocRequest = BuildApprovedIndexRequest(new IndexRequest(currentRoots));
+                                approvedCodeRequest = BuildApprovedIndexRequest(new IndexRequest(codeRoots, Code: true));
                             }
                             finally { lifecycle.Release(); }
                             if (currentRoots.Length == 0)
@@ -148,30 +217,53 @@ public string RebuildStatus => rebuildStatus;
                             }
                             var currentInfo = await currentService.GetInfoAsync(workToken).ConfigureAwait(false);
                             var dictionary = NativeSegmenter.Fingerprint(Array.Empty<string>());
+                            var stageCodeDb = codeRoots.Length > 0 || File.Exists(Path.Combine(IndexDirectory, "code.sqlite"));
                             var generation = currentInfo.ProfileId[..Math.Min(12, currentInfo.ProfileId.Length)] + "-" + dictionary[..8] + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-                            var outcome = await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, async stagingRoot =>
+                            NativeMediaProcessClient? mediaClient = null;
+                            Exception? rebuildFailure = null;
+                            try
                             {
-                                await using var staging = new SqliteIndexRepository(Path.Combine(stagingRoot, "index.sqlite"));
-                                await staging.InitializeAsync(workToken).ConfigureAwait(false);
-                                await staging.SetMetaAsync("profile_id", currentInfo.ProfileId, workToken).ConfigureAwait(false);
-                                await staging.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema, workToken).ConfigureAwait(false);
-                                await staging.SetMetaAsync(IndexRebuildCoordinator.DictionaryKey, dictionary, workToken).ConfigureAwait(false);
-                                await staging.SetMetaAsync(IndexRebuildCoordinator.GenerationKey, generation, workToken).ConfigureAwait(false);
-                                await using var mediaClient = GetMediaClient();
-                                var builder = new IndexingService(staging, new ContentExtractor(mediaClient), currentService,
-                                    null, null, null, allowDeferredStages: true);
-                                await builder.IndexAsync(new IndexRequest(currentRoots), null, workToken).ConfigureAwait(false);
-                            }, async database =>
-                            {
-                                await using var probe = new SqliteIndexRepository(database);
-                                await probe.InitializeAsync(workToken).ConfigureAwait(false);
-                                var files = await probe.ReadFileHeadersAsync(workToken).ConfigureAwait(false);
-                                return files.Count == 0 ? Array.Empty<string>() : new[] { "files:" + files.Count };
-                            }, workToken, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, workToken)).ConfigureAwait(false);
+                                mediaClient = GetMediaClient();
+                                var outcome = await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, async stagingRoot =>
+                                {
+                                    await StageDatabaseAsync(Path.Combine(stagingRoot, "index.sqlite"), approvedDocRequest, runIndexer: true,
+                                        currentInfo, dictionary, generation, currentService, mediaClient, progress: null, workToken).ConfigureAwait(false);
+                                    if (stageCodeDb)
+                                    {
+                                        await StageDatabaseAsync(Path.Combine(stagingRoot, "code.sqlite"), approvedCodeRequest, runIndexer: codeRoots.Length > 0,
+                                            currentInfo, dictionary, generation, currentService, mediaClient: null, progress: null, workToken).ConfigureAwait(false);
+                                    }
+                                }, async database =>
+                                {
+                                    await using var probe = new SqliteIndexRepository(database);
+                                    await probe.InitializeAsync(workToken).ConfigureAwait(false);
+                                    var files = await probe.ReadFileHeadersAsync(workToken).ConfigureAwait(false);
+                                    return files.Count == 0 ? Array.Empty<string>() : new[] { "files:" + files.Count };
+                                }, workToken, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, workToken)).ConfigureAwait(false);
 
-                            rebuildStatus = outcome.Switched
-                                ? "done: rebuilt with " + currentRoots.Length + " root(s); previous generation kept as " + Path.GetFileName(outcome.PreviousDirectory ?? "none")
-                                : "failed: " + (outcome.Detail ?? "unknown");
+                                rebuildStatus = outcome.Switched
+                                    ? "done: rebuilt with " + currentRoots.Length + " root(s); previous generation kept as " + Path.GetFileName(outcome.PreviousDirectory ?? "none")
+                                    : "failed: " + (outcome.Detail ?? "unknown");
+                            }
+                            catch (Exception error)
+                            {
+                                rebuildFailure = error;
+                                throw;
+                            }
+                            finally
+                            {
+                                if (mediaClient is not null)
+                                {
+                                    try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
+                                    catch (Exception cleanup)
+                                    {
+                                        indexing.ReportUnsettled(cleanup);
+                                        if (rebuildFailure is not null)
+                                            throw new AggregateException("Manual rebuild and native media shutdown failed.", rebuildFailure, cleanup);
+                                        throw;
+                                    }
+                                }
+                            }
                         }
                         finally { backfillGate.Release(); }
                     }, stopToken).ConfigureAwait(false);
@@ -182,17 +274,22 @@ public string RebuildStatus => rebuildStatus;
                         ? "cancelled: shutdown in progress"
                         : "cancelled: indexing paused";
                 }
-                catch (Exception error) when (error is IOException or InvalidOperationException or InvalidDataException or ObjectDisposedException)
+                catch (Exception error) when (error is IOException or InvalidOperationException or InvalidDataException or ObjectDisposedException or UnauthorizedAccessException or TimeoutException or SqliteException or AggregateException)
                 {
                     rebuildStatus = "failed: " + error.GetType().Name + ": " + error.Message;
                 }
                 finally
                 {
                     Interlocked.Exchange(ref rebuildRunning, 0);
-                    if (stopping == 0) ConfigureWatching();
-                    if (acquiredReconfig) reconfiguration.Release();
+                    if (acquiredReconfig)
+                    {
+                        try { if (stopping == 0) await ConfigureWatchingAsync().ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (stopping != 0 || lifetimeStop.IsCancellationRequested) { }
+                        finally { reconfiguration.Release(); }
+                    }
                 }
             }, CancellationToken.None);
+            Volatile.Write(ref rebuildTask, task);
             return "started";
         }
         finally
@@ -214,9 +311,7 @@ private MaintenanceJobStore JobStore => new(dataDirectory);
         var payload = JsonSerializer.Serialize(new { grantId, createdUtc = DateTime.UtcNow.ToString("o"), scope = "index_directory" });
         Directory.CreateDirectory(dataDirectory);
         var path = Path.Combine(dataDirectory, "maintenance-grant.json");
-        var temporary = path + ".tmp";
-        await File.WriteAllTextAsync(temporary, payload, new System.Text.UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
-        File.Move(temporary, path, overwrite: true);
+        await MaintenanceJobStore.WriteProtectedFileAsync(path, payload, overwrite: true, cancellationToken).ConfigureAwait(false);
         return grantId;
     }
 
@@ -234,6 +329,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
     /// </summary>
     public async Task<IReadOnlyList<string>> DrainMaintenanceJobsAsync(CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref migrationRunning) != 0) return Array.Empty<string>();
         var outcomes = new List<string>();
         while (JobStore.ClaimNext() is { } job)
         {
@@ -292,19 +388,30 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 using var timer = new PeriodicTimer(maintenancePoll);
                 while (await timer.WaitForNextTickAsync(lifetimeStop.Token).ConfigureAwait(false))
                 {
-                    if (stopping != 0 || indexing.State != IndexingControlState.Running || indexing.HasWork) continue;
+                    if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+                        || indexing.State != IndexingControlState.Running || indexing.HasWork) continue;
 
                     // Idle page reclamation: reclaim unused pages from deleted/reindexed files
                     try
                     {
-                        var repos = await GetRepositoriesAsync(lifetimeStop.Token).ConfigureAwait(false);
-                        foreach (var repo in repos)
+                        if (await reconfiguration.WaitAsync(0, lifetimeStop.Token).ConfigureAwait(false))
                         {
-                            if (repo is SqliteIndexRepository sqliteRepo)
+                            try
                             {
-                                var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, lifetimeStop.Token).ConfigureAwait(false);
-                                if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
+                                if (stopping == 0 && Volatile.Read(ref migrationRunning) == 0 && Volatile.Read(ref rebuildRunning) == 0)
+                                {
+                                    var repos = await GetRepositoriesAsync(lifetimeStop.Token).ConfigureAwait(false);
+                                    foreach (var repo in repos)
+                                    {
+                                        if (repo is SqliteIndexRepository sqliteRepo)
+                                        {
+                                            var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, lifetimeStop.Token).ConfigureAwait(false);
+                                            if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
+                                        }
+                                    }
+                                }
                             }
+                            finally { reconfiguration.Release(); }
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException) { }
@@ -347,7 +454,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
 
     internal async Task<int> RunIdleBackfillTickAsync(int maxSegments = 128, CancellationToken cancellationToken = default)
     {
-        if (stopping != 0 || indexing.State != IndexingControlState.Running || indexing.HasWork
+        if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || indexing.State != IndexingControlState.Running || indexing.HasWork
             || Volatile.Read(ref rebuildRunning) != 0 || backfillGate.CurrentCount == 0)
             return 0;
         var nowLocal = DateTime.Now;
@@ -388,6 +495,8 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
+        if (Volatile.Read(ref migrationRunning) != 0)
+            throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
         ArgumentOutOfRangeException.ThrowIfNegative(maxSegments);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
         const int batchSize = 32;
@@ -395,6 +504,8 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
 
         await indexing.RunConcurrentAsync(async token =>
         {
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
             await backfillGate.WaitAsync(token).ConfigureAwait(false);
             CancellationTokenSource? backfillRunCts = null;
             try
@@ -609,15 +720,22 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
 
     public async Task<int> CompactDatabaseAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(stopping != 0, this);
-        var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
-        int reclaimed = 0;
-        foreach (var repo in repos)
+        await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (repo is SqliteIndexRepository sqliteRepo)
-                reclaimed += await sqliteRepo.CompactStorageAsync(50000, cancellationToken).ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(stopping != 0, this);
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before compacting the database.");
+            var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+            int reclaimed = 0;
+            foreach (var repo in repos)
+            {
+                if (repo is SqliteIndexRepository sqliteRepo)
+                    reclaimed += await sqliteRepo.CompactStorageAsync(50000, cancellationToken).ConfigureAwait(false);
+            }
+            return reclaimed;
         }
-        return reclaimed;
+        finally { reconfiguration.Release(); }
     }
 
     public async Task<int> CountFolderFilesAsync(string root, CancellationToken cancellationToken = default)

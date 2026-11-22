@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "sourcePublication": {
-    "date": "2026-10-25",
-    "scope": "Installer callback/lifecycle/shortcut-identity source fixes, x64 self-contained publication declarations, bounded native regressions and CI context repair; maintainer-local private install and GUI startup summarized separately; not a distributed installer or Release",
+    "date": "2026-11-22",
+    "scope": "v1.3.0 architecture audit remediation (Phase 1 P0, Phase 2 P1, Phase 3 P2 engineering hygiene & performance): scoped AllowUnsafeBlocks, UpdateChecker SSRF defense, IFilter STA/CoTaskMem cleanup, RapidOcr sequential thread policy, warm InferenceHost pre-wire validation, LegacyOffice bounds/memory caps, NeedsRebuild & MIN(due_utc) scheduling, VACUUM read-gate locking, MigrateIndexAsync serialization, unlocked bitmap previews, Bridge input/HTTP reporting, dynamic global.json CI policy, and InferenceHost operator unit tests; local source validation only, not a public signed release cutover",
     "publicSummary": "docs/native-migration/source-integration-status.md",
     "guiPreviewIncluded": true,
     "localEvidencePublished": false,
@@ -11,7 +11,7 @@
     "localInstallSummary": "docs/native-migration/local-install-validation.md",
     "privateBindingsOrRecoveryScriptsPublished": false
   },
-  "overall": "blocked_pending_required_acceptance",
+  "overall": "local_v13_remediation_in_validation",
   "productionCutover": false,
   "releaseApproved": false,
   "documentSearch": {
@@ -504,5 +504,14 @@
     "qualification": "runs in an isolated child process; a crash, timeout or missing evidence is recorded as a rejection",
     "measuredOnMaintainerMachine": {"dml": "CPU 17.4ms vs EP 39.9ms (Radeon 880M integrated) - rejected by the 5 percent gate", "ryzenAi": "session runs but the profile has no target-EP compute nodes - rejected", "vitisAi": "child exited 0xC0000409 while the host stayed healthy"},
     "qualifiesOnThisHardware": false
+  },
+  "v13AuditRemediation": {
+    "date": "2026-11-22",
+    "phases": ["Phase 1 (P0)", "Phase 2 (P1)", "Phase 3 (P2)"],
+    "localSuitesVerified": 14,
+    "nativeCiScriptSuites": 11,
+    "releaseApproved": false,
+    "productionCutover": false,
+    "notes": "Local source builds and synthetic/process/storage/bridge/media suites executed locally; live GUI interaction, real Authenticode certificate signing, and elevated reparse/full real-model benchmarks remain out of headless CI scope."
   }
 }

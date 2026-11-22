@@ -21,9 +21,11 @@ internal sealed class DocumentSearchQuery
     internal string Text { get; }
     internal IReadOnlyList<SearchField> Filters { get; }
     internal string[] Literals { get; }
+    internal string[] StrictLiterals { get; }
     internal bool HasFilters => Filters.Count != 0;
     internal bool HasStructuredSegmentFilters => Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
     internal bool HasSegmentLevelFilters => Literals.Length > 0 || HasStructuredSegmentFilters;
+    internal bool HasSemanticSegmentFilters => StrictLiterals.Length > 0 || HasStructuredSegmentFilters;
     internal string FilterSignature { get; }
     internal DocumentSearchQuery(string input, IReadOnlyList<SearchField>? filters)
     {
@@ -46,9 +48,23 @@ internal sealed class DocumentSearchQuery
         Filters = list;
         Literals = AllLiteralTokens(Text);
         if (Literals.Length > 32) throw new ArgumentException("At most32 literal identifiers are supported per query.");
+        StrictLiterals = Literals.Where(IsStrictIdentifierLiteral).ToArray();
         FilterSignature = (Filters.Count == 0 && Literals.Length == 0)
             ? ""
             : string.Join('\x01', Filters.Select(f => f.Name + "=" + f.Value)) + "\x02" + string.Join('\x01', Literals);
+    }
+
+    internal static bool IsStrictIdentifierLiteral(string token)
+    {
+        if (string.IsNullOrEmpty(token)) return false;
+        bool hasLetter = false;
+        bool hasSeparator = false;
+        foreach (char c in token)
+        {
+            if (char.IsAsciiLetter(c)) hasLetter = true;
+            else if (c is '-' or '_' or '.' or '/' or ':') hasSeparator = true;
+        }
+        return hasLetter || hasSeparator || token.Length >= 6;
     }
 
     private static string[] AllLiteralTokens(string value) => Tokens.Matches(SearchText.Normalize(value)).Select(m => m.Value)
@@ -154,15 +170,16 @@ internal sealed class DocumentSearchQuery
         return fields.Distinct().Take(64).ToArray();
     }
 
-    internal bool Matches(string path, string? info, SourceAnchor? source, string? excerpt = null, bool checkLiterals = true)
+    internal bool Matches(string path, string? info, SourceAnchor? source, string? excerpt = null, bool checkLiterals = true, bool strictLiteralsOnly = false)
     {
+        var activeLiterals = checkLiterals ? (strictLiteralsOnly ? StrictLiterals : Literals) : [];
         // Nothing to verify: skip field extraction (a regex scan of the excerpt) on the per-segment hot path.
-        if (Filters.Count == 0 && (!checkLiterals || Literals.Length == 0)) return true;
+        if (Filters.Count == 0 && activeLiterals.Length == 0) return true;
         // Fast pre-filter: if a literal is required, the substring must appear in excerpt or path before running expensive regex field extraction.
-        if (checkLiterals && Literals.Length > 0 && source?.Fields is null && excerpt is not null &&
+        if (activeLiterals.Length > 0 && source?.Fields is null && excerpt is not null &&
             !NeedsNormalizationForAsciiLiterals(excerpt) && !NeedsNormalizationForAsciiLiterals(path))
         {
-            foreach (var literal in Literals)
+            foreach (var literal in activeLiterals)
             {
                 if (!excerpt.Contains(literal, StringComparison.OrdinalIgnoreCase) &&
                     !path.Contains(literal, StringComparison.OrdinalIgnoreCase))
@@ -170,7 +187,7 @@ internal sealed class DocumentSearchQuery
             }
         }
         var fields = source?.Fields ?? (excerpt is null ? [] : FieldsFromText(excerpt));
-        foreach (var literal in checkLiterals ? Literals : [])
+        foreach (var literal in activeLiterals)
         {
             bool exact = fields.Any(f => (f.Name is "literal" or "project" or "model" or "version") && Equal(f.Value, literal))
                 || PathLiterals(path).Contains(literal, StringComparer.OrdinalIgnoreCase);

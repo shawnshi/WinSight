@@ -310,14 +310,28 @@ internal static partial class SearchText
             foreach (var token in tokens)
             {
                 if (token.Length == 0) continue;
-                if (IsCjkFunctionWord(token)) { cjkFallback.Add(token); continue; }
-                if (seen.Add(token)) cjk.Add(token);
+                if (IsCjkFunctionWord(token))
+                {
+                    if (cjkFallback.Count < 64) cjkFallback.Add(token);
+                    continue;
+                }
+                if (seen.Add(token))
+                {
+                    cjk.Add(token);
+                    if (latin.Count + cjk.Count >= 64) break;
+                }
             }
         }
         if (latin.Count == 0 && cjk.Count == 0 && cjkFallback.Count > 0)
         {
             foreach (var token in cjkFallback)
-                if (seen.Add(token)) cjk.Add(token);
+            {
+                if (seen.Add(token))
+                {
+                    cjk.Add(token);
+                    if (latin.Count + cjk.Count >= 64) break;
+                }
+            }
         }
         return (latin.ToArray(), cjk.ToArray());
     }

@@ -84,24 +84,33 @@ internal sealed class CompoundFile
         if (sectorShift is not (9 or 12) || miniShift != 6) throw new InvalidDataException("Unsupported OLE sector size.");
         sectorSize = 1 << sectorShift;
         miniSectorSize = 1 << miniShift;
-        miniCutoff = checked((int)BitConverter.ToUInt32(data, 0x38));
+        var rawMiniCutoff = BitConverter.ToUInt32(data, 0x38);
+        if (rawMiniCutoff > int.MaxValue) throw new InvalidDataException("Invalid OLE mini-stream cutoff.");
+        miniCutoff = (int)rawMiniCutoff;
         var fatSectorCount = BitConverter.ToUInt32(data, 0x2C);
         var difat = new List<uint>();
         for (var i = 0; i < 109; i++) difat.Add(BitConverter.ToUInt32(data, 0x4C + i * 4));
         var nextDifat = BitConverter.ToUInt32(data, 0x44);
         var difatCount = BitConverter.ToUInt32(data, 0x48);
-        for (var i = 0u; i < difatCount && nextDifat < 0xFFFFFFFA; i++)
+        uint maxDifatSectors = (uint)(data.Length / sectorSize) + 1u;
+        var visitedDifat = new HashSet<uint>();
+        for (var i = 0u; i < Math.Min(difatCount, maxDifatSectors) && nextDifat < 0xFFFFFFFA; i++)
         {
+            if (!visitedDifat.Add(nextDifat)) throw new InvalidDataException("OLE DIFAT chain loops.");
             var offset = SectorOffset(nextDifat);
             var perSector = sectorSize / 4 - 1;
             for (var j = 0; j < perSector; j++) difat.Add(BitConverter.ToUInt32(data, offset + j * 4));
             nextDifat = BitConverter.ToUInt32(data, offset + perSector * 4);
         }
         var fatList = new List<uint>();
+        var visitedFat = new HashSet<uint>();
+        uint maxFatSectors = (uint)(data.Length / sectorSize) + 1u;
         var read = 0u;
         foreach (var sector in difat)
         {
             if (sector >= 0xFFFFFFFA || read >= fatSectorCount) break;
+            if (read >= maxFatSectors) throw new InvalidDataException("OLE FAT sector count exceeds container capacity.");
+            if (!visitedFat.Add(sector)) throw new InvalidDataException("Duplicate OLE FAT sector reference.");
             var offset = SectorOffset(sector);
             for (var j = 0; j < sectorSize / 4; j++) fatList.Add(BitConverter.ToUInt32(data, offset + j * 4));
             read++;
@@ -118,12 +127,14 @@ internal sealed class CompoundFile
             if (nameLength < 2 || nameLength > 64) continue;
             var name = Encoding.Unicode.GetString(directory, offset, nameLength - 2);
             var size = sectorSize == 512 ? BitConverter.ToUInt32(directory, offset + 0x78) : BitConverter.ToInt64(directory, offset + 0x78);
+            if (type is 2 or 5 && size < 0) throw new InvalidDataException("Negative OLE stream size.");
             entries.Add(new Entry(name, type, BitConverter.ToUInt32(directory, offset + 0x74), size));
         }
         var root = entries.FirstOrDefault(e => e.Type == 5) ?? throw new InvalidDataException("OLE file has no root entry.");
         var miniFatStart = BitConverter.ToUInt32(data, 0x3C);
         if (miniFatStart < 0xFFFFFFFA)
         {
+            if (root.Size < 0) throw new InvalidDataException("Negative OLE root stream size.");
             var raw = ReadChain(miniFatStart, long.MaxValue, 8 * 1024 * 1024);
             miniFat = new uint[raw.Length / 4];
             Buffer.BlockCopy(raw, 0, miniFat, 0, miniFat.Length * 4);
@@ -142,14 +153,14 @@ internal sealed class CompoundFile
     {
         var entry = entries.FirstOrDefault(e => e.Type == 2 && string.Equals(e.Name, name, StringComparison.Ordinal));
         if (entry is null) return null;
-        if (entry.Size > MaxStream) throw new InvalidDataException("OLE stream is too large.");
+        if (entry.Size < 0 || entry.Size > MaxStream) throw new InvalidDataException("OLE stream size is out of range.");
         return entry.Size < miniCutoff ? ReadMini(entry.StartSector, entry.Size) : ReadChain(entry.StartSector, entry.Size, (int)entry.Size);
     }
 
     private int SectorOffset(uint sector)
     {
-        var offset = (long)(sector + 1) * sectorSize;
-        if (offset + sectorSize > data.Length) throw new InvalidDataException("OLE sector lies outside the file.");
+        var offset = (long)(sector + 1L) * sectorSize;
+        if (offset < sectorSize || offset + sectorSize > data.Length) throw new InvalidDataException("OLE sector lies outside the file.");
         return (int)offset;
     }
 
@@ -201,29 +212,38 @@ internal static class WordBinary
         var table = file.Stream((flags & 0x0200) != 0 ? "1Table" : "0Table") ?? throw new InvalidDataException("No table stream.");
 
         var position = 32;
+        if (position + 2 > word.Length) throw new InvalidDataException("FIB is truncated before csw.");
         var csw = BitConverter.ToUInt16(word, position);
         position += 2 + csw * 2;
+        if (position + 2 > word.Length) throw new InvalidDataException("FIB is truncated before cslw.");
         var cslw = BitConverter.ToUInt16(word, position);
         position += 2;
         var lwStart = position;
-        if (cslw < 4) throw new InvalidDataException("FIB is too short.");
+        if (cslw < 4 || lwStart + 16 > word.Length) throw new InvalidDataException("FIB is too short.");
         var ccpText = BitConverter.ToInt32(word, lwStart + 3 * 4);
         position += cslw * 4;
+        if (position + 2 > word.Length) throw new InvalidDataException("FIB is truncated before cbRgFcLcb.");
         var cbRgFcLcb = BitConverter.ToUInt16(word, position);
         position += 2;
         const int clxIndex = 33;
-        if (cbRgFcLcb <= clxIndex) throw new InvalidDataException("FIB has no CLX.");
+        if (cbRgFcLcb <= clxIndex || position + clxIndex * 8 + 8 > word.Length) throw new InvalidDataException("FIB has no CLX.");
         var fcClx = BitConverter.ToUInt32(word, position + clxIndex * 8);
         var lcbClx = BitConverter.ToUInt32(word, position + clxIndex * 8 + 4);
-        if (ccpText < 0 || fcClx + (long)lcbClx > table.Length) throw new InvalidDataException("CLX lies outside the table stream.");
+        if (ccpText < 0 || fcClx > int.MaxValue || lcbClx > int.MaxValue || fcClx + (long)lcbClx > table.Length) throw new InvalidDataException("CLX lies outside the table stream.");
 
         var clx = (int)fcClx;
         var end = clx + (int)lcbClx;
-        while (clx < end && table[clx] == 0x01) clx += 3 + BitConverter.ToUInt16(table, clx + 1); // skip Prc entries
-        if (clx >= end || table[clx] != 0x02) throw new InvalidDataException("CLX has no piece table.");
-        var plcLength = (int)BitConverter.ToUInt32(table, clx + 1);
+        while (clx < end && table[clx] == 0x01)
+        {
+            if (clx + 3 > end) throw new InvalidDataException("Truncated PRC in Word CLX.");
+            var cbGrpprl = BitConverter.ToUInt16(table, clx + 1);
+            clx += 3 + cbGrpprl;
+        }
+        if (clx + 5 > end || table[clx] != 0x02) throw new InvalidDataException("CLX has no piece table.");
+        var plcLengthU = BitConverter.ToUInt32(table, clx + 1);
         var plc = clx + 5;
-        if (plcLength < 4 || plc + plcLength > table.Length) throw new InvalidDataException("Piece table lies outside the table stream.");
+        if (plcLengthU < 4 || plcLengthU > (uint)(end - plc)) throw new InvalidDataException("Piece table lies outside the table stream.");
+        var plcLength = (int)plcLengthU;
         var pieces = (plcLength - 4) / 12;
         var codepage = LegacyOffice.Windows1252();
         var text = new StringBuilder();
@@ -233,21 +253,25 @@ internal static class WordBinary
             token.ThrowIfCancellationRequested();
             var cpStart = BitConverter.ToInt32(table, plc + piece * 4);
             var cpEnd = BitConverter.ToInt32(table, plc + (piece + 1) * 4);
+            if (cpStart < 0 || cpEnd < 0) throw new InvalidDataException("Negative character position in Word piece table.");
             if (cpStart >= ccpText) break;
             cpEnd = Math.Min(cpEnd, ccpText);
             if (cpEnd <= cpStart) continue;
             var pcd = plc + (pieces + 1) * 4 + piece * 8;
+            if (pcd + 8 > plc + plcLength) throw new InvalidDataException("Piece descriptor lies outside the piece table.");
             var fc = BitConverter.ToUInt32(table, pcd + 2);
             var compressed = (fc & 0x40000000) != 0;
-            var characters = cpEnd - cpStart;
-            long offset = compressed ? (fc & 0x3FFFFFFF) / 2 : fc & 0x3FFFFFFF;
-            var bytes = compressed ? characters : characters * 2L;
-            if (offset < 0 || offset + bytes > word.Length) throw new InvalidDataException("Text piece lies outside the document stream.");
+            long charCount = (long)cpEnd - cpStart;
+            long offset = compressed ? (fc & 0x3FFFFFFF) / 2L : fc & 0x3FFFFFFF;
+            long bytes = compressed ? charCount : charCount * 2L;
+            if (offset < 0 || bytes < 0 || offset > word.Length || bytes > word.Length - offset || charCount > int.MaxValue / 2)
+                throw new InvalidDataException("Text piece lies outside the document stream.");
+            var characters = (int)charCount;
             var chunk = compressed ? codepage.GetString(word, (int)offset, characters) : Encoding.Unicode.GetString(word, (int)offset, characters * 2);
             Append(text, chunk, fieldCode);
             if (text.Length > LegacyOffice.MaxTextCharacters * 2) break;
         }
-        LegacyOffice.Finish(text, false, "doc", out var result);
+        LegacyOffice.Finish(text, text.Length > LegacyOffice.MaxTextCharacters * 2, "doc", out var result);
         return result;
     }
 
@@ -274,7 +298,10 @@ internal static class WordBinary
 /// <summary>MS-XLS (BIFF8): shared strings plus cell records, grouped per sheet as tab-separated rows.</summary>
 internal static class ExcelBinary
 {
-    private const int MaxCells = 1_000_000;
+    private const int MaxCells = 250_000;
+    private const long MaxCellCharacters = LegacyOffice.MaxTextCharacters * 2L;
+    private const int MaxSharedStrings = 250_000;
+    private const long MaxSharedStringCharacters = LegacyOffice.MaxTextCharacters * 4L;
 
     private sealed class Segments
     {
@@ -288,10 +315,15 @@ internal static class ExcelBinary
         internal byte Byte() { if (AtPartEnd) NextPart(); return parts[part][position++]; }
         internal int UInt16() => Byte() | Byte() << 8;
         internal long UInt32() => (uint)(UInt16() | UInt16() << 16);
-        internal void Skip(long count) { while (count > 0) { if (AtPartEnd) NextPart(); var take = (int)Math.Min(count, Remaining); position += take; count -= take; } }
+        internal void Skip(long count)
+        {
+            if (count < 0) throw new InvalidDataException("Negative skip in shared string table.");
+            while (count > 0) { if (AtPartEnd) NextPart(); var take = (int)Math.Min(count, Remaining); position += take; count -= take; }
+        }
         internal string Chars(int count, ref bool highByte)
         {
-            var text = new StringBuilder(count);
+            if (count < 0) throw new InvalidDataException("Negative character count in shared string table.");
+            var text = new StringBuilder(Math.Min(count, 4096));
             var remaining = count;
             while (remaining > 0)
             {
@@ -318,6 +350,16 @@ internal static class ExcelBinary
         SortedDictionary<(int Row, int Column), string>? current = null;
         (int Row, int Column)? pendingFormula = null;
         var cells = 0;
+        long totalCellChars = 0;
+        long totalSstChars = 0;
+        bool sstTruncated = false;
+        void AddCell(int r, int c, string value)
+        {
+            if (current is null || cells >= MaxCells || totalCellChars >= MaxCellCharacters) return;
+            current[(r, c)] = value;
+            cells++;
+            totalCellChars += value.Length;
+        }
         var scopes = new Stack<SortedDictionary<(int Row, int Column), string>?>(); // BOF/EOF nesting: globals, sheets, embedded charts
         var position = 0;
         while (position + 4 <= book.Length)
@@ -354,41 +396,41 @@ internal static class ExcelBinary
                         parts.Add(book.AsSpan(position + 4, continueLength).ToArray());
                         position += 4 + continueLength;
                     }
-                    ReadSharedStrings(parts, sharedStrings, token);
+                    sstTruncated |= ReadSharedStrings(parts, sharedStrings, ref totalSstChars, token);
                     break;
                 case 0x00FD when current is not null && length >= 10: // LABELSST
-                    var index = (int)BitConverter.ToUInt32(book, body + 6);
-                    if (index >= 0 && index < sharedStrings.Count && cells++ < MaxCells)
-                        current[(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2))] = sharedStrings[index];
+                    var rawIndex = BitConverter.ToUInt32(book, body + 6);
+                    if (rawIndex < (uint)sharedStrings.Count)
+                        AddCell(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2), sharedStrings[(int)rawIndex]);
                     break;
                 case 0x0204 when current is not null && length >= 8: // LABEL (BIFF5-style cell string)
                     var labelLength = BitConverter.ToUInt16(book, body + 6);
-                    if (8 + labelLength <= length && cells++ < MaxCells)
-                        current[(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2))] = LegacyOffice.Windows1252().GetString(book, body + 8, labelLength);
+                    if (8 + labelLength <= length)
+                        AddCell(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2), LegacyOffice.Windows1252().GetString(book, body + 8, labelLength));
                     break;
                 case 0x0203 when current is not null && length >= 14: // NUMBER
-                    if (cells++ < MaxCells) current[(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2))] = FormatNumber(BitConverter.ToDouble(book, body + 6));
+                    AddCell(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2), FormatNumber(BitConverter.ToDouble(book, body + 6)));
                     break;
                 case 0x027E when current is not null && length >= 10: // RK
-                    if (cells++ < MaxCells) current[(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2))] = FormatNumber(DecodeRk(BitConverter.ToUInt32(book, body + 6)));
+                    AddCell(BitConverter.ToUInt16(book, body), BitConverter.ToUInt16(book, body + 2), FormatNumber(DecodeRk(BitConverter.ToUInt32(book, body + 6))));
                     break;
                 case 0x00BD when current is not null && length >= 6: // MULRK
                     var row = BitConverter.ToUInt16(book, body);
                     var first = BitConverter.ToUInt16(book, body + 2);
                     for (var offset = 4; offset + 6 <= length - 2; offset += 6)
-                        if (cells++ < MaxCells) current[(row, first + (offset - 4) / 6)] = FormatNumber(DecodeRk(BitConverter.ToUInt32(book, body + offset + 2)));
+                        AddCell(row, first + (offset - 4) / 6, FormatNumber(DecodeRk(BitConverter.ToUInt32(book, body + offset + 2))));
                     break;
                 case 0x0006 when current is not null && length >= 20: // FORMULA: cached numeric result, or a STRING record follows
                     var rowF = BitConverter.ToUInt16(book, body);
                     var colF = BitConverter.ToUInt16(book, body + 2);
                     if (BitConverter.ToUInt16(book, body + 12) == 0xFFFF && book[body + 6] == 0) pendingFormula = (rowF, colF);
-                    else if (BitConverter.ToUInt16(book, body + 12) != 0xFFFF && cells++ < MaxCells) current[(rowF, colF)] = FormatNumber(BitConverter.ToDouble(book, body + 6));
+                    else if (BitConverter.ToUInt16(book, body + 12) != 0xFFFF) AddCell(rowF, colF, FormatNumber(BitConverter.ToDouble(book, body + 6)));
                     break;
                 case 0x0207 when current is not null && pendingFormula is { } at && length >= 3: // STRING (formula result)
                     var stringLength = BitConverter.ToUInt16(book, body);
                     var wide = (book[body + 2] & 1) != 0;
-                    if (3 + stringLength * (wide ? 2 : 1) <= length && cells++ < MaxCells)
-                        current[at] = wide ? Encoding.Unicode.GetString(book, body + 3, stringLength * 2) : LegacyOffice.Windows1252().GetString(book, body + 3, stringLength);
+                    if (3 + stringLength * (wide ? 2 : 1) <= length)
+                        AddCell(at.Row, at.Column, wide ? Encoding.Unicode.GetString(book, body + 3, stringLength * 2) : LegacyOffice.Windows1252().GetString(book, body + 3, stringLength));
                     pendingFormula = null;
                     break;
             }
@@ -412,16 +454,17 @@ internal static class ExcelBinary
             text.Append('\n');
             if (text.Length > LegacyOffice.MaxTextCharacters * 2) break;
         }
-        LegacyOffice.Finish(text, cells >= MaxCells, "xls", out var result);
+        LegacyOffice.Finish(text, sstTruncated || cells >= MaxCells || totalCellChars >= MaxCellCharacters, "xls", out var result);
         return result;
     }
 
-    private static void ReadSharedStrings(Segments parts, List<string> output, CancellationToken token)
+    private static bool ReadSharedStrings(Segments parts, List<string> output, ref long totalChars, CancellationToken token)
     {
         parts.Skip(4);                         // total reference count
         var unique = parts.UInt32();
-        for (long i = 0; i < unique && output.Count < 2_000_000; i++)
+        for (long i = 0; i < unique; i++)
         {
+            if (output.Count >= MaxSharedStrings || totalChars >= MaxSharedStringCharacters) return true;
             if (parts.AtEnd) break;
             token.ThrowIfCancellationRequested();
             var count = parts.UInt16();
@@ -431,9 +474,12 @@ internal static class ExcelBinary
             var high = (flags & 0x01) != 0;
             var runs = rich ? parts.UInt16() : 0;
             var extension = extended ? parts.UInt32() : 0;
-            output.Add(parts.Chars(count, ref high));
+            var str = parts.Chars(count, ref high);
+            output.Add(str);
+            totalChars += str.Length;
             parts.Skip(runs * 4L + extension);
         }
+        return false;
     }
 
     private static string ReadShortString(byte[] data, int offset, int available)
@@ -475,6 +521,7 @@ internal static class PowerPointBinary
     private static void Walk(byte[] data, long start, long end, int depth, StringBuilder text, ref int slide, bool inNotes, CancellationToken token)
     {
         if (depth > MaxDepth) throw new InvalidDataException("PowerPoint record nesting is too deep.");
+        if (start < 0 || end < start || end > data.Length) throw new InvalidDataException("Invalid PowerPoint record bounds.");
         var position = start;
         while (position + 8 <= end)
         {

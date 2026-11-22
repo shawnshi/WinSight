@@ -49,24 +49,25 @@ jobs:
           # The Inference suite builds FakeHost as a side effect; the Runtime and Pause suites drive the real backend against it.
           $fake = Join-Path (Get-Location) 'tests/WinSight.Inference.Tests/FakeHost/bin/Debug/net11.0/FakeHost.exe'
           $runs = @(
-              @{ Suite = 'WinSight.DesktopPolicy.Tests';      Args = @() },
-              @{ Suite = 'WinSight.Inference.Tests';          Args = @() },
-              @{ Suite = 'WinSight.Runtime.Tests';            Args = @() },
-              @{ Suite = 'WinSight.Pause.Tests';              Args = @('{1}', '{0}/pause') },
-              @{ Suite = 'WinSight.Storage.Tests';            Args = @() },
-              @{ Suite = 'WinSight.Indexing.Tests';           Args = @() },
-              @{ Suite = 'WinSight.IndexingSettlement.Tests'; Args = @('{0}/indexing-settlement') },
-              @{ Suite = 'WinSight.DocumentSearch.Tests';     Args = @('{0}/document-search') },
-              @{ Suite = 'WinSight.DocumentSearch.Tests';     Args = @('--review-cases', '{0}/document-review') },
-              @{ Suite = 'WinSight.Bridge.Tests';             Args = @('{0}/bridge') }
+              @{ Suite = 'WinSight.DesktopPolicy.Tests';      Locked = $true;  Args = @() },
+              @{ Suite = 'WinSight.Inference.Tests';          Locked = $false; Args = @() },
+              @{ Suite = 'WinSight.Runtime.Tests';            Locked = $true;  Args = @() },
+              @{ Suite = 'WinSight.Pause.Tests';              Locked = $true;  Args = @('{1}', '{0}/pause') },
+              @{ Suite = 'WinSight.Storage.Tests';            Locked = $true;  Args = @() },
+              @{ Suite = 'WinSight.Indexing.Tests';           Locked = $true;  Args = @() },
+              @{ Suite = 'WinSight.IndexingSettlement.Tests'; Locked = $false; Args = @('{0}/indexing-settlement') },
+              @{ Suite = 'WinSight.DocumentSearch.Tests';     Locked = $true;  Args = @('{0}/document-search') },
+              @{ Suite = 'WinSight.DocumentSearch.Tests';     Locked = $true;  Args = @('--review-cases', '{0}/document-review') },
+              @{ Suite = 'WinSight.Bridge.Tests';             Locked = $true;  Args = @('{0}/bridge') }
           )
           $restored = @{}
           foreach ($run in $runs) {
               $project = "tests/$($run.Suite)/$($run.Suite).csproj"
               if (-not $restored.ContainsKey($run.Suite)) {
                   $restored[$run.Suite] = $true
-                  if ($run.Suite -eq 'WinSight.IndexingSettlement.Tests') { dotnet restore $project }
-                  else { dotnet restore $project --locked-mode }
+                  $restoreArgs = @($project)
+                  if ($run.Locked) { $restoreArgs += '--locked-mode' }
+                  dotnet restore @restoreArgs
                   if ($LASTEXITCODE -ne 0) { throw "Restore failed: $($run.Suite)" }
                   dotnet build $project --no-restore --configuration Debug
                   if ($LASTEXITCODE -ne 0) { throw "Build failed: $($run.Suite)" }
@@ -76,6 +77,62 @@ jobs:
               $arguments = @($run.Args | ForEach-Object { $value = $_ -f $work, $fake; if ([IO.Path]::IsPathRooted($value)) { [IO.Path]::GetFullPath($value) } else { $value } })
               dotnet run --project $project --no-build --no-restore --configuration Debug -- @arguments
               if ($LASTEXITCODE -ne 0) { throw "Suite failed: $($run.Suite) $($run.Args -join ' ')" }
+          }
+      - name: Run synthetic model-free media suites
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'winsight-media-suites'
+          if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+          $null = New-Item -ItemType Directory -Path $work -Force
+          $lockTargets = "-p:CustomAfterMicrosoftCommonTargets=$(Join-Path (Get-Location).Parent.FullName 'scripts/native-ci/MediaSuiteLocks.targets')"
+          $infraDll = [IO.Path]::GetFullPath((Join-Path (Get-Location) 'src/WinSight.Infrastructure/bin/Debug/net11.0-windows10.0.26100.0/WinSight.Infrastructure.dll'))
+          if (-not (Test-Path -LiteralPath $infraDll)) { throw "Built WinSight.Infrastructure.dll missing: $infraDll" }
+          $mediaRuns = @(
+              @{ Suite = 'WinSight.MediaProcess.Tests';  Fake = 'FakeMediaHost/FakeMediaHost';        Locked = $true;  Extra = @() },
+              @{ Suite = 'WinSight.MediaMetadata.Tests'; Fake = 'FakeMediaOpsHost/FakeMediaOpsHost';  Locked = $false; Extra = @('--client-assembly', $infraDll) },
+              @{ Suite = 'WinSight.MediaIndexing.Tests'; Fake = 'FakeNativeWorker/FakeNativeWorker';  Locked = $false; Extra = @('--actual-infrastructure-assembly', $infraDll) },
+              @{ Suite = 'WinSight.MediaBackend.Tests';  Fake = 'CompositeHost/CompositeHost';        Locked = $true;  Extra = @() }
+          )
+          foreach ($run in $mediaRuns) {
+              $project = "tests/$($run.Suite)/$($run.Suite).csproj"
+              $restoreArgs = @($project, '--runtime', 'win-x64')
+              $buildArgs = @($project, '--runtime', 'win-x64', '--no-restore', '--configuration', 'Debug')
+              if ($run.Locked) {
+                  $restoreArgs += @('--locked-mode', $lockTargets)
+                  $buildArgs += $lockTargets
+              }
+              dotnet restore @restoreArgs
+              if ($LASTEXITCODE -ne 0) { throw "Restore failed: $($run.Suite)" }
+              dotnet build @buildArgs
+              if ($LASTEXITCODE -ne 0) { throw "Build failed: $($run.Suite)" }
+              $childDir, $childName = $run.Fake.Split('/')
+              [xml]$childXml = Get-Content -LiteralPath "tests/$($run.Suite)/$($run.Fake).csproj" -Raw
+              $tfm = $childXml.SelectSingleNode('//TargetFramework').InnerText
+              $fakeExe = [IO.Path]::GetFullPath((Join-Path (Get-Location) "tests/$($run.Suite)/$childDir/bin/Debug/$tfm/win-x64/$childName.exe"))
+              if (-not (Test-Path -LiteralPath $fakeExe)) {
+                  $fakeExe = [IO.Path]::GetFullPath((Join-Path (Get-Location) "tests/$($run.Suite)/$childDir/bin/Debug/$tfm/$childName.exe"))
+              }
+              if (-not (Test-Path -LiteralPath $fakeExe)) {
+                  $fakeExe = [IO.Path]::GetFullPath((Join-Path (Get-Location).Parent.FullName ".dev/n2b-index-tests/diagnostic-offline/bin/$childName/debug_win-x64/$childName.exe"))
+              }
+              if (-not (Test-Path -LiteralPath $fakeExe)) { throw "Fake media host missing: $fakeExe" }
+              $artifactRoot = [IO.Path]::GetFullPath((Join-Path $work $run.Suite))
+              $runArgs = @('--artifact-root', $artifactRoot, '--fake-host', $fakeExe) + $run.Extra
+              dotnet run --project $project --runtime win-x64 --no-build --no-restore --configuration Debug -- @runArgs
+              $exitCode = $LASTEXITCODE
+              if ($exitCode -eq 3 -and $run.Suite -eq 'WinSight.MediaBackend.Tests') {
+                  $resFile = Join-Path $artifactRoot 'results.json'
+                  if (-not (Test-Path -LiteralPath $resFile)) { throw "Missing results.json for WinSight.MediaBackend.Tests exit code 3" }
+                  $res = Get-Content -LiteralPath $resFile -Raw | ConvertFrom-Json
+                  $notPassed = @($res.results | Where-Object { $_.status -ne 'passed' })
+                  if ($res.failed -ne 0 -or $res.notRun -ne 1 -or $notPassed.Count -ne 1 -or $notPassed[0].name -ne 'native/approved-host-model-free-wav') {
+                      throw "Unexpected WinSight.MediaBackend.Tests exit code 3 results: failed=$($res.failed), notRun=$($res.notRun)"
+                  }
+              } elseif ($exitCode -ne 0) {
+                  throw "Media suite failed ($exitCode): $($run.Suite)"
+              }
           }
   product-build:
     # The suites above only compile what they test. This job compiles every executable that ships in the installer

@@ -11,10 +11,19 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <Border HorizontalAlignment="Right" VerticalAlignment="Top" Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}"
-                        BorderBrush="{ThemeResource SystemFillColorSuccessBrush}" BorderThickness="1" CornerRadius="12" Padding="10,4">
+                        BorderBrush="{ThemeResource SystemFillColorSuccessBrush}" BorderThickness="1" CornerRadius="12" Padding="10,4"
+                        Visibility="{x:Bind ViewModel.IsServiceEnabled, Mode=OneWay}">
                     <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <Ellipse Width="8" Height="8" Fill="{ThemeResource SystemFillColorSuccessBrush}"/>
-                        <TextBlock Text="MCP 2.0 服务就绪" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource SystemFillColorSuccessBrush}"/>
+                        <TextBlock Text="{x:Bind ViewModel.ServiceBadgeText, Mode=OneWay}" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource SystemFillColorSuccessBrush}"/>
+                    </StackPanel>
+                </Border>
+                <Border HorizontalAlignment="Right" VerticalAlignment="Top" Background="{ThemeResource SystemFillColorCautionBackgroundBrush}"
+                        BorderBrush="{ThemeResource SystemFillColorCautionBrush}" BorderThickness="1" CornerRadius="12" Padding="10,4"
+                        Visibility="{x:Bind ViewModel.IsServiceNotEnabled, Mode=OneWay}">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Ellipse Width="8" Height="8" Fill="{ThemeResource SystemFillColorCautionBrush}"/>
+                        <TextBlock Text="{x:Bind ViewModel.ServiceBadgeText, Mode=OneWay}" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource SystemFillColorCautionBrush}"/>
                     </StackPanel>
                 </Border>
             </Grid>
@@ -123,6 +132,21 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
+                    <Border Style="{StaticResource WsSubCardStyle}" Padding="12,10">
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="{x:Bind ViewModel.MaintenanceGrantStatus, Mode=OneWay}" TextWrapping="Wrap"
+                                       Style="{ThemeResource CaptionTextBlockStyle}"
+                                       AutomationProperties.AutomationId="McpConsoleGrantStatus"/>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <Button Content="签发维护授权" CornerRadius="6" Click="OnGrantMaintenanceClick"
+                                        IsEnabled="{x:Bind ViewModel.CanManageGrant, Mode=OneWay}"
+                                        AutomationProperties.AutomationId="McpConsoleGrantButton"/>
+                                <Button Content="吊销维护授权" CornerRadius="6" Click="OnRevokeMaintenanceClick"
+                                        IsEnabled="{x:Bind ViewModel.HasMaintenanceGrant, Mode=OneWay}"
+                                        AutomationProperties.AutomationId="McpConsoleRevokeButton"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <Button Content="刷新队列状态" CornerRadius="6" Click="OnRefreshClick"
                                 AutomationProperties.AutomationId="McpConsoleRefreshButton"/>

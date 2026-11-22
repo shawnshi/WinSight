@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
+using WinSight.App.Services;
 using WinSight.App.ViewModels;
 using WinSight.Core;
 
@@ -22,10 +23,8 @@ public sealed partial class FoldersPage : Page
         Loaded += OnLoaded;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.InitializeAsync();
-    }
+    private async void OnLoaded(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.InitializeAsync(), "FoldersPage.OnLoaded", msg => ViewModel.StatusMessage = $"加载失败：{msg}");
 
     private void OnScopeSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
@@ -126,66 +125,70 @@ public sealed partial class FoldersPage : Page
         }
     }
 
-    private async void OnRemoveFolderClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is string path)
+    private async void OnRemoveFolderClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.RemoveFolderAsync(path);
-        }
-    }
-
-    private async void OnAddSkippedClick(object sender, RoutedEventArgs e)
-    {
-        var text = NewSkippedBox.Text?.Trim();
-        if (!string.IsNullOrEmpty(text))
-        {
-            if (await ViewModel.AddSkippedAsync(text))
+            if ((sender as Button)?.Tag is string path)
             {
-                NewSkippedBox.Text = string.Empty;
+                await ViewModel.RemoveFolderAsync(path);
             }
-        }
-    }
+        }, "FoldersPage.OnRemoveFolderClick", msg => ViewModel.StatusMessage = $"移除目录失败：{msg}");
 
-    private async void OnRemoveSkippedClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is string path)
+    private async void OnAddSkippedClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.RemoveSkippedAsync(path);
-        }
-    }
-
-    private async void OnAddSkipTypeClick(object sender, RoutedEventArgs e)
-    {
-        var text = NewExtBox.Text?.Trim();
-        if (!string.IsNullOrEmpty(text))
-        {
-            if (await ViewModel.AddSkipTypeAsync(text))
+            var text = NewSkippedBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(text))
             {
-                NewExtBox.Text = string.Empty;
+                if (await ViewModel.AddSkippedAsync(text))
+                {
+                    NewSkippedBox.Text = string.Empty;
+                }
             }
-        }
-    }
+        }, "FoldersPage.OnAddSkippedClick", msg => ViewModel.StatusMessage = $"添加跳过目录失败：{msg}");
 
-    private async void OnPresetExtClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is string ext)
+    private async void OnRemoveSkippedClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.AddSkipTypeAsync(ext);
-        }
-    }
+            if ((sender as Button)?.Tag is string path)
+            {
+                await ViewModel.RemoveSkippedAsync(path);
+            }
+        }, "FoldersPage.OnRemoveSkippedClick", msg => ViewModel.StatusMessage = $"移除跳过目录失败：{msg}");
 
-    private async void OnConfirmFoldersClick(object sender, RoutedEventArgs e)
-    {
-        await ViewModel.ConfirmFoldersAndEnableMonitoringAsync();
-    }
-
-    private async void OnRemoveSkipTypeClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is string ext)
+    private async void OnAddSkipTypeClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.RemoveSkipTypeAsync(ext);
-        }
-    }
+            var text = NewExtBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(text))
+            {
+                if (await ViewModel.AddSkipTypeAsync(text))
+                {
+                    NewExtBox.Text = string.Empty;
+                }
+            }
+        }, "FoldersPage.OnAddSkipTypeClick", msg => ViewModel.StatusMessage = $"添加跳过扩展名失败：{msg}");
+
+    private async void OnPresetExtClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if ((sender as Button)?.Tag is string ext)
+            {
+                await ViewModel.AddSkipTypeAsync(ext);
+            }
+        }, "FoldersPage.OnPresetExtClick", msg => ViewModel.StatusMessage = $"添加预设扩展名失败：{msg}");
+
+    private async void OnConfirmFoldersClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.ConfirmFoldersAndEnableMonitoringAsync(), "FoldersPage.OnConfirmFoldersClick", msg => ViewModel.StatusMessage = $"保存配置失败：{msg}");
+
+    private async void OnRemoveSkipTypeClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if ((sender as Button)?.Tag is string ext)
+            {
+                await ViewModel.RemoveSkipTypeAsync(ext);
+            }
+        }, "FoldersPage.OnRemoveSkipTypeClick", msg => ViewModel.StatusMessage = $"移除跳过扩展名失败：{msg}");
 
     public Visibility BoolToVisibility(bool v) => v ? Visibility.Visible : Visibility.Collapsed;
     public bool HasStatus(string? msg) => !string.IsNullOrWhiteSpace(msg);

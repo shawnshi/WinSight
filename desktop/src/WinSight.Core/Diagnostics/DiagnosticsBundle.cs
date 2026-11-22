@@ -57,18 +57,63 @@ public static class DiagnosticsBundle
     }
 
     /// <summary>Replaces the profile directory, account name and machine name with neutral tokens.</summary>
-    public static string Redact(string text)
+    public static string Redact(string text) =>
+        Redact(text, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName, Environment.MachineName);
+
+    internal static string Redact(string text, string? profile, string? userName, string? machineName)
     {
         if (string.IsNullOrEmpty(text)) return text;
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrEmpty(profile))
         {
-            foreach (var form in new[] { profile, profile.Replace('\\', '/'), profile.Replace("\\", "\\\\") })
+            var slash = profile.Replace('\\', '/');
+            var escaped = profile.Replace("\\", "\\\\");
+            var candidates = new[]
+            {
+                profile,
+                slash,
+                escaped,
+                JsonEscapeNonAscii(profile),
+                JsonEscapeNonAscii(slash),
+                JsonEscapeNonAscii(escaped)
+            }
+            .Where(static s => !string.IsNullOrEmpty(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(static s => s.Length);
+
+            foreach (var form in candidates)
                 text = text.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
         }
-        foreach (var (value, token) in new[] { (Environment.UserName, "<user>"), (Environment.MachineName, "<machine>") })
-            if (value.Length >= 3) text = Regex.Replace(text, @"(?<![\p{L}\p{N}_])" + Regex.Escape(value) + @"(?![\p{L}\p{N}_])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+        foreach (var (value, token) in new[] { (userName, "<user>"), (machineName, "<machine>") })
+        {
+            if (string.IsNullOrEmpty(value)) continue;
+            bool allow = value.Length >= 3 || (value.Length >= 2 && value.Any(static c => c > 0x7F));
+            if (!allow) continue;
+            text = Regex.Replace(text, @"(?<![\p{L}\p{N}_])" + Regex.Escape(value) + @"(?![\p{L}\p{N}_])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+            var jsonEscaped = JsonEscapeNonAscii(value);
+            if (!string.Equals(jsonEscaped, value, StringComparison.Ordinal))
+                text = Regex.Replace(text, @"(?<![\p{L}\p{N}_])" + Regex.Escape(jsonEscaped) + @"(?![\p{L}\p{N}_])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+        }
         return text;
+    }
+
+    internal static string JsonEscapeNonAscii(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return value;
+        StringBuilder? sb = null;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c > 0x7E || c == '+' || c == '<' || c == '>' || c == '&' || c == '\'')
+            {
+                sb ??= new StringBuilder(value.Length + 16).Append(value, 0, i);
+                sb.Append(@"\u").Append(((int)c).ToString("X4", System.Globalization.CultureInfo.InvariantCulture));
+            }
+            else
+            {
+                sb?.Append(c);
+            }
+        }
+        return sb?.ToString() ?? value;
     }
 
     private static string? ReadShared(string path)

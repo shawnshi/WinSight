@@ -41,15 +41,21 @@ internal static partial class NativeMediaCommand
             && result.Detail?.Contains("encrypted", StringComparison.OrdinalIgnoreCase) != true
             && result.Detail?.Contains("password", StringComparison.OrdinalIgnoreCase) != true)
         {
-            var ifilterText = TryExtractViaWindowsIFilter(sourcePath, 4 * 1024 * 1024, cancellationToken);
+            var (ifilterText, ifilterTruncated) = await TryExtractViaWindowsIFilterAsync(
+                sourcePath,
+                LegacyOffice.MaxTextCharacters,
+                cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(ifilterText))
             {
-                return new LegacyOfficeReply(1, "done", null, result.Format, ifilterText);
+                return ifilterTruncated
+                    ? new LegacyOfficeReply(1, "partial", "Legacy Office text reached its size limit.", result.Format, ifilterText)
+                    : new LegacyOfficeReply(1, "done", null, result.Format, ifilterText);
             }
         }
         return new LegacyOfficeReply(1, result.State, result.Detail, result.Format, result.Text);
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("query.dll", CharSet = CharSet.Unicode)]
     private static extern int LoadIFilter(string pwcsPath, IntPtr pUnkOuter, [MarshalAs(UnmanagedType.Interface)] out IFilter? ppIUnk);
 
@@ -78,45 +84,105 @@ internal static partial class NativeMediaCommand
         public uint cwcLenSource;
     }
 
-    private static string? TryExtractViaWindowsIFilter(string filePath, int maxChars, CancellationToken ct)
+    private static async Task<(string? Text, bool Truncated)> TryExtractViaWindowsIFilterAsync(
+        string filePath,
+        int maxChars,
+        CancellationToken ct)
     {
-        if (!OperatingSystem.IsWindows()) return null;
-        IFilter? filter = null;
+        ct.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows()) return (null, false);
+
+        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        localCts.CancelAfter(TimeSpan.FromSeconds(15));
+        var linkedToken = localCts.Token;
+        var tcs = new TaskCompletionSource<(string? Text, bool Truncated)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var thread = new Thread(() =>
+        {
+            IFilter? filter = null;
+            string? result = null;
+            bool truncated = false;
+            try
+            {
+                if (linkedToken.IsCancellationRequested) return;
+                if (LoadIFilter(filePath, IntPtr.Zero, out filter) != 0 || filter is null) return;
+                // IFILTER_INIT_CANON_PARAGRAPHS (1) | IFILTER_INIT_APPLY_INDEX_ATTRIBUTES (16)
+                if (filter.Init(1u | 16u, 0, IntPtr.Zero, out _) != 0) return;
+
+                var sb = new StringBuilder();
+                var buf = new char[8192];
+                const int FilterSLastText = 0x00041709;
+                while (filter.GetChunk(out var chunk) == 0)
+                {
+                    try
+                    {
+                        if (linkedToken.IsCancellationRequested) return;
+                        if ((chunk.flags & 1u /* CHUNK_TEXT */) == 0) continue;
+                        while (true)
+                        {
+                            if (linkedToken.IsCancellationRequested) return;
+                            uint count = (uint)buf.Length;
+                            int hr = filter.GetText(ref count, buf);
+                            if (hr is not (0 /* S_OK */ or FilterSLastText) || count == 0) break;
+
+                            int chunkChars = (int)Math.Min(count, (uint)buf.Length);
+                            int remaining = maxChars - sb.Length;
+                            int toAppend = Math.Min(chunkChars, Math.Max(0, remaining));
+                            if (chunkChars > toAppend)
+                            {
+                                if (toAppend > 0 && char.IsHighSurrogate(buf[toAppend - 1]))
+                                {
+                                    toAppend--;
+                                }
+                                if (toAppend > 0) sb.Append(buf, 0, toAppend);
+                                truncated = true;
+                                break;
+                            }
+                            if (toAppend > 0) sb.Append(buf, 0, toAppend);
+                            if (hr == FilterSLastText) break;
+                        }
+                        if (truncated) break;
+                        if (sb.Length > 0 && sb[^1] != '\n' && sb.Length < maxChars) sb.Append('\n');
+                    }
+                    finally
+                    {
+                        if (chunk.attributeKind == 0u /* PRSPEC_LPWSTR */ && chunk.attributeName != IntPtr.Zero)
+                            Marshal.FreeCoTaskMem(chunk.attributeName);
+                    }
+                }
+                result = linkedToken.IsCancellationRequested ? null : sb.ToString().Trim();
+                if (result is null) truncated = false;
+            }
+            catch
+            {
+                result = null;
+                truncated = false;
+            }
+            finally
+            {
+                if (filter is not null && Marshal.IsComObject(filter))
+                {
+                    try { Marshal.ReleaseComObject(filter); } catch { }
+                }
+                tcs.TrySetResult((result, truncated));
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "WinSight-IFilter-STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+
         try
         {
-            if (LoadIFilter(filePath, IntPtr.Zero, out filter) != 0 || filter is null) return null;
-            // IFILTER_INIT_CANON_PARAGRAPHS (1) | IFILTER_INIT_APPLY_INDEX_ATTRIBUTES (16)
-            if (filter.Init(1u | 16u, 0, IntPtr.Zero, out _) != 0) return null;
-            var sb = new StringBuilder();
-            var buf = new char[8192];
-            while (filter.GetChunk(out var chunk) == 0)
-            {
-                ct.ThrowIfCancellationRequested();
-                if ((chunk.flags & 1u /* CHUNK_TEXT */) == 0) continue;
-                while (true)
-                {
-                    uint count = (uint)buf.Length;
-                    int hr = filter.GetText(ref count, buf);
-                    if (hr is not (0 /* S_OK */ or 0x00041790 /* FILTER_S_LAST_TEXT */) || count == 0) break;
-                    int toAppend = Math.Min((int)count, maxChars - sb.Length);
-                    if (toAppend > 0) sb.Append(buf, 0, toAppend);
-                    if (sb.Length >= maxChars || hr == 0x00041790) break;
-                }
-                if (sb.Length > 0 && sb[^1] != '\n') sb.Append('\n');
-                if (sb.Length >= maxChars) break;
-            }
-            return sb.ToString().Trim();
+            var outcome = await tcs.Task.WaitAsync(linkedToken).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return outcome;
         }
-        catch
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return null;
-        }
-        finally
-        {
-            if (filter is not null && Marshal.IsComObject(filter))
-            {
-                try { Marshal.ReleaseComObject(filter); } catch { }
-            }
+            return (null, false);
         }
     }
 }

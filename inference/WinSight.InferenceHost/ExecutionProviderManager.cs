@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -480,14 +482,30 @@ internal sealed class ExecutionProviderManager : IDisposable
                     if (string.IsNullOrWhiteSpace(provider.LibraryPath)) continue;
                     try
                     {
-                        OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, provider.LibraryPath);
-                        ortRegistrations.Add(provider.Name + "=" + provider.LibraryPath);
+                        if (!TryVerifyCatalogLibrarySignature(provider.LibraryPath, out var verifiedPath, out var untrustedReason, out var accessDenied))
+                        {
+                            if (accessDenied)
+                                throw new UnauthorizedAccessException("Access is denied.");
+
+                            ortRegistrations.Add($"{provider.Name} rejected ({untrustedReason})");
+                            if (epStatuses.TryGetValue(provider.Name, out var untrustedStatus))
+                            {
+                                untrustedStatus.State = $"rejected untrusted catalog EP library: {untrustedReason}";
+                                untrustedStatus.InstallState = "untrusted-signature";
+                                untrustedStatus.ReadyState = "UntrustedSignature";
+                            }
+                            continue;
+                        }
+
+                        OrtEnv.Instance().RegisterExecutionProviderLibrary(provider.Name, verifiedPath);
+                        ortRegistrations.Add(provider.Name + "=" + verifiedPath);
                     }
                     catch (Exception ex) when (ex.Message.Contains("already registered", StringComparison.OrdinalIgnoreCase))
                     {
                         ortRegistrations.Add(provider.Name + " already registered by the catalog");
                     }
-                    catch (Exception ex) when (ex.Message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
+                    catch (Exception ex) when (ex is UnauthorizedAccessException ||
+                                              ex.Message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
                                               (ex.InnerException?.Message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ?? false))
                     {
                         ortRegistrations.Add(provider.Name + " (managed in WindowsApps container; hardware acceleration routed to native DirectML)");
@@ -1122,38 +1140,18 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     private static string Signature(string graph, NamedOnnxValue[] inputs, int? rows)
     {
-        bool isDynamic = graph is "model_q4.onnx" or "vision_encoder_q4.onnx" or "audio_encoder_q4.onnx";
+        bool isDynamic = InputSignature.IsDynamicGraph(graph);
         var parts = inputs.Select(input =>
         {
             if (input.Value is Tensor<float> floatTensor)
-                return input.Name + "=f:" + FormatDims(isDynamic, input.Name, floatTensor.Dimensions);
+                return input.Name + "=f:" + InputSignature.FormatDims(isDynamic, input.Name, floatTensor.Dimensions);
             if (input.Value is Tensor<long> longTensor)
-                return input.Name + "=i:" + FormatDims(isDynamic, input.Name, longTensor.Dimensions);
+                return input.Name + "=i:" + InputSignature.FormatDims(isDynamic, input.Name, longTensor.Dimensions);
             if (input.Value is Tensor<bool> boolTensor)
-                return input.Name + "=b:" + FormatDims(isDynamic, input.Name, boolTensor.Dimensions);
+                return input.Name + "=b:" + InputSignature.FormatDims(isDynamic, input.Name, boolTensor.Dimensions);
             throw new ArgumentException("unsupported graph input type");
         });
-        string rowsPart = isDynamic
-            ? (rows.HasValue ? (rows.Value > 0 ? "+" : "0") : "null")
-            : (rows?.ToString() ?? "");
-        return string.Join(";", parts) + ";expectedRows=" + rowsPart;
-    }
-
-    private static string FormatDims(bool isDynamic, string inputName, ReadOnlySpan<int> dims)
-    {
-        if (!isDynamic)
-            return string.Join(",", dims.ToArray());
-
-        bool dynamicSeqAxis1 = inputName is "input_ids" or "attention_mask" or "pixel_values" or "pixel_position_ids" or "input_features" or "input_features_mask";
-        bool dynamicFeatureAxis0 = inputName is "image_features" or "video_features" or "audio_features";
-        var tokens = new string[dims.Length];
-        for (int i = 0; i < dims.Length; i++)
-        {
-            if (dynamicSeqAxis1 && i == 1 && dims[i] > 0) tokens[i] = "*";
-            else if (dynamicFeatureAxis0 && i == 0) tokens[i] = dims[i] > 0 ? "+" : "0";
-            else tokens[i] = dims[i].ToString();
-        }
-        return string.Join(",", tokens);
+        return string.Join(";", parts) + ";expectedRows=" + InputSignature.FormatRows(isDynamic, rows);
     }
 
     private static bool Equivalent(GraphResult cpu, GraphResult other)
@@ -1237,6 +1235,165 @@ internal sealed class ExecutionProviderManager : IDisposable
         if (evicted > 0) GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
         return evicted;
     }
+
+    private static readonly HashSet<string> TrustedCatalogOrgs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Microsoft Corporation",
+        "Advanced Micro Devices, Inc.",
+        "Intel Corporation",
+        "NVIDIA Corporation",
+        "Qualcomm Technologies, Inc.",
+        "Qualcomm Incorporated"
+    };
+
+    internal static bool TryVerifyCatalogLibrarySignature(string rawPath, out string verifiedPath, out string? untrustedReason, out bool accessDenied)
+    {
+        verifiedPath = string.Empty;
+        untrustedReason = null;
+        accessDenied = false;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            untrustedReason = "unsupported OS";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(rawPath) || !Path.IsPathFullyQualified(rawPath) || rawPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            untrustedReason = "relative or UNC path forbidden";
+            return false;
+        }
+
+        string full = Path.GetFullPath(rawPath);
+        try
+        {
+            var current = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            while (!string.IsNullOrEmpty(current))
+            {
+                if ((File.Exists(current) || Directory.Exists(current))
+                    && File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
+                {
+                    untrustedReason = $"reparse point in path '{current}'";
+                    return false;
+                }
+                var parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                    break;
+                current = parent;
+            }
+            if (!File.Exists(full))
+            {
+                untrustedReason = "library file not found";
+                return false;
+            }
+            using (File.OpenRead(full)) { }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            accessDenied = true;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            untrustedReason = ex.Message;
+            return false;
+        }
+
+        var info = new CatalogTrustFile { Size = (uint)Marshal.SizeOf<CatalogTrustFile>(), Path = full };
+        var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<CatalogTrustFile>());
+        var action = new Guid("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
+        var data = new CatalogTrustData { Size = (uint)Marshal.SizeOf<CatalogTrustData>(), UI = 2, Union = 1, File = ptr, Action = 1, Flags = 0x1010 };
+        try
+        {
+            Marshal.StructureToPtr(info, ptr, false);
+            int verify = CatalogWinVerifyTrust(new IntPtr(-1), ref action, ref data);
+            if (verify == unchecked((int)0x80070005))
+            {
+                accessDenied = true;
+                return false;
+            }
+            if (verify != 0)
+            {
+                untrustedReason = $"WinVerifyTrust failed (0x{verify:X8})";
+                return false;
+            }
+
+            try
+            {
+#pragma warning disable SYSLIB0057
+                using var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(full));
+#pragma warning restore SYSLIB0057
+                bool trusted = false;
+                foreach (var rdn in signer.SubjectName.EnumerateRelativeDistinguishedNames())
+                {
+                    if (rdn.HasMultipleElements) continue;
+                    var oid = rdn.GetSingleElementType().Value;
+                    var val = rdn.GetSingleElementValue()?.Trim();
+                    if (string.IsNullOrEmpty(val)) continue;
+                    if (string.Equals(oid, "2.5.4.10", StringComparison.Ordinal) && TrustedCatalogOrgs.Contains(val))
+                    {
+                        trusted = true;
+                        break;
+                    }
+                    if (string.Equals(oid, "2.5.4.3", StringComparison.Ordinal) && string.Equals(val, "Microsoft Windows", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trusted = true;
+                        break;
+                    }
+                }
+                if (!trusted)
+                {
+                    untrustedReason = $"untrusted publisher '{signer.Subject}'";
+                    return false;
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                accessDenied = true;
+                return false;
+            }
+            catch (Exception ex) when (ex is CryptographicException or InvalidOperationException)
+            {
+                untrustedReason = $"certificate read failed ({ex.Message})";
+                return false;
+            }
+
+            verifiedPath = full;
+            return true;
+        }
+        finally
+        {
+            data.Action = 2;
+            CatalogWinVerifyTrust(new IntPtr(-1), ref action, ref data);
+            Marshal.DestroyStructure<CatalogTrustFile>(ptr);
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CatalogTrustFile
+    {
+        internal uint Size;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        internal string Path;
+        internal IntPtr Handle, Subject;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CatalogTrustData
+    {
+        internal uint Size;
+        internal IntPtr Callback, Sip;
+        internal uint UI, Revocation, Union;
+        internal IntPtr File;
+        internal uint Action;
+        internal IntPtr State, Url;
+        internal uint Flags, Context;
+        internal IntPtr SignatureSettings;
+    }
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("wintrust.dll", EntryPoint = "WinVerifyTrust", ExactSpelling = true, PreserveSig = true)]
+    private static extern int CatalogWinVerifyTrust(IntPtr window, ref Guid action, ref CatalogTrustData data);
 
     public void Dispose()
     {

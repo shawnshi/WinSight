@@ -76,11 +76,16 @@ internal static partial class NativeMediaCommand
                     sourceStream.CopyTo(copyStream);
 
                 var com = new List<object>();
+                using var messageFilter = RegisterStaMessageFilter();
+                IntPtr jobHandle = IntPtr.Zero;
+                object? appObj = null;
+                bool owned = false;
+                int ownedPid = 0;
                 try
                 {
-                    var activated = Activator.CreateInstance(excelType)!;
-                    com.Add(activated);
-                    var app = new OfficeObject(activated, com);
+                    (appObj, owned) = CreateOwnedOfficeApp("Excel.Application", "EXCEL", "Workbooks", "Microsoft Excel is not installed.", ref jobHandle, out ownedPid);
+                    com.Add(appObj);
+                    var app = new OfficeObject(appObj, com);
                     app.Set("Visible", false);
                     try { app.Set("DisplayAlerts", false); } catch { }
                     try { app.Set("ScreenUpdating", false); } catch { }
@@ -88,53 +93,58 @@ internal static partial class NativeMediaCommand
                     try { app.Set("AutomationSecurity", 3); } catch { }
 
                     var workbooks = app.Object("Workbooks");
-                    // Workbooks.Open(FileName, UpdateLinks: 0, ReadOnly: true)
-                    var book = workbooks.Object("Open", true, copy, 0, true);
-
-                    OfficeObject target = book;
-                    if (!string.IsNullOrWhiteSpace(sheetName))
+                    var book = OpenExcelReadOnlyNoDialogs(workbooks, copy);
+                    try
                     {
+                        OfficeObject target = book;
+                        if (!string.IsNullOrWhiteSpace(sheetName))
+                        {
+                            try
+                            {
+                                var sheets = book.Object("Worksheets");
+                                target = sheets.Object("Item", false, sheetName);
+                            }
+                            catch
+                            {
+                                target = book;
+                            }
+                        }
+
+                        int safePage = Math.Max(1, pageNumber);
                         try
                         {
-                            var sheets = book.Object("Worksheets");
-                            target = sheets.Object("Item", false, sheetName);
+                            // ExportAsFixedFormat(Type, Filename, Quality, IncludeDocProperties, IgnorePrintAreas, From, To, OpenAfterPublish)
+                            // xlTypePDF = 0, xlQualityStandard = 0
+                            target.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, safePage, safePage, false);
                         }
                         catch
                         {
-                            target = book;
+                            // Fall back to page 1 if requested page exceeds printed pages or sheet is empty
+                            if (safePage > 1)
+                            {
+                                try { target.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false); }
+                                catch { book.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false); }
+                            }
+                            else if (!ReferenceEquals(target, book))
+                            {
+                                book.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false);
+                            }
+                            else throw;
                         }
                     }
-
-                    int safePage = Math.Max(1, pageNumber);
-                    try
+                    finally
                     {
-                        // ExportAsFixedFormat(Type, Filename, Quality, IncludeDocProperties, IgnorePrintAreas, From, To, OpenAfterPublish)
-                        // xlTypePDF = 0, xlQualityStandard = 0
-                        target.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, safePage, safePage, false);
+                        try { book.Call("Close", false); } catch { }
                     }
-                    catch
-                    {
-                        // Fall back to page 1 if requested page exceeds printed pages or sheet is empty
-                        if (safePage > 1)
-                        {
-                            try { target.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false); }
-                            catch { book.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false); }
-                        }
-                        else if (!ReferenceEquals(target, book))
-                        {
-                            book.Call("ExportAsFixedFormat", 0, tempPdf, 0, true, true, 1, 1, false);
-                        }
-                        else throw;
-                    }
-
-                    book.Call("Close", false);
-                    try { app.Call("Quit"); } catch { }
                 }
                 finally
                 {
                     for (int n = com.Count - 1; n >= 0; n--)
-                        if (Marshal.IsComObject(com[n])) Marshal.FinalReleaseComObject(com[n]);
+                        if (!ReferenceEquals(com[n], appObj) && Marshal.IsComObject(com[n]))
+                            Marshal.FinalReleaseComObject(com[n]);
                     com.Clear();
+                    ReleaseOwnedOfficeApp(ref appObj, ref jobHandle, owned, "Workbooks", saveFalseArg: false, waitForExitPid: ownedPid);
+                    CloseOfficeJobHandle(ref jobHandle);
                     try { File.Delete(copy); } catch { }
                 }
 

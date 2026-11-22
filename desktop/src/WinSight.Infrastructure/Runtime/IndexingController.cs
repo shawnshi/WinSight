@@ -22,6 +22,7 @@ internal sealed class IndexingController(TimeSpan? transitionTimeout = null)
 
     public IndexingControlState State { get { lock (sync) return state; } }
     public bool HasWork { get { lock (sync) return participants != 0 || unsettled is not null; } }
+    internal bool IsUnsettled { get { lock (sync) return unsettled is not null; } }
     public string? Failure { get { lock (sync) return failure; } }
 
     // NM-N2B2-LIFECYCLE-01: logical callback exit is not proof of native resource settlement.

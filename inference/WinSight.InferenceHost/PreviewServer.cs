@@ -113,15 +113,27 @@ internal static class PreviewServer
         return 0;
     }
 
+    private static byte[] ReadValidatedRequestBytes(string requestPath)
+    {
+        var normalized = NativeMediaCommand.ValidateLocalPathPublic(requestPath);
+        NativeMediaCommand.ValidateAncestors(normalized, includeLeaf: true);
+        using var pin = NativeMediaCommand.OpenPinnedFilePublic(normalized, 64 * 1024);
+        var bytes = new byte[checked((int)pin.Length)];
+        pin.ReadExactly(bytes);
+        return bytes;
+    }
+
     private static async Task<NativePdfPageResult> RenderPdfWarmAsync(string requestPath, PdfCacheState cache)
     {
-        var bytes = await File.ReadAllBytesAsync(requestPath).ConfigureAwait(false);
+        var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
         int number = root.GetProperty("pageNumber").GetInt32();
         int edge = root.GetProperty("maxEdge").GetInt32();
         var sourcePath = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
         var outputPath = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
+        NativeMediaCommand.ValidateAncestors(sourcePath, includeLeaf: true);
+        NativeMediaCommand.ValidateAncestors(outputPath, includeLeaf: false);
         if (Path.Exists(outputPath)) throw new IOException("PDF output directory must be new.");
 
         var fi = new FileInfo(sourcePath);
@@ -156,7 +168,7 @@ internal static class PreviewServer
 
     private static async Task<WordPageResult> RenderWordWarmAsync(string requestPath, WarmOfficeStaWorker sta)
     {
-        var bytes = await File.ReadAllBytesAsync(requestPath);
+        var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
         int pageNumber = root.GetProperty("pageNumber").GetInt32();
@@ -166,8 +178,11 @@ internal static class PreviewServer
             : null;
         var input = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
         var output = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
+        NativeMediaCommand.ValidateAncestors(input, includeLeaf: true);
+        NativeMediaCommand.ValidateAncestors(output, includeLeaf: false);
         if (Path.Exists(output)) throw new IOException("Word output directory must be new.");
         Directory.CreateDirectory(output);
+        NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
         var (resolvedPage, totalPages) = await sta.RunAsync(() => sta.ExportWordSlice(input, tempPdf, pageNumber, paragraphNumber));
@@ -190,7 +205,7 @@ internal static class PreviewServer
 
     private static async Task<ExcelPageResult> RenderExcelWarmAsync(string requestPath, WarmOfficeStaWorker sta)
     {
-        var bytes = await File.ReadAllBytesAsync(requestPath);
+        var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
         int pageNumber = root.GetProperty("pageNumber").GetInt32();
@@ -200,8 +215,11 @@ internal static class PreviewServer
             : null;
         var input = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
         var output = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
+        NativeMediaCommand.ValidateAncestors(input, includeLeaf: true);
+        NativeMediaCommand.ValidateAncestors(output, includeLeaf: false);
         if (Path.Exists(output)) throw new IOException("Excel output directory must be new.");
         Directory.CreateDirectory(output);
+        NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
         await sta.RunAsync(() => sta.ExportExcelSlice(input, tempPdf, pageNumber, sheetName));
@@ -230,10 +248,12 @@ internal static class PreviewServer
 
     private static async Task<RasterPreviewResult> RenderRasterBoundedAsync(string requestPath, SemaphoreSlim gate)
     {
+        var validatedPath = NativeMediaCommand.ValidateLocalPathPublic(requestPath);
+        NativeMediaCommand.ValidateAncestors(validatedPath, includeLeaf: true);
         await gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            return await NativeMediaCommand.RenderRasterPreviewAsync(requestPath).ConfigureAwait(false);
+            return await NativeMediaCommand.RenderRasterPreviewAsync(validatedPath).ConfigureAwait(false);
         }
         finally
         {
@@ -312,20 +332,27 @@ internal static class PreviewServer
         private void RunLoop()
         {
             Current = this;
-            foreach (var item in queue.GetConsumingEnumerable())
+            using var messageFilter = NativeMediaCommand.RegisterStaMessageFilter();
+            try
             {
-                lastActivity = DateTime.UtcNow;
-                try
+                foreach (var item in queue.GetConsumingEnumerable())
                 {
-                    item.Run();
-                    item.Done.TrySetResult(null);
-                }
-                catch (Exception ex)
-                {
-                    item.Done.TrySetException(ex);
+                    lastActivity = DateTime.UtcNow;
+                    try
+                    {
+                        item.Run();
+                        item.Done.TrySetResult(null);
+                    }
+                    catch (Exception ex)
+                    {
+                        item.Done.TrySetException(ex);
+                    }
                 }
             }
-            ReleaseAllApps();
+            finally
+            {
+                ReleaseAllApps();
+            }
         }
 
         internal Task RunAsync(Action action)
@@ -410,7 +437,7 @@ internal static class PreviewServer
                             var docs = app.Object("Documents");
                             try
                             {
-                                doc = docs.Object("Open", true, copy, false, true, false, "__winsight_invalid_pwd__", "__winsight_invalid_pwd__", Type.Missing, Type.Missing, Type.Missing, Type.Missing, Type.Missing, false);
+                                doc = NativeMediaCommand.OpenWordReadOnlyNoDialogs(docs, copy);
                                 warmWordDoc = doc.Value;
                                 warmWordSource = input;
                                 warmWordCopy = copy;
@@ -468,7 +495,7 @@ internal static class PreviewServer
                     CloseWarmHandle(ref warmWordDoc, ref warmWordSource, ref warmWordCopy, "Close", false);
                     bool wasOwned = ownsWord;
                     ownsWord = false;
-                    ReleaseCom(ref wordApp, quit: wasOwned, "Documents", saveFalseArg: true);
+                    ReleaseCom(ref wordApp, ref wordJobHandle, ref wordPid, quit: wasOwned, "Documents", saveFalseArg: true);
                 }
             }
             throw new IOException("Word automation failed.");
@@ -506,7 +533,7 @@ internal static class PreviewServer
                             var workbooks = app.Object("Workbooks");
                             try
                             {
-                                book = workbooks.Object("Open", true, copy, 0, true, Type.Missing, "__winsight_invalid_pwd__");
+                                book = NativeMediaCommand.OpenExcelReadOnlyNoDialogs(workbooks, copy);
                                 warmExcelBook = book.Value;
                                 warmExcelSource = input;
                                 warmExcelCopy = copy;
@@ -562,7 +589,7 @@ internal static class PreviewServer
                     CloseWarmHandle(ref warmExcelBook, ref warmExcelSource, ref warmExcelCopy, "Close", false);
                     bool wasOwned = ownsExcel;
                     ownsExcel = false;
-                    ReleaseCom(ref excelApp, quit: wasOwned, "Workbooks", saveFalseArg: false);
+                    ReleaseCom(ref excelApp, ref excelJobHandle, ref excelPid, quit: wasOwned, "Workbooks", saveFalseArg: false);
                 }
             }
             throw new IOException("Excel automation failed.");
@@ -570,13 +597,15 @@ internal static class PreviewServer
 
         internal object RenderPresentationSlide(string requestPath)
         {
-            var bytes = File.ReadAllBytes(requestPath);
+            var bytes = ReadValidatedRequestBytes(requestPath);
             using var json = JsonDocument.Parse(bytes);
             var root = json.RootElement;
             int first = root.GetProperty("pageNumber").GetInt32();
             int edge = root.GetProperty("maxEdge").GetInt32();
             var input = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
             var output = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
+            NativeMediaCommand.ValidateAncestors(input, includeLeaf: true);
+            NativeMediaCommand.ValidateAncestors(output, includeLeaf: false);
             if (!Path.GetExtension(input).Equals(".pptx", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Only PPTX is rendered.");
 
@@ -606,7 +635,10 @@ internal static class PreviewServer
                     pptPublisherVerified = true;
                 }
 
+                if (Path.Exists(output))
+                    throw new IOException("Refusing to reuse an existing preview output directory.");
                 Directory.CreateDirectory(output);
+                NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
@@ -708,7 +740,7 @@ internal static class PreviewServer
                         CloseWarmHandle(ref warmPptDeck, ref warmPptSource, ref warmPptCopy, "Close");
                         bool wasOwned = ownsPpt;
                         ownsPpt = false;
-                        ReleaseCom(ref pptApp, quit: wasOwned, "Presentations", saveFalseArg: false);
+                        ReleaseCom(ref pptApp, ref pptJobHandle, ref pptPid, quit: wasOwned, "Presentations", saveFalseArg: false);
                     }
                 }
                 throw new IOException("PowerPoint automation failed.");
@@ -722,170 +754,90 @@ internal static class PreviewServer
         private object EnsureWord()
         {
             if (wordApp is not null) return wordApp;
-            (wordApp, ownsWord) = CreateTrackedOfficeApp("Word.Application", "WINWORD", "Microsoft Word is not installed.");
-            var app = new NativeMediaCommand.OfficeObject(wordApp, new List<object>());
-            app.Set("Visible", false);
-            try { app.Set("DisplayAlerts", 0); } catch { }
-            try { app.Set("AutomationSecurity", 3); } catch { }
+            (wordApp, ownsWord) = NativeMediaCommand.CreateOwnedOfficeApp(
+                "Word.Application", "WINWORD", "Documents", "Microsoft Word is not installed.", ref wordJobHandle, out wordPid);
+            var refs = new List<object>();
+            try
+            {
+                var app = new NativeMediaCommand.OfficeObject(wordApp, refs);
+                app.Set("Visible", false);
+                try { app.Set("DisplayAlerts", 0); } catch { }
+                try { app.Set("AutomationSecurity", 3); } catch { }
+            }
+            finally
+            {
+                for (int n = refs.Count - 1; n >= 0; n--)
+                    if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+            }
             return wordApp;
         }
 
         private object EnsureExcel()
         {
             if (excelApp is not null) return excelApp;
-            (excelApp, ownsExcel) = CreateTrackedOfficeApp("Excel.Application", "EXCEL", "Microsoft Excel is not installed.");
-            var app = new NativeMediaCommand.OfficeObject(excelApp, new List<object>());
-            app.Set("Visible", false);
-            try { app.Set("DisplayAlerts", false); } catch { }
-            try { app.Set("ScreenUpdating", false); } catch { }
-            try { app.Set("EnableEvents", false); } catch { }
-            try { app.Set("AutomationSecurity", 3); } catch { }
+            (excelApp, ownsExcel) = NativeMediaCommand.CreateOwnedOfficeApp(
+                "Excel.Application", "EXCEL", "Workbooks", "Microsoft Excel is not installed.", ref excelJobHandle, out excelPid);
+            var refs = new List<object>();
+            try
+            {
+                var app = new NativeMediaCommand.OfficeObject(excelApp, refs);
+                app.Set("Visible", false);
+                try { app.Set("DisplayAlerts", false); } catch { }
+                try { app.Set("ScreenUpdating", false); } catch { }
+                try { app.Set("EnableEvents", false); } catch { }
+                try { app.Set("AutomationSecurity", 3); } catch { }
+            }
+            finally
+            {
+                for (int n = refs.Count - 1; n >= 0; n--)
+                    if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+            }
             return excelApp;
         }
 
         private object EnsurePowerPoint()
         {
             if (pptApp is not null) return pptApp;
-            (pptApp, ownsPpt) = CreateTrackedOfficeApp("PowerPoint.Application", "POWERPNT", "Microsoft PowerPoint is not installed.");
+            (pptApp, ownsPpt) = NativeMediaCommand.CreateOwnedOfficeApp(
+                "PowerPoint.Application", "POWERPNT", "Presentations", "Microsoft PowerPoint is not installed.", ref pptJobHandle, out pptPid);
             return pptApp;
         }
 
-        private IntPtr officeJobHandle;
-
-        private (object Instance, bool Owned) CreateTrackedOfficeApp(string progId, string procName, string missingMessage)
-        {
-            var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
-            var beforePids = Process.GetProcessesByName(procName).Select(p => { int id = p.Id; p.Dispose(); return id; }).ToHashSet();
-            var instance = Activator.CreateInstance(type)!;
-            bool owned = false;
-            try
-            {
-                if (beforePids.Count == 0)
-                {
-                    var newProcs = new List<Process>();
-                    foreach (var p in Process.GetProcessesByName(procName))
-                    {
-                        if (!beforePids.Contains(p.Id)) newProcs.Add(p);
-                        else p.Dispose();
-                    }
-                    if (newProcs.Count == 1)
-                    {
-                        owned = true;
-                        EnsureOfficeJob();
-                        if (officeJobHandle != IntPtr.Zero)
-                            AssignProcessToJobObject(officeJobHandle, newProcs[0].Handle);
-                    }
-                    foreach (var p in newProcs) p.Dispose();
-                }
-            }
-            catch { }
-            return (instance, owned);
-        }
-
-        private void EnsureOfficeJob()
-        {
-            if (officeJobHandle != IntPtr.Zero) return;
-            officeJobHandle = CreateJobObject(IntPtr.Zero, null);
-            if (officeJobHandle == IntPtr.Zero) return;
-            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            int size = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
-            var ptr = Marshal.AllocHGlobal(size);
-            try
-            {
-                Marshal.StructureToPtr(info, ptr, false);
-                SetInformationJobObject(officeJobHandle, 9, ptr, (uint)size);
-            }
-            finally { Marshal.FreeHGlobal(ptr); }
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfoLength);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr hObject);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
-        {
-            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
-            public uint LimitFlags;
-            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
-            public uint ActiveProcessLimit;
-            public UIntPtr Affinity;
-            public uint PriorityClass, SchedulingClass;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct IO_COUNTERS
-        {
-            public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
-            public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-        {
-            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-            public IO_COUNTERS IoInfo;
-            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryLimit, PeakJobMemoryLimit;
-        }
+        private IntPtr wordJobHandle;
+        private IntPtr excelJobHandle;
+        private IntPtr pptJobHandle;
+        private int wordPid;
+        private int excelPid;
+        private int pptPid;
 
         private void ReleaseAllApps()
         {
             CloseWarmHandle(ref warmWordDoc, ref warmWordSource, ref warmWordCopy, "Close", false);
             bool wasWord = ownsWord; ownsWord = false;
-            ReleaseCom(ref wordApp, quit: wasWord, "Documents", saveFalseArg: true);
+            ReleaseCom(ref wordApp, ref wordJobHandle, ref wordPid, quit: wasWord, "Documents", saveFalseArg: true);
             CloseWarmHandle(ref warmExcelBook, ref warmExcelSource, ref warmExcelCopy, "Close", false);
             bool wasExcel = ownsExcel; ownsExcel = false;
-            ReleaseCom(ref excelApp, quit: wasExcel, "Workbooks", saveFalseArg: false);
+            ReleaseCom(ref excelApp, ref excelJobHandle, ref excelPid, quit: wasExcel, "Workbooks", saveFalseArg: false);
             CloseWarmHandle(ref warmPptDeck, ref warmPptSource, ref warmPptCopy, "Close");
             bool wasPpt = ownsPpt; ownsPpt = false;
-            ReleaseCom(ref pptApp, quit: wasPpt, "Presentations", saveFalseArg: false);
+            ReleaseCom(ref pptApp, ref pptJobHandle, ref pptPid, quit: wasPpt, "Presentations", saveFalseArg: false);
         }
 
-        private static void ReleaseCom(ref object? comObj, bool quit, string docsCollectionProp, bool saveFalseArg = false)
+        private static void ReleaseCom(ref object? comObj, ref IntPtr jobHandle, ref int ownedPid, bool quit, string docsCollectionProp, bool saveFalseArg = false)
         {
-            var obj = comObj;
-            comObj = null;
-            if (obj is null) return;
-            try
+            int pid = Interlocked.Exchange(ref ownedPid, 0);
+            NativeMediaCommand.ReleaseOwnedOfficeApp(ref comObj, ref jobHandle, quit, docsCollectionProp, saveFalseArg, waitForExitPid: pid);
+            bool hadActiveJob = jobHandle != IntPtr.Zero;
+            NativeMediaCommand.CloseOfficeJobHandle(ref jobHandle);
+            if (hadActiveJob && pid > 0)
             {
-                if (quit)
+                try
                 {
-                    var refs = new List<object>();
-                    var app = new NativeMediaCommand.OfficeObject(obj, refs);
-                    bool canSafelyQuit = false;
-                    try
-                    {
-                        var vis = app.Get<object>("Visible");
-                        bool isHidden = vis is bool b ? !b : Convert.ToInt32(vis) == 0;
-                        int openDocs = app.Object(docsCollectionProp).Get<int>("Count");
-                        canSafelyQuit = isHidden && openDocs == 0;
-                    }
-                    catch { canSafelyQuit = false; }
-                    finally
-                    {
-                        for (int n = refs.Count - 1; n >= 0; n--)
-                            if (!ReferenceEquals(refs[n], obj) && Marshal.IsComObject(refs[n]))
-                                Marshal.FinalReleaseComObject(refs[n]);
-                    }
-                    if (canSafelyQuit)
-                    {
-                        if (saveFalseArg) app.Call("Quit", false);
-                        else app.Call("Quit");
-                    }
+                    using var proc = Process.GetProcessById(pid);
+                    proc.WaitForExit(1500);
                 }
+                catch { }
             }
-            catch { }
-            try
-            {
-                if (Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj);
-            }
-            catch { }
         }
 
         internal void Shutdown()
@@ -893,11 +845,10 @@ internal static class PreviewServer
             idleTimer.Dispose();
             queue.CompleteAdding();
             staThread.Join(3000);
-            if (officeJobHandle != IntPtr.Zero)
-            {
-                CloseHandle(officeJobHandle);
-                officeJobHandle = IntPtr.Zero;
-            }
+            NativeMediaCommand.CloseOfficeJobHandle(ref wordJobHandle);
+            NativeMediaCommand.CloseOfficeJobHandle(ref excelJobHandle);
+            NativeMediaCommand.CloseOfficeJobHandle(ref pptJobHandle);
+            if (staThread.IsAlive) staThread.Join(500);
             try { if (Directory.Exists(warmCacheDir)) Directory.Delete(warmCacheDir, recursive: true); } catch { }
         }
 
