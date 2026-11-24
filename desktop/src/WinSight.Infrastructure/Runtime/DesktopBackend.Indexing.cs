@@ -121,7 +121,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                 var pages = approved.GeneratePageImages && mediaClient is not null;
                 var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
                     defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                    pages ? new NativeDocumentPages(mediaClient!) : null,
+                    pages ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true) : null,
                     pages ? new NativePresentationPages(mediaClient!) : null,
                     allowDeferredStages: !pages,
                     reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null);

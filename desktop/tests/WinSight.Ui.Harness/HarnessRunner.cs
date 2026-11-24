@@ -550,7 +550,7 @@ public static class HarnessRunner
             var backend = new SyntheticDesktopBackend(tempDir);
             var vm = new QuickSearchViewModel(backend);
 
-            string[] validKinds = ["doc", "pdf", "image", "screenshot", "video", "audio", "code"];
+            string[] validKinds = ["doc", "pdf", "image", "screenshot", "video", "audio", "code", "folder"];
             foreach (var kind in validKinds)
             {
                 vm.SelectedKind = kind;
@@ -568,7 +568,53 @@ public static class HarnessRunner
             vm.SelectedKind = "unsupported_xyz";
             if (vm.SelectedKind != null) throw new Exception($"Unsupported kind was not reset to null, got: {vm.SelectedKind}");
 
-            return "All 7 valid backend kinds verified and UI legacy aliases mapped to real service contracts";
+            return "All 8 valid backend kinds verified and UI legacy aliases mapped to real service contracts";
+        }, log));
+
+        // 13b. P0-P2 Folder Authorization, Operators, Drill/Back & Metadata Fallback
+        results.Add(await RunTestAsync("WindowsSearch_Folder_Operators_DrillAndFallback", () =>
+        {
+            var folderRoot = Path.Combine(tempDir, "WsAuthDocs");
+            var allowedDir = Path.Combine(folderRoot, "WiNEX_门诊医生站");
+            var skippedDir = Path.Combine(folderRoot, "PrivateSkipped");
+            Directory.CreateDirectory(allowedDir);
+            Directory.CreateDirectory(skippedDir);
+
+            var settings = new AppSettings { Folders = [folderRoot], Skipped = [skippedDir] };
+            var openPlan = FileActionPlanner.PlanOpen(allowedDir, "folder", null, settings);
+            var revealPlan = FileActionPlanner.PlanReveal(allowedDir, "folder", settings);
+            var copyPlan = FileActionPlanner.PlanCopy(allowedDir, "folder", settings);
+            if (!openPlan.IsAuthorized || !revealPlan.IsAuthorized || !copyPlan.IsAuthorized)
+                throw new Exception("Authorized folder should allow Open, Reveal, and Copy");
+
+            var deniedPlan = FileActionPlanner.PlanOpen(skippedDir, "folder", null, settings);
+            if (deniedPlan.IsAuthorized)
+                throw new Exception("Skipped folder must be denied");
+
+            var parsed = SearchOperators.Parse("type:folder 门诊");
+            if (parsed.Kind != "folder" || parsed.Query != "门诊")
+                throw new Exception($"Unexpected SearchOperators parse: Kind={parsed.Kind}, Query={parsed.Query}");
+
+            var backend = new SyntheticDesktopBackend(tempDir);
+            var vm = new QuickSearchViewModel(backend);
+            vm.DrillIntoKind("folder");
+            if (!vm.CanGoBack || vm.SelectedKind != "folder")
+                throw new Exception($"DrillIntoKind failed: CanGoBack={vm.CanGoBack}, SelectedKind={vm.SelectedKind}");
+            vm.GoBack();
+            if (vm.CanGoBack || vm.SelectedKind != null)
+                throw new Exception($"GoBack failed: CanGoBack={vm.CanGoBack}, SelectedKind={vm.SelectedKind}");
+
+            var folderVm = new SearchItemViewModel(new SearchHit(1, allowedDir, "folder", 0.9, "keyword", null, null));
+            var emptyDocVm = new SearchItemViewModel(new SearchHit(2, Path.Combine(allowedDir, "a.docx"), "doc", 0.8, "keyword", null, null));
+            var richDocVm = new SearchItemViewModel(new SearchHit(3, Path.Combine(allowedDir, "b.docx"), "doc", 0.8, "keyword", "正文命中片段", null));
+            if (folderVm.MetadataFallbackCardVisibility != Microsoft.UI.Xaml.Visibility.Visible)
+                throw new Exception("Folder item must show structured metadata fallback card");
+            if (emptyDocVm.MetadataFallbackCardVisibility != Microsoft.UI.Xaml.Visibility.Visible)
+                throw new Exception("Excerptless document item must show structured metadata fallback card");
+            if (richDocVm.MetadataFallbackCardVisibility != Microsoft.UI.Xaml.Visibility.Collapsed)
+                throw new Exception("Document with text excerpt should show text excerpt rather than fallback card");
+
+            return "Folder open/reveal/copy auth, type:folder operator, Drill/GoBack stack, and fallback card visibility verified";
         }, log));
 
         // 14. NM-UI-06 Regression 1: Nested Chosen Roots (Open/Reveal/Copy)

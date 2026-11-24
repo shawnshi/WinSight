@@ -24,6 +24,8 @@ public partial class App : Application
     private DispatcherQueue? dispatcherQueue;
     private int isQuitting;
 
+    internal IntPtr MainWindowHandle => mainWindow?.WindowHandle ?? IntPtr.Zero;
+
     public App() : this(string.Empty, false, false, null) { }
 
     public App(string dataDir, bool smokeTest, bool toggle, SingleInstanceService? singleInstance = null, bool autostart = false)

@@ -36,6 +36,7 @@ public sealed partial class SearchPage : Page
         layout = new SearchLayoutStore(SearchLayoutStore.FileIn(stateDirectory));
         ViewModel = new QuickSearchViewModel(backend, history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDirectory)));
         InitializeComponent();
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
     }
 
@@ -43,6 +44,8 @@ public sealed partial class SearchPage : Page
     {
         if (e.PropertyName == nameof(QuickSearchViewModel.IsLoading) && !ViewModel.IsLoading)
             DispatcherQueue?.TryEnqueue(AnnounceStatus);
+        if (e.PropertyName == nameof(QuickSearchViewModel.SelectedKind))
+            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind));
         if (e.PropertyName == nameof(QuickSearchViewModel.SelectedItem))
         {
             DispatcherQueue?.TryEnqueue(() =>
@@ -166,17 +169,19 @@ public sealed partial class SearchPage : Page
             if (HeroDocumentCard != null)
             {
                 HeroDocumentCard.Padding = new Thickness(20, 16, 20, 16);
-                HeroDocumentCard.MaxHeight = 340;
+                HeroDocumentCard.MaxHeight = 360;
             }
         }
+        if (DocumentMetadataFallback != null)
+            DocumentMetadataFallback.Visibility = selected?.MetadataFallbackCardVisibility ?? Visibility.Collapsed;
         if (DocumentExcerptScroll != null)
-        {
-            DocumentExcerptScroll.Visibility = Visibility.Visible;
-        }
+            DocumentExcerptScroll.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
+        if (HeroTier2Metadata != null)
+            HeroTier2Metadata.Visibility = selected?.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         if (HeroPreviewNotice != null) HeroPreviewNotice.Visibility = Visibility.Collapsed;
         if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
 
-        if (selected is null)
+        if (selected is null || selected.IsFolder)
         {
             if (HeroPreviewImage != null) HeroPreviewImage.Source = null;
             return;
@@ -249,6 +254,8 @@ public sealed partial class SearchPage : Page
                     if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Visible;
                     else DocumentRasterImage.Visibility = Visibility.Visible;
                     if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
+                    if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
+                    if (HeroTier2Metadata != null) HeroTier2Metadata.Visibility = Visibility.Visible;
                     if (HeroDocumentCard != null)
                     {
                         HeroDocumentCard.Padding = new Thickness(12, 10, 12, 10);
@@ -485,6 +492,19 @@ public sealed partial class SearchPage : Page
             ShowPreviewError("写入剪贴板失败：" + clipErr);
     }
 
+    private async void OnShareCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (CommandTarget(args) is not { } item) return;
+            var hwnd = WindowsShareService.ActiveWindowHandle;
+            await ViewModel.ShareHitAsync(item, hwnd).ConfigureAwait(true);
+        }, "SearchPage.ShareCommand", ShowPreviewError);
+
+    private void OnPageActualThemeChanged(FrameworkElement sender, object args)
+    {
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+    }
+
     public void SetInitialQuery(string query, string? kind = null)
     {
         if (kind is not null)
@@ -501,15 +521,36 @@ public sealed partial class SearchPage : Page
 
     private void SelectKindBar(string tag)
     {
-        var item = KindSelector.Items.OfType<SelectorBarItem>().FirstOrDefault(i => string.Equals(i.Tag as string, tag, StringComparison.Ordinal))
-            ?? KindSelector.Items.OfType<SelectorBarItem>().First();
-        KindSelector.SelectedItem = item;
+        var normalized = string.Equals(tag, "all", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(tag)
+            ? null
+            : tag;
+        ViewModel.SelectedKind = normalized;
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
     }
 
-    private void OnKindSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    private void OnKindPillClick(object sender, RoutedEventArgs e)
     {
-        if (sender.SelectedItem?.Tag is string tag)
-            ViewModel.SelectedKind = tag == "all" ? null : tag;
+        if (sender is not Button { Tag: string tag }) return;
+        var target = string.Equals(tag, "all", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(tag) ? null : tag;
+        if (target is null) ViewModel.SelectedKind = null;
+        else ViewModel.DrillIntoKind(target);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+    }
+
+    private void OnBackNavClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.GoBack();
+    }
+
+    private void OnKindScrollRightClick(object sender, RoutedEventArgs e)
+    {
+        FilterPillHelper.NudgeHorizontalScroll(KindPillScroll);
+    }
+
+    private void OnSectionDrillClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string kind } && !string.IsNullOrWhiteSpace(kind))
+            ViewModel.DrillIntoKind(kind);
     }
 
     private void OnModeSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -670,15 +711,6 @@ public sealed partial class SearchPage : Page
 
     private void OnResultsCardSizeChanged(object sender, SizeChangedEventArgs e) => UpdateColumns();
 
-    /// <summary>The shortcut legend is a convenience; below this width it would clip, so it steps aside.</summary>
-    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        var show = e.NewSize.Width >= 820;
-        FooterHintsHost.MaxWidth = show ? double.PositiveInfinity : 0;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(FooterHintsHost,
-            show ? Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content : Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
-    }
-
     private void UpdateColumns()
     {
         if (ResultsCard is null || ResultsCard.ActualWidth <= 0) return;
@@ -715,10 +747,6 @@ public sealed partial class SearchPage : Page
                 StageColumn.Width = new GridLength(6.2, GridUnitType.Star);
             }
         }
-        // Icon-only actions when the stage is narrow; labels once there is room for them.
-        var stage = compact ? width : width - Math.Max(ListColumn.ActualWidth, SearchLayoutStore.MinListWidth);
-        if (ActionBar is not null)
-            ActionBar.DefaultLabelPosition = stage >= 560 ? CommandBarDefaultLabelPosition.Right : CommandBarDefaultLabelPosition.Collapsed;
     }
 
     private void OnSplitterDragged(object? sender, double delta)

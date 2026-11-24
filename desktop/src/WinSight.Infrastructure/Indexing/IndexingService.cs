@@ -308,8 +308,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (oldFile is not { State: "pending" } || oldFile.Size != candidate.Size || Math.Abs(oldFile.ModifiedTime - candidate.Mtime) >= 0.001)
                     pendingMarkers.Add(row);
                 bool isComplex = IsNativeMedia(candidate, code)
-                    || (!code && candidate.Kind == "pdf" && documentPages is not null)
-                    || (!code && FilePolicy.Extension(candidate.Path) == "pptx" && presentationPages is not null);
+                    || (!code && candidate.Kind == "pdf" && documentPages is not null);
                 if (isComplex)
                     complexItems.Add((normPath, root, candidate, row));
                 else
@@ -615,6 +614,13 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                         result = new(item.Segments, finalState, finalDetail, item.RawInfo);
                     }
 
+                    if (!code && FilePolicy.Extension(item.Candidate.Path) == "pptx" && presentationPages is not null && item.EarlyResult is null && result.Info is not null)
+                    {
+                        var title = FilePolicy.ResolveEmbeddingTitle(item.Candidate.Path, code, result.Info);
+                        try { result = await presentationPages.AppendAsync(item.Candidate.Path, title, result, embeddings, info, allowAutomation: false, cancellationToken).ConfigureAwait(false); }
+                        catch (NativePresentationEmbeddingException error) { throw new EmbeddingDependencyException(error, error.Message); }
+                    }
+
                     if (result.State is "done" or "partial")
                     {
                         try
@@ -701,6 +707,12 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
             var result = await extractor.ExtractAsync(file.Path, code, options, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
+            if (!code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null && result.State == "skipped" && result.Info is not null)
+            {
+                using var metadata = JsonDocument.Parse(result.Info);
+                if (metadata.RootElement.TryGetProperty("nativeVisualEligible", out var eligible) && eligible.ValueKind == JsonValueKind.True)
+                    result = result with { State = "done", Detail = null };
+            }
             var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated) =
                 PrepareExtractedSegments(file, result, code, embeddings, info);
             if (early is not null)

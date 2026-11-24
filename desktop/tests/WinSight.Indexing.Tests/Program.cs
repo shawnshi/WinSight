@@ -540,6 +540,32 @@ internal sealed partial class Suite
             Check(xlsRes.State == "skipped", $"Expected skipped on empty corrupt SST, got {xlsRes.State}");
             return Task.CompletedTask;
         });
+        await Test("scanOnlyVisualMode skips visual/OCR on text-rich PDFs without requiring media client and preserves sampled backfill detail", async () =>
+        {
+            var pages = new NativeDocumentPages(client: null, scanOnlyVisualMode: true);
+            string pageText = string.Concat(Enumerable.Repeat("Native selectable electronic PDF text paragraph. ", 4));
+            var infoJson = """{"title":"Electronic Report","pages":2,"short_pages":0,"text_limits_reached":false,"raster_pages":[1,2]}""";
+            IndexSegment[] segs =
+            [
+                new("page", "text", 1, null, pageText, new float[768], new(new("pdf-page", Page: 1), "body")),
+                new("page", "text", 2, null, pageText, new float[768], new(new("pdf-page", Page: 2), "body"))
+            ];
+            var doneInput = new ExtractionResult(segs, "done", null, infoJson);
+            var doneResult = await pages.AppendAsync("C:/docs/report.pdf", "Electronic Report", doneInput, embeddings: null, info: null, CancellationToken.None);
+            Check(doneResult.State == "done" && doneResult.Detail is null, $"Expected done/null, got {doneResult.State}: {doneResult.Detail}");
+            using (var meta = System.Text.Json.JsonDocument.Parse(doneResult.Info!))
+            {
+                Check(meta.RootElement.GetProperty("native_document_visual_pages").GetInt32() == 0, "Expected 0 visual pages on text-rich PDF.");
+                Check(meta.RootElement.GetProperty("native_document_ocr_pages").GetInt32() == 0, "Expected 0 OCR pages on text-rich PDF.");
+                Check(meta.RootElement.GetProperty("native_document_handled_pages").GetInt32() == 2, "Expected 2 handled pages.");
+                Check(meta.RootElement.GetProperty("native_document_coverage_complete").GetBoolean(), "Expected coverage_complete=true.");
+            }
+
+            var sampledInput = new ExtractionResult(segs, "partial", FilePolicy.SampledInlineBackfillDetail, infoJson);
+            var sampledResult = await pages.AppendAsync("C:/docs/report-long.pdf", "Electronic Report", sampledInput, embeddings: null, info: null, CancellationToken.None);
+            Check(sampledResult.State == "partial" && sampledResult.Detail == FilePolicy.SampledInlineBackfillDetail,
+                $"Expected preserved sampled backfill detail, got {sampledResult.State}: {sampledResult.Detail}");
+        });
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {
             Console.WriteLine($"RESULT {passed} passed; 0 failed. Synthetic fixtures retained at {fixtures}");

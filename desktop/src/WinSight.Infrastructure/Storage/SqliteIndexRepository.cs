@@ -3075,6 +3075,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         string cleaned = detail
             .Replace(FilePolicy.SampledInlineBackfillDetail, "", StringComparison.Ordinal)
+            .Replace(FilePolicy.Legacy16SampledInlineBackfillDetail, "", StringComparison.Ordinal)
             .Replace(FilePolicy.LegacySampledInlineBackfillDetail, "", StringComparison.Ordinal)
             .Replace(FilePolicy.SemanticUnavailableDetail, "", StringComparison.Ordinal);
         if (allSegmentsEmbedded)

@@ -803,11 +803,17 @@ await Test("BACKFILL ix_segments_pending_vec partial covering index and ReadOnly
         await repo.UpsertFileAsync(new IndexedFile(0, "C:/backfill/sampled.docx", "doc", 100, 1, "partial",
             "Semantic vectors sampled inline (64 chunks); remaining chunks queued for background vector backfill.", null,
             [new("chunk", "none", 1, null, "sampled doc chunk")]));
+        await repo.UpsertFileAsync(new IndexedFile(0, "C:/backfill/sampled16.docx", "doc", 100, 1, "partial",
+            "Semantic vectors sampled inline (16 chunks); remaining chunks queued for background vector backfill.", null,
+            [new("chunk", "none", 1, null, "sampled 16 doc chunk")]));
+        await repo.UpsertFileAsync(new IndexedFile(0, "C:/backfill/sampled8.docx", "doc", 100, 1, "partial",
+            "Semantic vectors sampled inline (8 chunks); remaining chunks queued for background vector backfill.", null,
+            [new("chunk", "none", 1, null, "sampled 8 doc chunk")]));
 
         var pdfPending = await repo.ReadPendingEmbeddingSegmentsAsync(64, 0);
-        Check(pdfPending.Count == 3, $"Expected 3 partial pending segments, got {pdfPending.Count}.");
+        Check(pdfPending.Count == 5, $"Expected 5 partial pending segments, got {pdfPending.Count}.");
         int batchSaved = await repo.SaveBackfilledVectorsAsync(pdfPending.Select(s => new SegmentVectorUpdate(s.Id, s.FileId, Unit(1))).ToArray());
-        Check(batchSaved == 3, $"Expected 3 saved updates, got {batchSaved}.");
+        Check(batchSaved == 5, $"Expected 5 saved updates, got {batchSaved}.");
 
         var scanFile = await repo.GetFileAsync("C:/backfill/scan.pdf");
         Check(scanFile is { State: "partial" } && scanFile.Detail!.Contains("Text-only PDF:", StringComparison.Ordinal),
@@ -817,7 +823,13 @@ await Test("BACKFILL ix_segments_pending_vec partial covering index and ReadOnly
             "Compound PDF partial detail mismatch: " + compoundFile?.Detail);
         var sampledFile = await repo.GetFileAsync("C:/backfill/sampled.docx");
         Check(sampledFile is { State: "done", Detail: null },
-            "Vector-sampled partial file did not promote to done cleanly.");
+            "Vector-sampled 64-chunk partial file did not promote to done cleanly.");
+        var sampled16File = await repo.GetFileAsync("C:/backfill/sampled16.docx");
+        Check(sampled16File is { State: "done", Detail: null },
+            "Vector-sampled 16-chunk partial file did not promote to done cleanly.");
+        var sampled8File = await repo.GetFileAsync("C:/backfill/sampled8.docx");
+        Check(sampled8File is { State: "done", Detail: null },
+            "Vector-sampled 8-chunk partial file did not promote to done cleanly.");
     }
 
     // Legacy read-only fixture without native_format or ix_segments_pending_vec must also open and read cleanly.

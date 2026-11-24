@@ -37,6 +37,7 @@ internal static partial class SearchOperators
         "video" or "视频" => "video",
         "audio" or "音频" or "录音" => "audio",
         "code" or "代码" => "code",
+        "folder" or "folders" or "dir" or "文件夹" or "目录" => "folder",
         _ => null
     };
 }

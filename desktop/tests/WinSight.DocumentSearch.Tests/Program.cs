@@ -347,6 +347,33 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
     Check("Corrupted and truncated legacy files never throw out of the parser (" + failures.Count + " failures: " + string.Join(" | ", failures.Take(3)) + ")", failures.Count == 0);
     Check("The hostile-input sweep stays fast", clock.Elapsed < TimeSpan.FromSeconds(60));
 }
+{
+    var folderDb = new SqliteIndexRepository(Path.Combine(root, "folders.sqlite"));
+    await folderDb.InitializeAsync();
+    var authRoot = Path.Combine(root, "FolderAuthRoot");
+    var authFolder = Path.Combine(authRoot, "WiNEX_门诊医生站");
+    var blockedFolder = Path.Combine(root, "FolderBlockedRoot", "WiNEX_门诊医生站");
+    Directory.CreateDirectory(authFolder);
+    Directory.CreateDirectory(blockedFolder);
+    var docInAuth = Path.Combine(authFolder, "scheme.txt");
+    var docInBlocked = Path.Combine(blockedFolder, "secret.txt");
+    await File.WriteAllTextAsync(docInAuth, "outpatient doctor workstation");
+    await File.WriteAllTextAsync(docInBlocked, "outpatient secret");
+    await folderDb.UpsertFileAsync(new(0, docInAuth, "doc", 10, 100, "done", null, null, [new("chunk", "text", null, null, "outpatient doctor workstation")]));
+    await folderDb.UpsertFileAsync(new(0, docInBlocked, "doc", 10, 100, "done", null, null, [new("chunk", "text", null, null, "outpatient secret")]));
+
+    var folderService = new SearchService(folderDb);
+    var folderHits = await folderService.SearchAsync(new("门诊医生站", Kind: "folder", Root: authRoot));
+    Check("Folder search returns authorized matching directory as folder hit",
+        folderHits.Hits.Any(h => string.Equals(h.Path, authFolder, StringComparison.OrdinalIgnoreCase)
+            && h.Kind == "folder" && h.SegmentKind == "folder"));
+    Check("Folder search excludes unauthorized directories outside Root",
+        !folderHits.Hits.Any(h => string.Equals(h.Path, blockedFolder, StringComparison.OrdinalIgnoreCase)));
+    var normalHits = await folderService.SearchAsync(new("outpatient", Kind: null, Root: authRoot, Mode: SearchMode.Keyword));
+    Check("Normal document search remains unaffected by folder search",
+        normalHits.Hits.Any(h => string.Equals(h.Path, docInAuth, StringComparison.OrdinalIgnoreCase) && h.Kind == "doc"));
+    await folderDb.DisposeAsync();
+}
 var result = new { scope = "synthetic Office + real SQLite/index/search; fake vectors only; no OCR/model/Office process execution", passed = checks.Count, failed = 0, checks };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
 Console.WriteLine($"DocumentSearch: {checks.Count}/{checks.Count}");

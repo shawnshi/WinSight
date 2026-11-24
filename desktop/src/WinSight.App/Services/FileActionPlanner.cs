@@ -113,11 +113,20 @@ public static class FileActionPlanner
 
         bool isCode = string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase);
 
+        bool isFolder = string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase);
+
         if (isCode)
         {
             // Code roots authorization evaluated per chosen root
             if (!IsAuthorizedByRoots(path, settings.CodeFolders, settings.CodeSkipped))
                 return (false, "File is not under any authorized code folder, or is within an excluded subfolder.");
+
+            return (true, null);
+        }
+        else if (isFolder)
+        {
+            if (!IsAuthorizedByRoots(path, settings.Folders, settings.Skipped))
+                return (false, "Folder is not under any authorized document folder, or is within an excluded subfolder.");
 
             return (true, null);
         }
@@ -161,6 +170,18 @@ public static class FileActionPlanner
                 Executable: string.Empty,
                 Arguments: [],
                 UseShellExecute: false,
+                NoticeMessage: null);
+        }
+
+        if (string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ActionPlan(
+                IsAuthorized: true,
+                DenialReason: null,
+                ActionType: ActionPlanType.ShellExecute,
+                Executable: path,
+                Arguments: [],
+                UseShellExecute: true,
                 NoticeMessage: null);
         }
 

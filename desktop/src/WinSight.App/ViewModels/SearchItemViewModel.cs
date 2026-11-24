@@ -97,19 +97,87 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (IsFolder)
+            {
+                var date = ResolveModifiedTime()?.ToString("yyyy-MM-dd");
+                return string.IsNullOrEmpty(date) ? "文件夹" : $"文件夹 · {date}";
+            }
             var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant();
             if (string.IsNullOrEmpty(ext)) ext = Kind.ToUpperInvariant();
             var parts = new List<string> { ext };
             if (Hit.ModifiedTime is > 0)
                 parts.Add(DateTimeOffset.FromUnixTimeMilliseconds((long)(Hit.ModifiedTime.Value * 1000)).LocalDateTime.ToString("yyyy-MM-dd"));
             if (Hit.FileSize is { } bytes)
-                parts.Add(bytes switch
-                {
-                    >= 1024 * 1024 => $"{bytes / (1024.0 * 1024.0):F1} MB",
-                    >= 1024 => $"{bytes / 1024.0:F0} KB",
-                    _ => $"{bytes} B"
-                });
+                parts.Add(FormatByteSize(bytes));
             return string.Join(" · ", parts);
+        }
+    }
+
+    private DateTime? ResolveModifiedTime()
+    {
+        if (Hit.ModifiedTime is > 0)
+            return DateTimeOffset.FromUnixTimeMilliseconds((long)(Hit.ModifiedTime.Value * 1000)).LocalDateTime;
+        try
+        {
+            if (IsFolder)
+            {
+                var di = new System.IO.DirectoryInfo(Path);
+                return di.Exists ? di.LastWriteTime : null;
+            }
+            var fi = new System.IO.FileInfo(Path);
+            return fi.Exists ? fi.LastWriteTime : null;
+        }
+        catch { return null; }
+    }
+
+    private long? ResolveFileSize()
+    {
+        if (IsFolder) return null;
+        if (Hit.FileSize is { } bytes) return bytes;
+        try
+        {
+            var fi = new System.IO.FileInfo(Path);
+            return fi.Exists ? fi.Length : null;
+        }
+        catch { return null; }
+    }
+
+    private static string FormatByteSize(long bytes) => bytes switch
+    {
+        >= 1024 * 1024 => $"{bytes / (1024.0 * 1024.0):F1} MB",
+        >= 1024 => $"{bytes / 1024.0:F0} KB",
+        _ => $"{bytes} B"
+    };
+
+    public string LastModifiedDisplay => ResolveModifiedTime()?.ToString("yyyy/MM/dd HH:mm") ?? "—";
+    public string FileSizeDisplay => ResolveFileSize() is { } bytes ? FormatByteSize(bytes) : "—";
+    public string FullLocationPath => IsFolder ? Path : DirectoryPath;
+
+    public string FriendlyKindLabel
+    {
+        get
+        {
+            if (IsFolder) return "文件夹";
+            var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
+            return ext switch
+            {
+                "docx" or "doc" => "Microsoft Word 文档",
+                "xlsx" or "xls" => "Microsoft Excel 工作表",
+                "pptx" or "ppt" => "Microsoft PowerPoint 演示文稿",
+                "pdf" => "PDF 文档",
+                "csv" or "tsv" => "表格数据文件",
+                "md" or "markdown" => "Markdown 文档",
+                "txt" or "log" => "文本文档",
+                _ => Kind.ToLowerInvariant() switch
+                {
+                    "code" => string.IsNullOrEmpty(ext) ? "代码文件" : $"{ext.ToUpperInvariant()} 代码文件",
+                    "image" => "图片文件",
+                    "screenshot" => "屏幕截图",
+                    "video" => "视频文件",
+                    "audio" => "音频文件",
+                    _ => string.IsNullOrEmpty(ext) ? "文件" : $"{ext.ToUpperInvariant()} 文件"
+                }
+            };
         }
     }
 
@@ -139,7 +207,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     /// </summary>
     public async Task EnsureThumbnailAsync()
     {
-        if (thumbnailRequested || IsSecondary) return;
+        if (thumbnailRequested || IsSecondary || IsFolder) return;
         thumbnailRequested = true;
         using var cts = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref thumbnailCts, cts);
@@ -232,39 +300,19 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (IsFolder) return ListMetaCompact;
             var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToUpperInvariant();
             if (string.IsNullOrEmpty(ext)) ext = Kind.ToUpperInvariant();
-            long? bytes = Hit.FileSize;
-            DateTime? mtime = Hit.ModifiedTime is > 0
-                ? DateTimeOffset.FromUnixTimeMilliseconds((long)(Hit.ModifiedTime.Value * 1000)).LocalDateTime
-                : null;
-            if (bytes is null || mtime is null)
-            {
-                try
-                {
-                    var fi = new System.IO.FileInfo(Path);
-                    if (fi.Exists)
-                    {
-                        bytes ??= fi.Length;
-                        mtime ??= fi.LastWriteTime;
-                    }
-                }
-                catch { }
-            }
+            var mtime = ResolveModifiedTime();
+            var bytes = ResolveFileSize();
             if (bytes is not null && mtime is not null)
-            {
-                var date = mtime.Value.ToString("yyyy-MM-dd HH:mm");
-                string size = bytes.Value switch
-                {
-                    >= 1024 * 1024 => $"{bytes.Value / (1024.0 * 1024.0):F1} MB",
-                    >= 1024 => $"{bytes.Value / 1024.0:F0} KB",
-                    _ => $"{bytes.Value} B"
-                };
-                return $"{ext} · {date} · {size}";
-            }
+                return $"{ext} · {mtime.Value:yyyy-MM-dd HH:mm} · {FormatByteSize(bytes.Value)}";
             return ext;
         }
     }
+
+    public string CompactMoreCountText => MoreHits.Count > 0 ? $"+{MoreHits.Count}" : string.Empty;
+    public Visibility HasMoreHitsVisibility => !IsSecondary && MoreHits.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
     public string FileMetadataLine
     {
@@ -280,6 +328,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (IsFolder) return "打开文件夹";
             if (Hit.Source is { } source)
             {
                 var loc = source.Location;
@@ -385,6 +434,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (IsFolder) return "文件夹名称匹配";
             if (Hit.Source is { } source)
             {
                 var loc = source.Location;
@@ -438,6 +488,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
 
     public string RationaleIconGlyph => Kind.ToLowerInvariant() switch
     {
+        "folder" => "\uE8B7",
         "code" => "\uE943",
         "video" => "\uE714",
         "audio" => "\uE8D6",
@@ -486,6 +537,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (IsFolder) return "\uE8B7";
             var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
             return ext switch
             {
@@ -511,21 +563,29 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     {
         get
         {
-            var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
-            var color = ext switch
+            Windows.UI.Color color;
+            if (IsFolder)
             {
-                "pdf" => Windows.UI.Color.FromArgb(255, 217, 48, 37),                         // PDF Crimson
-                "xlsx" or "xls" or "csv" or "tsv" => Windows.UI.Color.FromArgb(255, 24, 128, 56), // Excel Emerald
-                "pptx" or "ppt" => Windows.UI.Color.FromArgb(255, 227, 116, 0),               // PPT Amber Orange
-                "docx" or "doc" or "rtf" or "odt" => Windows.UI.Color.FromArgb(255, 26, 115, 232), // Word Cobalt Blue
-                _ => Kind.ToLowerInvariant() switch
+                color = Windows.UI.Color.FromArgb(255, 227, 160, 8); // Warm Windows Folder Amber
+            }
+            else
+            {
+                var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
+                color = ext switch
                 {
-                    "code" => Windows.UI.Color.FromArgb(255, 124, 58, 237),                   // Code Violet
-                    "picture" or "image" or "screenshot" => Windows.UI.Color.FromArgb(255, 0, 137, 123), // Image Teal
-                    "video" or "audio" => Windows.UI.Color.FromArgb(255, 219, 39, 119),       // Media Rose
-                    _ => Windows.UI.Color.FromArgb(255, 26, 115, 232)
-                }
-            };
+                    "pdf" => Windows.UI.Color.FromArgb(255, 217, 48, 37),                         // PDF Crimson
+                    "xlsx" or "xls" or "csv" or "tsv" => Windows.UI.Color.FromArgb(255, 24, 128, 56), // Excel Emerald
+                    "pptx" or "ppt" => Windows.UI.Color.FromArgb(255, 227, 116, 0),               // PPT Amber Orange
+                    "docx" or "doc" or "rtf" or "odt" => Windows.UI.Color.FromArgb(255, 26, 115, 232), // Word Cobalt Blue
+                    _ => Kind.ToLowerInvariant() switch
+                    {
+                        "code" => Windows.UI.Color.FromArgb(255, 124, 58, 237),                   // Code Violet
+                        "picture" or "image" or "screenshot" => Windows.UI.Color.FromArgb(255, 0, 137, 123), // Image Teal
+                        "video" or "audio" => Windows.UI.Color.FromArgb(255, 219, 39, 119),       // Media Rose
+                        _ => Windows.UI.Color.FromArgb(255, 26, 115, 232)
+                    }
+                };
+            }
             // High-contrast themes own every color: use the system foreground instead of the brand palette.
             if (Accessibility.HighContrast)
                 color = new Windows.UI.ViewManagement.UISettings().GetColorValue(Windows.UI.ViewManagement.UIColorType.Foreground);
@@ -542,6 +602,21 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
             return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(28, fg.R, fg.G, fg.B));
         }
     }
+
+    public bool IsFolder => string.Equals(Kind, "folder", StringComparison.OrdinalIgnoreCase);
+    public bool IsBestMatch { get; internal set; }
+    public string? SectionHeaderTitle { get; internal set; }
+    public int SectionHeaderCount { get; internal set; }
+    public string? SectionDrillKind { get; internal set; }
+
+    public Visibility SectionHeaderVisibility => !string.IsNullOrEmpty(SectionHeaderTitle) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility SectionDrillVisibility => !string.IsNullOrEmpty(SectionDrillKind) ? Visibility.Visible : Visibility.Collapsed;
+    public string SectionCountText => SectionHeaderCount > 0 ? (SectionHeaderCount >= 29 ? "29+" : SectionHeaderCount.ToString()) : string.Empty;
+    public Visibility BestMatchRowVisibility => IsBestMatch && !IsSecondary ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CompactRowVisibility => !IsBestMatch && !IsSecondary ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility HasTextExcerptVisibility => !string.IsNullOrWhiteSpace(Excerpt) && !IsFolder ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility MetadataFallbackCardVisibility => (IsFolder || string.IsNullOrWhiteSpace(Excerpt)) && IsDocumentVisibility == Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility PreviewActionVisibility => IsFolder ? Visibility.Collapsed : Visibility.Visible;
 
     /// <summary>Further hits inside the same file, shown on demand under this row.</summary>
     public IReadOnlyList<SearchHit> MoreHits { get; }
@@ -568,6 +643,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
     public string GroupToggleGlyph => groupExpanded ? "\uE70E" : "\uE70D";
 
     public Visibility PrimaryRowVisibility => IsSecondary ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility SecondaryRowVisibility => IsSecondary ? Visibility.Visible : Visibility.Collapsed;
     public Thickness TextIndent => IsSecondary ? new Thickness(58, 0, 0, 0) : new Thickness(0);
     public string RowTitle => IsSecondary ? MatchRationale : FileName;
 
@@ -576,7 +652,9 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
         Hit = hit;
         MoreHits = moreHits ?? Array.Empty<SearchHit>();
         IsSecondary = isSecondary;
-        FileName = System.IO.Path.GetFileName(hit.Path);
-        DirectoryPath = System.IO.Path.GetDirectoryName(hit.Path) ?? string.Empty;
+        var trimmed = hit.Path.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        var name = System.IO.Path.GetFileName(trimmed);
+        FileName = !string.IsNullOrEmpty(name) ? name : (string.IsNullOrEmpty(trimmed) ? hit.Path : trimmed);
+        DirectoryPath = System.IO.Path.GetDirectoryName(trimmed) ?? string.Empty;
     }
 }

@@ -10,10 +10,23 @@ namespace WinSight.Infrastructure.Indexing;
 
 internal sealed class NativeDocumentEmbeddingException(Exception cause) : IOException("PDF page embedding dependency failed; run stopped.", cause);
 
-internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
+internal sealed class NativeDocumentPages
 {
+    private readonly NativeMediaProcessClient? client;
+    private readonly bool scanOnlyVisualMode;
+    internal const int MinNativeTextCharsPerPage = 80;
+    internal const int MaxSmartVisualPages = 4;
     internal const int MaxPages = 32;
     internal const int MaxEdge = 1600;
+
+    internal NativeDocumentPages(NativeMediaProcessClient? client) : this(client, scanOnlyVisualMode: false) { }
+
+    internal NativeDocumentPages(NativeMediaProcessClient? client, bool scanOnlyVisualMode)
+    {
+        this.client = client;
+        this.scanOnlyVisualMode = scanOnlyVisualMode;
+    }
+
     internal static string Revision => $"pdf-page-visual-ocr-v1:{OcrIdentity.ExtractionRevision}:pages{MaxPages}:edge{MaxEdge}";
     internal static bool IsCurrent(string? info)
     {
@@ -28,7 +41,8 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
         var root = doc.RootElement;
         return root.TryGetProperty("native_document_policy_limited", out var value) && value.ValueKind == JsonValueKind.True
             && root.TryGetProperty("pages", out var pages) && pages.GetInt32() > MaxPages
-            && root.TryGetProperty("native_document_visual_pages", out var visual) && visual.GetInt32() == MaxPages
+            && ((root.TryGetProperty("native_document_visual_pages", out var visual) && visual.GetInt32() == MaxPages)
+                || (root.TryGetProperty("native_document_handled_pages", out var handled) && handled.GetInt32() == MaxPages))
             && root.TryGetProperty("native_document_coverage_complete", out var complete) && complete.ValueKind == JsonValueKind.False;
     }
     internal async Task<ExtractionResult> AppendAsync(string path, string title, ExtractionResult textResult,
@@ -42,47 +56,75 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
             return new([], "skipped", "PDF text contains private-key material; content was not indexed.");
         var rasterPages = metadata["raster_pages"]?.AsArray().Select(p => p!.GetValue<int>()).ToHashSet() ?? [];
         bool textLimited = metadata["text_limits_reached"]?.GetValue<bool>() == true;
+        bool textSampledForBackfill = textResult.Detail is { } textDetail
+            && (textDetail.Contains(FilePolicy.SampledInlineBackfillDetail, StringComparison.Ordinal)
+                || textDetail.Contains(FilePolicy.Legacy16SampledInlineBackfillDetail, StringComparison.Ordinal)
+                || textDetail.Contains(FilePolicy.LegacySampledInlineBackfillDetail, StringComparison.Ordinal));
         var segments = textResult.Segments.ToList();
+        var pageBodyLength = new Dictionary<int, int>();
+        foreach (var seg in segments)
+        {
+            if (seg.Source?.Location.Type == "pdf-page" && seg.Source.Location.Page is int pg)
+                pageBodyLength[pg] = pageBodyLength.GetValueOrDefault(pg) + (seg.Excerpt?.Length ?? 0);
+        }
+
+        int targetPages = Math.Min(pages, MaxPages);
+        bool anyPageNeedsRender = !scanOnlyVisualMode || Enumerable.Range(1, targetPages).Any(p => pageBodyLength.GetValueOrDefault(p) < MinNativeTextCharsPerPage);
         var problems = new List<string>();
         bool transientFailure = false;
-        int visualPages = 0, ocrPages = 0;
-        if (client is null || embeddings is null || info is null || !info.Capabilities.Contains("image", StringComparer.OrdinalIgnoreCase))
+        bool ocrSampledForBackfill = false;
+        int visualPages = 0, ocrPages = 0, handledPages = 0;
+
+        if (!anyPageNeedsRender)
+        {
+            handledPages = targetPages;
+        }
+        else if (client is null || embeddings is null || info is null || !info.Capabilities.Contains("image", StringComparer.OrdinalIgnoreCase))
+        {
             problems.Add("Native PDF visual/OCR coverage unavailable: helper or image embedding capability missing.");
+        }
         else
         {
             const int PageBatchSize = 4;
             const int TextEmbedBatchSize = 32;
             long currentChars = segments.Sum(s => (long)(s.Excerpt?.Length ?? 0));
-            var pendingPages = new List<(NativePdfPageLease Page, int Number, SourceLocation Location, SearchField[] PageFields, IReadOnlyList<OcrTextRegion> Regions, List<IndexSegment> OcrChunks)>(PageBatchSize);
+            int smartVisualQueued = 0;
+            int remainingOcrEmbedBudget = scanOnlyVisualMode ? FilePolicy.InlineEmbeddingCap : int.MaxValue;
+            var pendingPages = new List<(NativePdfPageLease? Page, int Number, SourceLocation Location, SearchField[] PageFields, IReadOnlyList<OcrTextRegion> Regions, List<IndexSegment> OcrChunks, bool NeedVisual)>(PageBatchSize);
 
             async Task FlushBatchAsync(CancellationToken batchToken)
             {
                 if (pendingPages.Count == 0) return;
                 try
                 {
-                    var visualInputs = pendingPages.Select(p => new EmbeddingInput("image", p.Page.ArtifactPath, 280)).ToArray();
-                    var visualResults = await EmbedBatchAsync(visualInputs, pendingPages, embeddings, batchToken).ConfigureAwait(false);
-                    for (int i = 0; i < pendingPages.Count; i++)
+                    var visualBatch = pendingPages.Where(p => p.NeedVisual && p.Page is not null).ToList();
+                    if (visualBatch.Count > 0)
                     {
-                        var p = pendingPages[i];
-                        var vec = TryExtractValidVector(visualResults, i);
-                        if (vec is not null)
+                        var visualInputs = visualBatch.Select(p => new EmbeddingInput("image", p.Page!.ArtifactPath, 280)).ToArray();
+                        var visualResults = await EmbedBatchAsync(visualInputs, visualBatch, embeddings, batchToken).ConfigureAwait(false);
+                        for (int i = 0; i < visualBatch.Count; i++)
                         {
-                            if (segments.Count < ContentExtractor.MaxSegments)
+                            var p = visualBatch[i];
+                            var vec = TryExtractValidVector(visualResults, i);
+                            if (vec is not null)
                             {
-                                segments.Add(new IndexSegment("page", "image", p.Number, p.Number, null, vec,
-                                    Source: new(p.Location, "page-visual", p.PageFields, p.Regions)));
-                                visualPages++;
+                                if (segments.Count < ContentExtractor.MaxSegments)
+                                {
+                                    segments.Add(new IndexSegment("page", "image", p.Number, p.Number, null, vec,
+                                        Source: new(p.Location, "page-visual", p.PageFields, p.Regions)));
+                                    visualPages++;
+                                    handledPages++;
+                                }
+                                else
+                                {
+                                    problems.Add("PDF combined segment bound reached.");
+                                }
                             }
                             else
                             {
-                                problems.Add("PDF combined segment bound reached.");
+                                problems.Add($"Page{p.Number}: visual embedding failed.");
+                                transientFailure = true;
                             }
-                        }
-                        else
-                        {
-                            problems.Add($"Page{p.Number}: visual embedding failed.");
-                            transientFailure = true;
                         }
                     }
 
@@ -125,9 +167,10 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                         }
                         else
                         {
-                            for (int offset = 0; offset < ocrToCommit.Count; offset += TextEmbedBatchSize)
+                            int embedCount = Math.Min(ocrToCommit.Count, remainingOcrEmbedBudget);
+                            for (int offset = 0; offset < embedCount; offset += TextEmbedBatchSize)
                             {
-                                int take = Math.Min(TextEmbedBatchSize, ocrToCommit.Count - offset);
+                                int take = Math.Min(TextEmbedBatchSize, embedCount - offset);
                                 var textInputs = new EmbeddingInput[take];
                                 for (int k = 0; k < take; k++)
                                     textInputs[k] = new("text", $"title: {title} | text: {ocrToCommit[offset + k].Chunk.Excerpt}");
@@ -150,6 +193,23 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                                     });
                                 }
                             }
+                            remainingOcrEmbedBudget -= embedCount;
+
+                            if (embedCount < ocrToCommit.Count)
+                            {
+                                ocrSampledForBackfill = true;
+                                for (int k = embedCount; k < ocrToCommit.Count; k++)
+                                {
+                                    var entry = ocrToCommit[k];
+                                    segments.Add(entry.Chunk with
+                                    {
+                                        Location = entry.Number,
+                                        LocationEnd = entry.Number,
+                                        Vector = null,
+                                        Source = new(entry.Location, "ocr", entry.PageFields, entry.Regions)
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -157,7 +217,10 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                 {
                     foreach (var item in pendingPages)
                     {
-                        try { await item.Page.DisposeAsync().ConfigureAwait(false); } catch { }
+                        if (item.Page is not null)
+                        {
+                            try { await item.Page.DisposeAsync().ConfigureAwait(false); } catch { }
+                        }
                     }
                     pendingPages.Clear();
                 }
@@ -166,7 +229,6 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller);
             deadline.CancelAfter(TimeSpan.FromSeconds(180));
             var token = deadline.Token;
-            int targetPages = Math.Min(pages, MaxPages);
             try
             {
                 for (int number = 1; number <= targetPages; number++)
@@ -178,6 +240,18 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                         break;
                     }
                     caller.ThrowIfCancellationRequested();
+                    var location = new SourceLocation("pdf-page", Page: number);
+                    var body = textResult.Segments.Where(s => s.Source?.Location.Type == "pdf-page" && s.Source.Location.Page == number).ToArray();
+                    string bodyText = string.Join("\n", body.Select(s => s.Excerpt));
+
+                    if (scanOnlyVisualMode && bodyText.Length >= MinNativeTextCharsPerPage)
+                    {
+                        handledPages++;
+                        if (number == targetPages && pendingPages.Count > 0)
+                            await FlushBatchAsync(token).ConfigureAwait(false);
+                        continue;
+                    }
+
                     string stage = "render";
                     NativePdfPageLease? page = null;
                     bool queued = false;
@@ -185,13 +259,10 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                     {
                         page = await client.RenderPdfPageAsync(new(path, number, MaxEdge), token).ConfigureAwait(false);
                         if (page.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
-                        var location = new SourceLocation("pdf-page", Page: number);
-                        var body = textResult.Segments.Where(s => s.Source?.Location.Type == "pdf-page" && s.Source.Location.Page == number).ToArray();
-                        string bodyText = string.Join("\n", body.Select(s => s.Excerpt));
                         var fields = body.SelectMany(s => s.Source?.Fields ?? []).Distinct().ToList();
                         IReadOnlyList<OcrTextRegion> regions = [];
                         string ocrText = "";
-                        bool needOcr = bodyText.Length < 200 || rasterPages.Contains(number);
+                        bool needOcr = scanOnlyVisualMode || bodyText.Length < 200 || rasterPages.Contains(number);
                         if (needOcr)
                         {
                             stage = "OCR";
@@ -222,11 +293,24 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
                             ocrChunks = chunks;
                         }
 
-                        pendingPages.Add((page, number, location, pageFields, regions, ocrChunks));
-                        queued = true;
-                        page = null;
+                        bool needVisual = !scanOnlyVisualMode || (ocrText.Length < MinNativeTextCharsPerPage && smartVisualQueued < MaxSmartVisualPages);
+                        if (needVisual)
+                        {
+                            smartVisualQueued++;
+                            pendingPages.Add((page, number, location, pageFields, regions, ocrChunks, true));
+                            queued = true;
+                            page = null;
+                        }
+                        else
+                        {
+                            await page.DisposeAsync().ConfigureAwait(false);
+                            page = null;
+                            handledPages++;
+                            if (ocrChunks.Count > 0)
+                                pendingPages.Add((null, number, location, pageFields, regions, ocrChunks, false));
+                        }
 
-                        if (pendingPages.Count >= PageBatchSize || number == targetPages)
+                        if (pendingPages.Count(p => p.NeedVisual) >= PageBatchSize || pendingPages.Count >= 8 || number == targetPages)
                         {
                             stage = "embedding";
                             await FlushBatchAsync(token).ConfigureAwait(false);
@@ -271,25 +355,45 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
             {
                 foreach (var item in pendingPages)
                 {
-                    try { await item.Page.DisposeAsync().ConfigureAwait(false); } catch { }
+                    if (item.Page is not null)
+                    {
+                        try { await item.Page.DisposeAsync().ConfigureAwait(false); } catch { }
+                    }
                 }
                 pendingPages.Clear();
             }
         }
-        if (pages > MaxPages) problems.Add($"PDF visual/OCR page coverage limited to first{MaxPages} pages; extractable text may cover later pages.");
-        if (textLimited) problems.Add("PDF text extraction limit reached.");
-        bool completeVisual = visualPages == pages;
-        bool stablePolicy = pages > MaxPages && visualPages == MaxPages && !transientFailure && !textLimited && problems.Count == 1;
+        bool completeCoverage;
+        bool stablePolicy;
+        if (scanOnlyVisualMode)
+        {
+            bool hasUncoveredLaterPages = pages > MaxPages
+                && Enumerable.Range(MaxPages + 1, pages - MaxPages).Any(p => pageBodyLength.GetValueOrDefault(p) < MinNativeTextCharsPerPage);
+            if (hasUncoveredLaterPages) problems.Add($"PDF visual/OCR page coverage limited to first{MaxPages} pages; extractable text may cover later pages.");
+            if (textLimited) problems.Add("PDF text extraction limit reached.");
+            if (textSampledForBackfill || ocrSampledForBackfill) problems.Add(FilePolicy.SampledInlineBackfillDetail);
+            completeCoverage = handledPages >= targetPages && !hasUncoveredLaterPages && !transientFailure;
+            stablePolicy = hasUncoveredLaterPages && handledPages >= MaxPages && !transientFailure && !textLimited && problems.Count == 1;
+        }
+        else
+        {
+            if (pages > MaxPages) problems.Add($"PDF visual/OCR page coverage limited to first{MaxPages} pages; extractable text may cover later pages.");
+            if (textLimited) problems.Add("PDF text extraction limit reached.");
+            if (textSampledForBackfill) problems.Add(FilePolicy.SampledInlineBackfillDetail);
+            completeCoverage = visualPages == pages;
+            stablePolicy = pages > MaxPages && visualPages == MaxPages && !transientFailure && !textLimited && problems.Count == 1;
+        }
         metadata["native_document_revision"] = Revision;
         metadata["native_document_visual_pages"] = visualPages;
         metadata["native_document_ocr_pages"] = ocrPages;
+        metadata["native_document_handled_pages"] = handledPages;
         metadata["native_document_policy_limited"] = stablePolicy;
-        metadata["native_document_coverage_complete"] = completeVisual && problems.Count == 0;
-        return new(segments, completeVisual && problems.Count == 0 ? "done" : "partial", problems.Count == 0 ? null : string.Join(" ", problems.Distinct()), metadata.ToJsonString());
+        metadata["native_document_coverage_complete"] = completeCoverage && problems.Count == 0;
+        return new(segments, completeCoverage && problems.Count == 0 ? "done" : "partial", problems.Count == 0 ? null : string.Join(" ", problems.Distinct()), metadata.ToJsonString());
     }
     private static async Task<IReadOnlyList<EmbeddingResult>> EmbedBatchAsync(
         EmbeddingInput[] inputs,
-        IReadOnlyList<(NativePdfPageLease Page, int Number, SourceLocation Location, SearchField[] PageFields, IReadOnlyList<OcrTextRegion> Regions, List<IndexSegment> OcrChunks)> batch,
+        IReadOnlyList<(NativePdfPageLease? Page, int Number, SourceLocation Location, SearchField[] PageFields, IReadOnlyList<OcrTextRegion> Regions, List<IndexSegment> OcrChunks, bool NeedVisual)> batch,
         IEmbeddingService embeddings,
         CancellationToken token)
     {
@@ -299,7 +403,7 @@ internal sealed class NativeDocumentPages(NativeMediaProcessClient? client)
         {
             // A dependency exception does not prove the consumer has released its image path.
             foreach (var item in batch)
-                item.Page.Retain();
+                item.Page?.Retain();
             if (error is OperationCanceledException) throw;
             throw new NativeDocumentEmbeddingException(error);
         }

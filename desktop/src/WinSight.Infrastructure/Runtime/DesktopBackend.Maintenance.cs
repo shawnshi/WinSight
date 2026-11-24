@@ -141,7 +141,7 @@ public string RebuildStatus => rebuildStatus;
         bool pages = request.GeneratePageImages && mediaClient is not null;
         var builder = new IndexingService(staging, new ContentExtractor(mediaClient), model,
             request.Code || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-            request.Code || !pages ? null : new NativeDocumentPages(mediaClient!),
+            request.Code || !pages ? null : new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true),
             request.Code || !pages ? null : new NativePresentationPages(mediaClient!),
             allowDeferredStages: !pages);
         await builder.IndexAsync(request, progress, token).ConfigureAwait(false);

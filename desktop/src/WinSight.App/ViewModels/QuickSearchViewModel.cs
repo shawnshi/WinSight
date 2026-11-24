@@ -25,11 +25,14 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
     private CancellationTokenSource? activeCts;
     private long querySequence;
     private readonly TimeSpan searchDebounce;
+    private readonly Stack<(string Query, string? Kind)> navBackStack = new();
 
     /// <summary>Quiet period after the last keystroke before a search starts; keeps fast typing from issuing one query per character.</summary>
     public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(150);
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
+
+    public bool CanGoBack => navBackStack.Count > 0 || SelectedKind is not null;
 
     public string Query
     {
@@ -51,15 +54,46 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
             string? normalized = value?.ToLowerInvariant();
             if (normalized is "document") normalized = "doc";
             else if (normalized is "media") normalized = "video";
-            else if (normalized is not (null or "doc" or "pdf" or "image" or "screenshot" or "video" or "audio" or "code"))
+            else if (normalized is not (null or "doc" or "pdf" or "image" or "screenshot" or "video" or "audio" or "code" or "folder"))
             {
                 normalized = null;
             }
 
             if (SetProperty(ref selectedKind, normalized))
             {
+                OnPropertyChanged(nameof(CanGoBack));
                 TriggerSearch();
             }
+        }
+    }
+
+    public void DrillIntoKind(string? kind)
+    {
+        if (string.Equals(selectedKind, kind, StringComparison.OrdinalIgnoreCase)) return;
+        if (navBackStack.Count < 16)
+            navBackStack.Push((query, selectedKind));
+        SelectedKind = kind;
+        OnPropertyChanged(nameof(CanGoBack));
+    }
+
+    public void GoBack()
+    {
+        if (navBackStack.Count > 0)
+        {
+            var (prevQuery, prevKind) = navBackStack.Pop();
+            bool changed = !string.Equals(query, prevQuery, StringComparison.Ordinal)
+                || !string.Equals(selectedKind, prevKind, StringComparison.OrdinalIgnoreCase);
+            query = prevQuery;
+            selectedKind = prevKind;
+            OnPropertyChanged(nameof(Query));
+            OnPropertyChanged(nameof(SelectedKind));
+            OnPropertyChanged(nameof(CanGoBack));
+            if (changed) TriggerSearch();
+            return;
+        }
+        if (selectedKind is not null)
+        {
+            SelectedKind = null;
         }
     }
 
@@ -204,7 +238,7 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
                 if (fast is { Hits.Count: > 0 })
                 {
                     firstMs = fast.Elapsed.TotalMilliseconds;
-                    ApplyHits(fast.Hits, preserveSelection: false);
+                    ApplyHits(fast.Hits, preserveSelection: false, q, kind);
                     keywordShown = true;
                     SetNotice(fast.Notice);
                     StatusText = selectedMode == SearchMode.Keyword
@@ -215,7 +249,7 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
                 {
                     if (fast is not null) firstMs = fast.Elapsed.TotalMilliseconds;
                     // Never leave the previous query's rows on screen while a different query is still being resolved.
-                    if (Hits.Count > 0) ApplyHits(Array.Empty<SearchHit>(), preserveSelection: false);
+                    if (Hits.Count > 0) ApplyHits(Array.Empty<SearchHit>(), preserveSelection: false, q, kind);
                     ViewState = SearchViewState.Searching;
                     StatusText = selectedMode == SearchMode.Keyword ? UiText.Searching : UiText.KeywordPhase(0);
                 }
@@ -245,7 +279,7 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
             }
             if (IsStale(seq, ct)) return;
 
-            ApplyHits(full.Hits, preserveSelection: keywordShown);
+            ApplyHits(full.Hits, preserveSelection: keywordShown, q, kind);
             SetNotice(full.Notice);
             StatusText = full.Hits.Count == 0
                 ? UiText.NoResult
@@ -292,17 +326,91 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
         NoticeText = text;
     }
 
-    internal static string HitKey(SearchHit hit) =>
-        $"{hit.Path}|{hit.Source?.Location.Page}|{hit.Source?.Location.Paragraph}|{hit.Source?.Location.Sheet}|{hit.Source?.Location.Range}|{hit.Location}|{hit.SegmentKind}";
+    private static string HitIdentityKey(SearchHit hit) =>
+        $"{hit.Kind}|{hit.Path}|{hit.Source?.Location.Page}|{hit.Source?.Location.Paragraph}|{hit.Source?.Location.Sheet}|{hit.Source?.Location.Range}|{hit.Location}|{hit.SegmentKind}";
+
+    private static string RowIdentityKey(SearchItemViewModel row) =>
+        (row.IsSecondary ? "2|" : "1|") + HitIdentityKey(row.Hit);
 
     private static string RowKey(SearchItemViewModel row) =>
-        (row.IsSecondary ? "2|" : "1|") + HitKey(row.Hit) + "|" + row.MoreHits.Count;
+        $"{RowIdentityKey(row)}|{row.MoreHits.Count}|{(row.IsBestMatch ? 1 : 0)}|{row.SectionHeaderTitle}|{row.SectionHeaderCount}";
 
     /// <summary>Files whose extra hits are currently shown. Survives refinement so a refresh never folds a group the user opened.</summary>
     private readonly HashSet<string> expandedFiles = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>One row per file (its best hit); further hits of the same file hang off that row and appear only when expanded.</summary>
-    private List<SearchItemViewModel> BuildRows(IReadOnlyList<SearchHit> hits)
+    private static List<SearchHit> SynthesizeMatchingFolders(IReadOnlyList<SearchHit> hits, string rawQuery)
+    {
+        if (hits.Count == 0 || string.IsNullOrWhiteSpace(rawQuery) || rawQuery.TrimStart().StartsWith("code:", StringComparison.OrdinalIgnoreCase))
+            return [];
+
+        var terms = rawQuery.Trim()
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => !t.Contains(':', StringComparison.Ordinal))
+            .Select(t => t.Trim('"', '\'', '，', '。', ',', ';'))
+            .Where(t => t.Length >= 2 || (t.Length == 1 && t[0] >= 0x4E00 && t[0] <= 0x9FFF))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (terms.Length == 0) return [];
+
+        var dirMtimes = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var h in hits)
+        {
+            if (string.Equals(h.Kind, "folder", StringComparison.OrdinalIgnoreCase)) continue;
+            var dir = Path.GetDirectoryName(h.Path);
+            for (int depth = 0; depth < 4 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                var leaf = Path.GetFileName(dir);
+                if (string.IsNullOrEmpty(leaf)) break;
+                if (terms.All(t => leaf.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                {
+                    double mt = h.ModifiedTime ?? 0;
+                    if (!dirMtimes.TryGetValue(dir, out var cur) || mt > cur)
+                        dirMtimes[dir] = mt;
+                }
+                var parent = Path.GetDirectoryName(dir);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
+                dir = parent;
+            }
+        }
+        if (dirMtimes.Count == 0) return [];
+
+        var trimmedQuery = rawQuery.Trim();
+        var ordered = dirMtimes
+            .OrderByDescending(kv => string.Equals(Path.GetFileName(kv.Key), trimmedQuery, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(kv => kv.Key.Length)
+            .Take(3)
+            .ToArray();
+
+        return ordered.Select((kv, idx) => new SearchHit(
+            FileId: -1000L - idx,
+            Path: kv.Key,
+            Kind: "folder",
+            Score: Math.Clamp(hits[0].Score, 0.5, 0.99),
+            MatchType: "keyword",
+            Excerpt: null,
+            Location: null,
+            LocationEnd: null,
+            SegmentKind: "folder",
+            Source: null,
+            Channels: new[] { "folder" },
+            FileSize: null,
+            ModifiedTime: kv.Value > 0 ? kv.Value : null)).ToList();
+    }
+
+    private static (string Title, string DrillKind) BucketFor(SearchItemViewModel row)
+    {
+        if (row.IsFolder) return ("文件夹", "folder");
+        return row.Kind.ToLowerInvariant() switch
+        {
+            "doc" or "pdf" => ("文档与 PDF", row.Kind.ToLowerInvariant()),
+            "image" or "screenshot" or "video" or "audio" => ("图片与媒体", row.Kind.ToLowerInvariant()),
+            "code" => ("代码", "code"),
+            _ => ("其他文件", "doc")
+        };
+    }
+
+    /// <summary>One row per file (its best hit), grouped cleanly with Best Match + Windows Search-style category sections in All mode.</summary>
+    private List<SearchItemViewModel> BuildRows(IReadOnlyList<SearchHit> hits, string rawQuery = "", string? effectiveKind = null)
     {
         var order = new List<string>();
         var groups = new Dictionary<string, List<SearchHit>>(StringComparer.OrdinalIgnoreCase);
@@ -316,25 +424,80 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
             list.Add(hit);
         }
 
-        var rows = new List<SearchItemViewModel>(order.Count);
+        var primaries = new List<SearchItemViewModel>(order.Count + 3);
         foreach (var path in order)
         {
             var list = groups[path];
             var primary = new SearchItemViewModel(list[0], list.Skip(1).ToArray());
-            rows.Add(primary);
             if (primary.MoreHits.Count > 0 && expandedFiles.Contains(path))
-            {
                 primary.GroupExpanded = true;
-                rows.AddRange(primary.MoreHits.Select(more => new SearchItemViewModel(more, null, isSecondary: true)));
+            primaries.Add(primary);
+        }
+
+        if (effectiveKind is null && primaries.Count > 0 && !primaries.Any(p => p.IsFolder))
+        {
+            var folders = SynthesizeMatchingFolders(hits, rawQuery);
+            if (folders.Count > 0)
+            {
+                var topName = primaries[0].FileName;
+                var terms = rawQuery.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(t => !t.Contains(':', StringComparison.Ordinal)).ToArray();
+                bool topMatchesAll = terms.Length > 0 && terms.All(t => topName.Contains(t, StringComparison.OrdinalIgnoreCase));
+                string firstLeaf = Path.GetFileName(folders[0].Path);
+                bool promoteFolder = string.Equals(firstLeaf, rawQuery.Trim(), StringComparison.OrdinalIgnoreCase)
+                    || (terms.Length >= 2 && !topMatchesAll);
+
+                var folderVms = folders.Select(f => new SearchItemViewModel(f)).ToList();
+                if (promoteFolder)
+                    primaries.InsertRange(0, folderVms);
+                else
+                    primaries.InsertRange(1, folderVms);
             }
+        }
+
+        if (primaries.Count == 0) return [];
+
+        primaries[0].IsBestMatch = true;
+        if (effectiveKind is null && primaries.Count > 1)
+        {
+            primaries[0].SectionHeaderTitle = "最佳匹配";
+            var bucketOrder = new[] { "文件夹", "文档与 PDF", "图片与媒体", "代码", "其他文件" };
+            var grouped = new Dictionary<string, List<SearchItemViewModel>>(StringComparer.Ordinal);
+            foreach (var b in bucketOrder) grouped[b] = [];
+            for (int i = 1; i < primaries.Count; i++)
+            {
+                var (title, _) = BucketFor(primaries[i]);
+                grouped[title].Add(primaries[i]);
+            }
+
+            var arranged = new List<SearchItemViewModel>(primaries.Count) { primaries[0] };
+            foreach (var title in bucketOrder)
+            {
+                var items = grouped[title];
+                if (items.Count == 0) continue;
+                var first = items[0];
+                first.SectionHeaderTitle = title;
+                first.SectionHeaderCount = items.Count;
+                first.SectionDrillKind = BucketFor(first).DrillKind;
+                arranged.AddRange(items);
+            }
+            primaries = arranged;
+        }
+
+        var rows = new List<SearchItemViewModel>(primaries.Count * 2);
+        foreach (var primary in primaries)
+        {
+            rows.Add(primary);
+            if (primary.GroupExpanded && primary.MoreHits.Count > 0)
+                rows.AddRange(primary.MoreHits.Select(more => new SearchItemViewModel(more, null, isSecondary: true)));
         }
         return rows;
     }
 
     /// <summary>Swaps in a new hit list without churn: an identical list keeps its row objects, a changed one keeps the selection by identity.</summary>
-    private void ApplyHits(IReadOnlyList<SearchHit> hits, bool preserveSelection)
+    private void ApplyHits(IReadOnlyList<SearchHit> hits, bool preserveSelection, string rawQuery = "", string? effectiveKind = null)
     {
-        var rows = BuildRows(hits);
+        var rows = BuildRows(hits, rawQuery, effectiveKind);
         var incoming = rows.Select(RowKey).ToArray();
         if (incoming.Length == Hits.Count && incoming.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
         {
@@ -343,13 +506,14 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
             return;
         }
 
-        var keep = preserveSelection && SelectedItem is { } current ? RowKey(current) : null;
+        var keep = preserveSelection && SelectedItem is { } current ? RowIdentityKey(current) : null;
         var prevItem = SelectedItem;
         selectedIndex = -1;
         Hits.Clear();
         foreach (var row in rows) Hits.Add(row);
 
-        var index = keep is null ? -1 : Array.IndexOf(incoming, keep);
+        var incomingIds = rows.Select(RowIdentityKey).ToArray();
+        var index = keep is null ? -1 : Array.IndexOf(incomingIds, keep);
         var nextIndex = index >= 0 ? index : Hits.Count > 0 ? 0 : -1;
         SelectedIndex = nextIndex;
         if (nextIndex < 0 && prevItem is not null)
@@ -485,6 +649,30 @@ public sealed class QuickSearchViewModel : INotifyPropertyChanged
         if (!string.IsNullOrEmpty(result.Message))
         {
             StatusText = result.Message;
+        }
+        return result.Success;
+    }
+
+    public async Task<bool> ShareHitAsync(SearchItemViewModel? item, IntPtr hwnd)
+    {
+        if (item is null) return false;
+
+        var settings = await backend.LoadSettingsAsync();
+        var (allowed, reason) = FileActionPlanner.CheckAuthorization(item.Path, item.Kind, settings, dataDir);
+        if (!allowed)
+        {
+            RemoveRows(item);
+            HasNotice = true;
+            NoticeText = UiText.NotAuthorized(reason);
+            StatusText = UiText.ActionBlocked;
+            return false;
+        }
+
+        var result = WindowsShareService.TryShowShareUI(hwnd, item.Path, item.FileName, item.IsFolder);
+        if (!result.Success && !string.IsNullOrEmpty(result.Message))
+        {
+            HasNotice = true;
+            NoticeText = result.Message;
         }
         return result.Success;
     }

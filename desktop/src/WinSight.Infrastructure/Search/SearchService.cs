@@ -19,7 +19,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         ArgumentNullException.ThrowIfNull(request);
         SqliteIndexRepository.ValidateQuery(request.Query, request.Limit);
         if (!Enum.IsDefined(request.Mode)) throw new ArgumentOutOfRangeException(nameof(request));
-        if (request.Kind is not (null or "doc" or "pdf" or "image" or "screenshot" or "video" or "audio" or "code")) throw new ArgumentException("Unknown kind.");
+        if (request.Kind is not (null or "doc" or "pdf" or "image" or "screenshot" or "video" or "audio" or "code" or "folder")) throw new ArgumentException("Unknown kind.");
         if (request.Root is not null && (string.IsNullOrWhiteSpace(request.Root) || request.Root.Contains('\0'))) throw new ArgumentException("Invalid root.");
         cancellationToken.ThrowIfCancellationRequested();
         SearchText.SetCurrentThreadQoS(highPerformance: true);
@@ -33,7 +33,8 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
         var plan = new DocumentSearchQuery(input, request.Filters);
         if (plan.Text.Length == 0 && !plan.HasFilters) return new([], clock.Elapsed, false);
-        bool wantSemantic = request.Mode != SearchMode.Keyword && plan.Text.Length != 0;
+        bool folderOnly = string.Equals(request.Kind, "folder", StringComparison.Ordinal);
+        bool wantSemantic = !folderOnly && request.Mode != SearchMode.Keyword && plan.Text.Length != 0;
         var keywordQuery = code ? "code:" + plan.Text : plan.Text;
         var sourceCache = new Dictionary<string, IReadOnlyDictionary<long, SourceAnchor>>(StringComparer.Ordinal);
         bool MatchesSource(string path, string? info, long segmentId)
@@ -45,7 +46,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             return plan.Matches(path, info, anchor, checkLiterals: false);
         }
         bool needHeaderInfo = plan.Filters.Any(f => f.Name is "folder1" or "folder2" or "folder3") || (plan.Text.Length == 0 && plan.HasFilters);
-        bool needsSourceAnchors = plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
+        bool needsSourceAnchors = !folderOnly && plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
         CompactSearchSnapshot? compactSnapshot = null;
         SearchSnapshot? genericSnapshot = null;
         IReadOnlyDictionary<long, IndexedFile> files;
@@ -53,11 +54,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         string? profile;
         if (repository is SqliteIndexRepository sqlite)
         {
-            compactSnapshot = await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, request.Kind, request.Root, wantSemantic,
-                request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
+            compactSnapshot = await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, folderOnly ? null : request.Kind, request.Root, wantSemantic,
+                !folderOnly && request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
                 authorize, plan.HasFilters ? MatchesSource : null, allHeaders: true, includeHeaderInfo: needHeaderInfo, needsSourceAnchors: needsSourceAnchors,
                 filterSignature: (plan.HasFilters || plan.Literals.Length > 0) ? plan.FilterSignature : null).ConfigureAwait(false);
-            if (request.Kind is null && request.Root is null && authorize is null)
+            if ((request.Kind is null || folderOnly) && request.Root is null && authorize is null)
             {
                 files = compactSnapshot.Headers;
             }
@@ -80,6 +81,64 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             files = genericSnapshot.Files.Where(f => InScope(f, request) && (authorize is null || authorize(f.Path))).ToDictionary(f => f.Id);
             words = genericSnapshot.Words;
             profile = genericSnapshot.Profile;
+        }
+
+        if (folderOnly)
+        {
+            var terms = plan.Text.Length == 0 ? [] : SearchText.Terms(plan.Text);
+            var normPlanTextFolder = string.IsNullOrWhiteSpace(plan.Text) ? "" : SearchText.Normalize(plan.Text);
+            var dirs = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in files.Values)
+            {
+                var dir = Path.GetDirectoryName(f.Path);
+                while (!string.IsNullOrEmpty(dir))
+                {
+                    if (request.Root is not null)
+                    {
+                        var normRoot = request.Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        if (!dir.Equals(normRoot, StringComparison.OrdinalIgnoreCase) &&
+                            !dir.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                            !dir.StartsWith(normRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            break;
+                    }
+                    if (authorize is not null && !authorize(dir)) break;
+                    if (!dirs.TryGetValue(dir, out var cur) || f.ModifiedTime > cur)
+                        dirs[dir] = f.ModifiedTime;
+                    var parent = Path.GetDirectoryName(dir);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
+                    dir = parent;
+                }
+            }
+            var matchedDirs = new List<(string Dir, int Tier, int Length, double Mtime)>();
+            foreach (var (dir, mtime) in dirs)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var probeFile = dir + Path.DirectorySeparatorChar + "_";
+                if (!plan.FolderLiteralsMatch(probeFile)) continue;
+                if (terms.Length > 0)
+                {
+                    var normDir = SearchText.Normalize(dir);
+                    if (!terms.All(t => normDir.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
+                }
+                var leaf = Path.GetFileName(dir);
+                var normLeaf = string.IsNullOrEmpty(leaf) ? "" : SearchText.Normalize(leaf);
+                int tier = normPlanTextFolder.Length == 0 ? 3
+                    : normLeaf.Equals(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 0
+                    : normLeaf.StartsWith(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 1
+                    : normLeaf.Contains(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+                matchedDirs.Add((dir, tier, dir.Length, mtime));
+            }
+            matchedDirs.Sort(static (a, b) =>
+            {
+                int cmp = a.Tier.CompareTo(b.Tier);
+                if (cmp != 0) return cmp;
+                cmp = a.Length.CompareTo(b.Length);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Dir, b.Dir);
+            });
+            var folderHits = matchedDirs.Take(request.Limit).Select((d, idx) =>
+                new SearchHit(-1L - idx, d.Dir, "folder", d.Tier switch { 0 => 0.98, 1 => 0.92, 2 => 0.85, _ => 0.72 } - idx * 0.001,
+                    "keyword", null, null, null, "folder", null, ["folder"], null, d.Mtime)).ToArray();
+            return new(folderHits, clock.Elapsed, false, null, !SearchText.SegmentationAvailable);
         }
 
         float[]? queryVector = null;
@@ -404,7 +463,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     }
     private static bool InScope(IndexedFile file, SearchRequest request)
     {
-        if (request.Kind is not null && request.Kind != file.Kind) return false;
+        if (request.Kind is not null && request.Kind != "folder" && request.Kind != file.Kind) return false;
         if (request.Root is null) return true;
         var path = file.Path.Replace('\\', '/'); var root = request.Root.Replace('\\', '/').TrimEnd('/');
         return path.Equals(root, StringComparison.OrdinalIgnoreCase) || path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);

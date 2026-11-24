@@ -44,8 +44,8 @@ public sealed partial class QuickSearchWindow : Window
         NativeMethods.ApplyRoundedWindowCorners(windowHandle);
 
         appWindow.Resize(new SizeInt32(
-            NativeMethods.ScaleDipToPhysical(windowHandle, 840),
-            NativeMethods.ScaleDipToPhysical(windowHandle, 540)));
+            NativeMethods.ScaleDipToPhysical(windowHandle, 920),
+            NativeMethods.ScaleDipToPhysical(windowHandle, 580)));
         CenterOnActiveMonitor();
 
         // NM-UI-08: Intercept close (Alt+F4 / system close) to hide rather than destroy window
@@ -56,8 +56,19 @@ public sealed partial class QuickSearchWindow : Window
             ApplyTheme(settings.Theme);
         }
 
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+        ViewModel.PropertyChanged += OnQuickViewModelPropertyChanged;
         Activated += OnWindowActivated;
     }
+
+    private void OnQuickViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(QuickSearchViewModel.SelectedKind))
+            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind));
+    }
+
+    private void OnRootThemeChanged(FrameworkElement sender, object args) =>
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
 
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
@@ -95,8 +106,8 @@ public sealed partial class QuickSearchWindow : Window
             var workArea = displayArea.WorkArea;
             int centerX = workArea.X + workArea.Width / 2;
             int centerY = workArea.Y + workArea.Height / 2;
-            int scaledW = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 840, windowHandle);
-            int scaledH = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 540, windowHandle);
+            int scaledW = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 920, windowHandle);
+            int scaledH = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 580, windowHandle);
             int w = Math.Min(scaledW, Math.Max(320, workArea.Width - 32));
             int h = Math.Min(scaledH, Math.Max(240, workArea.Height - 32));
             int x = workArea.X + (workArea.Width - w) / 2;
@@ -190,6 +201,16 @@ public sealed partial class QuickSearchWindow : Window
             SearchBox.Focus(FocusState.Programmatic);
             e.Handled = true;
         }
+        else if (e.Key == VirtualKey.Right && ViewModel.SelectedItem is { IsSecondary: false, GroupExpanded: false, MoreCount: > 0 } closed)
+        {
+            ViewModel.ToggleGroup(closed);
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Left && ViewModel.SelectedItem is { } open && (open.IsSecondary || open.GroupExpanded))
+        {
+            ViewModel.CollapseGroupOf(open);
+            e.Handled = true;
+        }
         else if (e.Key == VirtualKey.Enter)
         {
             HandleOpenAction();
@@ -269,10 +290,16 @@ public sealed partial class QuickSearchWindow : Window
             QuickDocumentRasterImage.Source = null;
             QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
         }
+        if (QuickDocumentCanvas != null)
+            QuickDocumentCanvas.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
+        if (QuickMetadataFallback != null)
+            QuickMetadataFallback.Visibility = selected?.MetadataFallbackCardVisibility ?? Visibility.Collapsed;
+        if (QuickTier2Metadata != null)
+            QuickTier2Metadata.Visibility = selected?.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Visible;
         if (QuickHeroImage != null) QuickHeroImage.Source = null;
 
-        if (selected is null) return;
+        if (selected is null || selected.IsFolder) return;
 
         if (selected.IsImageVisibility == Visibility.Visible && File.Exists(selected.Path))
         {
@@ -307,6 +334,9 @@ public sealed partial class QuickSearchWindow : Window
                     if (ct.IsCancellationRequested) return;
                     QuickDocumentRasterImage.Source = bitmap;
                     QuickDocumentRasterImage.Visibility = Visibility.Visible;
+                    if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
+                    if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
+                    if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
                     if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Collapsed;
                 }
             }
@@ -336,16 +366,47 @@ public sealed partial class QuickSearchWindow : Window
             HidePanel();
         }, "QuickSearchWindow.OnQuickRevealClick", msg => ViewModel.StatusText = "定位失败：" + msg);
 
+    private async void OnQuickCopyPathClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            await ViewModel.CopyCurrentAsync();
+        }, "QuickSearchWindow.OnQuickCopyPathClick", msg => ViewModel.StatusText = "复制失败：" + msg);
+
+    private async void OnQuickShareClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            if (ViewModel.SelectedItem is { } item)
+                await ViewModel.ShareHitAsync(item, windowHandle);
+        }, "QuickSearchWindow.OnQuickShareClick", msg => ViewModel.StatusText = "分享失败：" + msg);
+
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
     public Visibility SelectedToEmptyVisibility(object? item) => item == null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility SelectedToDetailVisibility(object? item) => item != null ? Visibility.Visible : Visibility.Collapsed;
 
-    private void OnKindSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    private void OnKindPillClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel is null) return;
-        if (sender.SelectedItem?.Tag is string tag)
+        if (ViewModel is null || sender is not Button { Tag: string tag }) return;
+        string? target = tag == "all" ? null : tag;
+        if (target is null) ViewModel.SelectedKind = null;
+        else ViewModel.DrillIntoKind(target);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+    }
+
+    private void OnBackNavClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.GoBack();
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+    }
+
+    private void OnKindScrollRightClick(object sender, RoutedEventArgs e) =>
+        FilterPillHelper.NudgeHorizontalScroll(KindPillScroll);
+
+    private void OnSectionDrillClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string kind } && !string.IsNullOrEmpty(kind))
         {
-            ViewModel.SelectedKind = tag == "all" ? null : tag;
+            ViewModel.DrillIntoKind(kind);
+            FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
         }
     }
 

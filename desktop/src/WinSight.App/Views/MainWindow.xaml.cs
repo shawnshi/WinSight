@@ -41,6 +41,7 @@ public sealed partial class MainWindow : Window
         SetTitleBar(AppTitleBar);
 
         windowHandle = WindowNative.GetWindowHandle(this);
+        WindowsShareService.ActiveWindowHandle = windowHandle;
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(windowHandle);
         appWindow = AppWindow.GetFromWindowId(windowId);
         appWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "WinSight.ico"));

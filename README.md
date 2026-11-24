@@ -14,17 +14,18 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 
 
 
-> **当前状态（2026-11）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成六大核心升级与全链路架构安全加固：
+> **当前状态（2026-11）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成七大核心升级与全链路架构安全加固：
 > 1. **即点即看高清预览**：主窗口与快捷搜索 HUD 共享 32 页解码位图 LRU + 128 项热预览结果缓存、邻近页后台自动预取（`PrefetchPreview`）、PDF `MemoryRandomAccessStream` 零临时文件内存渲染及 `--preview-stdio` 崩溃单次透明重连；
 > 2. **增量索引与存储紧凑治理**：`ReadFileHeadersByPathsAsync` 路径级精准查询消除小批次全表扫描、未变更文件零重解析短路、AC 电源 + 5 分钟空闲自动触发后台向量回填（`RunIdleBackfillTickAsync`）、`ix_segments_pending_vec` 覆盖部分索引加速游标回填，以及 `VACUUM` + `wal_checkpoint(TRUNCATE)` 物理回收 `.sqlite` 与 `.sqlite-wal` 磁盘空间；
 > 3. **语义向量生成全链路强化**：`RyzenAI` / `IntelOpenVINO` 静态图 `>256` token 重叠滑窗（保留 16 token 提示词头、步长 192）加权池化对齐 `1..8192` token 契约、`LegacyQ4` 动态轴符号签名保障硬件 EP 持续生效、`IHostEmbeddingService` 已验证身份缓存将热态检索 IPC 往返从 3 次降至 1 次、`WindowsChildJob.SetInteractiveBoost` 交互查询动态提升至 `Normal` 优先级、`[ThreadStatic]` 静态缓冲与 `MediaAudio.FillStaticAudioWindow` 静音尾帧掩码修复消除多模态 LOH 分配与尾部失真；
 > 4. **Phase 1–3 全量架构与安全加固（v1.5.0）**：收敛 ZIP/OOXML/ODF 真实解压封顶、精确收窄 `AllowUnsafeBlocks` 至 `SearchText` 调用方、`UpdateChecker` 直连防代理绕过 SSRF 拦截、`NativeLegacyOffice` IFilter STA/`TaskCompletionSource` 异步超时与代理对安全截断、`LegacyOffice` 重复 FAT/多 SST 边界防护、`RapidOcr` 顺序单核间线程策略、`DesktopBackend` 迁移/重构/压缩互斥序列化、`UiErrorGuard` 64 MiB 无锁位图预览、MCP 桥 `--pipe`/`--http-port` 互斥校验以及 Inno Setup 7 `INT_PTR`/`DWORD_PTR` 32/64 位自适应注册表 ABI 修复；
-> 5. **热进程索引流水线与吞吐优化（v1.5.1）**：新增持久化 `--image-stdio` 预热图像/OCR/PDF 渲染工作进程（`WarmImageServer` + `WarmOcrHostClient`，请求上限提升至 1000、`DesktopBackend` 30 秒空闲回收）与 `StdioServer` 多模态图像流水线批量嵌入（`EmbedImageBatchPipelined`）；SQLite 引入 `AckTasksWithUpsertsAsync`/`UpsertPendingFilesAsync` 批量事务提交；文本内联嵌入上限调优至 16 段（兼容旧 64 段回填）、嵌入批大小与流水线通道扩容至 32、`NativeDocumentPages` 改为 4 页微批次视觉嵌入 + 32 条批量 OCR 文本嵌入；`IncrementalIndexQueue` 新增 `IsDeterministicFileFailure` 跳过未变更确定性失败文件防 15 分钟对账死循环；
-> 6. **Word/Excel/PPT/PDF 预览修复与诊断增强（v1.5.1）**：`NativeOfficeComGuard.AcquireInteractiveOfficeApp` 支持已打开 Office 时只读附着预览（批处理仍保持独占防冲突）；补齐 `.doc`/`.ppt`/`.xls` 与 >32 MiB PDF 源码指纹并打通 `.ppt` 交互渲染；Word 通过 `ComputeStatistics(2)` 返回真实总页数，PDF/Word/Excel 统一使用 `LoadPdfSafeAsync` 内存流加载消除 `slice.pdf` 句柄锁；非选中命中预取仅限 `.pdf`，新增 PDF 页码越界自动回退第 1 页、失败告警日志与 `HeroPreviewNotice` 诊断横幅。
+> 5. **热进程索引流水线与吞吐优化（v1.5.1）**：新增持久化 `--image-stdio` 预热图像/OCR/PDF 渲染工作进程（`WarmImageServer` + `WarmOcrHostClient`，请求上限提升至 1000、`DesktopBackend` 30 秒空闲回收）与 `StdioServer` 多模态图像流水线批量嵌入（`EmbedImageBatchPipelined`）；SQLite 引入 `AckTasksWithUpsertsAsync`/`UpsertPendingFilesAsync` 批量事务提交；文本内联嵌入上限调优至 8 段（兼容旧 64/16 段回填）、嵌入批大小与流水线通道扩容至 32、`NativeDocumentPages` 默认启用 `scanOnlyVisualMode: true`（仅对扫描/低文本 PDF 页执行 4 页微批次视觉嵌入与 32 条批量 OCR 文本嵌入，跳过富文本页冗余渲染）；`IncrementalIndexQueue` 新增 `IsDeterministicFileFailure` 跳过未变更确定性失败文件防 15 分钟对账死循环；
+> 6. **Word/Excel/PPT/PDF 预览修复与诊断增强（v1.5.1）**：`NativeOfficeComGuard.AcquireInteractiveOfficeApp` 支持已打开 Office 时只读附着预览（批处理仍保持独占防冲突）；补齐 `.doc`/`.ppt`/`.xls` 与 >32 MiB PDF 源码指纹并打通 `.ppt` 交互渲染；Word 通过 `ComputeStatistics(2)` 返回真实总页数，PDF/Word/Excel 统一使用 `LoadPdfSafeAsync` 内存流加载消除 `slice.pdf` 句柄锁；非选中命中预取仅限 `.pdf`，新增 PDF 页码越界自动回退第 1 页、失败告警日志与 `HeroPreviewNotice` 诊断横幅；
+> 7. **Windows Search 风格搜索界面与文件夹检索升级（v1.5.1）**：全面重构 `SearchPage` 与 `QuickSearchWindow`（`920×580`），引入胶囊搜索框、带返回栈（`CanGoBack` / `DrillIntoKind` / `GoBack`）的横向可滚动胶囊筛选条及分组下钻；将 `"folder"` 提升为一等检索实体（`SearchService` `Kind: "folder"`、`type:folder` 操作符及受控目录打开/定位/复制），在“全部”模式下零额外 RPC 合成匹配文件夹并按 `最佳匹配`、`文件夹`、`文档与 PDF`、`图片与媒体`、`代码` 分组；新增结构化文件/文件夹身份兜底信息卡、固定底栏平铺动作按钮、原生 Win11 系统分享面板（`WindowsShareService`）以及单行极简底栏配快捷键浮层。
 > 采用 Inno Setup 7 标准交付统一形态 B 安装包（Shape B），自动感知 CPU 架构（`AuthenticAMD` vs `GenuineIntel`）按需条件安装。
 
 > **预览运行时与已知限制。** 本版本构建于 .NET 11 RC（`global.json`、`desktop/global.json` 与 `inference/global.json` 锚定 `11.0.100-rc.2.26504.105` 并配置 `rollForward: latestFeature` / `allowPrerelease: true`，项目属性配置 `<RollForward>LatestPatch</RollForward>`）：在 .NET 11 正式版发布并完成升级验证之前，请按预览版使用；`docs/native-migration/status.json` 的 `releaseApproved` 仍为 `false`。
-> - **规模与内存**：向量引擎采用 64 槽位 LOH-free 分块 Int8 标量量化紧凑池（单块 49,152 B，脱离 .NET 大对象堆；支持 `Avx2.MultiplyAddAdjacent` 预量化 SIMD 内积与写前并发版本隔离）+ 按需 SQLite 主键回表水合（`HydrateSemanticHitsAsync`），并配备推理宿主多模态图闲置 5 分钟自动卸载与内存压力联动回收；索引期间单文档内联嵌入上限为 16 段（兼容旧版 64 段 `partial` 索引回填），超长文档标为 `partial`，支持通过 `winsight-native backfill` CLI 命令、桌面端“一键后台补全向量”或 AC 空闲自动回填游标断点补齐（文本分段与回填统一 4,000 字符提示词上限）。
+> - **规模与内存**：向量引擎采用 64 槽位 LOH-free 分块 Int8 标量量化紧凑池（单块 49,152 B，脱离 .NET 大对象堆；支持 `Avx2.MultiplyAddAdjacent` 预量化 SIMD 内积与写前并发版本隔离）+ 按需 SQLite 主键回表水合（`HydrateSemanticHitsAsync`），并配备推理宿主多模态图闲置 5 分钟自动卸载与内存压力联动回收；索引期间单文档内联嵌入上限为 8 段（兼容旧版 64/16 段 `partial` 索引回填），超长文档标为 `partial`，支持通过 `winsight-native backfill` CLI 命令、桌面端“一键后台补全向量”或 AC 空闲自动回填游标断点补齐（文本分段与回填统一 4,000 字符提示词上限）。
 > - **文档格式**：`.docx/.xlsx/.pptx/.odt/.rtf/.pdf/.txt/.csv/.html` 直接抽取正文；非 UTF-8 文本会按字节结构识别 GBK/GB18030。旧版 `.doc/.xls/.ppt`（及 `.dot/.xlt/.pot/.pps`）由隔离的推理宿主进程解析：只取正文、表格单元格与幻灯片/备注文字，加密文件会被跳过并说明原因。WPS 专有格式 `.wps/.et/.dps` 暂不抽取，仅可按文件名检索。
 > - **MCP 桥**：只读且不加载嵌入模型，`mode=hybrid` 与 `keyword` 同为词法检索；`index_directory` 需要先在应用的 MCP 控制台创建维护授权。强制执行 `--pipe` 与 `--http-port` 互斥校验（混用直接退出码 `2`）、`SafeFile` 祖先重解析点（Junction/Symlink）穿透阻断、句柄级修改时间复核及环回 HTTP Chunked `1 MiB` 请求体上限（超限返回 `413`）；返回的文件内容一律视为不可信数据。
 > - **USN 追赶**：需要卷读取权限；无权限或日志不可用时回退到 FileSystemWatcher + 定期对账，实际状态见“存储与模型”页的 `USN` 字段。
@@ -37,8 +38,8 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 * **解决什么问题**：文件名无法完全概括文档主旨，传统关键词匹配无法命中语义相近的表达或图片中的文字。WinSight 将正文提取、OCR 文字、位置单元与 768 维向量嵌入纳入统一的混合检索链路。
 * **用户形态**：
 
-  * **WinUI 3 桌面主控制台**：`LeftCompact` 紧凑导航 + `Ctrl+1..5` 全局切页且页面状态全程保活；支持检索模式切换（混合/语义/关键词，纯关键词故障明确提示错误而非空列表）、可点击语法过滤胶囊、文档页内翻页、`SourcePreviewPane` 滚轮缩放与 OCR 蓝框点击复制；目录管理支持文档/代码仓库 (`code:`) 双视图与文件夹拖拽授权；存储页集成向量覆盖率进度、一键后台补全、缓存清理与数据库空闲页回收；设置页支持开关即改即存、快捷键录制器与原生 24 小时制 `TimePicker`。
-  * **HUD 快捷搜索栏 (`QuickSearchWindow`)**：无边框圆角 Acrylic Spotlight 悬浮框，自动在鼠标所在显示器弹出；支持图片与文档栅格预览，`Ctrl+C` 复制完整路径、`Ctrl+Shift+C` 复制摘要，与主窗口快捷键心智完全统一。
+  * **WinUI 3 桌面主控制台**：`LeftCompact` 紧凑导航 + `Ctrl+1..5` 全局切页且页面状态全程保活；支持胶囊搜索输入、横向可滚动胶囊类型筛选与下钻返回栈（含 `文件夹`、`文档`、`PDF`、`图片`、`代码` 等分组与 `最佳匹配` 高亮）、检索模式切换（混合/语义/关键词，纯关键词故障明确提示错误而非空列表）、结构化文件/文件夹身份兜底信息卡、文档页内翻页、`SourcePreviewPane` 滚轮缩放与 OCR 蓝框点击复制、平铺底部动作区与原生 Win11 系统分享及快捷键浮层；目录管理支持文档/代码仓库 (`code:`) 双视图与文件夹拖拽授权；存储页集成向量覆盖率进度、一键后台补全、缓存清理与数据库空闲页回收；设置页支持开关即改即存、快捷键录制器与原生 24 小时制 `TimePicker`。
+  * **HUD 快捷搜索栏 (`QuickSearchWindow`)**：`920×580` 无边框圆角 Acrylic Spotlight 悬浮框，自动在鼠标所在显示器弹出；提供胶囊筛选条与下钻返回栈、全部模式下按类别自动分组折叠（支持 `←`/`→` 展开或折叠多处命中）、右侧滚动预览 + 结构化信息兜底卡与固定底栏动作按钮（打开、打开位置、复制路径、`Win11` 系统分享），`Ctrl+C` 复制完整路径、`Ctrl+Shift+C` 复制摘要，与主窗口快捷键心智完全统一。
   * **返回 JSON 的原生 CLI (`winsight-native.exe`)**：支持脚本化配置、全量/增量建库、单次检索、后台原位向量补全 (`backfill`) 与脱敏诊断。
   * **本地 Agent MCP 桥接器 (`winsight-mcp.exe`)**：随应用内置提供，支持标准 Stdio 管道与环回 HTTP，控制台支持一键导出 Claude Desktop / Cursor / Windsurf / VS Code & Pi 客户端配置并内置桥接器健康探针。
 * **纯正本地与隐私承诺**：默认不全盘遍历扫描；不向任何云端上传个人文件或检索词；不包含用户行为遥测。
@@ -49,7 +50,7 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 
 |能力|当前范围与实现机制|
 |-|-|
-|**文档与代码提取**|支持 DOCX/DOC 段落/表格、PPTX/PPT 幻灯片/正文/备注、XLSX/XLS 工作表/单元格上下文；另有纯文本、PDF 文本、HTML 与独立代码文件索引。扫描 PDF 逐页通过持久化 `--image-stdio` 热进程与 4 页微批次视觉嵌入执行渲染和 OCR 行框标定（上限 32 页/180 秒）；内置持久化 `--preview-stdio` 预热预览服务、双层热缓存（32 页解码位图 LRU + 128 项预览结果缓存 + 200 文件 / 150 MB 磁盘 LRU，含仅针对 `.pdf` 的邻近页预取与崩溃单次透明重连）、`LoadPdfSafeAsync` 无句柄锁内存加载及 `NativeOfficeComGuard.AcquireInteractiveOfficeApp` 已打开 Office 只读附着预览，配合 PDF 页码越界回退第 1 页与 `HeroPreviewNotice` 诊断横幅，实现 Word/Excel/PPT/PDF 即点即看高清预览与只读来源定位。|
+|**文档与代码提取**|支持 DOCX/DOC 段落/表格、PPTX/PPT 幻灯片/正文/备注、XLSX/XLS 工作表/单元格上下文；另有纯文本、PDF 文本、HTML 与独立代码文件索引。`NativeDocumentPages` 默认启用 `scanOnlyVisualMode: true`，仅对扫描页或低文本 PDF 页通过持久化 `--image-stdio` 热进程与 4 页微批次视觉嵌入执行渲染和 OCR 行框标定（上限 32 页/180 秒），富文本页直接走高效文本抽取；内置持久化 `--preview-stdio` 预热预览服务、双层热缓存（32 页解码位图 LRU + 128 项预览结果缓存 + 200 文件 / 150 MB 磁盘 LRU，含仅针对 `.pdf` 的邻近页预取与崩溃单次透明重连）、`LoadPdfSafeAsync` 无句柄锁内存加载及 `NativeOfficeComGuard.AcquireInteractiveOfficeApp` 已打开 Office 只读附着预览，配合 PDF 页码越界回退第 1 页与 `HeroPreviewNotice` 诊断横幅，实现 Word/Excel/PPT/PDF 即点即看高清预览与只读来源定位。|
 |**图片与多模态**|基于 Windows Imaging Component (WIC) 硬件加速解码与双三次采样；独立进程加载 RapidOCR (PaddleOCR ONNX) 执行文本检测与识别；提取 EXIF 白名单元数据，杜绝个人隐私泄露；推理侧使用 `[ThreadStatic]` 静态缓冲复用避免视觉/音频多模态大对象堆（LOH）分配。|
 |**音视频片段**|原生音频 16kHz PCM 采样（30 秒窗口、5 秒步进跳跃，FFT 旋转因子预计算 + `Vector<float>` 向量化 Mel 滤波）与视频关键帧采样嵌入；定位为片段检索，不作为离线语音全量转录服务。|
 |**混合检索与排序**|中文简繁归一化（FormKC）、多词中文分词召回优化、中英混排、精确编号与字段过滤。双路 FTS：`fts`（porter + unicode61 处理拉丁词/路径）与 `fts_seg`（基于 Rust jieba-rs 的中文分词倒排与真实 BM25 词频），并在二阶段混合检索中复用词法快照结果。热态语义检索通过 `IHostEmbeddingService` 复用已验证宿主身份（1 次 `"text"` IPC 往返）并动态提升交互优先级，融合层结合文件名、目录与语义通道按位置单元执行 RRF 融合打分。|
@@ -124,13 +125,13 @@ WinSight/
 4. **多模态批处理嵌入**：
 
    * 文本段落添加 `title: {文件名} | text: {切块}` 提示词；
-   * 图像生成 280-token 视觉嵌入，PDF 页面通过持久化 `--image-stdio` 热渲染与 4 页微批次视觉嵌入 + 32 条批量 OCR 文本嵌入生成多级切块（单文档内联超 16 段时标记为 `partial` 交由游标式 `backfill` 补全）；
+   * 图像生成 280-token 视觉嵌入，PDF 页面通过 `NativeDocumentPages`（默认 `scanOnlyVisualMode: true` 跳过富文本页冗余渲染）结合持久化 `--image-stdio` 热渲染与 4 页微批次视觉嵌入 + 32 条批量 OCR 文本嵌入生成多级切块（单文档内联超 8 段时标记为 `partial` 交由游标式 `backfill` 补全）；
    * 写入前校验有限值、非零与 768 维 L2 归一化规范。
 5. **持久化与代际隔离**：文档写入 `index.sqlite`，代码写入 `code.sqlite`。向量以 FP16 BLOB 紧凑存储，更新操作采用原子事务。
 
 ### 混合检索流水线
 
-1. **查询分析**：解析 `kind:`、`root:`、`project:`、`amount:` 等结构化过滤字段，分离拉丁词与中文词汇。
+1. **查询分析**：解析 `type:folder`、`kind:`、`root:`、`project:`、`amount:` 等结构化过滤字段，分离拉丁词与中文词汇（`folder` 类目直接进入受控目录实体匹配，零额外文本/向量库开销）。
 2. **双路全文匹配**：
 
    * 拉丁词走 `fts` 匹配，支持 Porter 词干还原与通配符；
@@ -152,8 +153,8 @@ WinSight/
 * **现成安装包直接安装**：
 可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.5.1-x64-setup.exe`**](releases/WinSight-1.5.1-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.5.1-x64-setup.exe` 配合 `WinSight-1.5.1-x64-setup-1.bin` 单一数据卷，经跨宿主共享私有运行时、重复模型去重与固态流压缩优化后，5.32 GiB（5,448 MiB，484 文件）载荷压缩至 1.13 GiB / 1.22 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
 * **分卷校验和**：
-  * 主程序：`3edbf10693d231fbc45d9f6edd7d298f3f2984cde1a115bc8efcc3bb7ff4bb46  WinSight-1.5.1-x64-setup.exe`
-  * 数据卷 1：`7f63af2b703ae3bc8bb7ca610b9b7393b93f2b0b57ab26098327b5f782973efd  WinSight-1.5.1-x64-setup-1.bin`
+  * 主程序：`69d8cfc425e630cb48c593f7a32361c15746bc772a1a4cda3d42861056b72a21  WinSight-1.5.1-x64-setup.exe`
+  * 数据卷 1：`9802bc4425dc60b6598f39e7daa75b5e34f985ba81e66d392371d1c8d67433ae  WinSight-1.5.1-x64-setup-1.bin`
 * **标准安装路径**：双击运行安装向导，默认安装至 **`C:\Program Files\WinSight`**。
 * **安装包特性与可选任务**：
 
@@ -269,7 +270,7 @@ winsight-native diagnostics --data-dir "C:\MyData" --out "C:\MyData\diag.zip"
 5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与 `VACUUM` 读锁门控、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、`NeedsRebuild` 空指纹识别、死信封顶（`Attempts == 8`）与 `MIN(due_utc)` 回填调度。
 6. **`WinSight.Indexing.Tests`**：验证 Token 估算预算切块、CJK 标点自适应重叠、Unicode 代理对安全、OLE CFB/BIFF8/WordBinary 畸形边界与 Git 忽略过滤。
 7. **`WinSight.IndexingSettlement.Tests`**：验证任务队列状态机、注入故障结算与持久化。
-8. **`WinSight.DocumentSearch.Tests`**：验证 Office 结构化字段提取、Excel 单元格交集、Word 坐标定位。
+8. **`WinSight.DocumentSearch.Tests`**：验证 Office 结构化字段提取、Excel 单元格交集、Word 坐标定位及 `Kind: "folder"` 授权目录检索边界。
 9. **`WinSight.DocumentSearch.Tests --review-cases`**：验证深层复杂富媒体排版回归。
 10. **`WinSight.Bridge.Tests`**：验证 MCP 客户端 Stdio 与命名管道协议契约、`JsonValueKind.Null`/数值校验、祖先重解析点（Junction）阻断、Chunked `1 MiB` 超限拦截（`413`）及只读 `PRAGMA mmap_size=0` 隔离。
 11. **无模型媒体合成套件（CI 4 项）**：`WinSight.MediaProcess.Tests`、`WinSight.MediaMetadata.Tests`、`WinSight.MediaIndexing.Tests`、`WinSight.MediaBackend.Tests`（验证独立媒体/Office 子进程启停、元数据协议及退避链路）。
