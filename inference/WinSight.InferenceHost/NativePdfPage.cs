@@ -35,12 +35,25 @@ internal static partial class NativeMediaCommand
         ValidateAncestors(outputPath, includeLeaf: false);
         if (Path.Exists(outputPath)) throw new IOException("PDF output directory must be new.");
         using var sourcePin = OpenPinnedFile(sourcePath, MaxPreviewInputBytes);
-        var source = await StorageFile.GetFileFromPathAsync(sourcePath).AsTask(token);
-        var document = await PdfDocument.LoadFromFileAsync(source).AsTask(token);
+        var document = await LoadPdfSafeAsync(sourcePath, sourcePin.Length, token);
         if (number > document.PageCount) throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
         using var page = document.GetPage((uint)(number - 1));
         var (width, height) = await RenderPdfPageToOutputAsync(page, edge, outputPath, token);
         return new(1, sourcePath, number, document.PageCount, width, height, PdfRenderPolicy, "page.png");
+    }
+
+    internal static async Task<PdfDocument> LoadPdfSafeAsync(string path, long size, CancellationToken token)
+    {
+        if (size is > 0 and <= 64L * 1024 * 1024)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var memStream = new InMemoryRandomAccessStream();
+            await RandomAccessStream.CopyAsync(fs.AsInputStream(), memStream).AsTask(token).ConfigureAwait(false);
+            memStream.Seek(0);
+            return await PdfDocument.LoadFromStreamAsync(memStream).AsTask(token).ConfigureAwait(false);
+        }
+        var source = await StorageFile.GetFileFromPathAsync(path).AsTask(token).ConfigureAwait(false);
+        return await PdfDocument.LoadFromFileAsync(source).AsTask(token).ConfigureAwait(false);
     }
 
     internal static async Task<(uint Width, uint Height)> RenderPdfPageToOutputAsync(PdfPage page, int edge, string outputPath, CancellationToken token, bool createDirectory = true)

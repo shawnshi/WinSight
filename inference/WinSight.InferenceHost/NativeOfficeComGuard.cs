@@ -65,6 +65,33 @@ internal static partial class NativeMediaCommand
         ref IntPtr jobHandle) =>
         CreateOwnedOfficeApp(progId, procName, docsCollectionProp, missingMessage, ref jobHandle, out _);
 
+    internal static (object Instance, bool Owned) AcquireInteractiveOfficeApp(
+        string progId,
+        string procName,
+        string docsCollectionProp,
+        string missingMessage,
+        ref IntPtr jobHandle,
+        out int ownedPid)
+    {
+        if (string.Equals(procName, "POWERPNT", StringComparison.OrdinalIgnoreCase) && HasRunningProcess(procName))
+        {
+            var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
+            ownedPid = 0;
+            return (Activator.CreateInstance(type)!, false);
+        }
+
+        try
+        {
+            return CreateOwnedOfficeApp(progId, procName, docsCollectionProp, missingMessage, ref jobHandle, out ownedPid);
+        }
+        catch (InvalidOperationException)
+        {
+            var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
+            ownedPid = 0;
+            return (Activator.CreateInstance(type)!, false);
+        }
+    }
+
     internal static (object Instance, bool Owned) CreateOwnedOfficeApp(
         string progId,
         string procName,

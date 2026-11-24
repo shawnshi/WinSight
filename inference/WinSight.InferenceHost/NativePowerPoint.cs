@@ -62,6 +62,7 @@ internal static partial class NativeMediaCommand
         internal T Get<T>(string name,params object?[] args)=>(T)Invoke(name,BindingFlags.GetProperty,args)!;
         internal void Set(string name,object value)=>Invoke(name,BindingFlags.SetProperty,[value]);
         internal void Call(string name,params object?[] args)=>Invoke(name,BindingFlags.InvokeMethod,args);
+        internal T CallResult<T>(string name,params object?[] args)=>(T)Invoke(name,BindingFlags.InvokeMethod,args)!;
         internal OfficeObject NamedObject(string name,string[] names,object?[] args)
         {
             object result;

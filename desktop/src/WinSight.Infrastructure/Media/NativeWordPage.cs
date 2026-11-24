@@ -22,10 +22,11 @@ public sealed class NativeWordPageLease : IAsyncDisposable
     public string ArtifactPath => files.ArtifactPath;
     public int PixelWidth { get; }
     public int PixelHeight { get; }
+    public int PageNumber { get; }
     public int PageCount { get; }
 
-    private NativeWordPageLease(MediaTaskFiles files, int width, int height, int pageCount) =>
-        (this.files, PixelWidth, PixelHeight, PageCount) = (files, width, height, pageCount);
+    private NativeWordPageLease(MediaTaskFiles files, int width, int height, int pageNumber, int pageCount) =>
+        (this.files, PixelWidth, PixelHeight, PageNumber, PageCount) = (files, width, height, pageNumber, pageCount);
 
     internal static NativeWordPageLease Parse(string payload, NativeWordPageRequest request, MediaTaskFiles files, CancellationToken token)
     {
@@ -34,11 +35,12 @@ public sealed class NativeWordPageLease : IAsyncDisposable
         if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Invalid Word page result.");
         int width = root.GetProperty("pixelWidth").GetInt32();
         int height = root.GetProperty("pixelHeight").GetInt32();
+        int pageNumber = root.TryGetProperty("pageNumber", out var pn) ? pn.GetInt32() : request.PageNumber;
         int pageCount = root.TryGetProperty("pageCount", out var pc) ? pc.GetInt32() : 1;
         files.PinArtifact("page.png");
         NativeMediaPng.ValidateDocumentPage(files.ArtifactStream, width, height, request.MaxEdge, token);
         files.ArtifactStream.Position = 0;
-        return new(files, width, height, pageCount);
+        return new(files, width, height, pageNumber, pageCount);
     }
 
     public ValueTask DisposeAsync()

@@ -20,6 +20,10 @@ internal static class Program
             {
                 return PreviewServer.Run();
             }
+            if (args is ["--image-stdio"])
+            {
+                return WarmImageServer.Run();
+            }
             if (args.Length > 0 && args[0] == "extract-media")
             {
                 if (args is not [_, var requestPath])

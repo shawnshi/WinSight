@@ -79,6 +79,15 @@ private readonly TimeSpan maintenancePoll;
 private Task? maintenanceLoop;
 private Task? rebuildTask;
 private int backgroundEmbeddingUnavailable;
+private static readonly TimeSpan BackgroundMediaIdleTimeout = TimeSpan.FromSeconds(30);
+private readonly object backgroundMediaGate = new();
+private NativeMediaProcessClient? backgroundMediaClient;
+private string? backgroundMediaHost;
+private int backgroundMediaRefCount;
+private bool backgroundMediaDisposePending;
+private long backgroundMediaLastUsedTick64;
+private System.Threading.Timer? backgroundMediaIdleTimer;
+private readonly List<Task> backgroundMediaInFlightDisposals = [];
 
 private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSettings settings)
     {
@@ -204,6 +213,12 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         {
             try { await hostClient.TrimIdleSessionsAsync(cancellationToken).ConfigureAwait(false); } catch { }
         }
+        try { await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            AppLog.Warn("Background media worker disposal under memory pressure failed", error);
+            backgroundError ??= error.GetType().Name + ": " + error.Message;
+        }
     }
 
 private async Task DisposeRepositoriesCoreAsync()
@@ -248,6 +263,8 @@ private async Task ReleaseResourcesAsync()
         }
         Volatile.Write(ref backgroundEmbeddingUnavailable, 0);
         try { if (currentEmbeddings is not null) await currentEmbeddings.DisposeAsync(); }
+        catch (Exception error) { failures.Add(error); }
+        try { await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false); }
         catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0) throw new AggregateException("Backend resource cleanup failed.", failures);
     }
@@ -313,17 +330,243 @@ private async Task StopWatchingAsync()
         {
             var previous = background;
             background = null;
-            if (previous is null) return;
-            try { await previous.DisposeAsync(); }
-            catch (Exception error)
+            if (previous is not null)
             {
-                backgroundError = error.GetType().Name + ": " + error.Message;
-                throw;
+                try { await previous.DisposeAsync(); }
+                catch (Exception error)
+                {
+                    backgroundError = error.GetType().Name + ": " + error.Message;
+                    try { await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false); } catch { }
+                    throw;
+                }
             }
+            await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false);
         }
         finally
         {
             watchingLock.Release();
+        }
+    }
+
+    private async Task<NativeMediaProcessClient?> AcquireBackgroundMediaClientAsync(string mediaHost)
+    {
+        if (stopping != 0 || Volatile.Read(ref disposed) || !File.Exists(mediaHost)) return null;
+
+        NativeMediaProcessClient? staleClient = null;
+        TaskCompletionSource? staleTcs = null;
+        lock (backgroundMediaGate)
+        {
+            if (stopping != 0 || Volatile.Read(ref disposed)) return null;
+            backgroundMediaIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            if (backgroundMediaClient is not null
+                && !backgroundMediaDisposePending
+                && !backgroundMediaClient.HasUnsettledResources
+                && string.Equals(backgroundMediaHost, mediaHost, StringComparison.OrdinalIgnoreCase))
+            {
+                backgroundMediaRefCount++;
+                return backgroundMediaClient;
+            }
+
+            if (backgroundMediaClient is not null && backgroundMediaClient.HasUnsettledResources && backgroundMediaRefCount > 0)
+                backgroundMediaDisposePending = true;
+
+            if (backgroundMediaClient is not null && backgroundMediaRefCount == 0)
+            {
+                staleClient = backgroundMediaClient;
+                backgroundMediaClient = null;
+                backgroundMediaHost = null;
+                backgroundMediaDisposePending = false;
+                staleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                backgroundMediaInFlightDisposals.Add(staleTcs.Task);
+            }
+        }
+
+        if (staleClient is not null)
+            await DisposeTrackedBackgroundMediaClientAsync(staleClient, staleTcs!, reportUnsettled: true).ConfigureAwait(false);
+
+        var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
+        using var dataPin = SafeFile.Open(dataDirectory, directory: true);
+        Directory.CreateDirectory(workspace);
+        using var workspacePin = SafeFile.Open(workspace, directory: true);
+        var created = new NativeMediaProcessClient(new NativeMediaProcessOptions
+        {
+            HostExecutable = mediaHost,
+            WorkspaceRoot = workspace,
+            UseWarmImageWorker = true
+        });
+
+        NativeMediaProcessClient? discardCreated = null;
+        NativeMediaProcessClient? selected = null;
+        lock (backgroundMediaGate)
+        {
+            backgroundMediaIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            if (stopping != 0 || Volatile.Read(ref disposed))
+            {
+                discardCreated = created;
+            }
+            else if (backgroundMediaClient is null)
+            {
+                backgroundMediaClient = created;
+                backgroundMediaHost = mediaHost;
+                backgroundMediaRefCount = 1;
+                backgroundMediaDisposePending = false;
+                selected = created;
+            }
+            else if (!backgroundMediaDisposePending
+                && !backgroundMediaClient.HasUnsettledResources
+                && string.Equals(backgroundMediaHost, mediaHost, StringComparison.OrdinalIgnoreCase))
+            {
+                backgroundMediaRefCount++;
+                discardCreated = created;
+                selected = backgroundMediaClient;
+            }
+            else
+            {
+                // Older client is still active with pending disposal; return unshared client owned by caller batch.
+                selected = created;
+            }
+        }
+
+        if (discardCreated is not null)
+            await discardCreated.DisposeAsync().ConfigureAwait(false);
+        return selected;
+    }
+
+    private async ValueTask ReleaseBackgroundMediaClientAsync(NativeMediaProcessClient client)
+    {
+        NativeMediaProcessClient? toDispose = null;
+        TaskCompletionSource? disposeTcs = null;
+        lock (backgroundMediaGate)
+        {
+            if (ReferenceEquals(backgroundMediaClient, client))
+            {
+                if (backgroundMediaRefCount > 0)
+                    backgroundMediaRefCount--;
+
+                backgroundMediaLastUsedTick64 = Environment.TickCount64;
+                if (backgroundMediaRefCount == 0)
+                {
+                    if (backgroundMediaDisposePending || stopping != 0 || Volatile.Read(ref disposed) || client.HasUnsettledResources)
+                    {
+                        toDispose = backgroundMediaClient;
+                        backgroundMediaClient = null;
+                        backgroundMediaHost = null;
+                        backgroundMediaDisposePending = false;
+                        backgroundMediaIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                        disposeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        backgroundMediaInFlightDisposals.Add(disposeTcs.Task);
+                    }
+                    else
+                    {
+                        backgroundMediaIdleTimer ??= new System.Threading.Timer(
+                            static state => ((DesktopBackend)state!).OnBackgroundMediaIdleTimer(),
+                            this,
+                            Timeout.InfiniteTimeSpan,
+                            Timeout.InfiniteTimeSpan);
+                        backgroundMediaIdleTimer.Change(BackgroundMediaIdleTimeout, Timeout.InfiniteTimeSpan);
+                    }
+                }
+            }
+            else
+            {
+                toDispose = client;
+                disposeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                backgroundMediaInFlightDisposals.Add(disposeTcs.Task);
+            }
+        }
+
+        if (toDispose is not null)
+            await DisposeTrackedBackgroundMediaClientAsync(toDispose, disposeTcs!, reportUnsettled: true).ConfigureAwait(false);
+    }
+
+    private void OnBackgroundMediaIdleTimer()
+    {
+        _ = DisposeBackgroundMediaClientIfIdleAsync();
+    }
+
+    private async Task DisposeBackgroundMediaClientIfIdleAsync()
+    {
+        try
+        {
+            await DisposeBackgroundMediaClientAsync(reportUnsettled: true, onlyIfIdle: true).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            backgroundError ??= error.GetType().Name + ": " + error.Message;
+        }
+    }
+
+    private async Task DisposeBackgroundMediaClientAsync(bool reportUnsettled, bool onlyIfIdle = false)
+    {
+        NativeMediaProcessClient? toDispose = null;
+        TaskCompletionSource? disposeTcs = null;
+        Task[]? inFlight = null;
+        lock (backgroundMediaGate)
+        {
+            if (!onlyIfIdle && backgroundMediaInFlightDisposals.Count > 0)
+                inFlight = backgroundMediaInFlightDisposals.ToArray();
+
+            if (backgroundMediaClient is not null)
+            {
+                if (backgroundMediaRefCount > 0)
+                {
+                    if (!onlyIfIdle)
+                        backgroundMediaDisposePending = true;
+                }
+                else if (!onlyIfIdle || Environment.TickCount64 - backgroundMediaLastUsedTick64 >= (long)BackgroundMediaIdleTimeout.TotalMilliseconds - 500)
+                {
+                    toDispose = backgroundMediaClient;
+                    backgroundMediaClient = null;
+                    backgroundMediaHost = null;
+                    backgroundMediaDisposePending = false;
+                    backgroundMediaIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                    disposeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    backgroundMediaInFlightDisposals.Add(disposeTcs.Task);
+                }
+            }
+        }
+
+        Exception? firstFailure = null;
+        if (toDispose is not null)
+        {
+            try
+            {
+                await DisposeTrackedBackgroundMediaClientAsync(toDispose, disposeTcs!, reportUnsettled).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                firstFailure = error;
+            }
+        }
+
+        if (inFlight is not null)
+        {
+            try { await Task.WhenAll(inFlight).ConfigureAwait(false); }
+            catch (Exception error) { firstFailure ??= error; }
+        }
+
+        if (firstFailure is not null)
+            throw firstFailure;
+    }
+
+    private async Task DisposeTrackedBackgroundMediaClientAsync(NativeMediaProcessClient client, TaskCompletionSource tcs, bool reportUnsettled)
+    {
+        try
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+            tcs.TrySetResult();
+        }
+        catch (Exception cleanup)
+        {
+            if (reportUnsettled) indexing.ReportUnsettled(cleanup);
+            tcs.TrySetException(cleanup);
+            _ = tcs.Task.Exception;
+            throw;
+        }
+        finally
+        {
+            lock (backgroundMediaGate)
+                backgroundMediaInFlightDisposals.Remove(tcs.Task);
         }
     }
 
@@ -356,7 +599,7 @@ public async ValueTask DisposeAsync()
             await lifecycle.WaitAsync();
             try
             {
-                disposed = true;
+                Volatile.Write(ref disposed, true);
                 try { await ReleaseResourcesAsync(); }
                 catch (Exception error) { failures.Add(error); }
             }
@@ -366,6 +609,17 @@ public async ValueTask DisposeAsync()
         finally
         {
             reconfiguration.Release();
+            System.Threading.Timer? idleTimer;
+            lock (backgroundMediaGate)
+            {
+                idleTimer = backgroundMediaIdleTimer;
+                backgroundMediaIdleTimer = null;
+            }
+            if (idleTimer is not null)
+            {
+                try { await idleTimer.DisposeAsync().ConfigureAwait(false); }
+                catch { }
+            }
             if (cancelled.IsCompleted) lifetimeStop.Dispose();
             else _ = RetireLifetimeAsync(cancelled);
         }

@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using WinSight.Core;
+using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Media;
 
@@ -279,7 +280,7 @@ public sealed partial class DesktopBackend
         string cacheKey = $"{hit.Path}|{sz}|{mt:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
         if (RasterLruCache.TryGetValue(cacheKey, out var entry) && File.Exists(entry.RasterPath))
             return true;
-        if (extension is not ("pdf" or "pptx" or "docx" or "doc" or "xlsx" or "xls"))
+        if (extension is not ("pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls"))
             return false;
         string cacheDir = Path.Combine(dataDirectory, "source-preview", "cache");
         if (!Directory.Exists(cacheDir)) return false;
@@ -292,7 +293,9 @@ public sealed partial class DesktopBackend
     {
         if (disposed || stopping != 0 || hit is null || string.IsNullOrWhiteSpace(hit.Path)) return;
         string ext = FilePolicy.Extension(hit.Path);
-        if (ext is not ("pdf" or "pptx" or "docx" or "doc" or "xlsx" or "xls")) return;
+        if (ext is not ("pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls")) return;
+        // Never speculatively spin up Office COM automation for unselected Word/PowerPoint/Excel hits.
+        if (ext is "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls" && !overridePage.HasValue) return;
         if (HasCachedPreview(hit, overridePage)) return;
         CancellationTokenSource linked;
         try
@@ -430,9 +433,19 @@ public sealed partial class DesktopBackend
                     {
                         if(extension=="pdf")
                         {
-                            var page=await client.RenderPdfPageAsync(new(source.File.Path,targetPage,1600),token);artifact=page;raster=page.ArtifactPath;width=page.PixelWidth;height=page.PixelHeight;resolvedPageNumber=page.PageNumber;totalPages=page.PageCount;notice=$"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
+                            try
+                            {
+                                var page=await client.RenderPdfPageAsync(new(source.File.Path,targetPage,1600),token);artifact=page;raster=page.ArtifactPath;width=page.PixelWidth;height=page.PixelHeight;resolvedPageNumber=page.PageNumber;totalPages=page.PageCount;notice=$"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException && targetPage > 1 && ex.Message.Contains("outside the source", StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetPage = 1;
+                                var page = await client.RenderPdfPageAsync(new(source.File.Path, 1, 1600), token);
+                                artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
+                                notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
+                            }
                         }
-                        else if(extension=="pptx")
+                        else if(extension is "pptx" or "ppt")
                         {
                             try
                             {
@@ -443,12 +456,13 @@ public sealed partial class DesktopBackend
                             }
                             catch(Exception ex)when(ex is not OperationCanceledException)
                             {
+                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
                                 notice=$"演示文稿幻灯片渲染不可用 ({ex.GetType().Name})。";
                             }
                             if (raster is null)
                             {
                                 if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                if (extension == "pptx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                 {
                                     isFallbackThumbnail = true;
                                     artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
@@ -462,19 +476,23 @@ public sealed partial class DesktopBackend
                             {
                                 var wordPage = await client.RenderWordPageAsync(new(source.File.Path, targetPage, 1600, targetParagraph), token);
                                 artifact = wordPage; raster = wordPage.ArtifactPath; width = wordPage.PixelWidth; height = wordPage.PixelHeight;
+                                resolvedPageNumber = wordPage.PageNumber;
                                 totalPages = wordPage.PageCount > 1 ? wordPage.PageCount : null;
-                                notice = $"当前 Word 文档排版画面。";
+                                notice = wordPage.PageCount > 1
+                                    ? $"当前 Word 文档第 {resolvedPageNumber} / {wordPage.PageCount} 页排版画面。"
+                                    : "当前 Word 文档排版画面。";
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
+                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
                                 if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                if (extension == "docx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                 {
                                     isFallbackThumbnail = true;
                                     artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
                                     notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
                                 }
-                                else notice = $"已定位 {extension.ToUpperInvariant()} 文档内容。可点击“定位到此位置”以只读方式打开。";
+                                else notice = $"已定位 {extension.ToUpperInvariant()} 文档内容（预览渲染不可用：{ex.GetType().Name}）。可点击“定位到此位置”以只读方式打开。";
                             }
                         }
                         else if(extension is "xlsx" or "xls")
@@ -490,8 +508,9 @@ public sealed partial class DesktopBackend
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
+                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
                                 if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                if (extension == "xlsx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                 {
                                     isFallbackThumbnail = true;
                                     artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
@@ -535,11 +554,17 @@ public sealed partial class DesktopBackend
                         }
                     }
                     catch(OperationCanceledException){throw;}
-                    catch(Exception e)when(e is IOException or InvalidDataException or NotSupportedException or ArgumentException)
-                    {notice=$"光栅视图暂时不可用 ({e.GetType().Name})；已呈现正文内容。";}
+                    catch(Exception e)when(e is IOException or InvalidDataException or NotSupportedException or ArgumentException or TimeoutException)
+                    {
+                        AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", e);
+                        if (extension == "pdf" && (e.Message.Contains("0x80070056", StringComparison.OrdinalIgnoreCase) || e.Message.Contains("password", StringComparison.OrdinalIgnoreCase)))
+                            notice = "此 PDF 已加密保护，无法直接渲染画面；请点击“打开文件”输入密码查看。";
+                        else
+                            notice = $"光栅视图暂时不可用 ({e.GetType().Name})；已呈现正文内容。";
+                    }
 
                     // 缓存渲染成功的单页文档图片到持久缓存目录，使后续秒开无需重复调度 Office（绝不把降级缩略图或图片误缓存到 source-preview/cache）
-                    bool cacheableDoc = extension is "pdf" or "pptx" or "docx" or "doc" or "xlsx" or "xls";
+                    bool cacheableDoc = extension is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
                     if (cacheableDoc && !isFallbackThumbnail && !string.IsNullOrEmpty(raster) && File.Exists(raster))
                     {
                         try

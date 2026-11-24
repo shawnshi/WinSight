@@ -44,8 +44,8 @@ internal static partial class NativeMediaCommand
 
         try
         {
-            var sourceStorage = await StorageFile.GetFileFromPathAsync(tempPdf).AsTask(token);
-            var pdfDoc = await PdfDocument.LoadFromFileAsync(sourceStorage).AsTask(token);
+            var pdfLen = new FileInfo(tempPdf).Length;
+            var pdfDoc = await LoadPdfSafeAsync(tempPdf, pdfLen, token).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Excel PDF slice is empty.");
 
             using var pdfPage = pdfDoc.GetPage(0);

@@ -104,7 +104,8 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                         mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
                         {
                             HostExecutable = mediaHost,
-                            WorkspaceRoot = workspace
+                            WorkspaceRoot = workspace,
+                            UseWarmImageWorker = true
                         });
                     }
                     else
@@ -177,7 +178,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     while (true)
                     {
                         token.ThrowIfCancellationRequested();
-                        var processed = await queue.ProcessReadyTasksAsync(400, token, batchSize: 16);
+                        var processed = await queue.ProcessReadyTasksAsync(400, token, batchSize: 32);
                         if (processed != 0)
                         {
                             backgroundError = null;
@@ -231,6 +232,10 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         var changed = await indexing.SetPausedAsync(paused, cancellationToken);
+        if (paused)
+        {
+            await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false);
+        }
         if (changed && !paused && stopping == 0) background?.RequestReconciliation();
     }
 
@@ -278,15 +283,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                     || FilePolicy.LegacyOfficeText.Contains(FilePolicy.Extension(p)));
                 if (needsNativeHost && File.Exists(mediaHost))
                 {
-                    var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
-                    using var dataPin = SafeFile.Open(dataDirectory, directory: true);
-                    Directory.CreateDirectory(workspace);
-                    using var workspacePin = SafeFile.Open(workspace, directory: true);
-                    mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
-                    {
-                        HostExecutable = mediaHost,
-                        WorkspaceRoot = workspace
-                    });
+                    mediaClient = await AcquireBackgroundMediaClientAsync(mediaHost).ConfigureAwait(false);
                 }
 
                 EmbeddingInfo? info;
@@ -372,7 +369,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
             {
                 if (mediaClient is not null)
                 {
-                    try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
+                    try { await ReleaseBackgroundMediaClientAsync(mediaClient).ConfigureAwait(false); }
                     catch (Exception cleanup)
                     {
                         indexing.ReportUnsettled(cleanup);
@@ -556,7 +553,8 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                             mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
                             {
                                 HostExecutable = mediaHost,
-                                WorkspaceRoot = workspace
+                                WorkspaceRoot = workspace,
+                                UseWarmImageWorker = true
                             });
                         }
 

@@ -173,6 +173,7 @@ public sealed partial class SearchPage : Page
         {
             DocumentExcerptScroll.Visibility = Visibility.Visible;
         }
+        if (HeroPreviewNotice != null) HeroPreviewNotice.Visibility = Visibility.Collapsed;
         if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
 
         if (selected is null)
@@ -259,19 +260,42 @@ public sealed partial class SearchPage : Page
                         ViewModel.PrefetchPreview(selected, heroCurrentPage + 1);
                     if (!overridePage.HasValue)
                     {
-                        foreach (var h in ViewModel.Hits.Where(x => !ReferenceEquals(x, selected) && x.IsDocumentVisibility == Visibility.Visible).Take(2))
+                        foreach (var h in ViewModel.Hits.Where(x => !ReferenceEquals(x, selected)
+                            && x.IsDocumentVisibility == Visibility.Visible
+                            && x.Path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).Take(2))
                             ViewModel.PrefetchPreview(h);
                     }
                 }
-                else if (!string.IsNullOrWhiteSpace(preview.Excerpt) && CanvasExcerptBlock != null)
+                else
                 {
-                    CanvasExcerptBlock.Text = preview.Excerpt;
+                    if (!string.IsNullOrWhiteSpace(preview.Excerpt) && CanvasExcerptBlock != null)
+                        CanvasExcerptBlock.Text = preview.Excerpt;
+                    if (HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
+                    {
+                        string ext = Path.GetExtension(selected.Path).TrimStart('.').ToLowerInvariant();
+                        if (ext is "pdf" or "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls")
+                        {
+                            HeroPreviewNoticeText.Text = preview.Notice;
+                            HeroPreviewNotice.Visibility = Visibility.Visible;
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 AppLog.Warn("Auto hero preview load failed", ex);
+                if (HeroPreviewNotice != null && HeroPreviewNoticeText != null)
+                {
+                    string ext = Path.GetExtension(selected.Path).TrimStart('.').ToLowerInvariant();
+                    if (ext is "pdf" or "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls")
+                    {
+                        HeroPreviewNoticeText.Text = ex.Message.Contains("Cannot open safe path (5)", StringComparison.Ordinal) || ex is UnauthorizedAccessException
+                            ? "无法读取源文件（权限受限，Win32 错误 5），仅显示已索引正文。"
+                            : $"页面预览加载失败（{ex.GetType().Name}）：{ex.Message}";
+                        HeroPreviewNotice.Visibility = Visibility.Visible;
+                    }
+                }
             }
             finally
             {

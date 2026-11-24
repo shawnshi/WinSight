@@ -146,8 +146,7 @@ internal static class PreviewServer
             if (cache.Document is null || !string.Equals(cache.Path, sourcePath, StringComparison.OrdinalIgnoreCase)
                 || cache.Size != fi.Length || cache.Mtime != fi.LastWriteTimeUtc)
             {
-                var storage = await StorageFile.GetFileFromPathAsync(sourcePath).AsTask().ConfigureAwait(false);
-                cache.Document = await PdfDocument.LoadFromFileAsync(storage).AsTask().ConfigureAwait(false);
+                cache.Document = await NativeMediaCommand.LoadPdfSafeAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
                 cache.Path = sourcePath;
                 cache.Size = fi.Length;
                 cache.Mtime = fi.LastWriteTimeUtc;
@@ -190,8 +189,8 @@ internal static class PreviewServer
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Word export failed to produce single-page PDF slice.");
         try
         {
-            var storage = await StorageFile.GetFileFromPathAsync(tempPdf);
-            var pdfDoc = await PdfDocument.LoadFromFileAsync(storage);
+            var pdfLen = new FileInfo(tempPdf).Length;
+            var pdfDoc = await NativeMediaCommand.LoadPdfSafeAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Word PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
             var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
@@ -227,8 +226,8 @@ internal static class PreviewServer
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Excel export failed to produce single-page PDF slice.");
         try
         {
-            var storage = await StorageFile.GetFileFromPathAsync(tempPdf);
-            var pdfDoc = await PdfDocument.LoadFromFileAsync(storage);
+            var pdfLen = new FileInfo(tempPdf).Length;
+            var pdfDoc = await NativeMediaCommand.LoadPdfSafeAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Excel PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
             var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
@@ -417,10 +416,12 @@ internal static class PreviewServer
                 {
                     var appObj = EnsureWord();
                     var com = new List<object>();
+                    NativeMediaCommand.OfficeObject? transientDoc = null;
+                    string? transientCopy = null;
                     try
                     {
                         NativeMediaCommand.OfficeObject doc;
-                        if (warmWordDoc is not null && string.Equals(warmWordSource, input, StringComparison.OrdinalIgnoreCase)
+                        if (ownsWord && warmWordDoc is not null && string.Equals(warmWordSource, input, StringComparison.OrdinalIgnoreCase)
                             && warmWordSize == sz && warmWordMtime == mt && warmWordCopy is not null && File.Exists(warmWordCopy))
                         {
                             doc = new NativeMediaCommand.OfficeObject(warmWordDoc, com);
@@ -438,11 +439,19 @@ internal static class PreviewServer
                             try
                             {
                                 doc = NativeMediaCommand.OpenWordReadOnlyNoDialogs(docs, copy);
-                                warmWordDoc = doc.Value;
-                                warmWordSource = input;
-                                warmWordCopy = copy;
-                                warmWordSize = sz;
-                                warmWordMtime = mt;
+                                if (ownsWord)
+                                {
+                                    warmWordDoc = doc.Value;
+                                    warmWordSource = input;
+                                    warmWordCopy = copy;
+                                    warmWordSize = sz;
+                                    warmWordMtime = mt;
+                                }
+                                else
+                                {
+                                    transientDoc = doc;
+                                    transientCopy = copy;
+                                }
                             }
                             catch
                             {
@@ -472,22 +481,34 @@ internal static class PreviewServer
                         int totalPages;
                         try
                         {
-                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
+                            totalPages = Math.Max(resolvedPage, Convert.ToInt32(doc.CallResult<object>("ComputeStatistics", 2)));
+                        }
+                        catch
+                        {
                             totalPages = resolvedPage;
+                        }
+                        try
+                        {
+                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
                         }
                         catch when (resolvedPage > 1)
                         {
                             resolvedPage = 1;
-                            totalPages = 1;
+                            totalPages = Math.Max(1, totalPages);
                             doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, 1, 1);
                         }
                         return (resolvedPage, totalPages);
                     }
                     finally
                     {
+                        if (transientDoc is not null)
+                        {
+                            try { transientDoc.Call("Close", false); } catch { }
+                        }
                         for (int n = com.Count - 1; n >= 0; n--)
                             if (!ReferenceEquals(com[n], wordApp) && !ReferenceEquals(com[n], warmWordDoc) && Marshal.IsComObject(com[n]))
                                 try { Marshal.FinalReleaseComObject(com[n]); } catch { }
+                        if (transientCopy is not null) { try { File.Delete(transientCopy); } catch { } }
                     }
                 }
                 catch (COMException) when (attempt == 0)
@@ -513,10 +534,12 @@ internal static class PreviewServer
                 {
                     var appObj = EnsureExcel();
                     var com = new List<object>();
+                    NativeMediaCommand.OfficeObject? transientBook = null;
+                    string? transientCopy = null;
                     try
                     {
                         NativeMediaCommand.OfficeObject book;
-                        if (warmExcelBook is not null && string.Equals(warmExcelSource, input, StringComparison.OrdinalIgnoreCase)
+                        if (ownsExcel && warmExcelBook is not null && string.Equals(warmExcelSource, input, StringComparison.OrdinalIgnoreCase)
                             && warmExcelSize == sz && warmExcelMtime == mt && warmExcelCopy is not null && File.Exists(warmExcelCopy))
                         {
                             book = new NativeMediaCommand.OfficeObject(warmExcelBook, com);
@@ -534,11 +557,19 @@ internal static class PreviewServer
                             try
                             {
                                 book = NativeMediaCommand.OpenExcelReadOnlyNoDialogs(workbooks, copy);
-                                warmExcelBook = book.Value;
-                                warmExcelSource = input;
-                                warmExcelCopy = copy;
-                                warmExcelSize = sz;
-                                warmExcelMtime = mt;
+                                if (ownsExcel)
+                                {
+                                    warmExcelBook = book.Value;
+                                    warmExcelSource = input;
+                                    warmExcelCopy = copy;
+                                    warmExcelSize = sz;
+                                    warmExcelMtime = mt;
+                                }
+                                else
+                                {
+                                    transientBook = book;
+                                    transientCopy = copy;
+                                }
                             }
                             catch
                             {
@@ -579,9 +610,14 @@ internal static class PreviewServer
                     }
                     finally
                     {
+                        if (transientBook is not null)
+                        {
+                            try { transientBook.Call("Close", false); } catch { }
+                        }
                         for (int n = com.Count - 1; n >= 0; n--)
                             if (!ReferenceEquals(com[n], excelApp) && !ReferenceEquals(com[n], warmExcelBook) && Marshal.IsComObject(com[n]))
                                 try { Marshal.FinalReleaseComObject(com[n]); } catch { }
+                        if (transientCopy is not null) { try { File.Delete(transientCopy); } catch { } }
                     }
                 }
                 catch (COMException) when (attempt == 0)
@@ -606,8 +642,9 @@ internal static class PreviewServer
             var output = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
             NativeMediaCommand.ValidateAncestors(input, includeLeaf: true);
             NativeMediaCommand.ValidateAncestors(output, includeLeaf: false);
-            if (!Path.GetExtension(input).Equals(".pptx", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Only PPTX is rendered.");
+            string ext = Path.GetExtension(input).ToLowerInvariant();
+            if (ext is not (".pptx" or ".ppt"))
+                throw new InvalidDataException("Only PPTX/PPT is rendered.");
 
             using var source = NativeMediaCommand.OpenPinnedFilePublic(input, 256L * 1024 * 1024);
             string version = WinSight.Infrastructure.Media.PowerPointPolicy.Identity();
@@ -615,8 +652,11 @@ internal static class PreviewServer
 
             var executable = pptExecutable ??= WinSight.Infrastructure.Media.PowerPointPolicy.InstalledPath();
             if (executable is null || !File.Exists(executable)) return Deferred("powerpoint-missing");
-            try { WinSight.Infrastructure.Media.PowerPointPolicy.ValidateInteractivePackage(source, CancellationToken.None); }
-            catch (NotSupportedException) { return Deferred("unsupported-content"); }
+            if (ext == ".pptx")
+            {
+                try { WinSight.Infrastructure.Media.PowerPointPolicy.ValidateInteractivePackage(source, CancellationToken.None); }
+                catch (NotSupportedException) { return Deferred("unsupported-content"); }
+            }
 
             using var pptMutex = new Mutex(false, WinSight.Infrastructure.Media.PowerPointPolicy.AutomationMutex);
             bool acquired;
@@ -646,11 +686,13 @@ internal static class PreviewServer
                     {
                         var appObj = EnsurePowerPoint();
                         var com = new List<object>();
+                        NativeMediaCommand.OfficeObject? transientDeck = null;
+                        string? transientCopy = null;
                         try
                         {
                             var app = new NativeMediaCommand.OfficeObject(appObj, com);
                             NativeMediaCommand.OfficeObject deck;
-                            if (warmPptDeck is not null && string.Equals(warmPptSource, input, StringComparison.OrdinalIgnoreCase)
+                            if (ownsPpt && warmPptDeck is not null && string.Equals(warmPptSource, input, StringComparison.OrdinalIgnoreCase)
                                 && warmPptSize == sz && warmPptMtime == mt && warmPptCopy is not null && File.Exists(warmPptCopy))
                             {
                                 deck = new NativeMediaCommand.OfficeObject(warmPptDeck, com);
@@ -659,7 +701,7 @@ internal static class PreviewServer
                             {
                                 CloseWarmHandle(ref warmPptDeck, ref warmPptSource, ref warmPptCopy, "Close");
                                 Directory.CreateDirectory(warmCacheDir);
-                                string copy = Path.Combine(warmCacheDir, $"ppt-{Guid.NewGuid():N}.pptx");
+                                string copy = Path.Combine(warmCacheDir, $"ppt-{Guid.NewGuid():N}{ext}");
                                 source.Position = 0;
                                 using (var writer = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                     source.CopyTo(writer);
@@ -669,11 +711,19 @@ internal static class PreviewServer
                                 {
                                     app.Set("AutomationSecurity", 3);
                                     deck = decks.Object("Open", true, copy, -1, -1, 0);
-                                    warmPptDeck = deck.Value;
-                                    warmPptSource = input;
-                                    warmPptCopy = copy;
-                                    warmPptSize = sz;
-                                    warmPptMtime = mt;
+                                    if (ownsPpt)
+                                    {
+                                        warmPptDeck = deck.Value;
+                                        warmPptSource = input;
+                                        warmPptCopy = copy;
+                                        warmPptSize = sz;
+                                        warmPptMtime = mt;
+                                    }
+                                    else
+                                    {
+                                        transientDeck = deck;
+                                        transientCopy = copy;
+                                    }
                                 }
                                 catch
                                 {
@@ -730,9 +780,14 @@ internal static class PreviewServer
                         }
                         finally
                         {
+                            if (transientDeck is not null)
+                            {
+                                try { transientDeck.Call("Close"); } catch { }
+                            }
                             for (int n = com.Count - 1; n >= 0; n--)
                                 if (!ReferenceEquals(com[n], pptApp) && !ReferenceEquals(com[n], warmPptDeck) && Marshal.IsComObject(com[n]))
                                     try { Marshal.FinalReleaseComObject(com[n]); } catch { }
+                            if (transientCopy is not null) { try { File.Delete(transientCopy); } catch { } }
                         }
                     }
                     catch (COMException) when (attempt == 0)
@@ -754,20 +809,23 @@ internal static class PreviewServer
         private object EnsureWord()
         {
             if (wordApp is not null) return wordApp;
-            (wordApp, ownsWord) = NativeMediaCommand.CreateOwnedOfficeApp(
+            (wordApp, ownsWord) = NativeMediaCommand.AcquireInteractiveOfficeApp(
                 "Word.Application", "WINWORD", "Documents", "Microsoft Word is not installed.", ref wordJobHandle, out wordPid);
-            var refs = new List<object>();
-            try
+            if (ownsWord)
             {
-                var app = new NativeMediaCommand.OfficeObject(wordApp, refs);
-                app.Set("Visible", false);
-                try { app.Set("DisplayAlerts", 0); } catch { }
-                try { app.Set("AutomationSecurity", 3); } catch { }
-            }
-            finally
-            {
-                for (int n = refs.Count - 1; n >= 0; n--)
-                    if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+                var refs = new List<object>();
+                try
+                {
+                    var app = new NativeMediaCommand.OfficeObject(wordApp, refs);
+                    app.Set("Visible", false);
+                    try { app.Set("DisplayAlerts", 0); } catch { }
+                    try { app.Set("AutomationSecurity", 3); } catch { }
+                }
+                finally
+                {
+                    for (int n = refs.Count - 1; n >= 0; n--)
+                        if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+                }
             }
             return wordApp;
         }
@@ -775,22 +833,25 @@ internal static class PreviewServer
         private object EnsureExcel()
         {
             if (excelApp is not null) return excelApp;
-            (excelApp, ownsExcel) = NativeMediaCommand.CreateOwnedOfficeApp(
+            (excelApp, ownsExcel) = NativeMediaCommand.AcquireInteractiveOfficeApp(
                 "Excel.Application", "EXCEL", "Workbooks", "Microsoft Excel is not installed.", ref excelJobHandle, out excelPid);
-            var refs = new List<object>();
-            try
+            if (ownsExcel)
             {
-                var app = new NativeMediaCommand.OfficeObject(excelApp, refs);
-                app.Set("Visible", false);
-                try { app.Set("DisplayAlerts", false); } catch { }
-                try { app.Set("ScreenUpdating", false); } catch { }
-                try { app.Set("EnableEvents", false); } catch { }
-                try { app.Set("AutomationSecurity", 3); } catch { }
-            }
-            finally
-            {
-                for (int n = refs.Count - 1; n >= 0; n--)
-                    if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+                var refs = new List<object>();
+                try
+                {
+                    var app = new NativeMediaCommand.OfficeObject(excelApp, refs);
+                    app.Set("Visible", false);
+                    try { app.Set("DisplayAlerts", false); } catch { }
+                    try { app.Set("ScreenUpdating", false); } catch { }
+                    try { app.Set("EnableEvents", false); } catch { }
+                    try { app.Set("AutomationSecurity", 3); } catch { }
+                }
+                finally
+                {
+                    for (int n = refs.Count - 1; n >= 0; n--)
+                        if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+                }
             }
             return excelApp;
         }
@@ -798,7 +859,7 @@ internal static class PreviewServer
         private object EnsurePowerPoint()
         {
             if (pptApp is not null) return pptApp;
-            (pptApp, ownsPpt) = NativeMediaCommand.CreateOwnedOfficeApp(
+            (pptApp, ownsPpt) = NativeMediaCommand.AcquireInteractiveOfficeApp(
                 "PowerPoint.Application", "POWERPNT", "Presentations", "Microsoft PowerPoint is not installed.", ref pptJobHandle, out pptPid);
             return pptApp;
         }

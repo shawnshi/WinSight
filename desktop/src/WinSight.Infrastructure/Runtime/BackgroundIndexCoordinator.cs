@@ -448,13 +448,19 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
     {
         try
         {
+            bool backlogDrain = false;
             while (await signals.Reader.WaitToReadAsync(stop.Token))
             {
                 while (signals.Reader.TryRead(out _)) { }
-                await Task.Delay(debounce, stop.Token);
-                while (signals.Reader.TryRead(out _)) { }
+                if (!backlogDrain)
+                {
+                    await Task.Delay(debounce, stop.Token);
+                    while (signals.Reader.TryRead(out _)) { }
+                }
+                backlogDrain = false;
                 if (!AllowedNow() || !indexingAllowed()) continue;
 
+                bool nextBacklogDrain = false;
                 foreach (var code in new[] { false, true })
                 {
                     var roots = code ? settings.CodeFolders : settings.Folders;
@@ -488,13 +494,14 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                                     var budgets = budgetController.ComputeBudgets();
                                     var newFileBudget = budgets.FirstOrDefault(b => b.Class == "NewFileIndex");
                                     bool memoryConstrained = newFileBudget is not null && newFileBudget.State.EndsWith(":memory", StringComparison.Ordinal);
-                                    int limit = memoryConstrained ? 8 : 50;
-                                    int batchSize = memoryConstrained ? 4 : 16;
+                                    int limit = memoryConstrained ? 8 : 256;
+                                    int batchSize = memoryConstrained ? 4 : 32;
 
                                     var processed = await activeQueue.ProcessReadyTasksAsync(limit, policyStop.Token, batchSize: batchSize).ConfigureAwait(false);
                                     var remaining = await activeQueue.GetTaskCountsAsync(policyStop.Token).ConfigureAwait(false);
                                     if (processed > 0 && remaining.GetValueOrDefault("Ready") > 0)
                                     {
+                                        nextBacklogDrain = true;
                                         Signal();
                                     }
                                     else if (remaining.GetValueOrDefault("Pending") + remaining.GetValueOrDefault("Stabilizing") + remaining.GetValueOrDefault("Ready") > 0)
@@ -523,13 +530,14 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                         await index(new IndexRequest(roots.ToArray(), Code: code), policyStop.Token);
                     }
                     catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
-                    catch (OperationCanceledException) when (policyStop.IsCancellationRequested) { break; }
-                    catch (IndexingInterruptedException) { break; }
-                    catch (IndexingPausedException) { break; }
+                    catch (OperationCanceledException) when (policyStop.IsCancellationRequested) { nextBacklogDrain = false; break; }
+                    catch (IndexingInterruptedException) { nextBacklogDrain = false; break; }
+                    catch (IndexingPausedException) { nextBacklogDrain = false; break; }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException
                         or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException
                         or System.Data.Common.DbException)
                     {
+                        nextBacklogDrain = false;
                         onError(error);
                     }
                     finally
@@ -544,6 +552,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                         if (cancellation != null) await cancellation;
                     }
                 }
+                backlogDrain = nextBacklogDrain;
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }

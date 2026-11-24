@@ -19,12 +19,12 @@ async Task Test(string name, Func<Task> action)
     catch (Exception error) { failed++; results.Add(new { name, passed = false, error = error.ToString(), seconds = watch.Elapsed.TotalSeconds }); Console.WriteLine("FAIL " + name + ": " + error); }
 }
 void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
-NativeMediaProcessClient Client(string host, string label, int timeoutMs = 10000)
+NativeMediaProcessClient Client(string host, string label, int timeoutMs = 10000, bool warm = false)
 {
     var workspace = Path.Combine(evidence, label); Directory.CreateDirectory(workspace);
     return new NativeMediaProcessClient(new NativeMediaProcessOptions
     {
-        HostExecutable = host, WorkspaceRoot = workspace,
+        HostExecutable = host, WorkspaceRoot = workspace, UseWarmImageWorker = warm,
         RequestTimeout = TimeSpan.FromMilliseconds(timeoutMs), TerminationTimeout = TimeSpan.FromSeconds(5)
     });
 }
@@ -142,6 +142,41 @@ await Test("native/corrupt-image-fails-and-releases-pins", async () =>
     await using var client = Client(actualHost, "corrupt");
     await Throws<IOException>(() => client.InspectImageAsync(Path.Combine(fixtures, "corrupt.png")));
     Empty("corrupt");
+});
+await Test("native/warm-image-worker-reuses-session-and-recovers-after-errors", async () =>
+{
+    var client = Client(actualHost, "warm-batch", 30000, warm: true);
+    try
+    {
+        var en = await client.InspectImageAsync(Path.Combine(fixtures, "english.png"));
+        Check(en.State == "done" && en.OcrText.Contains("ORCHID") && en.OcrText.Contains("473829"), "Warm worker missed English OCR.");
+
+        var zh = await client.InspectImageAsync(Path.Combine(fixtures, "chinese.png"));
+        var zhText = Regex.Replace(zh.OcrText, @"\s+", "");
+        Check(zh.State == "done" && zhText.Contains("图片") && zhText.Contains("文字") && zhText.Contains("584237"), "Warm worker missed Chinese OCR.");
+
+        var blank = await client.InspectImageAsync(Path.Combine(fixtures, "blank.png"));
+        Check(blank.State == "done" && blank.OcrText.Length == 0 && blank.OcrLanguages.Count > 0, "Warm worker mishandled blank image.");
+
+        var wide = await client.InspectImageAsync(Path.Combine(fixtures, "wide.png"));
+        Check(wide.State == "done" && wide.Width == 6000 && wide.Height == 600 && wide.OcrWidth == 2600 && wide.OcrHeight == 260 && wide.OcrText.Contains("473829"), "Warm worker mishandled wide image.");
+
+        var dense = await client.InspectImageAsync(Path.Combine(fixtures, "dense.png"));
+        Check(dense.State == "partial" && dense.OcrText.Length is > 6000 and <= 8000, "Warm worker mishandled dense >8000 char image.");
+
+        await Throws<IOException>(() => client.InspectImageAsync(Path.Combine(fixtures, "corrupt.png")));
+
+        try { await client.InspectImageAsync(Path.Combine(fixtures, "over-40mp.png")); throw new InvalidOperationException("Warm worker accepted 45 MP image."); }
+        catch (IOException error) { Check(error.Message.Contains("40 MP"), "Warm worker rejected oversized image without dimension guard message."); }
+
+        var afterErrors = await client.InspectImageAsync(Path.Combine(fixtures, "english.png"));
+        Check(afterErrors.State == "done" && afterErrors.OcrText.Contains("473829"), "Warm worker failed to stay healthy after per-image errors.");
+    }
+    finally
+    {
+        await client.DisposeAsync();
+    }
+    Empty("warm-batch");
 });
 await Test("extraction/OCR-and-EXIF-use-normal-text-segments-and-revision", async () =>
 {

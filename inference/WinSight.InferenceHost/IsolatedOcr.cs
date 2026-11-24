@@ -24,18 +24,7 @@ internal static partial class NativeMediaCommand
         bool retained = false;
         try
         {
-            var imagePath = Path.Combine(directory, "image.png");
-            await using (var output = new FileStream(imagePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
-            {
-                using var random = output.AsRandomAccessStream();
-                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, random).AsTask(token);
-                encoder.SetSoftwareBitmap(pixels);
-                await encoder.FlushAsync().AsTask(token);
-                await output.FlushAsync(token);
-            }
-            var requestPath = Path.Combine(directory, "request.json");
-            await File.WriteAllBytesAsync(requestPath,
-                JsonSerializer.SerializeToUtf8Bytes(new { protocol = 2, imagePath }), token);
+            var (_, requestPath) = await WriteOcrTaskFilesAsync(pixels, directory, token);
             var executable = ValidateLocalPath(Path.Combine(AppContext.BaseDirectory, "ocr", "WinSight.OcrHost.exe"), GetDriveType);
             executablePin = OpenPinnedFile(executable, 8 * 1024 * 1024);
             worker = WindowsNativeMediaProcess.Start(executable, requestPath, directory, TimeSpan.FromSeconds(2),
@@ -65,6 +54,24 @@ internal static partial class NativeMediaCommand
                 Directory.Delete(directory, recursive: true);
             }
         }
+    }
+
+    internal static async Task<(string ImagePath, string RequestPath)> WriteOcrTaskFilesAsync(
+        SoftwareBitmap pixels, string directory, CancellationToken token)
+    {
+        var imagePath = Path.Combine(directory, "image.png");
+        await using (var output = new FileStream(imagePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        {
+            using var random = output.AsRandomAccessStream();
+            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, random).AsTask(token);
+            encoder.SetSoftwareBitmap(pixels);
+            await encoder.FlushAsync().AsTask(token);
+            await output.FlushAsync(token);
+        }
+        var requestPath = Path.Combine(directory, "request.json");
+        await File.WriteAllBytesAsync(requestPath,
+            JsonSerializer.SerializeToUtf8Bytes(new { protocol = 2, imagePath }), token);
+        return (imagePath, requestPath);
     }
 
     internal static OcrWorkerResult ParseOcrWorkerReply(string output)

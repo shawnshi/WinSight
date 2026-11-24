@@ -10,5 +10,6 @@ public sealed class NativeMediaProcessOptions
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan TerminationTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public int MaxOutputBytes { get; init; } = 65536;
+    public bool UseWarmImageWorker { get; init; }
     internal bool ForceUnconfirmedTerminationForTesting { get; init; }
 }

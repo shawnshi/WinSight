@@ -24,10 +24,10 @@
   #define SetupBaseName "WinSight-" + AppVersion + "-x64-setup"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.5.0"
+  #define AppVersion "1.5.1"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.5.0.0"
+  #define NumericVersion "1.5.1.0"
 #endif
 #ifndef OutputDir
   #define OutputDir "."

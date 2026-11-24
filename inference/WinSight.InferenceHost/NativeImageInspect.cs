@@ -30,8 +30,12 @@ internal static partial class NativeMediaCommand
         ["System.ApplicationName"] = "software"
     };
 
+    internal static Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
+        CancellationToken cancellationToken = default) =>
+        RunImageInspectRequestFileAsync(requestPath, null, cancellationToken);
+
     internal static async Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
-        CancellationToken cancellationToken = default)
+        WarmOcrHostClient? warmOcr, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = ValidateLocalPath(requestPath, GetDriveType);
@@ -85,7 +89,9 @@ internal static partial class NativeMediaCommand
         };
         using var pixels = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
             transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(cancellationToken);
-        var ocr = await RunIsolatedOcrAsync(pixels, cancellationToken);
+        var ocr = warmOcr is not null
+            ? await warmOcr.RunAsync(pixels, cancellationToken).ConfigureAwait(false)
+            : await RunIsolatedOcrAsync(pixels, cancellationToken).ConfigureAwait(false);
         if (ocr.Truncated) warnings.Add("OCR text exceeded the 8000-character bound.");
         cancellationToken.ThrowIfCancellationRequested();
         if (ocr.RegionsTruncated) warnings.Add("OCR text-box coverage reached its bound.");

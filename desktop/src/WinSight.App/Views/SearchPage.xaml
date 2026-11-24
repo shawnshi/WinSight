@@ -372,8 +372,22 @@
                                                                VerticalAlignment="Center"/>
                                                 </Grid>
                                             </Border>
-                                            <Grid Grid.Row="1">
-                                                <ScrollViewer x:Name="DocumentExcerptScroll" MaxHeight="280" VerticalScrollBarVisibility="Auto">
+                                            <Grid Grid.Row="1" RowSpacing="8">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="*"/>
+                                                </Grid.RowDefinitions>
+                                                <Border x:Name="HeroPreviewNotice" Grid.Row="0"
+                                                        Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
+                                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                                        BorderThickness="1" CornerRadius="6" Padding="10,6"
+                                                        Visibility="Collapsed">
+                                                    <TextBlock x:Name="HeroPreviewNoticeText"
+                                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                               TextWrapping="Wrap"/>
+                                                </Border>
+                                                <ScrollViewer x:Name="DocumentExcerptScroll" Grid.Row="1" MaxHeight="280" VerticalScrollBarVisibility="Auto">
                                                     <TextBlock x:Name="CanvasExcerptBlock"
                                                                Text="{x:Bind ViewModel.SelectedItem.CanvasExcerptText, Mode=OneWay, FallbackValue=''}"
                                                                TextWrapping="Wrap"
@@ -382,7 +396,7 @@
                                                                Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                                Margin="0,0,0,28"/>
                                                 </ScrollViewer>
-                                                <Border x:Name="DocumentRasterBorder" CornerRadius="6"
+                                                <Border x:Name="DocumentRasterBorder" Grid.Row="1" CornerRadius="6"
                                                         Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
                                                         Visibility="Collapsed">
                                                     <ScrollViewer x:Name="DocumentRasterScroll"

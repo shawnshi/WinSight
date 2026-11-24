@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.ML.OnnxRuntime;
 
 namespace WinSight.InferenceHost;
@@ -112,30 +113,135 @@ internal static class StdioServer
         var epoch = engine.ProviderEpoch;
         var errors = new string?[count];
         var bytes = new byte[count * EmbeddingEngine.Dimension * sizeof(float)];
-        var index = 0;
-        foreach (var item in inputs.EnumerateArray())
+        if (operation == "image" && count > 1 && engine.IsModernPlatform)
         {
-            try
+            EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
+        }
+        else
+        {
+            var index = 0;
+            foreach (var item in inputs.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("Input must be a string");
-                var vector = EmbedItem(engine, operation, item.GetString()!, budget);
-                for (var column = 0; column < vector.Length; column++)
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((index * EmbeddingEngine.Dimension + column) * sizeof(float), sizeof(float)), vector[column]);
+                try
+                {
+                    if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("Input must be a string");
+                    var vector = EmbedItem(engine, operation, item.GetString()!, budget);
+                    for (var column = 0; column < vector.Length; column++)
+                        BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((index * EmbeddingEngine.Dimension + column) * sizeof(float), sizeof(float)), vector[column]);
+                }
+                // WINML-STATIC-001: unsupported media formats are item errors, not host-fatal failures.
+                catch (Exception error) when (IsItemEmbeddingException(error))
+                {
+                    errors[index] = $"{error.GetType().Name}: {error.Message}";
+                    Console.Error.WriteLine($"Item {index} failed: {error.GetType().Name}");
+                }
+                index++;
             }
-            // WINML-STATIC-001: unsupported media formats are item errors, not host-fatal failures.
-            catch (Exception error) when (error is ArgumentException or IOException or InvalidDataException
-                or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
-            {
-                errors[index] = $"{error.GetType().Name}: {error.Message}";
-                Console.Error.WriteLine($"Item {index} failed: {error.GetType().Name}");
-            }
-            index++;
         }
         // Failed or partial batches are never calibration evidence, even if their route stayed unchanged.
         var succeeded = errors.All(error => error is null);
         var performanceProfile = succeeded ? engine.PerformanceForBatch(epoch) : null;
         Emit(new { id, ok = succeeded, dim = EmbeddingEngine.Dimension, count,
             vectors = Convert.ToBase64String(bytes), errors, performance_profile_id = performanceProfile });
+    }
+
+    private static bool IsItemEmbeddingException(Exception error) =>
+        error is ArgumentException or IOException or InvalidDataException
+            or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException;
+
+    private static void EmbedImageBatchPipelined(EmbeddingEngine engine, JsonElement inputs, int budget, string?[] errors, byte[] bytes)
+    {
+        int count = errors.Length;
+        var rawInputs = new string?[count];
+        int rawIdx = 0;
+        foreach (var item in inputs.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String)
+                rawInputs[rawIdx] = item.GetString()!;
+            else
+                errors[rawIdx] = "ArgumentException: Input must be a string";
+            rawIdx++;
+        }
+
+        int effectiveBudget = Math.Min(budget, 140);
+        var channel = Channel.CreateBounded<(int Index, float[]? Features, string? Error)>(new BoundedChannelOptions(2)
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+        using var cts = new CancellationTokenSource();
+        var ct = cts.Token;
+
+        var producer = Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    var path = rawInputs[i];
+                    if (path is null) continue;
+                    try
+                    {
+                        var image = MediaPreprocessor.LoadImage(path, effectiveBudget);
+                        var validPatches = EmbeddingEngine.CountValidPatches(image.Positions);
+                        var features = engine.EncodeVision(image.Pixels, image.Positions, image.PatchCount);
+                        if (validPatches <= 0 || validPatches % 9 != 0 || features.Length != validPatches / 9 * 512)
+                            throw new InvalidDataException("Vision feature count differs from valid, unpadded patch count");
+                        channel.Writer.WriteAsync((i, features, null), ct).AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception error) when (IsItemEmbeddingException(error))
+                    {
+                        Console.Error.WriteLine($"Item {i} failed: {error.GetType().Name}");
+                        try { channel.Writer.WriteAsync((i, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                    }
+                }
+            }
+            finally
+            {
+                channel.Writer.TryComplete();
+            }
+        });
+
+        try
+        {
+            while (channel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            {
+                while (channel.Reader.TryRead(out var entry))
+                {
+                    if (entry.Error is not null)
+                    {
+                        errors[entry.Index] = entry.Error;
+                        continue;
+                    }
+                    try
+                    {
+                        var vector = engine.EmbedFeatures(entry.Features!, "image");
+                        for (var column = 0; column < vector.Length; column++)
+                            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((entry.Index * EmbeddingEngine.Dimension + column) * sizeof(float), sizeof(float)), vector[column]);
+                    }
+                    catch (Exception error) when (IsItemEmbeddingException(error))
+                    {
+                        errors[entry.Index] = $"{error.GetType().Name}: {error.Message}";
+                        Console.Error.WriteLine($"Item {entry.Index} failed: {error.GetType().Name}");
+                    }
+                }
+            }
+
+            producer.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            cts.Cancel();
+            channel.Writer.TryComplete();
+            try { producer.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }
     }
 
     private static float[] EmbedItem(EmbeddingEngine engine, string operation, string input, int budget)

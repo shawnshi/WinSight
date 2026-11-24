@@ -44,8 +44,8 @@ internal static partial class NativeMediaCommand
 
         try
         {
-            var sourceStorage = await StorageFile.GetFileFromPathAsync(tempPdf).AsTask(token);
-            var pdfDoc = await PdfDocument.LoadFromFileAsync(sourceStorage).AsTask(token);
+            var pdfLen = new FileInfo(tempPdf).Length;
+            var pdfDoc = await LoadPdfSafeAsync(tempPdf, pdfLen, token).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Word PDF slice is empty.");
 
         using (var pdfPage = pdfDoc.GetPage(0))
@@ -120,13 +120,20 @@ internal static partial class NativeMediaCommand
                         // wdExportFormatPDF = 17, wdExportOptimizeForOnScreen = 1, wdExportRangeFromTo = 3
                         try
                         {
-                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
+                            totalPages = Math.Max(resolvedPage, Convert.ToInt32(doc.CallResult<object>("ComputeStatistics", 2)));
+                        }
+                        catch
+                        {
                             totalPages = resolvedPage;
+                        }
+                        try
+                        {
+                            doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, resolvedPage, resolvedPage);
                         }
                         catch when (resolvedPage > 1)
                         {
                             resolvedPage = 1;
-                            totalPages = 1;
+                            totalPages = Math.Max(1, totalPages);
                             doc.Call("ExportAsFixedFormat", tempPdf, 17, false, 1, 3, 1, 1);
                         }
                     }

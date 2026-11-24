@@ -31,6 +31,7 @@ public sealed record SourceAnchor(SourceLocation Location, string Channel = "bod
 public sealed record DocumentExtractionOptions(bool IncludeWordComments = false, bool IncludeWordHeadersFooters = false);
 public sealed record IndexedFile(long Id, string Path, string Kind, long Size, double ModifiedTime,
     string State, string? Detail, string? Info, IReadOnlyList<IndexSegment> Segments);
+public sealed record BatchFileUpsert(IndexedFile File, string TaskPath, string? Tombstone = null);
 public sealed record KeywordMatch(long FileId, double Rank);
 public sealed record IndexProgress(string Phase, string? Path, int Completed, int Failed, int Partial,
     string? Detail = null);
@@ -126,6 +127,18 @@ public interface IIndexRepository : IAsyncDisposable
             await UpdateTaskStateAsync(task.Path, state, task.Attempts, dueUtc, task.Reason, cancellationToken).ConfigureAwait(false);
         });
     Task AckTaskWithUpsertAsync(IndexedFile file, string taskPath, string? tombstone = null, CancellationToken cancellationToken = default) => UpsertFileAsync(file, cancellationToken);
+    async Task AckTasksWithUpsertsAsync(IReadOnlyList<BatchFileUpsert> items, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        foreach (var item in items)
+            await AckTaskWithUpsertAsync(item.File, item.TaskPath, item.Tombstone, cancellationToken).ConfigureAwait(false);
+    }
+    async Task UpsertPendingFilesAsync(IReadOnlyList<IndexedFile> files, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        foreach (var file in files)
+            await UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
+    }
     Task AckTaskWithDeleteAsync(string filePath, string taskPath, CancellationToken cancellationToken = default) => DeleteFileAsync(filePath, cancellationToken);
     Task<int> TrimTasksAsync(int maxTasks = 50000, CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);

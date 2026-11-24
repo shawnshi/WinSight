@@ -4,7 +4,9 @@ namespace WinSight.Infrastructure.Extraction;
 
 internal static class FilePolicy
 {
-    internal const string SampledInlineBackfillDetail = "Semantic vectors sampled inline (64 chunks); remaining chunks queued for background vector backfill.";
+    internal const int InlineEmbeddingCap = 16;
+    internal const string LegacySampledInlineBackfillDetail = "Semantic vectors sampled inline (64 chunks); remaining chunks queued for background vector backfill.";
+    internal const string SampledInlineBackfillDetail = "Semantic vectors sampled inline (16 chunks); remaining chunks queued for background vector backfill.";
     internal const string SemanticUnavailableDetail = "Semantic extraction unavailable: no embedding service or required modality capability; keyword content retained.";
     /// <summary>OLE/BIFF Office files and WPS equivalents: recognised so they are reported honestly (and stay findable by name), not extracted.</summary>
     internal static readonly HashSet<string> LegacyBinaryOffice = Set("doc dot xls xlt ppt pot pps wps et dps");

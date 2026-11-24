@@ -12,7 +12,14 @@ public sealed record NativePresentationRequest(string SourcePath, int MaxSlides 
 }
 public sealed record NativePresentationPageRequest(string SourcePath,int PageNumber,int MaxEdge=1600)
 {
-    internal void Validate(){new NativePresentationRequest(SourcePath,1,MaxEdge).Validate();if(PageNumber is <1 or >5000)throw new ArgumentOutOfRangeException(nameof(PageNumber));}
+    internal void Validate()
+    {
+        if (MaxEdge is < 256 or > 1600) throw new ArgumentOutOfRangeException(nameof(MaxEdge));
+        if (PageNumber is < 1 or > 5000) throw new ArgumentOutOfRangeException(nameof(PageNumber));
+        var ext = Path.GetExtension(SourcePath);
+        if (!ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase) && !ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Only PPTX/PPT slide preview is supported.");
+    }
 }
 public sealed record NativePresentationSlide(int Number,int PixelWidth,int PixelHeight,bool Hidden,string ArtifactPath);
 
@@ -55,7 +62,10 @@ public sealed class NativePresentationLease : IAsyncDisposable
             token.ThrowIfCancellationRequested();Members(item,["number","width","height","hidden","artifact"]);
             int number=item.GetProperty("number").GetInt32(),w=item.GetProperty("width").GetInt32(),h=item.GetProperty("height").GetInt32();
             string name=page is null?$"slide-{number:0000}.png":"page.png";
-            if(number!=(page??1)+slides.Count || number>count || w<1 || h<1 || w>request.MaxEdge || h>request.MaxEdge || Math.Max(w,h)!=request.MaxEdge
+            bool validOrdinal = page is null
+                ? number == 1 + slides.Count
+                : (number == page.Value || (page.Value > count && number == count));
+            if(!validOrdinal || number>count || w<1 || h<1 || w>request.MaxEdge || h>request.MaxEdge || Math.Max(w,h)!=request.MaxEdge
                 || item.GetProperty("artifact").GetString()!=name || item.GetProperty("hidden").ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                 throw new InvalidDataException("Invalid ordered presentation slide/dimensions.");
             files.PinPresentationFile(name);var stream=files.PresentationStream(name);total=checked(total+stream.Length);

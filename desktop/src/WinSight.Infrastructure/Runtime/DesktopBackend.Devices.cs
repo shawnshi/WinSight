@@ -385,10 +385,15 @@ private NativeMediaProcessClient? GetMediaClient()
     {
         var mediaHost = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
         if (!File.Exists(mediaHost)) return null;
+        var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
+        using var dataPin = SafeFile.Open(dataDirectory, directory: true);
+        Directory.CreateDirectory(workspace);
+        using var workspacePin = SafeFile.Open(workspace, directory: true);
         return new NativeMediaProcessClient(new NativeMediaProcessOptions
         {
             HostExecutable = mediaHost,
-            WorkspaceRoot = Path.Combine(dataDirectory, "media-tasks")
+            WorkspaceRoot = workspace,
+            UseWarmImageWorker = true
         });
     }
 

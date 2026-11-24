@@ -742,7 +742,14 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 bool needsOfficeRevisionUpgrade = !code &&
                     FilePolicy.Extension(norm) is "docx" or "pptx" or "xlsx" &&
                     indexed.Info?.Contains("\"sourceRevision\":\"office-source-units-v1", StringComparison.Ordinal) == true;
-                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsMediaSamplingUpgrade && !needsOfficeRevisionUpgrade && indexed.State != "failed" && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.001)
+                bool needsLegacySnapshotUpgrade = !code &&
+                    FilePolicy.Extension(norm) is "doc" or "ppt" or "xls" &&
+                    indexed.State is "done" or "partial" &&
+                    indexed.Info?.Contains("\"sourceSha256V1\"", StringComparison.Ordinal) != true;
+                bool skipDeterministicFailure = indexed.State == "failed" && IsDeterministicFileFailure(indexed.Detail);
+                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsMediaSamplingUpgrade && !needsOfficeRevisionUpgrade && !needsLegacySnapshotUpgrade
+                    && (indexed.State != "failed" || skipDeterministicFailure)
+                    && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.001)
                 {
                     continue;
                 }
@@ -776,6 +783,16 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         }
         lastReconcileUtc = DateTimeOffset.UtcNow;
         return dropped == 0;
+    }
+
+    private static bool IsDeterministicFileFailure(string? detail)
+    {
+        if (string.IsNullOrEmpty(detail)) return false;
+        return detail.Contains("Cannot open safe path (5)", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("Access is denied", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("UnauthorizedAccessException", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("Central Directory corrupt", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("XmlException", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<bool> TryUsnCatchUpVolumeAsync(

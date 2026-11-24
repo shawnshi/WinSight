@@ -375,6 +375,41 @@ internal static class IncrementalQueueBehaviourTests
             int burstCount = (int)countProp.GetValue(pendingDeletesMap)!;
             Require(burstCount <= 1024, $"Expected burst pendingDeletes capped <= 1024, got {burstCount}.");
         });
+
+        await test("S1-P2-DETERMINISTIC-FAILURE-AND-LEGACY-SNAPSHOT reconcile skips unchanged deterministic failures, retries on change, and upgrades legacy Office snapshots", async () =>
+        {
+            var sandbox = Sandbox(root);
+            await using var repo = new SqliteIndexRepository(Path.Combine(sandbox, "detfail.sqlite"));
+            await repo.InitializeAsync();
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            await using var queue = new IncrementalIndexQueue(repo, quietPeriod: TimeSpan.FromMilliseconds(20), maxWait: TimeSpan.FromSeconds(2));
+            await queue.InitializeAsync();
+
+            var deniedPath = Path.Combine(sandbox, "denied.pdf");
+            await File.WriteAllTextAsync(deniedPath, "locked");
+            var deniedInfo = new FileInfo(deniedPath);
+            var deniedMtime = new DateTimeOffset(deniedInfo.LastWriteTimeUtc).ToUnixTimeMilliseconds() / 1000.0;
+            var normDenied = FilePolicy.Normalize(deniedPath);
+            await repo.UpsertFileAsync(new IndexedFile(0, normDenied, "pdf", deniedInfo.Length, deniedMtime,
+                "failed", "IOException: Cannot open safe path (5): " + normDenied, null, []));
+
+            var legacyDocPath = Path.Combine(sandbox, "legacy.doc");
+            await File.WriteAllTextAsync(legacyDocPath, "legacy");
+            var legacyInfo = new FileInfo(legacyDocPath);
+            var legacyMtime = new DateTimeOffset(legacyInfo.LastWriteTimeUtc).ToUnixTimeMilliseconds() / 1000.0;
+            var normLegacy = FilePolicy.Normalize(legacyDocPath);
+            await repo.UpsertFileAsync(new IndexedFile(0, normLegacy, "doc", legacyInfo.Length, legacyMtime,
+                "done", null, "{\"title\":\"legacy\"}", [new IndexSegment("chunk", "none", 1, null, "legacy", null)]));
+
+            await queue.ReconcileRootAsync(sandbox, false, force: true);
+            Require(await repo.GetTaskAsync(normDenied) is null, "Unchanged deterministic Error 5 failure must not be re-enqueued on reconcile.");
+            Require(await repo.GetTaskAsync(normLegacy) is not null, "Legacy .doc missing sourceSha256V1 must be queued for snapshot upgrade.");
+
+            await Task.Delay(50);
+            await File.WriteAllTextAsync(deniedPath, "updated content with different length");
+            await queue.ReconcileRootAsync(sandbox, false, force: true);
+            Require(await repo.GetTaskAsync(normDenied) is not null, "Modified deterministic failure file must be re-enqueued on reconcile.");
+        });
     }
 
 

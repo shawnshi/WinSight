@@ -258,10 +258,12 @@ internal static partial class SearchText
     /// Tokens for the segmented FTS table. Uses the shared native segmenter so indexing and querying agree;
     /// a missing segmenter is a hard error rather than an empty token set.
     /// </summary>
-    internal static string SegmentedTokens(string text)
+    internal static string SegmentedTokens(string text) => SegmentedTokensFromNormalized(Normalize(text));
+
+    internal static string SegmentedTokensFromNormalized(string normalizedText)
     {
-        // Same normalization as the literal index, index-mode segmentation, duplicates kept (term frequency).
-        var tokens = NativeSegmenter.SegmentForIndex(Normalize(text));
+        // Expects caller to have applied Normalize() already so indexing does not normalize twice per segment.
+        var tokens = NativeSegmenter.SegmentForIndex(normalizedText);
         return string.Join(' ', tokens);
     }
 

@@ -12,96 +12,30 @@ namespace WinSight.OcrHost;
 
 internal static class Program
 {
+    private const int StdioMaxRequestBytes = 16 * 1024;
+
     public static int Main(string[] args)
     {
         string phase = "request";
         try
         {
+            if (args is ["--ocr-stdio"])
+                return RunStdioServer(ref phase);
+
             if (args.Length != 2 || args[0] != "inspect-ocr")
-                throw new InvalidDataException("Expected inspect-ocr ABSOLUTE_REQUEST_JSON.");
-            using var request = LockedFile.Open(args[1]);
-            byte[] bytes = ReadBounded(request.Stream, 64 * 1024);
-            _ = new UTF8Encoding(false, true).GetString(bytes);
-            using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4 });
-            if (json.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException();
-            int keys = 0;
-            bool protocol = false;
-            string? imagePath = null;
-            foreach (var item in json.RootElement.EnumerateObject())
-            {
-                keys++;
-                switch (item.Name)
-                {
-                    case "protocol" when !protocol && item.Value.ValueKind == JsonValueKind.Number && item.Value.TryGetInt32(out int value) && value == 2:
-                        protocol = true;
-                        break;
-                    case "imagePath" when imagePath is null && item.Value.ValueKind == JsonValueKind.String:
-                        imagePath = item.Value.GetString();
-                        break;
-                    default: throw new InvalidDataException("Unknown, duplicate or invalid property.");
-                }
-            }
-            if (!protocol || imagePath is null || keys != 2) throw new InvalidDataException();
-            string fullImage = LockedFile.ValidatePath(imagePath);
-            if (!string.Equals(Path.GetDirectoryName(request.Path), Path.GetDirectoryName(fullImage), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Image must be beside request.");
-            phase = "image";
-            using var image = LockedFile.Open(fullImage);
-            if (image.Stream.Length is <= 0 or > 32 * 1024 * 1024) throw new InvalidDataException();
-            using var managed = new SKManagedStream(image.Stream, false);
-            using var codec = SKCodec.Create(managed) ?? throw new InvalidDataException("Invalid image.");
-            var info = codec.Info;
-            if (codec.EncodedFormat != SKEncodedImageFormat.Png || info.Width is <= 0 or > 2600 || info.Height is <= 0 or > 2600 || (long)info.Width * info.Height > 6_760_000)
-                throw new InvalidDataException("Invalid PNG dimensions.");
-            using var bitmap = new SKBitmap(new SKImageInfo(info.Width, info.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
-            if (codec.GetPixels(bitmap.Info, bitmap.GetPixels()) != SKCodecResult.Success) throw new InvalidDataException("Incomplete PNG.");
+                throw new InvalidDataException("Expected inspect-ocr ABSOLUTE_REQUEST_JSON or --ocr-stdio.");
+
+            using var bitmap = DecodeRequestAndBitmap(args[1], ref phase);
             phase = "models";
             using var models = PinnedModels.Open();
             phase = "engine";
-            // Application runtime policy, not a change to the vendored recognition algorithm.
-            // Bounded CPU threads scaled to physical/logical topology (4-8 threads) for high throughput on multi-core Zen/Core architectures.
-            int cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, Math.Min(8, Math.Max(1, Environment.ProcessorCount)));
-            using var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
-            options.AppendExecutionProvider_CPU(0);
-            options.EnableMemoryPattern = true;
-            options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+            using var options = CreateSessionOptions();
             using var engine = new RapidOcr();
             engine.InitModels(models.ModelSet, options);
-            var result = engine.Detect(bitmap, RapidOcrOptions.PPOCRv6);
-            string text = result.StrRes;
-            bool truncated = text.Length > 8000;
-            if (truncated)
-            {
-                int length = char.IsHighSurrogate(text[7999]) ? 7999 : 8000;
-                text = text[..length];
-            }
-            var regions = new List<object>();
-            bool regionsTruncated = result.TextBlocks.Length > 96;
-            int textOffset = 0;
-            for (int i = 0; i < Math.Min(result.TextBlocks.Length, 96); i++)
-            {
-                var block = result.TextBlocks[i];
-                if (textOffset >= text.Length) { regionsTruncated = true; break; }
-                int regionLength = Math.Min(block.Text.Length, text.Length - textOffset);
-                if (!text.AsSpan(textOffset, regionLength).SequenceEqual(block.Text.AsSpan(0, regionLength))) throw new InvalidDataException("OCR text/block mapping mismatch.");
-                int regionStart = textOffset;
-                textOffset += block.Text.Length + Environment.NewLine.Length;
-                var points = result.TextBlocks[i].BoxPoints;
-                if (points.Length != 4) throw new InvalidDataException("OCR block polygon must have4 points.");
-                int left = Math.Clamp(points.Min(p => p.X), 0, bitmap.Width), right = Math.Clamp(points.Max(p => p.X), 0, bitmap.Width);
-                int top = Math.Clamp(points.Min(p => p.Y), 0, bitmap.Height), bottom = Math.Clamp(points.Max(p => p.Y), 0, bitmap.Height);
-                if (right <= left || bottom <= top) { regionsTruncated = true; continue; }
-                regions.Add(new { line = i, start = regionStart, length = regionLength, left = (double)left / bitmap.Width, top = (double)top / bitmap.Height,
-                    width = (double)(right - left) / bitmap.Width, height = (double)(bottom - top) / bitmap.Height });
-            }
-            byte[] output = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                protocol = 2, engine = "RapidOcrNet", engineVersion = "4.2.0-winsight.1",
-                text, truncated, regions, regionsTruncated, languages = new[] { "zh-Hans-CN", "en-US" }, modelProfile = models.Profile
-            });
-            if (output.Length > 128 * 1024) throw new InvalidDataException("Output limit exceeded.");
+            byte[] output = DetectAndSerialize(bitmap, engine, models.Profile);
             using var stdout = Console.OpenStandardOutput();
             stdout.Write(output);
+            stdout.Flush();
             return 0;
         }
         catch (Exception ex)
@@ -110,6 +44,264 @@ internal static class Program
             Console.Error.WriteLine($"ocr-{phase}-error:{ex.GetType().Name}");
             return 1;
         }
+    }
+
+    private static SessionOptions CreateSessionOptions()
+    {
+        // Application runtime policy, not a change to the vendored recognition algorithm.
+        // Bounded CPU threads scaled to physical/logical topology (4-8 threads) for high throughput on multi-core Zen/Core architectures.
+        int cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, Math.Min(8, Math.Max(1, Environment.ProcessorCount)));
+        var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
+        options.AppendExecutionProvider_CPU(0);
+        options.EnableMemoryPattern = true;
+        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+        return options;
+    }
+
+    private static int RunStdioServer(ref string phase)
+    {
+        phase = "models";
+        using var models = PinnedModels.Open();
+        phase = "engine";
+        using var options = CreateSessionOptions();
+        using var engine = new RapidOcr();
+        engine.InitModels(models.ModelSet, options);
+
+        using var stdin = Console.OpenStandardInput();
+        using var stdout = Console.OpenStandardOutput();
+        WriteStdoutLine(stdout, "{\"ready\":true,\"protocol\":2}"u8);
+
+        var strictUtf8 = new UTF8Encoding(false, true);
+        var readChunk = new byte[16384];
+        int chunkPos = 0, chunkAvail = 0;
+        using var lineBuffer = new MemoryStream(4096);
+
+        while (true)
+        {
+            var (hasLine, oversized) = ReadLine(stdin, readChunk, ref chunkPos, ref chunkAvail, lineBuffer);
+            if (!hasLine) return 0;
+
+            JsonElement? idClone = null;
+            string reqPhase = "request";
+            try
+            {
+                if (oversized) throw new InvalidDataException("OCR stdio request line exceeds 16 KiB.");
+                int lineLen = checked((int)lineBuffer.Length);
+                var rawBuf = lineBuffer.GetBuffer();
+                if (lineLen > 0 && rawBuf[lineLen - 1] == (byte)'\r') lineLen--;
+                if (IsAllWhitespace(rawBuf.AsSpan(0, lineLen))) continue;
+
+                _ = strictUtf8.GetCharCount(rawBuf, 0, lineLen);
+                using var doc = JsonDocument.Parse(rawBuf.AsMemory(0, lineLen), new JsonDocumentOptions { MaxDepth = 4 });
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Request must be an object.");
+
+                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+                string? op = null;
+                string? requestPath = null;
+                foreach (var prop in root.EnumerateObject())
+                {
+                    if (!seenKeys.Add(prop.Name)) throw new InvalidDataException("Duplicate request field.");
+                    switch (prop.Name)
+                    {
+                        case "id":
+                            if (prop.Value.ValueKind is not (JsonValueKind.Number or JsonValueKind.String or JsonValueKind.Null))
+                                throw new InvalidDataException("Invalid id.");
+                            idClone = prop.Value.Clone();
+                            break;
+                        case "op" when prop.Value.ValueKind == JsonValueKind.String:
+                            op = prop.Value.GetString();
+                            break;
+                        case "requestPath" when prop.Value.ValueKind == JsonValueKind.String:
+                            requestPath = prop.Value.GetString();
+                            break;
+                        default:
+                            throw new InvalidDataException("Unknown or invalid property.");
+                    }
+                }
+
+                if (op == "quit" && requestPath is null)
+                {
+                    WriteEnvelope(stdout, idClone, ok: true, resultJson: null, error: null);
+                    return 0;
+                }
+                if (op != "inspect-ocr" || string.IsNullOrEmpty(requestPath))
+                    throw new InvalidDataException("Expected inspect-ocr with requestPath.");
+
+                using var bitmap = DecodeRequestAndBitmap(requestPath, ref reqPhase);
+                reqPhase = "engine";
+                byte[] resultJson = DetectAndSerialize(bitmap, engine, models.Profile);
+                WriteEnvelope(stdout, idClone, ok: true, resultJson: resultJson, error: null);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                WriteEnvelope(stdout, idClone, ok: false, resultJson: null, error: $"ocr-{reqPhase}-error:{ex.GetType().Name}");
+            }
+        }
+    }
+
+    private static bool IsAllWhitespace(ReadOnlySpan<byte> span)
+    {
+        foreach (byte b in span)
+            if (b is not ((byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+                return false;
+        return true;
+    }
+
+    private static void WriteEnvelope(Stream stdout, JsonElement? id, bool ok, byte[]? resultJson, string? error)
+    {
+        using var ms = new MemoryStream(resultJson is not null ? resultJson.Length + 64 : 128);
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            writer.WriteStartObject();
+            if (id.HasValue)
+            {
+                writer.WritePropertyName("id");
+                id.Value.WriteTo(writer);
+            }
+            else
+            {
+                writer.WriteNull("id");
+            }
+            writer.WriteBoolean("ok", ok);
+            if (resultJson is not null)
+            {
+                writer.WritePropertyName("result");
+                writer.WriteRawValue(resultJson, skipInputValidation: true);
+            }
+            if (error is not null)
+                writer.WriteString("error", error);
+            writer.WriteEndObject();
+        }
+        WriteStdoutLine(stdout, ms.GetBuffer().AsSpan(0, checked((int)ms.Length)));
+    }
+
+    private static void WriteStdoutLine(Stream stdout, ReadOnlySpan<byte> payload)
+    {
+        stdout.Write(payload);
+        stdout.WriteByte(10);
+        stdout.Flush();
+    }
+
+    private static (bool HasLine, bool Oversized) ReadLine(Stream input, byte[] chunk, ref int pos, ref int avail, MemoryStream buffer)
+    {
+        buffer.SetLength(0);
+        var oversized = false;
+        while (true)
+        {
+            if (pos == avail)
+            {
+                avail = input.Read(chunk, 0, chunk.Length);
+                pos = 0;
+                if (avail == 0)
+                    return (buffer.Length > 0 || oversized, oversized);
+            }
+            var span = chunk.AsSpan(pos, avail - pos);
+            int nl = span.IndexOf((byte)10);
+            int copyCount = nl >= 0 ? nl : span.Length;
+            if (!oversized && copyCount > 0)
+            {
+                if (buffer.Length + copyCount <= StdioMaxRequestBytes)
+                    buffer.Write(chunk, pos, copyCount);
+                else
+                    oversized = true;
+            }
+            if (nl >= 0)
+            {
+                pos += nl + 1;
+                return (true, oversized);
+            }
+            pos = avail;
+        }
+    }
+
+    private static SKBitmap DecodeRequestAndBitmap(string rawRequestPath, ref string phase)
+    {
+        phase = "request";
+        using var request = LockedFile.Open(rawRequestPath);
+        byte[] bytes = ReadBounded(request.Stream, 64 * 1024);
+        _ = new UTF8Encoding(false, true).GetString(bytes);
+        using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4 });
+        if (json.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException();
+        int keys = 0;
+        bool protocol = false;
+        string? imagePath = null;
+        foreach (var item in json.RootElement.EnumerateObject())
+        {
+            keys++;
+            switch (item.Name)
+            {
+                case "protocol" when !protocol && item.Value.ValueKind == JsonValueKind.Number && item.Value.TryGetInt32(out int value) && value == 2:
+                    protocol = true;
+                    break;
+                case "imagePath" when imagePath is null && item.Value.ValueKind == JsonValueKind.String:
+                    imagePath = item.Value.GetString();
+                    break;
+                default: throw new InvalidDataException("Unknown, duplicate or invalid property.");
+            }
+        }
+        if (!protocol || imagePath is null || keys != 2) throw new InvalidDataException();
+        string fullImage = LockedFile.ValidatePath(imagePath);
+        if (!string.Equals(Path.GetDirectoryName(request.Path), Path.GetDirectoryName(fullImage), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Image must be beside request.");
+        phase = "image";
+        using var image = LockedFile.Open(fullImage);
+        if (image.Stream.Length is <= 0 or > 32 * 1024 * 1024) throw new InvalidDataException();
+        using var managed = new SKManagedStream(image.Stream, false);
+        using var codec = SKCodec.Create(managed) ?? throw new InvalidDataException("Invalid image.");
+        var info = codec.Info;
+        if (codec.EncodedFormat != SKEncodedImageFormat.Png || info.Width is <= 0 or > 2600 || info.Height is <= 0 or > 2600 || (long)info.Width * info.Height > 6_760_000)
+            throw new InvalidDataException("Invalid PNG dimensions.");
+        var bitmap = new SKBitmap(new SKImageInfo(info.Width, info.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+        try
+        {
+            if (codec.GetPixels(bitmap.Info, bitmap.GetPixels()) != SKCodecResult.Success)
+                throw new InvalidDataException("Incomplete PNG.");
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    private static byte[] DetectAndSerialize(SKBitmap bitmap, RapidOcr engine, string profile)
+    {
+        var result = engine.Detect(bitmap, RapidOcrOptions.PPOCRv6);
+        string text = result.StrRes;
+        bool truncated = text.Length > 8000;
+        if (truncated)
+        {
+            int length = char.IsHighSurrogate(text[7999]) ? 7999 : 8000;
+            text = text[..length];
+        }
+        var regions = new List<object>();
+        bool regionsTruncated = result.TextBlocks.Length > 96;
+        int textOffset = 0;
+        for (int i = 0; i < Math.Min(result.TextBlocks.Length, 96); i++)
+        {
+            var block = result.TextBlocks[i];
+            if (textOffset >= text.Length) { regionsTruncated = true; break; }
+            int regionLength = Math.Min(block.Text.Length, text.Length - textOffset);
+            if (!text.AsSpan(textOffset, regionLength).SequenceEqual(block.Text.AsSpan(0, regionLength))) throw new InvalidDataException("OCR text/block mapping mismatch.");
+            int regionStart = textOffset;
+            textOffset += block.Text.Length + Environment.NewLine.Length;
+            var points = result.TextBlocks[i].BoxPoints;
+            if (points.Length != 4) throw new InvalidDataException("OCR block polygon must have4 points.");
+            int left = Math.Clamp(points.Min(p => p.X), 0, bitmap.Width), right = Math.Clamp(points.Max(p => p.X), 0, bitmap.Width);
+            int top = Math.Clamp(points.Min(p => p.Y), 0, bitmap.Height), bottom = Math.Clamp(points.Max(p => p.Y), 0, bitmap.Height);
+            if (right <= left || bottom <= top) { regionsTruncated = true; continue; }
+            regions.Add(new { line = i, start = regionStart, length = regionLength, left = (double)left / bitmap.Width, top = (double)top / bitmap.Height,
+                width = (double)(right - left) / bitmap.Width, height = (double)(bottom - top) / bitmap.Height });
+        }
+        byte[] output = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            protocol = 2, engine = "RapidOcrNet", engineVersion = "4.2.0-winsight.1",
+            text, truncated, regions, regionsTruncated, languages = new[] { "zh-Hans-CN", "en-US" }, modelProfile = profile
+        });
+        if (output.Length > 128 * 1024) throw new InvalidDataException("Output limit exceeded.");
+        return output;
     }
 
     internal static byte[] ReadBounded(FileStream stream, int limit)
