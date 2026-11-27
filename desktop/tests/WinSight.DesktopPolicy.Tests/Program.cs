@@ -165,6 +165,76 @@ await Test("WS-SETTINGS save roundtrips accelerator, theme, trayClick and codeEd
     Check(backend.Settings.TrayClick == "window", "TrayClick did not persist.");
     Check(backend.Settings.CodeEditor == "vscode", "CodeEditor did not persist.");
 });
+await Test("WS-NPU FormatQualificationSummary formats per-modality routes and preserves plain-text fallback", () =>
+{
+    const string jsonStatus = """
+    {
+      "epoch": 2,
+      "providers": [
+        { "name": "CPUExecutionProvider", "state": "CPU default provider" },
+        { "name": "eg2_text_s256_npu", "state": "skipped: empirical gate rejected (cosine 0.75-0.80 < 0.999, margin collapse); using DirectML batched text" },
+        { "name": "ryzenai_npu_gate", "state": "VitisAI NPU (XDNA 2 AIE: 6128) ready, gated off for EmbeddingGemma FP32 graphs" }
+      ],
+      "graphs": [
+        { "graph": "model_text_d256.onnx", "eligible_candidate": "DirectML (GPU: 5390)", "last_execution": "DirectML (GPU: 5390)" },
+        { "graph": "model_text_s256.onnx", "eligible_candidate": "DirectML (GPU: 5390)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "vision_encoder_static_140.onnx", "eligible_candidate": "CPUExecutionProvider (Vision Encoder)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "model_image_s144.onnx", "eligible_candidate": "DirectML (GPU: 5390)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "audio_encoder_10s.onnx", "eligible_candidate": "CPUExecutionProvider (Conformer)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "model_audio_10s.onnx", "eligible_candidate": "DirectML (GPU: 5390)", "last_execution": "CPUExecutionProvider" }
+      ]
+    }
+    """;
+    var formatted = SettingsViewModel.FormatQualificationSummary(jsonStatus);
+    Check(formatted.Contains("文本主干 (model_text_d256.onnx): DirectML (GPU: 5390)", StringComparison.Ordinal), "Missing text route: " + formatted);
+    Check(!formatted.Contains("model_text_s256.onnx", StringComparison.Ordinal), "Fallback s256 graph should be elided: " + formatted);
+    Check(formatted.Contains("视觉编码 (vision_encoder_static_140.onnx): CPUExecutionProvider (Vision Encoder)", StringComparison.Ordinal), "Missing vision route: " + formatted);
+    Check(formatted.Contains("图像融合 (model_image_s144.onnx): DirectML (GPU: 5390)", StringComparison.Ordinal), "Missing image fusion route: " + formatted);
+    Check(formatted.Contains("音频编码 (audio_encoder_10s.onnx): CPUExecutionProvider (Conformer)", StringComparison.Ordinal), "Missing audio encoder route: " + formatted);
+    Check(formatted.Contains("音频融合 (model_audio_10s.onnx): DirectML (GPU: 5390)", StringComparison.Ordinal), "Missing audio fusion route: " + formatted);
+    Check(formatted.Contains("NPU 门禁说明: VitisAI NPU (XDNA 2 AIE: 6128)", StringComparison.Ordinal), "Missing NPU gate note: " + formatted);
+    Check(formatted.Contains("文本 NPU 说明: skipped:", StringComparison.Ordinal), "Missing text NPU gate note: " + formatted);
+    Check(SettingsViewModel.FormatQualificationSummary("plain backend verdict") == "plain backend verdict", "Plain-text status was modified.");
+    Check(SettingsViewModel.FormatQualificationSummary("  ")!.Contains("No qualification text", StringComparison.Ordinal), "Empty status missing default.");
+    Check(SettingsViewModel.FormatQualificationSummary("{broken-json") == "{broken-json", "Invalid JSON should fall back verbatim.");
+    return Task.CompletedTask;
+});
+await Test("WS-NPU FormatQualificationSummary prioritizes active X2 NPU text/vision routes and hides glue splits", () =>
+{
+    var npuStatus = """
+    {
+      "providers": [
+        { "name": "ryzenai_npu_gate", "state": "VitisAI NPU (XDNA 2 X2 A16W8: 6128) active for text & vision trunk DPU offload (cos >= 0.996); fusion on DirectML GPU" },
+        { "name": "eg2_text_s256_npu", "state": "active: VitisAI NPU (XDNA 2 X2 A16W8: 6128) running model_text_s256_npu_a16w8.onnx (cos >= 0.997)" }
+      ],
+      "graphs": [
+        { "graph": "model_text_s256_npu_a16w8.onnx", "eligible_candidate": "VitisAI NPU (XDNA 2 X2 A16W8: 6128)", "last_execution": "VitisAI NPU (XDNA 2 X2 A16W8: 6128)" },
+        { "graph": "model_text_d256.onnx", "eligible_candidate": "DirectML (GPU: 5390)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "vision_pre_140.onnx", "eligible_candidate": "CPUExecutionProvider (Vision Pre)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "vision_trunk_140_npu_a16w8.onnx", "eligible_candidate": "VitisAI NPU (XDNA 2 X2 A16W8: 6128)", "last_execution": "VitisAI NPU (XDNA 2 X2 A16W8: 6128)" },
+        { "graph": "vision_post_140.onnx", "eligible_candidate": "CPUExecutionProvider (Vision Post)", "last_execution": "CPUExecutionProvider" },
+        { "graph": "vision_encoder_static_140.onnx", "eligible_candidate": "CPUExecutionProvider (Vision Encoder)", "last_execution": "CPUExecutionProvider" }
+      ]
+    }
+    """;
+    var formatted = SettingsViewModel.FormatQualificationSummary(npuStatus);
+    Check(formatted.Contains("文本主干 (NPU) (model_text_s256_npu_a16w8.onnx): VitisAI NPU (XDNA 2 X2 A16W8: 6128)", StringComparison.Ordinal), "Missing NPU text route: " + formatted);
+    Check(formatted.Contains("视觉主干 (NPU) (vision_trunk_140_npu_a16w8.onnx): VitisAI NPU (XDNA 2 X2 A16W8: 6128)", StringComparison.Ordinal), "Missing NPU vision route: " + formatted);
+    Check(!formatted.Contains("vision_pre_140.onnx", StringComparison.Ordinal) && !formatted.Contains("vision_post_140.onnx", StringComparison.Ordinal), "Helper split graphs should be hidden: " + formatted);
+    Check(!formatted.Contains("model_text_d256.onnx", StringComparison.Ordinal) && !formatted.Contains("vision_encoder_static_140.onnx", StringComparison.Ordinal), "Superseded fallback graphs should be hidden: " + formatted);
+    return Task.CompletedTask;
+});
+await Test("WS-NPU ProbeNpuAsync handles OperationCanceledException without throwing", async () =>
+{
+    var backend = new SettingsBackend
+    {
+        GetEmbeddingInfoHandler = _ => Task.FromException<EmbeddingInfo>(new OperationCanceledException("host busy"))
+    };
+    var vm = new SettingsViewModel(backend);
+    await vm.ProbeNpuAsync();
+    Check(vm.NpuQualification.Contains("未能及时返回路由状态", StringComparison.Ordinal), "Expected busy-host message, got: " + vm.NpuQualification);
+    Check(!vm.NpuBusy && vm.CanProbeNpu, "ProbeNpuAsync left NpuBusy stuck true.");
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 
@@ -191,6 +261,7 @@ sealed class SettingsBackend : IDesktopBackend
     internal AppSettings Settings { get; private set; } = new() { Folders = ["C:/authorized"] };
     internal int Saves;
     internal Func<AppSettings, Task>? BeforeSave;
+    internal Func<CancellationToken, Task<EmbeddingInfo>>? GetEmbeddingInfoHandler;
     private static AppSettings Clone(AppSettings settings) => System.Text.Json.JsonSerializer.Deserialize<AppSettings>(System.Text.Json.JsonSerializer.Serialize(settings))!;
     public Task<AppSettings> LoadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(Clone(Settings));
     public async Task SaveSettingsAsync(AppSettings settings, CancellationToken cancellationToken = default)
@@ -203,6 +274,7 @@ sealed class SettingsBackend : IDesktopBackend
     public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task SetIndexingPausedAsync(bool paused, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<EngineStatus> GetStatusAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-    public Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    public Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default) =>
+        GetEmbeddingInfoHandler is not null ? GetEmbeddingInfoHandler(cancellationToken) : throw new NotSupportedException();
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

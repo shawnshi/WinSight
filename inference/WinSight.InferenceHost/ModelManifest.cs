@@ -409,7 +409,7 @@ internal sealed class ModelManifest : IDisposable
             throw new InvalidDataException($"Pinned modern platform model asset is empty: '{full}'.");
     }
 
-    private static bool HasReparseAncestor(string path)
+    internal static bool HasReparseAncestor(string path)
     {
         var current = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         while (!string.IsNullOrEmpty(current))

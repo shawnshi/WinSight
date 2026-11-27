@@ -14,7 +14,7 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 
 
 
-> **当前状态（2026-11）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成八大核心升级与全链路架构安全加固：
+> **当前状态（2026-11）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成九大核心升级与全链路架构安全加固：
 > 1. **即点即看高清预览**：主窗口与快捷搜索 HUD 共享 32 页解码位图 LRU + 128 项热预览结果缓存、邻近页后台自动预取（`PrefetchPreview`）、PDF `MemoryRandomAccessStream` 零临时文件内存渲染及 `--preview-stdio` 崩溃单次透明重连；
 > 2. **增量索引与存储紧凑治理**：`ReadFileHeadersByPathsAsync` 路径级精准查询消除小批次全表扫描、未变更文件零重解析短路、AC 电源 + 5 分钟空闲自动触发后台向量回填（`RunIdleBackfillTickAsync`）、`ix_segments_pending_vec` 覆盖部分索引加速游标回填，以及 `VACUUM` + `wal_checkpoint(TRUNCATE)` 物理回收 `.sqlite` 与 `.sqlite-wal` 磁盘空间；
 > 3. **语义向量生成全链路强化**：`RyzenAI` / `IntelOpenVINO` 静态图 `>256` token 重叠滑窗（保留 16 token 提示词头、步长 192）加权池化对齐 `1..8192` token 契约、`LegacyQ4` 动态轴符号签名保障硬件 EP 持续生效、`IHostEmbeddingService` 已验证身份缓存将热态检索 IPC 往返从 3 次降至 1 次、`WindowsChildJob.SetInteractiveBoost` 交互查询动态提升至 `Normal` 优先级、`[ThreadStatic]` 静态缓冲与 `MediaAudio.FillStaticAudioWindow` 静音尾帧掩码修复消除多模态 LOH 分配与尾部失真；
@@ -29,6 +29,10 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 >    - **S4（Office 提取与表格合并）**：`<= 16 MiB` 可寻址 Office 文档改为单次 `MemoryStream` 缓冲读；`GuardPackage` 对溢出安全倍率校验通过的 `word/media/`、`xl/media/`、`ppt/media/` 免解压扫描；`ReadSheets` 将无结构化字段 Excel 普通文本行按 `800` 字符 / `16` 行合并，并限制 `FieldsFromText` 横向空白匹配（`[^\S\r\n]*`）保持结构化字段按行隔离。
 >    - **S5（外置锚点表与 `mmap` 向量缓存）**：新增 `file_anchors` 外置表剥离 `files.info` 内 `_sourceAnchorsV1`（兼容只读双读、纯字段检索、`FindWords`、`CompactStorageAsync` 迁移与 `user_version=5` / MCP 桥）；引入引用计数安全的 `.vecbin` 内存映射存储（`MmapVectorStore` / `MmapLease`）、CoW 批量驱逐与 `vec_epoch` 失效校验（50,000 向量实测冷加载 `995.0 ms -> 23.7 ms`，托管堆留存 `39.52 MB -> 0.03 MB`）。
 >    - **预览与安装器/FFI 配套加固**：`SourcePreviewPane` 与 `PreviewGeometry` 支持适应整页/适应宽度双模式缩放；安装器（`WinSight.iss` / `Build-NativeInstaller.ps1`）升级与卸载前置终止残留后台进程并对锁定宿主/桥二进制自动改名替换；Rust `winsight-segmenter` / `winsight-tokenizer` FFI 释放边界增加 `catch_unwind` 与 64 MiB 词典上限校验。
+> 9. **AMD XDNA 2 NPU（VitisAI `target: X2`, `A16W8`）真机硬件执行与只读路径缓存暂存（v1.5.1）**：
+>    - `scripts/build-ryzenai-x2-npu-assets.py` 基于 RyzenAI FP32 权重生成自包含 opset 21 `A16W8` QDQ 静态图（`model_text_s256_npu_a16w8.onnx` 146 个 MatMul、`cos >= 0.997`；三段拆分视觉图 `vision_pre_140.onnx` + `vision_trunk_140_npu_a16w8.onnx` 112/112 MatMul、`cos >= 0.996` + `vision_post_140.onnx`），配套 WinML `1.8.62.0` 预编译 `X2` `.xmodel` 磁盘缓存（`eg2_text_s256_x2`、`eg2_vis_trunk_140_x2`）；
+>    - 新增 `EpPlacementPolicy` 统一图级放置策略：`auto` 模式保持 DirectML GPU 批量文本/融合 + XDNA 2 NPU 视觉主干异构并行，`npu` 模式将文本与视觉主干双路切换至 `VitisAI NPU (XDNA 2 X2 A16W8: 6128)`；
+>    - `ExecutionProviderManager.ResolveVitisX2Options` 自动将 `Program Files` 含空格/只读安装路径下的 `vaip_cache` 暂存至 `%LOCALAPPDATA%\WinSight\vaip_cache_stage`，设置页（`SettingsViewModel` / `SettingsPage`）同步提供 NPU/GPU 分工说明，已通过安装态 Windows PDH（`0x00016799`）硬件占用实测。
 > 采用 Inno Setup 7 标准交付统一形态 B 安装包（Shape B），自动感知 CPU 架构（`AuthenticAMD` vs `GenuineIntel`）按需条件安装。
 
 > **预览运行时与已知限制。** 本版本构建于 .NET 11 RC（`global.json`、`desktop/global.json` 与 `inference/global.json` 锚定 `11.0.100-rc.2.26504.105` 并配置 `rollForward: latestFeature` / `allowPrerelease: true`，项目属性配置 `<RollForward>LatestPatch</RollForward>`）：在 .NET 11 正式版发布并完成升级验证之前，请按预览版使用；`docs/native-migration/status.json` 的 `releaseApproved` 仍为 `false`。
@@ -108,7 +112,7 @@ WinSight/
 |-|-|
 |**运行时与 SDK**|**.NET 11 RC (`net11.0-windows10.0.26100.0`)**；桌面端、桥接器与推理宿主统一面向 Windows 11 RTM (`10.0.22000.0`) 及以上版本，构建开启 `RestorePackagesWithLockFile` 与 `<RollForward>LatestPatch</RollForward>`。|
 |**桌面 UI**|**Windows App SDK 2.5.1 (WinUI 3)**；原生 Mica Alt 与 DesktopAcrylic 材质合成，手写轻量 MVVM（零反射开销）。|
-|**向量嵌入模型**|**EmbeddingGemma-2 ONNX (q4 / fp32-static / int8-fp32 / d256)**；768 维单向量空间多模态对齐（`1..8192` token 契约，`RyzenAI` 采用动态分桶图 `model_text_d256.onnx` 支持 `batch<=8` 与 `32..256` 序列分桶，静态 256 图支持重叠滑窗池化，动态轴采用符号签名持续启用硬件 EP，全平台模型启用 `FileShare.Read` 防篡改锁）。|
+|**向量嵌入模型**|**EmbeddingGemma-2 ONNX (q4 / fp32-static / int8-fp32 / d256 / a16w8-npu)**；768 维单向量空间多模态对齐（`1..8192` token 契约，`RyzenAI` 采用动态分桶图 `model_text_d256.onnx` 支持 `batch<=8` 与 `32..256` 序列分桶，并新增 XDNA 2 `X2` `A16W8` 文本/视觉主干图 `model_text_s256_npu_a16w8.onnx` 与 `vision_pre/trunk/post_140.onnx` 配合 `vaip_cache` 预编译缓存只读路径自动暂存；静态 256 图支持重叠滑窗池化，动态轴采用符号签名持续启用硬件 EP，全平台模型启用 `FileShare.Read` 防篡改锁）。|
 |**向量检索引擎**|`.vecbin` `mmap` 内存映射直读（`MmapVectorStore`/`MmapLease` 引用计数生命周期 + `vec_epoch` 校验）配合 64 槽位 LOH-free 分块紧凑 Int8 标量量化增量向量池（`CompactVectorIndex`，Copy-on-Write 隔离 + **`Avx2` 预量化 Int8 内积加速**与 `inflightVectorWrites`/`vectorCacheSeq` 并发事务防陈旧缓存），按需回表水合仅提取 Top-K 命中上下文。|
 |**词法与倒排检索**|**Microsoft.Data.Sqlite 10.0.13** (WAL 模式，**`ReadWrite` / `ReadOnly` 双连接及纯只读 CLI 模式隔离** + `PRAGMA busy_timeout=5000`) + **FTS5**；`file_anchors` 外置表承接结构化来源锚点（兼容历史 `_sourceAnchorsV1` 双读），`fts` 负责拉丁词/精确标识符，`fts_seg` 负责中文分词与真实 BM25 词频计算。|
 |**双原生分词库**|**Rust CDylib 原生库**：`winsight_segmenter.dll` (jieba-rs 0.11.0) + `winsight_tokenizer.dll` (HuggingFace tokenizers rev `3012770`)。|
@@ -158,14 +162,14 @@ WinSight/
 ### 1. 终端用户安装使用
 
 * **现成安装包直接安装**：
-可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.5.1-x64-setup.exe`**](releases/WinSight-1.5.1-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.5.1-x64-setup.exe` 配合 `WinSight-1.5.1-x64-setup-1.bin` 单一数据卷，经跨宿主共享私有运行时、重复模型去重与固态流压缩优化后，5.31 GiB（5,442 MiB，485 文件）载荷压缩至 1.13 GiB / 1.21 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
+可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.5.1-x64-setup.exe`**](releases/WinSight-1.5.1-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.5.1-x64-setup.exe` 配合 `WinSight-1.5.1-x64-setup-1.bin` 单一数据卷，经跨宿主共享私有运行时、重复模型去重与固态流压缩优化后，7.01 GiB（7,181 MiB，493 文件）载荷压缩至 1.88 GiB / 2.01 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
 * **分卷校验和**：
-  * 主程序：`833219e7eb61547ebf9ae9392b2e34764b8e1f0678e458d89a2dd73459f205bd  WinSight-1.5.1-x64-setup.exe`
-  * 数据卷 1：`28f8abd9996750dd251b8128c80e7be97ef22d3fc19466a92269ecb51c378c6d  WinSight-1.5.1-x64-setup-1.bin`
+  * 主程序：`425897347d45fff2f8a96b1a36656a0322d24d2060084cc438c3ce85e93e2a32  WinSight-1.5.1-x64-setup.exe`
+  * 数据卷 1：`b06b7b105a24163e33583aa98f2c6f8599e0caf4c4755dc3c5270fb1fd969983  WinSight-1.5.1-x64-setup-1.bin`
 * **标准安装路径**：双击运行安装向导，默认安装至 **`C:\Program Files\WinSight`**。
 * **安装包特性与可选任务**：
 
-  * [x] **全模态模型开箱即用**：完整内置打包 11 个 EmbeddingGemma-2 向量权重文件 + 4 个 RapidOCR 文字定位与识别模型，安装即可直接体验毫秒级图文混搜与 GPU/DirectML 硬件加速，无需任何额外模型下载配置；
+  * [x] **全模态模型开箱即用**：完整内置打包 EmbeddingGemma-2 向量权重文件（含 AMD Ryzen AI 平台的 XDNA 2 `X2` `A16W8` 文本/视觉主干图及预编译 `.xmodel` 缓存）+ 4 个 RapidOCR 文字定位与识别模型，安装即可直接体验毫秒级图文混搜与 DirectML GPU / AMD XDNA 2 NPU 异构硬件加速，无需任何额外模型下载配置；
   * [x] 注入官方高保真多分辨率图标 (`WinSight.ico`)；
   * [x] 创建桌面快捷方式（默认不勾选，保持桌面整洁）；
   * [x] 将 WinSight 命令行工具自动添加至系统 PATH（勾选后可直接在任何终端键入 `winsight-native` 或 `winsight-mcp`）；
@@ -270,8 +274,8 @@ winsight-native diagnostics --data-dir "C:\MyData" --out "C:\MyData\diag.zip"
 
 项目在 GitHub Actions (`.github/workflows/ci.yml`) 的每次推送与 PR 中，自动执行源码布局安全扫描（`check-windows-source.py` + Rust `winsight-tokenizer` 测试）、全部 7 个交付可执行目标的锁定 Release 构建验证，以及下列合成桌面与无模型媒体测试运行（本地全量发布前另结合 `scripts/Test-NativeCI.ps1` 与 `WinSight.NativeMedia.Tests` 覆盖共 14 套独立测试）：
 
-1. **`WinSight.DesktopPolicy.Tests`**：验证热键语法解析、注册防冲突回滚、命令行参数解析（`--autostart`、`--data-dir`）。
-2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、BelowNormal 优先级控制、崩溃优雅重连、取消结算、`TextWindowing` 滑窗与 `ExtractWindows` 分桶签名对齐、`MediaAudio` SIMD 等价性与 `FillStaticAudioWindow` 静态掩码。
+1. **`WinSight.DesktopPolicy.Tests`**：验证热键语法解析、注册防冲突回滚、命令行参数解析（`--autostart`、`--data-dir`）以及设置页加速设备选项与 NPU/GPU 分工说明。
+2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、BelowNormal 优先级控制、崩溃优雅重连、取消结算、`EpPlacementPolicy` XDNA 2 NPU 路由策略与量化档位标签、`TextWindowing` 滑窗与 `ExtractWindows` 分桶签名对齐、`MediaAudio` SIMD 等价性与 `FillStaticAudioWindow` 静态掩码。
 3. **`WinSight.Runtime.Tests`**：验证滚动日志轮转、崩溃脱敏导出、`UpdateChecker` SSRF 阻断、硬件提供程序退避与 Job 清理、开机自启纠偏、文件锁互斥、设置持久化及 `MigrateIndexAsync` 序列化互斥。
 4. **`WinSight.Pause.Tests`**：验证索引暂停/恢复状态机、USN 日志补齐收敛、并发取消与句柄释放。
 5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与 `VACUUM` 读锁门控、`.vecbin` `mmap` 持久化与 CoW/代际失效、`file_anchors` 双读与迁移、只读模式零写入与索引计数、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、`ReconcileFileHeader`、`NeedsRebuild` 空指纹识别、死信封顶（`Attempts == 8`）与 `MIN(due_utc)` 回填调度。

@@ -770,15 +770,100 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     {
         try
         {
-            var info = await backend.GetEmbeddingInfoAsync();
-            var status = info.BackendStatus;
-            return string.IsNullOrWhiteSpace(status)
-                ? "No qualification text has been recorded yet; it appears after the NPU host loads a model."
-                : status;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var info = await backend.GetEmbeddingInfoAsync(cts.Token);
+            return FormatQualificationSummary(info.BackendStatus);
+        }
+        catch (OperationCanceledException)
+        {
+            return "推理宿主当前正忙于后台任务，未能及时返回路由状态，请稍后重试。";
         }
         catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException)
         {
             return "Qualification state unavailable: " + error.GetType().Name + ".";
+        }
+    }
+
+    internal static string FormatQualificationSummary(string? rawStatus)
+    {
+        if (string.IsNullOrWhiteSpace(rawStatus))
+            return "No qualification text has been recorded yet; it appears after the NPU host loads a model.";
+
+        if (!rawStatus.TrimStart().StartsWith('{'))
+            return rawStatus;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawStatus);
+            var root = doc.RootElement;
+            var lines = new List<string>();
+
+            if (root.TryGetProperty("graphs", out var graphs) && graphs.ValueKind == JsonValueKind.Array)
+            {
+                var graphEntries = new Dictionary<string, string>(StringComparer.Ordinal);
+                var graphOrder = new List<string>();
+                foreach (var item in graphs.EnumerateArray())
+                {
+                    var graphName = item.TryGetProperty("graph", out var g) ? g.GetString() ?? "" : "";
+                    if (string.IsNullOrEmpty(graphName) || graphName is "model_text_s256.onnx" or "vision_pre_140.onnx" or "vision_post_140.onnx")
+                        continue;
+
+                    var eligible = item.TryGetProperty("eligible_candidate", out var ec) ? ec.GetString() ?? "" : "";
+                    var lastExec = item.TryGetProperty("last_execution", out var le) ? le.GetString() ?? "" : "";
+                    var route = !string.IsNullOrWhiteSpace(lastExec) && !string.Equals(lastExec, "CPUExecutionProvider", StringComparison.OrdinalIgnoreCase)
+                        ? lastExec
+                        : (!string.IsNullOrWhiteSpace(eligible) ? eligible : lastExec);
+                    if (!string.IsNullOrWhiteSpace(route))
+                    {
+                        graphEntries[graphName] = route;
+                        graphOrder.Add(graphName);
+                    }
+                }
+
+                bool npuTextActive = graphEntries.TryGetValue("model_text_s256_npu_a16w8.onnx", out var npuTextRoute)
+                    && npuTextRoute.Contains("VitisAI", StringComparison.OrdinalIgnoreCase);
+                bool npuVisionActive = graphEntries.TryGetValue("vision_trunk_140_npu_a16w8.onnx", out var npuVisRoute)
+                    && npuVisRoute.Contains("VitisAI", StringComparison.OrdinalIgnoreCase);
+
+                foreach (var graphName in graphOrder)
+                {
+                    if (npuTextActive && graphName == "model_text_d256.onnx") continue;
+                    if (!npuTextActive && graphName == "model_text_s256_npu_a16w8.onnx") continue;
+                    if (npuVisionActive && graphName == "vision_encoder_static_140.onnx") continue;
+                    if (!npuVisionActive && graphName == "vision_trunk_140_npu_a16w8.onnx") continue;
+
+                    var label = graphName switch
+                    {
+                        "model_text_d256.onnx" => "文本主干",
+                        "model_text_s256_npu_a16w8.onnx" => "文本主干 (NPU)",
+                        "vision_encoder_static_140.onnx" => "视觉编码",
+                        "vision_trunk_140_npu_a16w8.onnx" => "视觉主干 (NPU)",
+                        "model_image_s144.onnx" => "图像融合",
+                        "audio_encoder_10s.onnx" => "音频编码",
+                        "model_audio_10s.onnx" => "音频融合",
+                        _ => graphName
+                    };
+                    lines.Add($"{label} ({graphName}): {graphEntries[graphName]}");
+                }
+            }
+
+            if (root.TryGetProperty("providers", out var providers) && providers.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var prov in providers.EnumerateArray())
+                {
+                    var name = prov.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    if (name is not ("ryzenai_npu_gate" or "eg2_text_s256_npu")) continue;
+                    var state = prov.TryGetProperty("state", out var s) ? s.GetString() ?? "" : "";
+                    if (!string.IsNullOrWhiteSpace(state))
+                        lines.Add(name == "ryzenai_npu_gate" ? $"NPU 门禁说明: {state}" : $"文本 NPU 说明: {state}");
+                }
+            }
+
+            return lines.Count > 0 ? string.Join(Environment.NewLine, lines) : rawStatus;
+        }
+        catch (JsonException)
+        {
+            return rawStatus;
         }
     }
 

@@ -29,14 +29,20 @@ internal sealed class EmbeddingEngine : IDisposable
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
-    internal bool SupportsBatchedText => hasRyzenD256Graph;
-    internal string QuantizationProfile => models.IsRyzenAI ? "fp32-static" : models.IsIntelOpenVINO ? "int8-fp32" : "q4";
+    internal bool SupportsBatchedText => hasRyzenD256Graph && !providers.IsRyzenNpuTextActive;
+    internal string QuantizationProfile => providers.IsRyzenNpuTextActive
+        ? "a16w8-npu"
+        : models.IsRyzenAI && providers.IsRyzenNpuVisionConfigured
+        ? "fp32-dml+a16w8-npu"
+        : models.IsRyzenAI ? "fp32-static" : models.IsIntelOpenVINO ? "int8-fp32" : "q4";
     internal bool TextLoaded => models.IsRyzenAI
-        ? (providers.Loaded("model_text_d256.onnx") || providers.Loaded("model_text_s256.onnx"))
+        ? (providers.Loaded("model_text_s256_npu_a16w8.onnx") || providers.Loaded("model_text_d256.onnx") || providers.Loaded("model_text_s256.onnx"))
         : models.IsIntelOpenVINO
         ? (providers.Loaded("model_text_d256.onnx") || providers.Loaded("model_text_q32.onnx"))
         : providers.Loaded("model_q4.onnx");
-    internal bool VisionLoaded => models.IsModernPlatform ? providers.Loaded("vision_encoder_static_140.onnx") : providers.Loaded("vision_encoder_q4.onnx");
+    internal bool VisionLoaded => models.IsModernPlatform
+        ? (providers.Loaded("vision_trunk_140_npu_a16w8.onnx") || providers.Loaded("vision_encoder_static_140.onnx"))
+        : providers.Loaded("vision_encoder_q4.onnx");
     internal bool AudioLoaded => models.IsModernPlatform ? providers.Loaded("audio_encoder_10s.onnx") : providers.Loaded("audio_encoder_q4.onnx");
     internal string Preference { get; }
     internal bool ProviderDownloadsAllowed { get; }
@@ -95,6 +101,10 @@ internal sealed class EmbeddingEngine : IDisposable
 
         if (models.IsRyzenAI)
         {
+            if (providers.IsRyzenNpuTextActive)
+            {
+                return EmbedTextStaticWindow(ids, "model_text_s256_npu_a16w8.onnx", graph32: null);
+            }
             if (hasRyzenD256Graph)
             {
                 return EmbedTextBucketedDynamic(ids);
@@ -170,6 +180,28 @@ internal sealed class EmbeddingEngine : IDisposable
                 errors[i] = $"{ex.GetType().Name}: {ex.Message}";
                 Console.Error.WriteLine($"Item {i} failed: {ex.GetType().Name}");
             }
+        }
+
+        if (models.IsRyzenAI && providers.IsRyzenNpuTextActive)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (errors[i] is not null || tokenized[i] is null) continue;
+                try
+                {
+                    var vec = EmbedTextStaticWindow(tokenized[i], "model_text_s256_npu_a16w8.onnx", graph32: null);
+                    for (int col = 0; col < Dimension; col++)
+                        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
+                            outputBytes.AsSpan((i * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
+                    or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
+                {
+                    errors[i] = $"{ex.GetType().Name}: {ex.Message}";
+                    Console.Error.WriteLine($"Item {i} failed: {ex.GetType().Name}");
+                }
+            }
+            return;
         }
 
         var accums = new float[count][];
@@ -363,7 +395,23 @@ internal sealed class EmbeddingEngine : IDisposable
                 NamedOnnxValue.CreateFromTensor("pixel_values", new DenseTensor<float>(staticPixels, new[] { 1, 1260, 768 })),
                 NamedOnnxValue.CreateFromTensor("pixel_position_ids", new DenseTensor<long>(staticPos, new[] { 1, 1260, 2 }))
             };
-            var res = providers.Run("vision_encoder_static_140.onnx", npuInputs, "image_features");
+            GraphResult res;
+            if (models.IsRyzenAI && providers.IsRyzenNpuVisionConfigured)
+            {
+                try
+                {
+                    res = EncodeVisionRyzenNpuSplit(npuInputs);
+                }
+                catch (Exception ex) when (ex is OnnxRuntimeException or InvalidDataException)
+                {
+                    Console.Error.WriteLine($"Vision NPU split fallback to CPU: {ex.GetType().Name}: {ex.Message}");
+                    res = providers.Run("vision_encoder_static_140.onnx", npuInputs, "image_features");
+                }
+            }
+            else
+            {
+                res = providers.Run("vision_encoder_static_140.onnx", npuInputs, "image_features");
+            }
             int tokenCount = validCount / 9;
             int expectedFloats = tokenCount * 512;
             if (res.Values.Length < expectedFloats)
@@ -382,6 +430,34 @@ internal sealed class EmbeddingEngine : IDisposable
         var validPatches = CountValidPatches(positions);
         if (validPatches <= 0 || validPatches % 9 != 0) throw new ArgumentException("Invalid unpadded vision patch count");
         return Encode("vision_encoder_q4.onnx", inputs, validPatches / 9);
+    }
+
+    private GraphResult EncodeVisionRyzenNpuSplit(NamedOnnxValue[] staticInputs)
+    {
+        string[] preOutputs = ["add_86", "cat_2", "unsqueeze_5", "expand", "unsqueeze", "_to_copy_3"];
+        var pre = providers.RunMultiOutput("vision_pre_140.onnx", staticInputs, preOutputs);
+
+        static DenseTensor<float> FloatTensor(ExecutionProviderManager.MultiTensorOutput t) =>
+            new(t.FloatValues ?? throw new InvalidDataException("Expected float tensor output"), t.Shape);
+        static DenseTensor<bool> BoolTensor(ExecutionProviderManager.MultiTensorOutput t) =>
+            new(t.BoolValues ?? throw new InvalidDataException("Expected bool tensor output"), t.Shape);
+
+        var trunkInputs = new[]
+        {
+            NamedOnnxValue.CreateFromTensor("add_86", FloatTensor(pre["add_86"])),
+            NamedOnnxValue.CreateFromTensor("cat_2", FloatTensor(pre["cat_2"])),
+            NamedOnnxValue.CreateFromTensor("unsqueeze_5", FloatTensor(pre["unsqueeze_5"])),
+            NamedOnnxValue.CreateFromTensor("expand", FloatTensor(pre["expand"]))
+        };
+        var trunk = providers.Run("vision_trunk_140_npu_a16w8.onnx", trunkInputs, "add_6590");
+
+        var postInputs = new[]
+        {
+            NamedOnnxValue.CreateFromTensor("add_6590", new DenseTensor<float>(trunk.Values, trunk.Shape)),
+            NamedOnnxValue.CreateFromTensor("unsqueeze", BoolTensor(pre["unsqueeze"])),
+            NamedOnnxValue.CreateFromTensor("_to_copy_3", FloatTensor(pre["_to_copy_3"]))
+        };
+        return providers.Run("vision_post_140.onnx", postInputs, "image_features");
     }
 
     internal float[] EncodeAudio(float[] features, bool[] mask, int frameCount)

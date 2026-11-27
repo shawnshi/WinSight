@@ -531,6 +531,31 @@ await Test("S3-TEXT-WINDOWING-AND-BATCHED-SIGNATURE-PARITY", () =>
         $"Dynamic text bucket signatures must track exact bucket shapes: '{dynText1}' vs '{dynText8}'.");
     return Task.CompletedTask;
 });
+await Test("NPU-PLACEMENT-POLICY rejects Q/DQ-only traces and accepts DPU subgraph compute", () =>
+{
+    var dir = Scenario("placement");
+    var qdqOnly = Path.Combine(dir, "qdq-only.json");
+    File.WriteAllText(qdqOnly, """
+    [
+      {"cat":"Node","args":{"provider":"VitisAIExecutionProvider","op_name":"QuantizeLinear"}},
+      {"cat":"Node","args":{"provider":"VitisAIExecutionProvider","op_name":"DequantizeLinear"}},
+      {"cat":"Node","args":{"provider":"CPUExecutionProvider","op_name":"MatMul"}}
+    ]
+    """);
+    Check(!EpPlacementPolicy.HasComputePlacement(qdqOnly, "VitisAIExecutionProvider"),
+        "Q/DQ-only placement must NOT qualify as real NPU compute offload.");
+
+    var dpuActive = Path.Combine(dir, "dpu-active.json");
+    File.WriteAllText(dpuActive, """
+    [
+      {"cat":"Node","args":{"provider":"VitisAIExecutionProvider","op_name":"QuantizeLinear"}},
+      {"cat":"Node","args":{"provider":"VitisAIExecutionProvider","op_name":"VitisAIExecutionProvider_12345_0"}}
+    ]
+    """);
+    Check(EpPlacementPolicy.HasComputePlacement(dpuActive, "VitisAIExecutionProvider"),
+        "DPU subgraph execution must qualify as real NPU compute offload.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {
