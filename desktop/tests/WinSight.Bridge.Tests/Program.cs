@@ -333,6 +333,10 @@ await using (var policyBridge = new StdioBridge(bridge, policyDb, policyData, ex
     await policyBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-enabled", version = "1" } });
     var policyStatus = (await policyBridge.Tool("get_index_status", new { })).GetProperty("result").GetProperty("status");
     Check("mcp policy status counts only authorized files", policyStatus.GetProperty("fileCount").GetInt32() == 1, policyStatus.ToString());
+    Check("mcp policy status GROUP BY counts exact authorized chunks and sorted modalities",
+        policyStatus.GetProperty("chunkCount").GetInt64() >= 2
+        && policyStatus.GetProperty("modalities").EnumerateArray().Select(e => e.GetString()).SequenceEqual(["none", "text"]),
+        policyStatus.ToString());
     var policyHits = Hits(await policyBridge.Tool("search_files", new { query = "POLICYNEEDLE2026", topK = 10 }));
     Check("mcp policy search enforces Folders/Skipped/SkipTypes", policyHits.Length == 1 && Path.GetFileName(policyHits[0].GetProperty("path").GetString()!) == "keep.txt", policyHits.Length.ToString());
     Check("mcp policy read allows kept file", Code(await policyBridge.Tool("read_file_context", new { path = policyKeep })) is null);

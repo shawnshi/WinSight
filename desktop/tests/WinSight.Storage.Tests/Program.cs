@@ -1015,6 +1015,200 @@ await Test("PHASE3-COMPACT-VACUUM-WITH-CONCURRENT-READERS", async () =>
     Check(status.Done == 10, $"Expected 10 remaining done files after compaction, got {status.Done}.");
 });
 
+await Test("SLICE3-REBUILD-CRASH-JOURNAL-RECOVERY", async () =>
+{
+    var dir = Path.Combine(root, "rebuild-crash-recover");
+    Directory.CreateDirectory(dir);
+    var gen = "gen-crash-1";
+    var liveDb = Path.Combine(dir, "index.sqlite");
+    var prevDir = Path.Combine(dir, "pre-" + gen);
+    var stageDir = Path.Combine(dir, "rebuild", gen);
+    Directory.CreateDirectory(prevDir);
+    Directory.CreateDirectory(stageDir);
+
+    await using (var prevRepo = new SqliteIndexRepository(Path.Combine(prevDir, "index.sqlite")))
+    {
+        await prevRepo.InitializeAsync();
+        await prevRepo.UpsertFileAsync(SampleFile("C:/recover/keep.txt", "restored needle from previous index"));
+    }
+    SqliteConnection.ClearAllPools();
+
+    // Simulate interrupted swap: previous backup exists, staged file still present, live index missing.
+    await File.WriteAllTextAsync(Path.Combine(stageDir, "index.sqlite"), "partial");
+    await File.WriteAllTextAsync(Path.Combine(dir, "rebuild-switch.json"),
+        System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Generation = gen,
+            StagingRoot = stageDir,
+            PreviousDirectory = prevDir,
+            DbNames = new[] { "index.sqlite" }
+        }));
+
+    await using var recoveredRepo = new SqliteIndexRepository(liveDb);
+    await recoveredRepo.InitializeAsync();
+    Check(!File.Exists(Path.Combine(dir, "rebuild-switch.json")), "Switch journal must be cleared after crash recovery.");
+    var hits = await recoveredRepo.KeywordSearchAsync("restored", 5);
+    Check(hits.Count == 1, $"Expected restored index to serve pre-switch file, hits={hits.Count}.");
+});
+
+await Test("S1 readOnly mode skips task mutation and GetSegmentVectorCountsAsync matches exact parity", async () =>
+{
+    var dbPath = Db("s1-readonly-counts");
+    await using (var rw = new SqliteIndexRepository(dbPath))
+    {
+        await rw.InitializeAsync();
+        await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        await rw.UpsertFileAsync(new(0, "C:/s1/mixed.txt", "doc", 10, 1, "done", null, null,
+        [
+            new("chunk", "text", 1, null, "embedded-chunk", Unit(0)),
+            new("chunk", "none", 2, null, "pending-chunk", null),
+            new("page", "none", 3, null, "", null) // whitespace-only excerpt is non-embeddable
+        ]));
+        var now = DateTimeOffset.UtcNow;
+        await rw.EnqueueIndexTaskAsync(new("C:/s1/running.txt", "C:/s1", false, "Add", null, "Running", 1, now, now, "test"));
+    }
+
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    var counts = await ro.GetSegmentVectorCountsAsync();
+    Check(counts.EmbeddedSegments == 1 && counts.TotalSegments == 2,
+        $"Expected EmbeddedSegments=1 TotalSegments=2, got Embedded={counts.EmbeddedSegments} Total={counts.TotalSegments}.");
+
+    using var raw = Open(dbPath);
+    Check(Convert.ToString(Scalar(raw, "SELECT state FROM index_tasks WHERE path='C:/s1/running.txt'")) == "Running",
+        "ReadOnly initialization must not mutate Running index_tasks rows.");
+});
+
+await Test("S2 ReadFileReconcileHeadersAsync and batched SaveBackfilledVectorsAsync", async () =>
+{
+    var dbPath = Db("s2-reconcile-batch");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.UpsertFileAsync(new(0, "C:/s2/has-both.pdf", "pdf", 100, 10, "partial", "1 embedding errors: timeout",
+        "{\"sourceSha256V1\":\"abc\",\"sourceRevision\":\"office-source-units-v1\",\"indexRoot\":\"C:/s2\"}",
+        [new("page", "none", 1, null, "page one text", null)]));
+    await repo.UpsertFileAsync(new(0, "C:/s2/no-rev.txt", "doc", 50, 20, "partial", "1 embedding errors: timeout",
+        "{\"indexRoot\":\"C:/s2\"}",
+        [new("chunk", "none", 1, null, "body text", null)]));
+
+    var reconcile = (await repo.ReadFileReconcileHeadersAsync()).ToDictionary(h => h.Path);
+    Check(reconcile["C:/s2/has-both.pdf"].HasSourceSha256 && reconcile["C:/s2/has-both.pdf"].HasLegacyOfficeRev,
+        "Reconcile header missing HasSourceSha256/HasLegacyOfficeRev flags.");
+    Check(!reconcile["C:/s2/no-rev.txt"].HasSourceSha256 && !reconcile["C:/s2/no-rev.txt"].HasLegacyOfficeRev,
+        "Reconcile header false positive on plain indexRoot info.");
+
+    var pending = await repo.ReadPendingEmbeddingSegmentsAsync(16, 0);
+    Check(pending.Count == 2, $"Expected 2 pending segments, got {pending.Count}.");
+    await repo.SaveBackfilledVectorsAsync(pending.Select(p => new SegmentVectorUpdate(p.Id, p.FileId, Unit(0))).ToArray());
+
+    var f1 = await repo.GetFileAsync("C:/s2/has-both.pdf");
+    var f2 = await repo.GetFileAsync("C:/s2/no-rev.txt");
+    Check(f1?.State == "done" && f2?.State == "done", "Batched SaveBackfilledVectorsAsync did not promote both partial files to done.");
+});
+
+await Test("S5.1 file_anchors migration from legacy _sourceAnchorsV1", async () =>
+{
+    var dbPath = Db("s5-anchors-migration");
+    await using (var rw = new SqliteIndexRepository(dbPath))
+    {
+        await rw.InitializeAsync();
+        await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        await rw.UpsertFileAsync(new(0, "C:/s5/legacy.docx", "doc", 10, 1, "done", null, "{\"indexRoot\":\"C:/s5\"}", []));
+    }
+
+    using (var sql = Open(dbPath))
+    {
+        long fid = Convert.ToInt64(Scalar(sql, "SELECT id FROM files WHERE path='C:/s5/legacy.docx'"));
+        Sql(sql, $"INSERT INTO segments(id,file,kind,modality,loc,loc_end,excerpt,vec) VALUES(5001,{fid},'chunk','text',1,1,'legacy body',NULL);");
+        var legacyInfo = "{\"indexRoot\":\"C:/s5\",\"_sourceAnchorsV1\":{\"5001\":{\"Location\":{\"Type\":\"paragraph\",\"Page\":null,\"Paragraph\":7,\"Fields\":[]},\"Channel\":\"body\",\"Fields\":[]}}}";
+        using var cmd = sql.CreateCommand();
+        cmd.CommandText = "UPDATE files SET info=$info WHERE id=$id";
+        cmd.Parameters.AddWithValue("$info", legacyInfo);
+        cmd.Parameters.AddWithValue("$id", fid);
+        cmd.ExecuteNonQuery();
+    }
+
+    await using (var rw2 = new SqliteIndexRepository(dbPath))
+    {
+        await rw2.InitializeAsync();
+        var beforeMigrate = await rw2.GetFileAsync("C:/s5/legacy.docx");
+        Check(beforeMigrate?.Segments.Any(s => s.Source?.Location.Paragraph == 7) == true,
+            "Dual-read failed for legacy _sourceAnchorsV1 in files.info.");
+        await rw2.CompactStorageAsync();
+    }
+
+    using (var sql = Open(dbPath))
+    {
+        var infoAfter = Scalar(sql, "SELECT info FROM files WHERE path='C:/s5/legacy.docx'") as string;
+        var faAfter = Scalar(sql, "SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path='C:/s5/legacy.docx')") as string;
+        Check(infoAfter is not null && !infoAfter.Contains("_sourceAnchorsV1", StringComparison.Ordinal),
+            "CompactStorageAsync did not strip _sourceAnchorsV1 from files.info.");
+        Check(faAfter is not null && faAfter.Contains("\"Paragraph\":7", StringComparison.Ordinal) && !faAfter.Contains("\"Page\":null", StringComparison.Ordinal),
+            "CompactStorageAsync did not migrate normalized anchor into file_anchors.");
+    }
+
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    var afterMigrate = await ro.GetFileAsync("C:/s5/legacy.docx");
+    Check(afterMigrate?.Segments.Any(s => s.Source?.Location.Paragraph == 7) == true,
+        "Post-migration read from file_anchors failed.");
+});
+
+await Test("S5.2 .vecbin mmap persistence, CoW patching, search parity, and deterministic cleanup", async () =>
+{
+    var dbPath = Db("s5-vecbin-mmap");
+    var vecBinPath = dbPath + ".vecbin";
+    var files = new[]
+    {
+        ("C:/vec/alpha.txt", "alpha topic", Unit(0)),
+        ("C:/vec/beta.txt", "beta topic", Unit(1)),
+        ("C:/vec/gamma.txt", "gamma topic", Unit(2))
+    };
+
+    await using (var rw = new SqliteIndexRepository(dbPath))
+    {
+        await rw.InitializeAsync();
+        await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        foreach (var (p, txt, vec) in files)
+            await rw.UpsertFileAsync(SampleFile(p, txt, vec));
+
+        using var buildSnap = await rw.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+        Check(buildSnap.Vectors is not null && buildSnap.Vectors.HasMmapBacking, "Expected .vecbin save + mmap reload on initial build.");
+        Check(File.Exists(vecBinPath), "Expected .vecbin sidecar file on disk.");
+    }
+
+    // Reopen fresh writable repo: must mmap directly from .vecbin, survive CoW removal & update, and release handles on DisposeAsync.
+    await using (var rw2 = new SqliteIndexRepository(dbPath))
+    {
+        await rw2.InitializeAsync();
+        using var coldMmapSnap = await rw2.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+        Check(coldMmapSnap.Vectors is not null && coldMmapSnap.Vectors.HasMmapBacking && coldMmapSnap.Vectors.Count == 3,
+            "Fresh repository did not reuse .vecbin mmap.");
+
+        var searchSvc = new SearchService(rw2, new FakeEmbedding());
+        var resBefore = await searchSvc.SearchAsync(new("query", Limit: 5, Mode: SearchMode.Semantic));
+        Check(resBefore.Hits.Count > 0 && resBefore.Hits[0].Path == "C:/vec/alpha.txt", "Unexpected semantic top hit before CoW patch.");
+
+        await rw2.DeleteFileAsync("C:/vec/alpha.txt");
+        var resAfter = await searchSvc.SearchAsync(new("query", Limit: 5, Mode: SearchMode.Semantic));
+        Check(!resAfter.Hits.Any(h => h.Path == "C:/vec/alpha.txt"), "Deleted path still surfaced from mmap vector index.");
+    }
+
+    // ReadOnly repo detects vec_epoch mismatch against stale .vecbin and falls back cleanly without failing search.
+    await using (var ro = new SqliteIndexRepository(dbPath, readOnly: true))
+    {
+        await ro.InitializeAsync();
+        var roSearch = new SearchService(ro, new FakeEmbedding());
+        var roRes = await roSearch.SearchAsync(new("query", Limit: 5, Mode: SearchMode.Semantic));
+        Check(!roRes.Hits.Any(h => h.Path == "C:/vec/alpha.txt"), "ReadOnly repo served stale .vecbin after vec_epoch advance.");
+    }
+
+    SqliteConnection.ClearAllPools();
+    File.Delete(vecBinPath);
+    Check(!File.Exists(vecBinPath), ".vecbin could not be deleted after repository disposal (mmap handle leak).");
+});
+
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

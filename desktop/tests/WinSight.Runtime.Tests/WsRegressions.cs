@@ -563,6 +563,94 @@ internal static class WsRegressions
                 }
             }
         });
+
+        await test("SLICE1-PLAIN-TEXT-CODE-PREVIEW-AND-SNAPSHOT-HEAL", async () =>
+        {
+            string s1Root = Path.Combine(root, "slice1-heal");
+            string srcDir = Path.Combine(s1Root, "docs");
+            string codeDir = Path.Combine(s1Root, "code");
+            string dataDir = Path.Combine(s1Root, "data");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(codeDir);
+            Directory.CreateDirectory(dataDir);
+
+            string mdPath = Path.Combine(srcDir, "plain.md");
+            string csPath = Path.Combine(codeDir, "Program.cs");
+            string emptyDocx = Path.Combine(srcDir, "empty.docx");
+            string pdfPath = Path.Combine(srcDir, "legacy.pdf");
+
+            await File.WriteAllTextAsync(mdPath, "Plain markdown body " + new string('X', 2000));
+            await File.WriteAllTextAsync(csPath, "public class Demo { public int Value => 42; }");
+            await File.WriteAllTextAsync(pdfPath, "%PDF-1.4\n%fake\n");
+            using (var zip = System.IO.Compression.ZipFile.Open(emptyDocx, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                static void AddEntry(System.IO.Compression.ZipArchive archive, string name, string xml)
+                {
+                    using var sw = new StreamWriter(archive.CreateEntry(name).Open(), System.Text.Encoding.UTF8);
+                    sw.Write(xml);
+                }
+                AddEntry(zip, "[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>");
+                AddEntry(zip, "_rels/.rels", "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>");
+                AddEntry(zip, "word/document.xml", "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>");
+            }
+
+            await new JsonSettingsStore(Path.Combine(dataDir, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [srcDir],
+                CodeFolders = [codeDir],
+                BackgroundIndexingEnabled = false
+            });
+
+            var docRepoPath = Path.Combine(dataDir, "index", "index.sqlite");
+            var codeRepoPath = Path.Combine(dataDir, "index", "code.sqlite");
+            await using (var docRepo = new SqliteIndexRepository(docRepoPath))
+            await using (var codeRepo = new SqliteIndexRepository(codeRepoPath))
+            {
+                await docRepo.InitializeAsync();
+                await codeRepo.InitializeAsync();
+
+                var indexer = new IndexingService(docRepo, new ContentExtractor(), null, null, null, null, allowDeferredStages: true);
+                await indexer.IndexPathsAsync([srcDir], [emptyDocx], code: false);
+                var docxRow = await docRepo.GetFileAsync(emptyDocx);
+                Require(docxRow is not null && docxRow.Info is not null && docxRow.Info.Contains("\"sourceSha256V1\"", StringComparison.Ordinal),
+                    "Empty-text skipped .docx must still store sourceSha256V1.");
+
+                var mdFi = new FileInfo(mdPath);
+                await docRepo.UpsertFileAsync(new IndexedFile(0, mdPath, "doc", mdFi.Length, (mdFi.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds,
+                    "done", null, "{\"title\":\"plain\"}", [new("chunk", "none", 1, null, "Plain markdown excerpt")]));
+
+                var csFi = new FileInfo(csPath);
+                await codeRepo.UpsertFileAsync(new IndexedFile(0, csPath, "code", csFi.Length, (csFi.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds,
+                    "done", null, "{\"title\":\"Program.cs\"}", [new("lines", "text", 1, 1, "public class Demo")]));
+
+                var pdfFi = new FileInfo(pdfPath);
+                await docRepo.UpsertFileAsync(new IndexedFile(0, pdfPath, "pdf", pdfFi.Length, (pdfFi.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds,
+                    "done", null, "{\"title\":\"legacy\"}", [new("page", "text", 1, 1, "pdf page 1")]));
+
+                var queue = new IncrementalIndexQueue(docRepo);
+                await queue.InitializeAsync();
+                await queue.ReconcileRootAsync(srcDir, false, force: true);
+                var pdfTask = await docRepo.GetTaskAsync(FilePolicy.Normalize(pdfPath));
+                Require(pdfTask is not null, "Legacy .pdf missing sourceSha256V1 must be queued for snapshot upgrade.");
+            }
+
+            await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: false));
+            var mdHits = await backend.SearchAsync(new SearchRequest("Plain markdown", Mode: SearchMode.Keyword));
+            Require(mdHits.Hits.Count >= 1, "Expected plain.md hit.");
+            await using (var mdPrev = await backend.PreviewSourceAsync(mdHits.Hits[0]))
+            {
+                Require(mdPrev.SourceCurrent && !mdPrev.Notice.Contains("指纹已变更", StringComparison.Ordinal) && mdPrev.Excerpt.Contains("Plain markdown body", StringComparison.Ordinal),
+                    $"Plain markdown without sourceSha256V1 must verify via size+mtime and load 24KB text. Notice={mdPrev.Notice}");
+            }
+
+            var codeHits = await backend.SearchAsync(new SearchRequest("code: Demo", Mode: SearchMode.Keyword, Kind: "code"));
+            Require(codeHits.Hits.Count >= 1, "Expected Program.cs hit.");
+            await using (var csPrev = await backend.PreviewSourceAsync(codeHits.Hits[0], code: true))
+            {
+                Require(csPrev.SourceCurrent && !csPrev.Notice.Contains("指纹已变更", StringComparison.Ordinal) && csPrev.Excerpt.Contains("Value => 42", StringComparison.Ordinal),
+                    $"Code file without sourceSha256V1 must verify via size+mtime and load instant text. Notice={csPrev.Notice}");
+            }
+        });
     }
 
     private sealed class BlockingFirstCallEmbeddings(string profileId) : IEmbeddingService

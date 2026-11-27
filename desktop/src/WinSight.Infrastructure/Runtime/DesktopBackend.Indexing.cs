@@ -243,6 +243,9 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
+        Interlocked.Increment(ref activeNewFileIndexWaiting);
+        try
+        {
         await indexing.RunAsync(async token =>
         {
             if (Volatile.Read(ref migrationRunning) != 0) return;
@@ -380,6 +383,11 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                 }
             }
         }, linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref activeNewFileIndexWaiting);
+        }
     }
 
 public async Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, CancellationToken cancellationToken = default)

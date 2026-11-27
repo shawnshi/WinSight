@@ -25,28 +25,44 @@ internal static class OfficeDocumentExtractor
     internal static ExtractionResult Read(Stream stream, string extension, string title,
         DocumentExtractionOptions options, CancellationToken token)
     {
-        GuardPackage(stream, token);
-        var output = new Collector(token);
-        int? sourceUnits = null;
-        var settings = new OpenSettings { MaxCharactersInPart = 8L << 20 };
-        switch (extension)
+        Stream packageStream = stream;
+        MemoryStream? buffered = null;
+        if (stream.CanSeek && stream.Length is > 0 and <= 16L << 20)
         {
-            case "docx":
-                using (var doc = WordprocessingDocument.Open(stream, false, settings)) ReadWord(doc, options, output);
-                break;
-            case "pptx":
-                using (var doc = PresentationDocument.Open(stream, false, settings)) sourceUnits = ReadSlides(doc, output);
-                break;
-            case "xlsx":
-                using (var doc = SpreadsheetDocument.Open(stream, false, settings)) ReadSheets(doc, output);
-                break;
-            default: throw new ArgumentException("Unsupported Office package.", nameof(extension));
+            buffered = new MemoryStream(checked((int)stream.Length));
+            stream.CopyTo(buffered);
+            buffered.Position = 0;
+            packageStream = buffered;
         }
-        if (output.Secret) return new([], "skipped", "Content holds a private key or NUL characters.");
-        return new(output.Segments, output.Partial ? "partial" : output.Segments.Count == 0 ? "skipped" : "done",
-            output.Partial ? string.Join(" ", output.Problems.Order()) : output.Segments.Count == 0 ? "No searchable Office text." : null,
-            JsonSerializer.Serialize(new { title, sourceRevision = Identity(options), segments = output.Segments.Count, sourceUnits, nativeVisualEligible = extension == "pptx",
-                visualCoverage = extension == "pptx" ? "not-rendered; text/tables/notes only" : "not-applicable" }));
+        try
+        {
+            GuardPackage(packageStream, token);
+            var output = new Collector(token);
+            int? sourceUnits = null;
+            var settings = new OpenSettings { MaxCharactersInPart = 8L << 20 };
+            switch (extension)
+            {
+                case "docx":
+                    using (var doc = WordprocessingDocument.Open(packageStream, false, settings)) ReadWord(doc, options, output);
+                    break;
+                case "pptx":
+                    using (var doc = PresentationDocument.Open(packageStream, false, settings)) sourceUnits = ReadSlides(doc, output);
+                    break;
+                case "xlsx":
+                    using (var doc = SpreadsheetDocument.Open(packageStream, false, settings)) ReadSheets(doc, output);
+                    break;
+                default: throw new ArgumentException("Unsupported Office package.", nameof(extension));
+            }
+            if (output.Secret) return new([], "skipped", "Content holds a private key or NUL characters.");
+            return new(output.Segments, output.Partial ? "partial" : output.Segments.Count == 0 ? "skipped" : "done",
+                output.Partial ? string.Join(" ", output.Problems.Order()) : output.Segments.Count == 0 ? "No searchable Office text." : null,
+                JsonSerializer.Serialize(new { title, sourceRevision = Identity(options), segments = output.Segments.Count, sourceUnits, nativeVisualEligible = extension == "pptx",
+                    visualCoverage = extension == "pptx" ? "not-rendered; text/tables/notes only" : "not-applicable" }));
+        }
+        finally
+        {
+            buffered?.Dispose();
+        }
     }
 
     private static void GuardPackage(Stream stream, CancellationToken token)
@@ -204,6 +220,15 @@ internal static class OfficeDocumentExtractor
                     if (isXmlPart)
                     {
                         ParseXmlEntry(entry, collectTargets: false);
+                    }
+                    else if ((entry.FullName.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
+                            || entry.FullName.StartsWith("xl/media/", StringComparison.OrdinalIgnoreCase)
+                            || entry.FullName.StartsWith("ppt/media/", StringComparison.OrdinalIgnoreCase))
+                        && entry.CompressedLength > 0 && entry.Length > 0
+                        && entry.CompressedLength >= (entry.Length + 19L) / 20L
+                        && packageBudget[0] >= entry.Length)
+                    {
+                        packageBudget[0] -= entry.Length;
                     }
                     else
                     {
@@ -426,6 +451,24 @@ internal static class OfficeDocumentExtractor
             Dictionary<int, string> headers = [];
             int inferredRow = 0;
             var sheetRoot = worksheet.Worksheet ?? throw new InvalidDataException("XLSX worksheet has no XML root.");
+            const int CoalesceSheetChars = 800;
+            const int CoalesceSheetRows = 16;
+            var plainBuffer = new StringBuilder();
+            int plainRowFirst = 0, plainRowLast = 0, plainMinCol = int.MaxValue, plainMaxCol = 0, plainRowCount = 0;
+
+            void FlushPlainRows()
+            {
+                if (plainRowCount == 0 || output.Full) { plainBuffer.Clear(); plainRowCount = 0; return; }
+                var range = $"{ColumnName(plainMinCol)}{plainRowFirst}:{ColumnName(plainMaxCol)}{plainRowLast}";
+                output.Add(plainBuffer.ToString(), new(new("sheet", Sheet: name, Range: range), "table", null), "cells", plainRowFirst, plainRowLast);
+                plainBuffer.Clear();
+                plainRowFirst = 0;
+                plainRowLast = 0;
+                plainMinCol = int.MaxValue;
+                plainMaxCol = 0;
+                plainRowCount = 0;
+            }
+
             foreach (var row in sheetRoot.Descendants<S.Row>())
             {
                 output.Check();
@@ -457,9 +500,30 @@ internal static class OfficeDocumentExtractor
                     headers = new(cells);
                 var labels = cells.Keys.Select(c => headers.GetValueOrDefault(c, ColumnName(c))).ToArray();
                 var (text, fields) = RowContext(labels, cells.Values.ToArray());
-                var range = $"{ColumnName(cells.Keys.First())}{rowIndex}:{ColumnName(cells.Keys.Last())}{rowIndex}";
-                output.Add(text, new(new("sheet", Sheet: name, Range: range), "table", fields), "cells", rowIndex);
+                int firstCol = cells.Keys.First();
+                int lastCol = cells.Keys.Last();
+                bool hasStructuredFields = fields.Count > 0 || DocumentSearchQuery.FieldsFromText(text).Count > 0;
+                if (hasStructuredFields)
+                {
+                    FlushPlainRows();
+                    var range = $"{ColumnName(firstCol)}{rowIndex}:{ColumnName(lastCol)}{rowIndex}";
+                    output.Add(text, new(new("sheet", Sheet: name, Range: range), "table", fields), "cells", rowIndex);
+                }
+                else
+                {
+                    if (plainRowCount > 0 && (plainBuffer.Length + 1 + text.Length > CoalesceSheetChars || plainRowCount >= CoalesceSheetRows))
+                        FlushPlainRows();
+                    if (output.Full) break;
+                    if (plainRowCount == 0) plainRowFirst = rowIndex;
+                    else plainBuffer.Append('\n');
+                    plainRowLast = rowIndex;
+                    plainMinCol = Math.Min(plainMinCol, firstCol);
+                    plainMaxCol = Math.Max(plainMaxCol, lastCol);
+                    plainRowCount++;
+                    plainBuffer.Append(text);
+                }
             }
+            FlushPlainRows();
             if (headers.Count == 0) output.Omit("Worksheet header context could not be established; columns use original cell letters.");
         }
     }
@@ -538,7 +602,7 @@ internal static class OfficeDocumentExtractor
         private int characters;
         internal void Check() => token.ThrowIfCancellationRequested();
         internal void Omit(string reason) => Problems.Add(reason);
-        internal void Add(string text, SourceAnchor source, string kind, int location)
+        internal void Add(string text, SourceAnchor source, string kind, int location, int? locationEnd = null)
         {
             Check();
             if (text.Contains("PRIVATE KEY-----", StringComparison.Ordinal) || text.Contains('\0')) { Secret = true; return; }
@@ -547,6 +611,7 @@ internal static class OfficeDocumentExtractor
             if (fields.Length > 64) Omit("Structured fields exceeded64 per source unit; full text remains searchable.");
             source = source with { Fields = fields.Take(64).ToArray() };
             if (Full) { Omit("Office source-unit/character limit reached."); return; }
+            int endLoc = locationEnd ?? location;
             for (int offset = 0; offset < text.Length;)
             {
                 if (Full) { Omit("Office source-unit/character limit reached."); break; }
@@ -554,7 +619,7 @@ internal static class OfficeDocumentExtractor
                 if (length > 0 && char.IsHighSurrogate(text[offset + length - 1])) length--;
                 if (length <= 0) { Omit("Office character limit reached."); break; }
                 var excerpt = text.Substring(offset, length);
-                Segments.Add(new(kind, "text", location, location, excerpt, Source: source));
+                Segments.Add(new(kind, "text", location, endLoc, excerpt, Source: source));
                 characters += length;
                 if (offset + length >= text.Length) break;
                 offset += Math.Max(1, length - 200);

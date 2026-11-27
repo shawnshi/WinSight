@@ -133,6 +133,7 @@ public sealed class IndexMigrationService
     private static void TryDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+        try { if (File.Exists(path + ".vecbin")) File.Delete(path + ".vecbin"); } catch (IOException) { }
     }
 
     private static bool PathEquals(string left, string right) =>

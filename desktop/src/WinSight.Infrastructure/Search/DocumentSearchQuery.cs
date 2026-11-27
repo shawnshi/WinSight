@@ -161,10 +161,10 @@ internal sealed class DocumentSearchQuery
         var normalized = SearchText.Normalize(text);
         var fields = new List<SearchField>();
         fields.AddRange(LiteralTokens(normalized).Where(t => t.Length <= 256).Select(t => new SearchField("literal", t)));
-        foreach (Match m in Regex.Matches(normalized, @"(?:项目(?:编码|编号|代码)|project)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("project", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:金额|合同额|总价|amount)\s*[:：]?\s*(?:人民币|RMB|CNY|[￥¥$])?\s*([0-9][0-9,]*(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("amount", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:版本|version)\s*[:：]?\s*(v?[0-9]+(?:\.[0-9A-Za-z-]+)+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("version", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:型号|model)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("model", m.Groups[1].Value));
+        foreach (Match m in Regex.Matches(normalized, @"(?:项目(?:编码|编号|代码)|project)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("project", m.Groups[1].Value));
+        foreach (Match m in Regex.Matches(normalized, @"(?:金额|合同额|总价|amount)[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币|RMB|CNY|[￥¥$])?[^\S\r\n]*([0-9][0-9,]*(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("amount", m.Groups[1].Value));
+        foreach (Match m in Regex.Matches(normalized, @"(?:版本|version)[^\S\r\n]*[:：]?[^\S\r\n]*(v?[0-9]+(?:\.[0-9A-Za-z-]+)+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("version", m.Groups[1].Value));
+        foreach (Match m in Regex.Matches(normalized, @"(?:型号|model)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("model", m.Groups[1].Value));
         foreach (Match m in Regex.Matches(normalized, @"[12][0-9]{3}(?:-[0-9]{1,2}-[0-9]{1,2}|年[0-9]{1,2}月[0-9]{1,2}日)", RegexOptions.CultureInvariant, Timeout))
             if (TryDate(m.Value, out var date)) fields.Add(new("date", date));
         return fields.Distinct().Take(64).ToArray();

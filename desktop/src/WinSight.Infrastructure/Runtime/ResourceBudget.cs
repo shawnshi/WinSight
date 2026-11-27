@@ -9,6 +9,7 @@ public sealed class ResourceBudgetController
     private readonly object sync = new();
     private CancellationTokenSource backfillInferenceCts = new();
     private CancellationTokenSource complexParseInferenceCts = new();
+    private bool severeMemoryPressureActive;
 
     public HostSignals HostSignals => hostSignals;
 
@@ -50,7 +51,25 @@ public sealed class ResourceBudgetController
         var memory = hostSignals.GetMemoryInfo();
 
         bool hasMemoryPressure = memory.AvailablePhysicalBytes < 1024UL * 1024 * 1024 || memory.CommitPercent > 85.0;
-        if (hasMemoryPressure)
+        bool triggerReleaseCallback = false;
+        bool enterSevere = memory.AvailablePhysicalBytes < 512UL * 1024 * 1024 || memory.CommitPercent >= 92.0;
+        bool recoverNormal = memory.AvailablePhysicalBytes >= 1024UL * 1024 * 1024 && memory.CommitPercent <= 85.0;
+        lock (sync)
+        {
+            if (enterSevere)
+            {
+                if (!severeMemoryPressureActive)
+                {
+                    severeMemoryPressureActive = true;
+                    triggerReleaseCallback = true;
+                }
+            }
+            else if (recoverNormal)
+            {
+                severeMemoryPressureActive = false;
+            }
+        }
+        if (triggerReleaseCallback)
         {
             try
             {

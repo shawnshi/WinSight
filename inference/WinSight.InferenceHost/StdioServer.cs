@@ -117,6 +117,32 @@ internal static class StdioServer
         {
             EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
         }
+        else if (operation == "text" && count > 1 && engine.SupportsBatchedText)
+        {
+            var rawInputs = new string?[count];
+            int idx = 0;
+            foreach (var item in inputs.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                    rawInputs[idx] = item.GetString()!;
+                else
+                    errors[idx] = "ArgumentException: Input must be a string";
+                idx++;
+            }
+            try
+            {
+                engine.EmbedTextBatch(rawInputs, errors, bytes);
+            }
+            catch (Exception error) when (IsItemEmbeddingException(error))
+            {
+                Console.Error.WriteLine($"Batched text embedding failed: {error.GetType().Name}: {error.Message}");
+                for (int i = 0; i < count; i++)
+                {
+                    if (errors[i] is null)
+                        errors[i] = $"{error.GetType().Name}: {error.Message}";
+                }
+            }
+        }
         else
         {
             var index = 0;

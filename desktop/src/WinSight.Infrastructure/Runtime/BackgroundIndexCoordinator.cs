@@ -13,7 +13,13 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
     {
         SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite
     });
+    private readonly record struct WatcherDispatch(IncrementalIndexQueue TargetQueue, string Path, string Root, bool IsCode, WatcherChangeTypes ChangeType, string? OldPath);
+    private readonly Channel<WatcherDispatch> watcherEvents = Channel.CreateBounded<WatcherDispatch>(new BoundedChannelOptions(4096)
+    {
+        SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite
+    });
     private readonly CancellationTokenSource stop = new();
+    private readonly Task watcherPump;
     private readonly Task worker;
     private readonly Task timer;
     private readonly AppSettings settings;
@@ -44,7 +50,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
     private readonly Func<CancellationToken, Task>? releaseCaches;
     private int releasingCaches;
     private long lastCacheReleaseTick = long.MinValue;
-    private const long CacheReleaseCooldownMs = 5_000;
+    private const long CacheReleaseCooldownMs = 120_000;
 
     private bool IsStoppingOrDisposed()
     {
@@ -208,6 +214,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                 onError(error);
             }
         }
+        watcherPump = PumpWatcherEventsAsync();
         worker = RunAsync();
         timer = TickAsync(reconcile ?? TimeSpan.FromMinutes(15));
         Signal();
@@ -255,6 +262,32 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         }
     }
 
+    private void DispatchWatcherEvent(IncrementalIndexQueue targetQueue, string path, string root, bool isCode, WatcherChangeTypes changeType, string? oldPath)
+    {
+        if (IsStoppingOrDisposed()) return;
+        if (!watcherEvents.Writer.TryWrite(new WatcherDispatch(targetQueue, path, root, isCode, changeType, oldPath)))
+        {
+            targetQueue.OnWatcherError(root, new InvalidOperationException("Watcher event channel saturated."));
+            Signal();
+        }
+    }
+
+    private async Task PumpWatcherEventsAsync()
+    {
+        try
+        {
+            await foreach (var item in watcherEvents.Reader.ReadAllAsync(stop.Token).ConfigureAwait(false))
+            {
+                await EnqueueEventSafelyAsync(item.TargetQueue, item.Path, item.Root, item.IsCode, item.ChangeType, item.OldPath).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            onError(error);
+        }
+    }
+
     private async Task EnqueueEventSafelyAsync(IncrementalIndexQueue targetQueue, string path, string root, bool isCode, WatcherChangeTypes changeType, string? oldPath)
     {
         try
@@ -271,6 +304,10 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
 
     private void Changed(object sender, FileSystemEventArgs args)
     {
+        if (IncrementalIndexQueue.IsTemporaryFile(args.FullPath) &&
+            (args is not RenamedEventArgs rTemp || IncrementalIndexQueue.IsTemporaryFile(rTemp.OldFullPath)))
+            return;
+
         var ignored = ignoredRoots.Any(root => DesktopBackend.IsUnder(args.FullPath, root));
         if (ignored)
         {
@@ -280,7 +317,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                 {
                     var oldQueue = oldScope.IsCode ? codeQueue : queue;
                     if (oldQueue != null)
-                        TrackInflight(() => EnqueueEventSafelyAsync(oldQueue, renIgnored.OldFullPath, oldScope.Root, oldScope.IsCode, WatcherChangeTypes.Deleted, null));
+                        DispatchWatcherEvent(oldQueue, renIgnored.OldFullPath, oldScope.Root, oldScope.IsCode, WatcherChangeTypes.Deleted, null);
                     else
                         Signal();
                 }
@@ -299,9 +336,9 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
             if (oldScope is { } o && newScope is { } n && o.IsCode != n.IsCode)
             {
                 var oldQueue = o.IsCode ? codeQueue : queue;
-                if (oldQueue != null) TrackInflight(() => EnqueueEventSafelyAsync(oldQueue, ren.OldFullPath, o.Root, o.IsCode, WatcherChangeTypes.Deleted, null));
+                if (oldQueue != null) DispatchWatcherEvent(oldQueue, ren.OldFullPath, o.Root, o.IsCode, WatcherChangeTypes.Deleted, null);
                 var newQueue = n.IsCode ? codeQueue : queue;
-                if (newQueue != null) TrackInflight(() => EnqueueEventSafelyAsync(newQueue, args.FullPath, n.Root, n.IsCode, WatcherChangeTypes.Created, null));
+                if (newQueue != null) DispatchWatcherEvent(newQueue, args.FullPath, n.Root, n.IsCode, WatcherChangeTypes.Created, null);
                 return;
             }
         }
@@ -311,7 +348,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         if (targetQueue != null)
         {
             var root = newScope?.Root ?? Path.GetDirectoryName(args.FullPath) ?? args.FullPath;
-            TrackInflight(() => EnqueueEventSafelyAsync(targetQueue, args.FullPath, root, isCode, args.ChangeType, (args as RenamedEventArgs)?.OldFullPath));
+            DispatchWatcherEvent(targetQueue, args.FullPath, root, isCode, args.ChangeType, (args as RenamedEventArgs)?.OldFullPath);
         }
         else
         {
@@ -621,10 +658,11 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
             catch (Exception error) { failures.Add(error); }
         }
         var cancellation = stop.CancelAsync();
+        watcherEvents.Writer.TryComplete();
         signals.Writer.TryComplete();
         async Task SettleAllAsync()
         {
-            await Task.WhenAll(worker, timer, cancellation).ConfigureAwait(false);
+            await Task.WhenAll(worker, timer, watcherPump, cancellation).ConfigureAwait(false);
             while (!inflightOps.IsEmpty)
             {
                 await Task.WhenAll(inflightOps.Values.ToArray()).ConfigureAwait(false);

@@ -235,10 +235,19 @@ public string RebuildStatus => rebuildStatus;
                                     }
                                 }, async database =>
                                 {
+                                    bool isCodeDb = string.Equals(Path.GetFileName(database), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+                                    if (!isCodeDb && currentRoots.Length == 0) return new[] { "empty-doc-scope" };
+                                    if (isCodeDb && codeRoots.Length == 0) return new[] { "empty-code-scope" };
                                     await using var probe = new SqliteIndexRepository(database);
                                     await probe.InitializeAsync(workToken).ConfigureAwait(false);
                                     var files = await probe.ReadFileHeadersAsync(workToken).ConfigureAwait(false);
-                                    return files.Count == 0 ? Array.Empty<string>() : new[] { "files:" + files.Count };
+                                    if (files.Count == 0) return Array.Empty<string>();
+                                    var sample = files.FirstOrDefault(file => file.State == "done");
+                                    if (sample is null) return new[] { "files:" + files.Count };
+                                    var term = Path.GetFileNameWithoutExtension(sample.Path);
+                                    if (term.Length < 2) return new[] { "files:" + files.Count };
+                                    var hits = await probe.KeywordSearchAsync(term, 3, workToken).ConfigureAwait(false);
+                                    return hits.Count == 0 ? new[] { "files:" + files.Count } : new[] { "keyword:" + hits.Count };
                                 }, workToken, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, workToken)).ConfigureAwait(false);
 
                                 rebuildStatus = outcome.Switched
@@ -365,7 +374,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 await JobStore.CompleteAsync(job, true, detail, cancellationToken).ConfigureAwait(false);
                 outcomes.Add(job.Id + ": " + detail);
             }
-            catch (Exception error) when (error is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException)
+            catch (Exception error) when (error is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException or System.Data.Common.DbException or TimeoutException)
             {
                 await JobStore.CompleteAsync(job, false, "accepted but indexing failed: " + error.Message, cancellationToken).ConfigureAwait(false);
                 outcomes.Add(job.Id + ": accepted, indexing failed (" + error.GetType().Name + ")");
@@ -440,8 +449,19 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     if (MaintenanceJobStore.ReadGrant(dataDirectory) is null) continue;
                     var inbox = JobStore.Inbox;
                     if (!Directory.Exists(inbox) || Directory.GetFiles(inbox, "*.json").Length == 0) continue;
-                    var outcomes = await DrainMaintenanceJobsAsync(lifetimeStop.Token).ConfigureAwait(false);
-                    AppLog.Info("maintenance requests processed: " + string.Join("; ", outcomes));
+                    try
+                    {
+                        var outcomes = await DrainMaintenanceJobsAsync(lifetimeStop.Token).ConfigureAwait(false);
+                        AppLog.Info("maintenance requests processed: " + string.Join("; ", outcomes));
+                    }
+                    catch (OperationCanceledException) when (stopping != 0 || lifetimeStop.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("Maintenance inbox drain tick failed.", ex);
+                    }
                 }
             }
             catch (OperationCanceledException) when (stopping != 0) { }
@@ -556,92 +576,127 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 int batchesRun = 0;
                 int failedItems = 0;
                 string? firstFailure = null;
+                const int commitBatchSize = 128;
+                var pendingUpdates = new List<SegmentVectorUpdate>(commitBatchSize);
+
+                async Task FlushUpdatesAsync(IIndexRepository targetRepo, int batchSegmentCount, CancellationToken ct)
+                {
+                    if (pendingUpdates.Count == 0) return;
+                    int saved = await targetRepo.SaveBackfilledVectorsAsync(pendingUpdates, ct).ConfigureAwait(false);
+                    pendingUpdates.Clear();
+                    if (saved > 0)
+                    {
+                        totalProcessed += saved;
+                        progress?.Report((totalProcessed, batchSegmentCount));
+                    }
+                }
+
                 foreach (var repo in stores)
                 {
                     long afterId = 0;
-                    while (!runToken.IsCancellationRequested)
+                    try
                     {
-                        if (maxSegments > 0 && totalProcessed >= maxSegments) break;
-                        int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 256;
-                        int remainingBudget = maxSegments > 0 ? maxSegments - totalProcessed : defaultBatch;
-                        int queryLimit = Math.Min(remainingBudget, defaultBatch);
-                        var segments = await repo.ReadPendingEmbeddingSegmentsAsync(queryLimit, afterId, runToken).ConfigureAwait(false);
-                        if (segments.Count == 0) break;
-                        afterId = segments[^1].Id;
-                        if (batchesRun == 0)
+                        while (!runToken.IsCancellationRequested)
                         {
-                            progress?.Report((totalProcessed, segments.Count));
-                        }
-                        batchesRun++;
+                            if (maxSegments > 0 && totalProcessed + pendingUpdates.Count >= maxSegments) break;
+                            int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 512;
+                            int remainingBudget = maxSegments > 0 ? maxSegments - (totalProcessed + pendingUpdates.Count) : defaultBatch;
+                            int queryLimit = Math.Min(remainingBudget, defaultBatch);
+                            if (queryLimit <= 0) break;
+                            var segments = await repo.ReadPendingEmbeddingSegmentsAsync(queryLimit, afterId, runToken).ConfigureAwait(false);
+                            if (segments.Count == 0) break;
+                            afterId = segments[^1].Id;
+                            if (batchesRun == 0)
+                            {
+                                progress?.Report((totalProcessed, segments.Count));
+                            }
+                            batchesRun++;
 
-                        foreach (var chunk in segments.Chunk(batchSize))
-                        {
-                            runToken.ThrowIfCancellationRequested();
-                            var inputs = chunk.Select(s => new EmbeddingInput(
-                                "text",
-                                FilePolicy.FormatTextEmbeddingPrompt(s.Title, s.Excerpt, s.Kind, maxNonPageChars: FilePolicy.DefaultMaxNonPageEmbeddingChars)
-                            )).ToArray();
-
-                            IReadOnlyList<EmbeddingResult> results;
-                            const int maxPreemptRetries = 3;
-                            int preemptRetries = 0;
-                            while (true)
+                            foreach (var chunk in segments.Chunk(batchSize))
                             {
                                 runToken.ThrowIfCancellationRequested();
-                                var preemptToken = preemptRetries < maxPreemptRetries
-                                    ? (background?.BudgetController.BackfillInferenceToken ?? CancellationToken.None)
-                                    : CancellationToken.None;
-                                try
+                                // Yield briefly between inference chunks so background new-file indexing isn't starved on gates.
+                                if (Volatile.Read(ref activeNewFileIndexWaiting) > 0)
                                 {
-                                    if (service is InferenceHostClient hostClient)
+                                    await FlushUpdatesAsync(repo, segments.Count, runToken).ConfigureAwait(false);
+                                    for (int y = 0; y < 50 && Volatile.Read(ref activeNewFileIndexWaiting) > 0; y++)
                                     {
-                                        results = await hostClient.EmbedAsync(inputs, runToken, preemptToken).ConfigureAwait(false);
+                                        await Task.Delay(100, runToken).ConfigureAwait(false);
+                                    }
+                                }
+
+                                var inputs = chunk.Select(s => new EmbeddingInput(
+                                    "text",
+                                    FilePolicy.FormatTextEmbeddingPrompt(s.Title, s.Excerpt, s.Kind, maxNonPageChars: FilePolicy.DefaultMaxNonPageEmbeddingChars)
+                                )).ToArray();
+
+                                IReadOnlyList<EmbeddingResult> results;
+                                const int maxPreemptRetries = 3;
+                                int preemptRetries = 0;
+                                while (true)
+                                {
+                                    runToken.ThrowIfCancellationRequested();
+                                    var preemptToken = preemptRetries < maxPreemptRetries
+                                        ? (background?.BudgetController.BackfillInferenceToken ?? CancellationToken.None)
+                                        : CancellationToken.None;
+                                    try
+                                    {
+                                        if (service is InferenceHostClient hostClient)
+                                        {
+                                            results = await hostClient.EmbedAsync(inputs, runToken, preemptToken).ConfigureAwait(false);
+                                        }
+                                        else
+                                        {
+                                            using var embedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, preemptToken);
+                                            results = await service.EmbedAsync(inputs, embedCts.Token).ConfigureAwait(false);
+                                        }
+                                        break;
+                                    }
+                                    catch (OperationCanceledException) when (!runToken.IsCancellationRequested && preemptToken.IsCancellationRequested)
+                                    {
+                                        preemptRetries++;
+                                        AppLog.Info("Backfill chunk yielded to interactive search query; resuming after brief backoff.");
+                                        await Task.Delay(100, runToken).ConfigureAwait(false);
+                                    }
+                                }
+                                if (results.Count != chunk.Length)
+                                    throw new InvalidDataException($"Embedding service returned {results.Count} results for {chunk.Length} inputs.");
+
+                                int batchOk = 0;
+                                for (int i = 0; i < chunk.Length; i++)
+                                {
+                                    if (results[i].Error is null && results[i].Vector is { } vec)
+                                    {
+                                        pendingUpdates.Add(new SegmentVectorUpdate(chunk[i].Id, chunk[i].FileId, vec));
+                                        batchOk++;
                                     }
                                     else
                                     {
-                                        using var embedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, preemptToken);
-                                        results = await service.EmbedAsync(inputs, embedCts.Token).ConfigureAwait(false);
+                                        failedItems++;
+                                        firstFailure ??= results[i].Error ?? "Embedding vector is missing.";
+                                        AppLog.Warn($"Vector backfill failed for segment {chunk[i].Id}: {results[i].Error ?? "empty vector"}");
                                     }
-                                    break;
                                 }
-                                catch (OperationCanceledException) when (!runToken.IsCancellationRequested && preemptToken.IsCancellationRequested)
-                                {
-                                    preemptRetries++;
-                                    AppLog.Info("Backfill chunk yielded to interactive search query; resuming after brief backoff.");
-                                    await Task.Delay(100, runToken).ConfigureAwait(false);
-                                }
-                            }
-                            if (results.Count != chunk.Length)
-                                throw new InvalidDataException($"Embedding service returned {results.Count} results for {chunk.Length} inputs.");
 
-                            var updates = new List<SegmentVectorUpdate>();
-                            for (int i = 0; i < chunk.Length; i++)
-                            {
-                                if (results[i].Error is null && results[i].Vector is { } vec)
+                                if (batchOk == 0 && pendingUpdates.Count == 0 && failedItems > 0)
                                 {
-                                    updates.Add(new SegmentVectorUpdate(chunk[i].Id, chunk[i].FileId, vec));
+                                    throw new InvalidOperationException($"Embedding backfill failed ({failedItems} segment(s)): {firstFailure}");
                                 }
-                                else
-                                {
-                                    failedItems++;
-                                    firstFailure ??= results[i].Error ?? "Embedding vector is missing.";
-                                    AppLog.Warn($"Vector backfill failed for segment {chunk[i].Id}: {results[i].Error ?? "empty vector"}");
-                                }
-                            }
 
-                            if (updates.Count > 0)
-                            {
-                                int saved = await repo.SaveBackfilledVectorsAsync(updates, runToken).ConfigureAwait(false);
-                                if (saved > 0)
+                                if (pendingUpdates.Count >= commitBatchSize || (maxSegments > 0 && totalProcessed + pendingUpdates.Count >= maxSegments))
                                 {
-                                    totalProcessed += saved;
-                                    progress?.Report((totalProcessed, segments.Count));
+                                    await FlushUpdatesAsync(repo, segments.Count, runToken).ConfigureAwait(false);
                                 }
                             }
-                            else if (failedItems > 0)
-                            {
-                                throw new InvalidOperationException($"Embedding backfill failed ({failedItems} segment(s)): {firstFailure}");
-                            }
+                            await FlushUpdatesAsync(repo, segments.Count, runToken).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        if (pendingUpdates.Count > 0)
+                        {
+                            try { await FlushUpdatesAsync(repo, pendingUpdates.Count, CancellationToken.None).ConfigureAwait(false); }
+                            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing flush failed.", ex); }
                         }
                     }
                 }

@@ -97,7 +97,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     && old is { State: "partial" } && NativeDocumentPages.IsStablePolicyPartial(old.Info);
                 bool reusablePresentation = !request.Code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null
                     && old is { State: "partial" } && NativePresentationPages.ReusePartial(old.Info, request.AllowPowerPointAutomation);
-                if (!request.Force && file.Skip is null && old is not null && (old.State == "done" || stablePolicyPartial || reusablePresentation) && old.Kind == file.Kind && old.Size == file.Size && Math.Abs(old.ModifiedTime - file.Mtime) < 0.001
+                if (!request.Force && file.Skip is null && old is not null && (old.State == "done" || stablePolicyPartial || reusablePresentation) && old.Kind == file.Kind && old.Size == file.Size && Math.Abs(old.ModifiedTime - file.Mtime) < 0.002
                     && (!IsNativeMedia(file, request.Code) || file.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(old.Info))
                     && (request.Code || file.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(old.Info))
                     && HasCurrentOfficeRevision(file.Path, request.Code, old.Info, request.Documents ?? new())
@@ -118,7 +118,26 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 ExtractionResult result;
                 if (IsNativeMedia(file, request.Code) && file.Size > ContentExtractor.MaxBytes)
                     result = new([], "partial", $"Native media coverage incomplete: source exceeds {ContentExtractor.MaxBytes} byte limit.");
-                else if (file.Skip is not null) result = new([], "skipped", file.Skip);
+                else if (file.Skip is not null)
+                {
+                    string? skippedInfo = null;
+                    if (!request.Code && NeedsSourceSnapshot(file.Path) && file.Size is > 0 and <= 256L * 1024 * 1024)
+                    {
+                        try
+                        {
+                            using var skipLease = SafeFile.Open(file.Path);
+                            if (skipLease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
+                            {
+                                skipLease.Stream.Position = 0;
+                                var skippedHash = Convert.ToHexString(await SHA256.HashDataAsync(skipLease.Stream, cancellationToken).ConfigureAwait(false)).ToLowerInvariant();
+                                skippedInfo = JsonSerializer.Serialize(new { title = Path.GetFileNameWithoutExtension(file.Path), sourceSha256V1 = skippedHash });
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
+                    result = new([], "skipped", file.Skip, skippedInfo);
+                }
                 else
                 {
                     try
@@ -153,7 +172,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     try
                     {
                         var now = new FileInfo(file.Path);
-                        if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != file.Size || Math.Abs(Mtime(now) - file.Mtime) >= 0.001)
+                        if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != file.Size || Math.Abs(Mtime(now) - file.Mtime) >= 0.002)
                             result = new([], "pending", "File changed during extraction; retry on next indexing pass.");
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -289,7 +308,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 previous.TryGetValue(normPath, out var oldFile);
 
                 if (!force && oldFile is not null && oldFile.State == "done"
-                    && oldFile.Kind == candidate.Kind && oldFile.Size == candidate.Size && Math.Abs(oldFile.ModifiedTime - candidate.Mtime) < 0.001
+                    && oldFile.Kind == candidate.Kind && oldFile.Size == candidate.Size && Math.Abs(oldFile.ModifiedTime - candidate.Mtime) < 0.002
                     && (!IsNativeMedia(candidate, code) || (candidate.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(oldFile.Info)))
                     && (code || candidate.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(oldFile.Info))
                     && HasCurrentOfficeRevision(candidate.Path, code, oldFile.Info, docOpts)
@@ -305,7 +324,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
 
                 var row = new IndexedFile(oldFile?.Id ?? 0, oldFile?.Path ?? normPath, candidate.Kind, candidate.Size, candidate.Mtime, "pending", null, null, []);
-                if (oldFile is not { State: "pending" } || oldFile.Size != candidate.Size || Math.Abs(oldFile.ModifiedTime - candidate.Mtime) >= 0.001)
+                if (oldFile is not { State: "pending" } || oldFile.Size != candidate.Size || Math.Abs(oldFile.ModifiedTime - candidate.Mtime) >= 0.002)
                     pendingMarkers.Add(row);
                 bool isComplex = IsNativeMedia(candidate, code)
                     || (!code && candidate.Kind == "pdf" && documentPages is not null);
@@ -343,7 +362,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     try
                     {
                         var now = new FileInfo(candidate.Path);
-                        if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != candidate.Size || Math.Abs(Mtime(now) - candidate.Mtime) >= 0.001)
+                        if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != candidate.Size || Math.Abs(Mtime(now) - candidate.Mtime) >= 0.002)
                             result = new([], "pending", "File changed during extraction; retry on next indexing pass.");
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -626,7 +645,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                         try
                         {
                             var now = new FileInfo(item.Candidate.Path);
-                            if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != item.Candidate.Size || Math.Abs(Mtime(now) - item.Candidate.Mtime) >= 0.001)
+                            if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != item.Candidate.Size || Math.Abs(Mtime(now) - item.Candidate.Mtime) >= 0.002)
                                 result = new([], "pending", "File changed during extraction; retry on next indexing pass.");
                         }
                         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -636,10 +655,14 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     }
 
                     string? finalInfo = result.Info;
+                    if (finalInfo is null && item.SourceSha256V1 is not null && result.State is "done" or "partial" or "skipped")
+                    {
+                        finalInfo = JsonSerializer.Serialize(new { title = Path.GetFileNameWithoutExtension(item.Candidate.Path) });
+                    }
                     if (finalInfo is not null)
                     {
                         var metadata = JsonNode.Parse(finalInfo)!.AsObject();
-                        if (item.SourceSha256V1 is not null && result.State is "done" or "partial")
+                        if (item.SourceSha256V1 is not null && result.State is "done" or "partial" or "skipped")
                             metadata["sourceSha256V1"] = item.SourceSha256V1;
                         metadata["indexRoot"] = item.Root;
                         metadata["lexicalRevision"] = "chinese-width-exact-v1";
@@ -717,31 +740,36 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 PrepareExtractedSegments(file, result, code, embeddings, info);
             if (early is not null)
             {
-                if (!code && file.Kind == "pdf" && early.State == "skipped"
-                    && early.Detail?.StartsWith("File exceeds extraction byte limit", StringComparison.Ordinal) == true
+                if (!code && NeedsSourceSnapshot(file.Path)
+                    && early.State is "skipped" or "partial"
+                    && early.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
+                    && early.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
                     && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
                 {
                     try
                     {
                         lease.Stream.Position = 0;
                         var skippedHash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
-                        var skippedInfo = JsonSerializer.Serialize(new { title = Path.GetFileNameWithoutExtension(file.Path), sourceSha256V1 = skippedHash });
-                        early = early with { Info = skippedInfo };
+                        var metaObj = early.Info is not null
+                            ? JsonNode.Parse(early.Info)!.AsObject()
+                            : new JsonObject { ["title"] = Path.GetFileNameWithoutExtension(file.Path) };
+                        metaObj["sourceSha256V1"] = skippedHash;
+                        early = early with { Info = metaObj.ToJsonString() };
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
                 }
                 return new(normPath, root, file, row, early, [], early.State, early.Detail, early.Info, [], false, false, null);
             }
 
             string? hash = null;
             bool includeSourceSnapshot = !code && NeedsSourceSnapshot(file.Path);
-            bool potentialSnapshot = rawInfo is not null && (rawState is "done" or "partial") && !(segments.Length == 0 && rawState == "done");
-            if (includeSourceSnapshot && potentialSnapshot)
+            bool potentialSnapshot = rawState is "done" or "partial";
+            if (includeSourceSnapshot && potentialSnapshot && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
             {
                 try
                 {
-                    lease.Stream!.Position = 0;
+                    lease.Stream.Position = 0;
                     hash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -831,7 +859,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 var entries = new System.IO.Enumeration.FileSystemEnumerable<(string FullPath, FileAttributes Attributes, long Length, double Mtime)>(
                     item.Path,
                     (ref System.IO.Enumeration.FileSystemEntry entry) =>
-                        (entry.ToFullPath(), entry.Attributes, entry.Length, entry.LastWriteTimeUtc.ToUnixTimeMilliseconds() / 1000.0),
+                        (entry.ToFullPath(), entry.Attributes, entry.Length, (entry.LastWriteTimeUtc - DateTimeOffset.UnixEpoch).TotalSeconds),
                     new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = false, AttributesToSkip = 0 });
                 foreach (var entry in entries)
                 {
@@ -895,7 +923,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         return metadata.RootElement.TryGetProperty("sourceRevision", out var value) && value.GetString() == OfficeDocumentExtractor.Identity(options);
     }
 
-    private static bool NeedsSourceSnapshot(string path) => FilePolicy.Extension(path) is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls" || FilePolicy.Kind(path,false) is "image" or "screenshot";
+    internal static bool NeedsSourceSnapshot(string path) => FilePolicy.NeedsSourceSnapshot(path);
     private static bool HasSourceSnapshot(string? info)
     {
         if(info is null)return false;using var json=JsonDocument.Parse(info);
@@ -934,9 +962,12 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     PrepareExtractedSegments(file, result, code, embeddings, info);
                 if (early is not null)
                 {
-                    if (!code && file.Kind == "pdf" && early.State == "skipped"
-                        && early.Detail?.StartsWith("File exceeds extraction byte limit", StringComparison.Ordinal) == true
-                        && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
+                    if (!code && NeedsSourceSnapshot(file.Path)
+                        && early.State is "skipped" or "partial"
+                        && early.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
+                        && early.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
+                        && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                        && early.Info is null)
                     {
                         early = early with { Info = JsonSerializer.Serialize(new { title = Path.GetFileNameWithoutExtension(file.Path) }) };
                     }
@@ -992,14 +1023,19 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             }
 
             var finalResult = await ExtractCoreAsync();
-            if (includeSourceSnapshot && (finalResult.State is "done" or "partial"
-                || (!code && file.Kind == "pdf" && finalResult.State == "skipped" && finalResult.Info is not null)) && finalResult.Info is not null)
+            if (includeSourceSnapshot
+                && finalResult.State is "done" or "partial" or "skipped"
+                && finalResult.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
+                && finalResult.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
+                && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
             {
                 try
                 {
-                    lease.Stream!.Position = 0;
+                    lease.Stream.Position = 0;
                     var hash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token)).ToLowerInvariant();
-                    var metadata = JsonNode.Parse(finalResult.Info)!.AsObject();
+                    var metadata = finalResult.Info is not null
+                        ? JsonNode.Parse(finalResult.Info)!.AsObject()
+                        : new JsonObject { ["title"] = Path.GetFileNameWithoutExtension(file.Path) };
                     metadata["sourceSha256V1"] = hash;
                     return finalResult with { Info = metadata.ToJsonString() };
                 }

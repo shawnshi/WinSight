@@ -2,7 +2,9 @@ use std::{ffi::{c_char, CString}, panic::{catch_unwind, AssertUnwindSafe}, ptr, 
 use tokenizers::Tokenizer;
 
 fn error_string(message: &str) -> *mut c_char {
-    CString::new(message.replace('\0', " ")).unwrap().into_raw()
+    CString::new(message.replace('\0', " "))
+        .unwrap_or_else(|_| CString::new("tokenizer error").unwrap())
+        .into_raw()
 }
 
 fn boundary(error: *mut *mut c_char, action: impl FnOnce() -> Result<(), String>) -> i32 {
@@ -43,7 +45,11 @@ pub unsafe extern "C" fn ws_tokenizer_encode(handle: *const Tokenizer,
         if handle.is_null() || text.is_null() || ids.is_null() || count.is_null() || len > 1024 * 1024 || special > 1 {
             return Err("Invalid tokenizer encode arguments".into());
         }
-        let text = str::from_utf8(slice::from_raw_parts(text, len)).map_err(|e| e.to_string())?;
+        if len == 0 && special == 0 {
+            return Ok(());
+        }
+        let raw_bytes = if len == 0 { &[] } else { slice::from_raw_parts(text, len) };
+        let text = str::from_utf8(raw_bytes).map_err(|e| e.to_string())?;
         let encoding = (*handle).encode(text, special == 1).map_err(|e| e.to_string())?;
         let tokens = encoding.get_ids().to_vec().into_boxed_slice();
         *count = tokens.len();
@@ -55,15 +61,21 @@ pub unsafe extern "C" fn ws_tokenizer_encode(handle: *const Tokenizer,
 // Each returned buffer/handle is released exactly once by its matching function; never by C free().
 #[no_mangle]
 pub unsafe extern "C" fn ws_tokenizer_free(handle: *mut Tokenizer) {
-    if !handle.is_null() { drop(Box::from_raw(handle)); }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() { drop(Box::from_raw(handle)); }
+    }));
 }
 #[no_mangle]
 pub unsafe extern "C" fn ws_tokenizer_ids_free(ids: *mut u32, count: usize) {
-    if !ids.is_null() { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ids, count))); }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ids.is_null() { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ids, count))); }
+    }));
 }
 #[no_mangle]
 pub unsafe extern "C" fn ws_tokenizer_error_free(error: *mut c_char) {
-    if !error.is_null() { drop(CString::from_raw(error)); }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !error.is_null() { drop(CString::from_raw(error)); }
+    }));
 }
 
 #[cfg(test)]

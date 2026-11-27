@@ -186,6 +186,22 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         MaintenanceStatus = "正在启动推理宿主，准备补全缺失的语义向量…";
         try
         {
+            if (metrics is null)
+            {
+                try
+                {
+                    metrics = await backend.GetStorageMetricsAsync();
+                    OnPropertyChanged(nameof(DatabaseSizeText));
+                    OnPropertyChanged(nameof(PreviewCacheSizeText));
+                    OnPropertyChanged(nameof(VectorCoverageText));
+                    OnPropertyChanged(nameof(VectorCoveragePercent));
+                }
+                catch { }
+            }
+            long baseEmbedded = metrics?.EmbeddedSegments ?? 0;
+            long baseTotal = metrics?.TotalSegments ?? 0;
+            Volatile.Write(ref lastCoverageRefreshTick, Environment.TickCount64);
+
             var progress = new Progress<(int Processed, int Remaining)>(p =>
             {
                 if (p.Processed == 0 && p.Remaining < 0)
@@ -201,7 +217,18 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                     MaintenanceStatus = p.Remaining > 0
                         ? $"正在后台补全语义向量：已生成 {p.Processed:N0} 条（本批 {p.Remaining:N0} 条）…"
                         : $"正在后台补全语义向量：已生成 {p.Processed:N0} 条…";
-                    if (Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= 2000)
+                    if (p.Processed > 0 && baseTotal > 0 && metrics is not null)
+                    {
+                        long liveEmbedded = Math.Min(baseTotal, baseEmbedded + p.Processed);
+                        if (liveEmbedded != metrics.EmbeddedSegments)
+                        {
+                            metrics = metrics with { EmbeddedSegments = liveEmbedded };
+                            OnPropertyChanged(nameof(VectorCoverageText));
+                            OnPropertyChanged(nameof(VectorCoveragePercent));
+                        }
+                    }
+                    // Slow background refresh (30s) avoids saturating SQLite auxReadDb and pinning WAL read marks.
+                    if (Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= 30_000)
                     {
                         _ = RefreshCoverageCounterOnlyAsync();
                     }
@@ -311,6 +338,10 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                 if (s.Folders.Count > 0)
                 {
                     _ = backend.IndexAsync(new IndexRequest(s.Folders, Excluded: s.Skipped, SkipTypes: s.SkipTypes, Code: false, AllowPowerPointAutomation: true));
+                }
+                if (s.CodeFolders.Count > 0)
+                {
+                    _ = backend.IndexAsync(new IndexRequest(s.CodeFolders, Excluded: s.CodeSkipped, SkipTypes: s.SkipTypes, Code: true, AllowPowerPointAutomation: false));
                 }
             }
         }

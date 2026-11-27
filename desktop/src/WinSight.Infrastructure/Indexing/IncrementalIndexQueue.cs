@@ -69,7 +69,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         TimeSpan? quietPeriod = null,
         TimeSpan? maxWait = null,
         TimeSpan? reconcileInterval = null,
-        int maxQueueTasks = 50000,
+        int maxQueueTasks = 250000,
         IUsnJournalReader? usnReader = null)
     {
         this.repository = repository ?? throw new ArgumentNullException(nameof(repository));
@@ -355,28 +355,58 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (now - task.SeenUtc >= maxWait)
             {
-                await repository.UpdateTaskStateAsync(task.Path, "Ready", task.Attempts, now, "still-changing", cancellationToken).ConfigureAwait(false);
-                ready.Add(task with { State = "Ready", Reason = "still-changing" });
+                var agedTask = task;
+                if (agedTask.Kind == "Delete" && File.Exists(agedTask.Path))
+                {
+                    try
+                    {
+                        if (!FilePolicy.Unsafe(File.GetAttributes(agedTask.Path)))
+                        {
+                            agedTask = agedTask with { Kind = "Update", Tombstone = null };
+                            await repository.EnqueueIndexTaskAsync(agedTask, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                await repository.UpdateTaskStateAsync(agedTask.Path, "Ready", agedTask.Attempts, now, "still-changing", cancellationToken).ConfigureAwait(false);
+                ready.Add(agedTask with { State = "Ready", Reason = "still-changing" });
                 continue;
             }
 
             if (now < task.DueUtc) continue;
 
-            if (task.Kind == "Delete" || !File.Exists(task.Path))
+            if (!File.Exists(task.Path))
             {
                 await repository.UpdateTaskStateAsync(task.Path, "Ready", task.Attempts, now, null, cancellationToken).ConfigureAwait(false);
                 ready.Add(task with { State = "Ready", Reason = null });
                 continue;
             }
 
+            var effectiveTask = task;
             try
             {
-                var fi1 = new FileInfo(task.Path);
-                firstSamples.Add((task, fi1.Length, fi1.LastWriteTimeUtc));
+                if (effectiveTask.Kind == "Delete")
+                {
+                    if (FilePolicy.Unsafe(File.GetAttributes(effectiveTask.Path)))
+                    {
+                        await repository.UpdateTaskStateAsync(effectiveTask.Path, "Ready", effectiveTask.Attempts, now, null, cancellationToken).ConfigureAwait(false);
+                        ready.Add(effectiveTask with { State = "Ready", Reason = null });
+                        continue;
+                    }
+                    effectiveTask = effectiveTask with { Kind = "Update", Tombstone = null };
+                    await repository.EnqueueIndexTaskAsync(effectiveTask, cancellationToken).ConfigureAwait(false);
+                }
+                var fi1 = new FileInfo(effectiveTask.Path);
+                firstSamples.Add((effectiveTask, fi1.Length, fi1.LastWriteTimeUtc));
+            }
+            catch (FileNotFoundException) when (task.Kind == "Delete")
+            {
+                await repository.UpdateTaskStateAsync(task.Path, "Ready", task.Attempts, now, null, cancellationToken).ConfigureAwait(false);
+                ready.Add(task with { State = "Ready", Reason = null });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                await HandleLockOrErrorAsync(task, ex, cancellationToken).ConfigureAwait(false);
+                await HandleLockOrErrorAsync(effectiveTask, ex, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -568,6 +598,50 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             }
         }
 
+        if (force && !code && ntfsByVolume.Count > 0)
+        {
+            var usnCoveredRoots = activeRoots
+                .Select(FilePolicy.Normalize)
+                .Where(r => !fallbackSeen.Contains(r))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (usnCoveredRoots.Length > 0)
+            {
+                var existingForSnapshot = await repository.ReadFileReconcileHeadersAsync(cancellationToken).ConfigureAwait(false);
+                var nowUtc = DateTimeOffset.UtcNow;
+                var snapshotTasks = new List<IndexTask>();
+                foreach (var indexed in existingForSnapshot)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (snapshotTasks.Count >= 500) break;
+                    if (!FilePolicy.NeedsSourceSnapshot(indexed.Path)
+                        || indexed.State is not ("done" or "partial" or "skipped")
+                        || indexed.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) == true
+                        || indexed.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) == true
+                        || indexed.Size is <= 0 or > 256L * 1024 * 1024
+                        || indexed.HasSourceSha256)
+                    {
+                        continue;
+                    }
+                    string? matchedRoot = null;
+                    foreach (var normRoot in usnCoveredRoots)
+                    {
+                        if (FilePolicy.Under(indexed.Path, normRoot) && (matchedRoot is null || normRoot.Length > matchedRoot.Length))
+                            matchedRoot = normRoot;
+                    }
+                    if (matchedRoot is null || !File.Exists(indexed.Path)) continue;
+                    snapshotTasks.Add(new IndexTask(FilePolicy.Normalize(indexed.Path), matchedRoot, false, "Update", null,
+                        requireStabilization ? "Pending" : "Ready", 0, nowUtc, nowUtc, "snapshot_backfill"));
+                }
+                if (snapshotTasks.Count > 0)
+                {
+                    await repository.EnqueueIndexTasksAsync(snapshotTasks, cancellationToken).ConfigureAwait(false);
+                    var dropped = await repository.TrimTasksAsync(maxQueueTasks, cancellationToken).ConfigureAwait(false);
+                    if (dropped > 0) Interlocked.Add(ref overflowDropped, dropped);
+                }
+            }
+        }
+
         if (fallbackRoots.Count > 0)
         {
             var volumeSnapshots = new Dictionary<string, (bool CoverAll, UsnJournalInfo? Info, string? ErrorReason, List<(string RawRoot, string NormRoot)> Roots)>(StringComparer.OrdinalIgnoreCase);
@@ -612,7 +686,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             }
 
             var incompleteVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var existingFiles = await repository.ReadFileHeadersAsync(cancellationToken).ConfigureAwait(false);
+            var existingFiles = await repository.ReadFileReconcileHeadersAsync(cancellationToken).ConfigureAwait(false);
             foreach (var (rawRoot, normRoot) in fallbackRoots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -669,7 +743,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         bool requireStabilization,
         bool upgradePageImages,
         IReadOnlyList<string> allNormRoots,
-        IReadOnlyList<IndexedFile> existingFiles,
+        IReadOnlyList<ReconcileFileHeader> existingFiles,
         CancellationToken cancellationToken)
     {
         bool IsDelegatedToNestedRoot(string filePath)
@@ -735,21 +809,24 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 bool allowMediaUpgrade = CanUpgradeMediaSampling?.Invoke() ?? true;
                 bool needsMediaSamplingUpgrade = allowMediaUpgrade && requireStabilization && !code && indexed.Kind is "audio" or "video"
                     && indexed.State is "skipped" or "partial"
-                    && indexed.Info?.Contains("\"native_media_revision\":\"native-media-sampling-v1\"", StringComparison.Ordinal) != true
+                    && !indexed.HasNativeMediaRev
                     && (indexed.Detail?.Contains("Media sampling is disabled", StringComparison.OrdinalIgnoreCase) == true
                         || indexed.Detail?.Contains("native audio windows/video frame extraction", StringComparison.OrdinalIgnoreCase) == true
                         || indexed.Detail?.Contains("inference host not found", StringComparison.OrdinalIgnoreCase) == true);
                 bool needsOfficeRevisionUpgrade = !code &&
                     FilePolicy.Extension(norm) is "docx" or "pptx" or "xlsx" &&
-                    indexed.Info?.Contains("\"sourceRevision\":\"office-source-units-v1", StringComparison.Ordinal) == true;
-                bool needsLegacySnapshotUpgrade = !code &&
-                    FilePolicy.Extension(norm) is "doc" or "ppt" or "xls" &&
-                    indexed.State is "done" or "partial" &&
-                    indexed.Info?.Contains("\"sourceSha256V1\"", StringComparison.Ordinal) != true;
+                    indexed.HasLegacyOfficeRev;
+                bool needsSnapshotUpgrade = !code
+                    && FilePolicy.NeedsSourceSnapshot(norm)
+                    && indexed.State is "done" or "partial" or "skipped"
+                    && indexed.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
+                    && indexed.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
+                    && file.Length is > 0 and <= 256L * 1024 * 1024
+                    && !indexed.HasSourceSha256;
                 bool skipDeterministicFailure = indexed.State == "failed" && IsDeterministicFileFailure(indexed.Detail);
-                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsMediaSamplingUpgrade && !needsOfficeRevisionUpgrade && !needsLegacySnapshotUpgrade
+                if (!needsPageImageUpgrade && !needsEmbeddingUpgrade && !needsHostRetry && !needsMediaSamplingUpgrade && !needsOfficeRevisionUpgrade && !needsSnapshotUpgrade
                     && (indexed.State != "failed" || skipDeterministicFailure)
-                    && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.001)
+                    && indexed.State != "pending" && indexed.Size == file.Length && Math.Abs(indexed.ModifiedTime - mtime) < 0.002)
                 {
                     continue;
                 }
@@ -1026,7 +1103,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 var norm = FilePolicy.Normalize(full);
                 if (!ShouldQueuePath(norm, normRoot, code))
                     return (string.Empty, 0L, 0.0, false);
-                double mtime = entry.LastWriteTimeUtc.ToUnixTimeMilliseconds() / 1000.0;
+                double mtime = (entry.LastWriteTimeUtc - DateTimeOffset.UnixEpoch).TotalSeconds;
                 return (full, entry.Length, mtime, true);
             },
             options)

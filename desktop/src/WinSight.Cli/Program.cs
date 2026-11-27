@@ -58,7 +58,8 @@ try
         Console.WriteLine(JsonSerializer.Serialize(new { bundle }, json));
         return 0;
     }
-    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false), stop.Token);
+    bool readOnlyCommand = command is "status" or "search" or "model-info";
+    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand), stop.Token);
     object response;
     switch (command)
     {

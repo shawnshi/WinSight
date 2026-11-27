@@ -49,6 +49,9 @@ internal static class FilePolicy
         return null;
     }
     internal static bool IsScreenshot(string path) => new[] { "Screenshot", "Screen Shot", "CleanShot", "SCR-" }.Any(p => Path.GetFileName(path).StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    internal static bool NeedsSourceSnapshot(string path) =>
+        Extension(path) is "pdf" or "pptx" or "ppt" or "pot" or "pps" or "docx" or "doc" or "dot" or "xlsx" or "xls" or "xlt"
+        || Kind(path, false) is "image" or "screenshot";
     internal static bool SkipFolder(string path, bool code) => Path.GetFileName(path).StartsWith('.') || Packages.Contains(Extension(path))
         || SkippedFolders.Contains(Path.GetFileName(path)) || (code && CodeSkippedFolders.Contains(Path.GetFileName(path)));
     internal static bool Inside(string path, string folder) => path.StartsWith(Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);

@@ -310,14 +310,14 @@ internal static class IncrementalQueueStorageTests
                 "SMP Deseret case-insensitive duplicate cleanup did not replace stored path.");
 
             // Warm compact vector cache, then call UpsertPendingFilesAsync and verify cached headers refresh immediately.
-            var warmSnapshot = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+            using var warmSnapshot = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
             var cachedExact = warmSnapshot.Headers.Values.Single(f => f.Path == "C:/order/exact.txt");
             Require(cachedExact.Size == 10 && cachedExact.State == "done", "Unexpected baseline header state in warm vector cache.");
 
             var pendingRefresh = new IndexedFile(0, "C:/order/exact.txt", "doc", 999, 42, "pending", null, null, Array.Empty<IndexSegment>());
             await repo.UpsertPendingFilesAsync([pendingRefresh]);
 
-            var refreshedSnapshot = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+            using var refreshedSnapshot = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
             var refreshedExact = refreshedSnapshot.Headers.Values.Single(f => f.Path == "C:/order/exact.txt");
             Require(refreshedExact.Size == 999 && refreshedExact.ModifiedTime == 42 && refreshedExact.State == "pending",
                 $"Expected hot vector cache header to reflect pending upsert (size=999, mtime=42, state=pending), got size={refreshedExact.Size}, mtime={refreshedExact.ModifiedTime}, state={refreshedExact.State}.");

@@ -349,21 +349,23 @@ public sealed class ReadOnlyIndexReader : IDisposable
 
                 if (authorizedIds.Count > 0)
                 {
+                    long totalChunks = 0;
                     var modalitySet = new HashSet<string>(StringComparer.Ordinal);
                     using var cmd = connection.CreateCommand();
-                    cmd.CommandText = "SELECT file, modality FROM segments";
+                    cmd.CommandText = "SELECT file, modality, COUNT(*) FROM segments GROUP BY file, modality";
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
                         ct.ThrowIfCancellationRequested();
                         if (!authorizedIds.Contains(reader.GetInt64(0))) continue;
-                        chunkCount++;
+                        totalChunks += reader.GetInt64(2);
                         if (!reader.IsDBNull(1))
                         {
                             string mod = reader.GetString(1);
                             if (mod.Length > 0) modalitySet.Add(mod);
                         }
                     }
+                    chunkCount = (int)Math.Min(int.MaxValue, totalChunks);
                     modalities.AddRange(modalitySet);
                     modalities.Sort(StringComparer.Ordinal);
                 }

@@ -122,16 +122,24 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         Func<string, MediaTaskFiles, TLease> parse,
         CancellationToken token)
     {
-        Task? remoteInflight = null;
-        try
+        for (int attempt = 0; ; attempt++)
         {
-            var payload = await InvokeAsync(op, files.RequestPath, timeout, task => remoteInflight = task, token).ConfigureAwait(false);
-            return parse(payload, files);
-        }
-        catch
-        {
-            CleanupOnFailure(files, remoteInflight, token.IsCancellationRequested);
-            throw;
+            Task? remoteInflight = null;
+            try
+            {
+                var payload = await InvokeAsync(op, files.RequestPath, timeout, task => remoteInflight = task, token).ConfigureAwait(false);
+                return parse(payload, files);
+            }
+            catch (IOException) when (attempt == 0 && !token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
+            {
+                await Task.Delay(50, token).ConfigureAwait(false);
+                continue;
+            }
+            catch
+            {
+                CleanupOnFailure(files, remoteInflight, token.IsCancellationRequested);
+                throw;
+            }
         }
     }
 

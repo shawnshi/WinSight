@@ -11,4 +11,22 @@ public static class PreviewGeometry
             throw new ArgumentException("Invalid normalized OCR rectangle.");
         return new(region.Left*width,region.Top*height,region.Width*width,region.Height*height);
     }
+
+    public static (double Width, double Height) ComputeFitPageSize(int pixelWidth, int pixelHeight, double availableWidth, double availableHeight)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0 || availableWidth <= 0 || availableHeight <= 0)
+            return (Math.Max(1, availableWidth), Math.Max(1, availableHeight));
+        double scale = Math.Min(availableWidth / pixelWidth, availableHeight / pixelHeight);
+        return (Math.Max(1, Math.Floor(pixelWidth * scale)), Math.Max(1, Math.Floor(pixelHeight * scale)));
+    }
+
+    public static float ComputeFitZoom(int pixelWidth, int pixelHeight, double viewportWidth, double viewportHeight, bool fitToPage, float minZoom, float maxZoom)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0)
+            return Math.Clamp(1.0f, minZoom, maxZoom);
+        double scale = fitToPage
+            ? Math.Min(viewportWidth / pixelWidth, viewportHeight / pixelHeight)
+            : viewportWidth / pixelWidth;
+        return Math.Clamp((float)scale, minZoom, maxZoom);
+    }
 }

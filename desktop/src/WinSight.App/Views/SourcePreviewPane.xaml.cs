@@ -21,6 +21,7 @@ public sealed partial class SourcePreviewPane : UserControl
     private int? totalPages;
     private int currentPixelWidth;
     private int currentPixelHeight;
+    private bool fitToPage = true;
     private readonly List<Rectangle> rectangles = [];
     public event EventHandler? CloseRequested;
 
@@ -52,7 +53,7 @@ public sealed partial class SourcePreviewPane : UserControl
             currentPixelWidth = loaded.PixelWidth;
             currentPixelHeight = loaded.PixelHeight;
 
-            if (loaded.SourceCurrent && loaded.RasterPath is { } path)
+            if (loaded.RasterPath is { } path && File.Exists(path))
             {
                 var bitmap = new BitmapImage();
                 await using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -123,17 +124,29 @@ public sealed partial class SourcePreviewPane : UserControl
 
     private void ApplyFitZoom()
     {
-        if (RasterZoomScroll is null || currentPixelWidth <= 0) return;
-        double vp = RasterZoomScroll.ViewportWidth;
-        if (vp <= 0) vp = RasterArea.ActualWidth - 8;
-        if (vp > 40)
+        if (RasterZoomScroll is null || currentPixelWidth <= 0 || currentPixelHeight <= 0) return;
+        double vpW = RasterZoomScroll.ViewportWidth;
+        if (vpW <= 0) vpW = RasterArea.ActualWidth - 8;
+        double vpH = RasterZoomScroll.ViewportHeight;
+        if (vpH <= 0) vpH = RasterArea.Height - 8;
+        if (vpW > 40 && vpH > 40)
         {
-            float factor = Math.Clamp((float)(vp / currentPixelWidth), RasterZoomScroll.MinZoomFactor, 1.5f);
+            float factor = PreviewGeometry.ComputeFitZoom(currentPixelWidth, currentPixelHeight, vpW, vpH, fitToPage, RasterZoomScroll.MinZoomFactor, 1.5f);
             RasterZoomScroll.ChangeView(0, 0, factor, true);
         }
     }
 
-    private void OnZoomFitClick(object sender, RoutedEventArgs e) => ApplyFitZoom();
+    private void OnZoomFitPageClick(object sender, RoutedEventArgs e)
+    {
+        fitToPage = true;
+        ApplyFitZoom();
+    }
+
+    private void OnZoomFitWidthClick(object sender, RoutedEventArgs e)
+    {
+        fitToPage = false;
+        ApplyFitZoom();
+    }
 
     private void OnZoomInClick(object sender, RoutedEventArgs e)
     {

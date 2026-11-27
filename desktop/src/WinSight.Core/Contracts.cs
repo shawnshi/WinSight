@@ -31,6 +31,8 @@ public sealed record SourceAnchor(SourceLocation Location, string Channel = "bod
 public sealed record DocumentExtractionOptions(bool IncludeWordComments = false, bool IncludeWordHeadersFooters = false);
 public sealed record IndexedFile(long Id, string Path, string Kind, long Size, double ModifiedTime,
     string State, string? Detail, string? Info, IReadOnlyList<IndexSegment> Segments);
+public sealed record ReconcileFileHeader(long Id, string Path, string Kind, long Size, double ModifiedTime,
+    string State, string? Detail, bool HasNativeMediaRev, bool HasLegacyOfficeRev, bool HasSourceSha256);
 public sealed record BatchFileUpsert(IndexedFile File, string TaskPath, string? Tombstone = null);
 public sealed record KeywordMatch(long FileId, double Rank);
 public sealed record IndexProgress(string Phase, string? Path, int Completed, int Failed, int Partial,
@@ -89,6 +91,16 @@ public interface IIndexRepository : IAsyncDisposable
     Task<IReadOnlyList<IndexedFile>> ReadFilesAsync(CancellationToken cancellationToken = default);
     /// <summary>Reads only the file metadata (path, kind, size, mtime, state, detail, info) without materialising segments or vectors.</summary>
     Task<IReadOnlyList<IndexedFile>> ReadFileHeadersAsync(CancellationToken cancellationToken = default) => ReadFilesAsync(cancellationToken);
+    /// <summary>Reads lightweight file headers plus boolean revision flags for reconciliation without materializing info JSON blobs.</summary>
+    async Task<IReadOnlyList<ReconcileFileHeader>> ReadFileReconcileHeadersAsync(CancellationToken cancellationToken = default)
+    {
+        var headers = await ReadFileHeadersAsync(cancellationToken).ConfigureAwait(false);
+        return headers.Select(f => new ReconcileFileHeader(
+            f.Id, f.Path, f.Kind, f.Size, f.ModifiedTime, f.State, f.Detail,
+            HasNativeMediaRev: f.Info?.Contains("\"native_media_revision\":\"native-media-sampling-v1\"", StringComparison.Ordinal) == true,
+            HasLegacyOfficeRev: f.Info?.Contains("\"sourceRevision\":\"office-source-units-v1", StringComparison.Ordinal) == true,
+            HasSourceSha256: f.Info?.Contains("\"sourceSha256V1\"", StringComparison.Ordinal) == true)).ToArray();
+    }
     Task<IReadOnlyList<IndexedFile>> ReadFileHeadersByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default) => ReadFileHeadersAsync(cancellationToken);
     Task<IndexedFile?> GetFileAsync(string path, CancellationToken cancellationToken = default);
     Task UpsertFileAsync(IndexedFile file, CancellationToken cancellationToken = default);

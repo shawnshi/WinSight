@@ -73,6 +73,44 @@ internal static class TextWindowing
         return NormalizeInPlace(accum);
     }
 
+    internal readonly record struct WindowSlice(long[] Ids, long[] Mask, int ValidCount, float Weight);
+
+    internal static List<WindowSlice> ExtractWindows(long[] ids)
+    {
+        var windows = new List<WindowSlice>(ids.Length <= WindowSeqLen ? 1 : ((ids.Length - PrefixKeep + Stride - 1) / Stride) + 1);
+        if (ids.Length <= WindowSeqLen)
+        {
+            var winIds = new long[WindowSeqLen];
+            var winMask = new long[WindowSeqLen];
+            int count = ids.Length;
+            Array.Copy(ids, winIds, count);
+            Array.Fill(winMask, 1L, 0, count);
+            windows.Add(new WindowSlice(winIds, winMask, count, count));
+            return windows;
+        }
+
+        var firstIds = new long[WindowSeqLen];
+        var firstMask = new long[WindowSeqLen];
+        Array.Copy(ids, 0, firstIds, 0, WindowSeqLen);
+        Array.Fill(firstMask, 1L, 0, WindowSeqLen);
+        windows.Add(new WindowSlice(firstIds, firstMask, WindowSeqLen, WindowSeqLen));
+
+        for (int offset = Stride; offset < ids.Length; offset += Stride)
+        {
+            var winIds = new long[WindowSeqLen];
+            var winMask = new long[WindowSeqLen];
+            Array.Copy(ids, 0, winIds, 0, PrefixKeep);
+            int take = Math.Min(ids.Length - offset, BodyCap);
+            Array.Copy(ids, offset, winIds, PrefixKeep, take);
+            int validCount = PrefixKeep + take;
+            Array.Fill(winMask, 1L, 0, validCount);
+            windows.Add(new WindowSlice(winIds, winMask, validCount, validCount));
+            if (ids.Length - offset <= BodyCap) break;
+        }
+
+        return windows;
+    }
+
     internal static float[] NormalizeInPlace(float[] vec)
     {
         double sum = 0;

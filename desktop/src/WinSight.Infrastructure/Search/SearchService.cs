@@ -47,17 +47,18 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
         bool needHeaderInfo = plan.Filters.Any(f => f.Name is "folder1" or "folder2" or "folder3") || (plan.Text.Length == 0 && plan.HasFilters);
         bool needsSourceAnchors = !folderOnly && plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
-        CompactSearchSnapshot? compactSnapshot = null;
+        using CompactSearchSnapshot? compactSnapshot = repository is SqliteIndexRepository sqlite
+            ? await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, folderOnly ? null : request.Kind, request.Root, wantSemantic,
+                !folderOnly && request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
+                authorize, plan.HasFilters ? MatchesSource : null, allHeaders: true, includeHeaderInfo: needHeaderInfo, needsSourceAnchors: needsSourceAnchors,
+                filterSignature: (plan.HasFilters || plan.Literals.Length > 0) ? plan.FilterSignature : null).ConfigureAwait(false)
+            : null;
         SearchSnapshot? genericSnapshot = null;
         IReadOnlyDictionary<long, IndexedFile> files;
         IReadOnlyList<WordEvidence> words;
         string? profile;
-        if (repository is SqliteIndexRepository sqlite)
+        if (compactSnapshot is not null)
         {
-            compactSnapshot = await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, folderOnly ? null : request.Kind, request.Root, wantSemantic,
-                !folderOnly && request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
-                authorize, plan.HasFilters ? MatchesSource : null, allHeaders: true, includeHeaderInfo: needHeaderInfo, needsSourceAnchors: needsSourceAnchors,
-                filterSignature: (plan.HasFilters || plan.Literals.Length > 0) ? plan.FilterSignature : null).ConfigureAwait(false);
             if ((request.Kind is null || folderOnly) && request.Root is null && authorize is null)
             {
                 files = compactSnapshot.Headers;
@@ -253,22 +254,31 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             if (plan.Text.Length == 0)
             {
                 var fieldRows = new List<Candidate>();
-                var seenFields = new HashSet<(long, string)>();
-                foreach (var file in files.Values.OrderBy(f => f.Id))
+                if (repository is SqliteIndexRepository sqliteFieldRepo)
                 {
-                    if (fieldRows.Count >= channelLimit) break;
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var anchors = SqliteIndexRepository.ReadAnchors(file.Info);
-                    var sources = anchors.Count != 0 ? anchors.Values : file.Segments.Where(s => s.Source is not null).Select(s => s.Source!);
-                    foreach (var source in sources)
+                    var matched = await sqliteFieldRepo.ReadFieldAnchorCandidatesAsync(files, plan, channelLimit, cancellationToken).ConfigureAwait(false);
+                    foreach (var (file, segment) in matched)
+                        fieldRows.Add(new Candidate(file, segment));
+                }
+                else
+                {
+                    var seenFields = new HashSet<(long, string)>();
+                    foreach (var file in files.Values.OrderBy(f => f.Id))
                     {
                         if (fieldRows.Count >= channelLimit) break;
-                        if (!plan.Matches(file.Path, file.Info, source)) continue;
-                        var segment = file.Segments.FirstOrDefault(s => s.Source?.Location == source.Location && s.Source.Channel == source.Channel)
-                            ?? new IndexSegment("chunk", "none", source.Location.Page ?? source.Location.Paragraph, null, null, Source: source);
-                        if (seenFields.Add((file.Id, Unit(segment)))) fieldRows.Add(new(file, segment));
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var anchors = SqliteIndexRepository.ReadAnchors(file.Info);
+                        var sources = anchors.Count != 0 ? anchors.Values : file.Segments.Where(s => s.Source is not null).Select(s => s.Source!);
+                        foreach (var source in sources)
+                        {
+                            if (fieldRows.Count >= channelLimit) break;
+                            if (!plan.Matches(file.Path, file.Info, source)) continue;
+                            var segment = file.Segments.FirstOrDefault(s => s.Source?.Location == source.Location && s.Source.Channel == source.Channel)
+                                ?? new IndexSegment("chunk", "none", source.Location.Page ?? source.Location.Paragraph, null, null, Source: source);
+                            if (seenFields.Add((file.Id, Unit(segment)))) fieldRows.Add(new(file, segment));
+                        }
+                        if (anchors.Count == 0 && plan.Matches(file.Path, file.Info, null)) fieldRows.Add(new(file, new("name", "none", null, null, null)));
                     }
-                    if (anchors.Count == 0 && plan.Matches(file.Path, file.Info, null)) fieldRows.Add(new(file, new("name", "none", null, null, null)));
                 }
                 Channel("fields", 2, fieldRows);
             }
@@ -631,12 +641,25 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     private static bool HasVectorsInScope(CompactVectorIndex? index, IReadOnlyDictionary<long, IndexedFile> files)
     {
         if (index is null || index.Count == 0 || files.Count == 0) return false;
+        using var pin = index.PinMmap();
         for (int c = 0; c < index.ChunkCount; c++)
         {
-            var (_, metas, len) = index.GetChunk(c);
-            for (int i = 0; i < len; i++)
-                if (metas[i].FileId >= 0 && files.ContainsKey(metas[i].FileId))
-                    return true;
+            if (index.IsMmapChunk(c, out int startIdx, out int mmapLen))
+            {
+                for (int i = 0; i < mmapLen; i++)
+                {
+                    var m = index.GetMeta(startIdx + i);
+                    if (m.FileId >= 0 && files.ContainsKey(m.FileId))
+                        return true;
+                }
+            }
+            else
+            {
+                var (_, metas, len) = index.GetDeltaChunk(c);
+                for (int i = 0; i < len; i++)
+                    if (metas[i].FileId >= 0 && files.ContainsKey(metas[i].FileId))
+                        return true;
+            }
         }
         return false;
     }
@@ -656,30 +679,56 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         bool lastFileInScope = false;
         for (int c = startChunk; c < endChunk; c++)
         {
-            var (vecs, metas, len) = index.GetChunk(c);
-            for (int i = 0; i < len; i++)
+            if (index.IsMmapChunk(c, out int startIdx, out int mmapLen))
             {
-                if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
-                ref readonly var m = ref metas[i];
-                if (m.FileId < 0) continue;
-                if (m.FileId != lastFileId)
+                for (int i = 0; i < mmapLen; i++)
                 {
-                    lastFileId = m.FileId;
-                    lastFileInScope = files.ContainsKey(m.FileId);
+                    if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+                    int globalIdx = startIdx + i;
+                    var m = index.GetMeta(globalIdx);
+                    if (m.FileId < 0) continue;
+                    if (m.FileId != lastFileId)
+                    {
+                        lastFileId = m.FileId;
+                        lastFileInScope = files.ContainsKey(m.FileId);
+                    }
+                    if (!lastFileInScope) continue;
+                    if (allowedSegmentIds is not null && !allowedSegmentIds.Contains(m.SegmentId)) continue;
+                    double cosine = CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(globalIdx), m.Scale, qSpan, queryScale);
+                    var key = (m.FileId, m.UnitHash, m.ChannelId);
+                    ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
+                    if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
+                        slot = (m.SegmentId, cosine);
                 }
-                if (!lastFileInScope) continue;
-                if (allowedSegmentIds is not null && !allowedSegmentIds.Contains(m.SegmentId)) continue;
-                double cosine = CompactVectorIndex.DotInt8PreQuantized(vecs.AsSpan(i * CompactVectorIndex.Dimension, CompactVectorIndex.Dimension), m.Scale, qSpan, queryScale);
-                var key = (m.FileId, m.UnitHash, m.ChannelId);
-                ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
-                if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
-                    slot = (m.SegmentId, cosine);
+            }
+            else
+            {
+                var (vecs, metas, len) = index.GetDeltaChunk(c);
+                for (int i = 0; i < len; i++)
+                {
+                    if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+                    ref readonly var m = ref metas[i];
+                    if (m.FileId < 0) continue;
+                    if (m.FileId != lastFileId)
+                    {
+                        lastFileId = m.FileId;
+                        lastFileInScope = files.ContainsKey(m.FileId);
+                    }
+                    if (!lastFileInScope) continue;
+                    if (allowedSegmentIds is not null && !allowedSegmentIds.Contains(m.SegmentId)) continue;
+                    double cosine = CompactVectorIndex.DotInt8PreQuantized(vecs.AsSpan(i * CompactVectorIndex.Dimension, CompactVectorIndex.Dimension), m.Scale, qSpan, queryScale);
+                    var key = (m.FileId, m.UnitHash, m.ChannelId);
+                    ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
+                    if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
+                        slot = (m.SegmentId, cosine);
+                }
             }
         }
     }
 
     internal static List<CompactChannelGroup> SemanticCompact(CompactVectorIndex index, IReadOnlyDictionary<long, IndexedFile> files, float[] query, int channelLimit, CancellationToken ct, HashSet<long>? allowedSegmentIds = null, bool allowParallel = true)
     {
+        using var mmapPin = index.PinMmap();
         Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> best;
         if (allowParallel && index.ChunkCount >= 256)
         {

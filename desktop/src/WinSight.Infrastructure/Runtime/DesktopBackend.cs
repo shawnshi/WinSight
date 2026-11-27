@@ -12,7 +12,7 @@ using WinSight.Infrastructure.Storage;
 namespace WinSight.Infrastructure.Runtime;
 
 public sealed record DesktopOptions(string DataDirectory, string? ApplicationDirectory = null,
-    bool EnableBackgroundIndexing = true)
+    bool EnableBackgroundIndexing = true, bool ReadOnly = false)
 {
 internal Func<bool>? IsOnAcPower { get; init; }
 
@@ -60,6 +60,10 @@ private readonly string dataDirectory;
 
 private readonly bool enableBackgroundIndexing;
 
+private readonly bool readOnlyRepositories;
+
+private int activeNewFileIndexWaiting;
+
 private readonly Func<bool> isOnAcPower;
 
 private readonly List<IIndexRepository> repositories = [];
@@ -95,6 +99,7 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
         applicationDirectory = Path.GetFullPath(options.ApplicationDirectory ?? AppContext.BaseDirectory);
         settingsStore = store;
         enableBackgroundIndexing = options.EnableBackgroundIndexing;
+        readOnlyRepositories = options.ReadOnly;
         isOnAcPower = options.IsOnAcPower ?? PowerSource.IsOnAcPower;
         maintenancePoll = options.MaintenancePollInterval ?? TimeSpan.FromSeconds(20);
         this.settings = settings;
@@ -199,8 +204,9 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         }
         finally { lifecycle.Release(); }
 
-        // Release heavy I/O and IPC caches outside lifecycle so interactive SearchAsync cannot be blocked behind TrimIdleSessionsAsync.
-        try { await StopSourceOperationsAsync().ConfigureAwait(false); } catch { }
+        // Release heavy I/O and IPC caches outside lifecycle without tearing down active UI preview sessions.
+        RasterLruCache.Clear();
+        VerifiedSourceFingerprints.Clear();
         foreach (var store in openStores)
         {
             if (store is SqliteIndexRepository sqlite)
@@ -213,7 +219,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         {
             try { await hostClient.TrimIdleSessionsAsync(cancellationToken).ConfigureAwait(false); } catch { }
         }
-        try { await DisposeBackgroundMediaClientAsync(reportUnsettled: true).ConfigureAwait(false); }
+        try { await DisposeBackgroundMediaClientAsync(reportUnsettled: true, onlyIfIdle: true).ConfigureAwait(false); }
         catch (Exception error)
         {
             AppLog.Warn("Background media worker disposal under memory pressure failed", error);

@@ -61,7 +61,8 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
             {
                 foreach (var file in new[] { "index.sqlite", "code.sqlite" })
                 {
-                    var repository = new SqliteIndexRepository(Path.Combine(IndexDirectory, file));
+                    var dbPath = Path.Combine(IndexDirectory, file);
+                    var repository = new SqliteIndexRepository(dbPath, readOnly: readOnlyRepositories);
                     created.Add(repository);
                     await repository.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 }

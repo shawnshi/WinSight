@@ -322,6 +322,50 @@ begin
   end;
 end;
 
+procedure StopHeadlessWinSightProcesses();
+var
+  TaskKillPath: String;
+  ResultCode: Integer;
+begin
+  TaskKillPath := ExpandConstant('{sys}\taskkill.exe');
+  if FileExists(TaskKillPath) then
+  begin
+    Exec(TaskKillPath,
+      '/F /T /IM winsight-mcp.exe /IM winsight-native.exe /IM WinSight.InferenceHost.exe /IM WinSight.OcrHost.exe /IM WinSight.WinMlHost.exe /IM WinSight.FoundryHost.exe /IM WinSight.App.exe',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('StopHeadlessWinSightProcesses taskkill ResultCode=' + IntToStr(ResultCode));
+    Sleep(300);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopHeadlessWinSightProcesses();
+  Result := '';
+end;
+
+procedure PrepareTargetFileForReplace();
+var
+  TargetPath, BackupPath: String;
+begin
+  TargetPath := ExpandConstant(CurrentFileName);
+  if not FileExists(TargetPath) then
+    Exit;
+  if DeleteFile(TargetPath) then
+    Exit;
+
+  Log('Target file locked before replace: ' + TargetPath + '; stopping WinSight processes and retrying.');
+  StopHeadlessWinSightProcesses();
+  if DeleteFile(TargetPath) then
+    Exit;
+
+  BackupPath := TargetPath + '.' + GetDateTimeString('yyyymmddhhnnss', '', '') + '.old';
+  if RenameFile(TargetPath, BackupPath) then
+    Log('Renamed locked target file aside for replacement: ' + BackupPath)
+  else
+    Log('Warning: failed to delete or rename locked target file: ' + TargetPath);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -339,6 +383,7 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    StopHeadlessWinSightProcesses();
     AppDir := ExpandConstant('{app}');
     NormAppDir := RemoveBackslashUnlessRoot(AppDir);
     { Purge login run item if registered }

@@ -116,6 +116,9 @@ foreach ($hostDir in $hostDirs) {
         if (-not $payloadRelSet.Contains($rel)) { $installDelete.Add("Type: files; Name: `"{app}\$rel`"") }
     }
 }
+foreach ($oldPattern in @('{app}\*.old', '{app}\bridge\*.old', '{app}\inference\*.old', '{app}\inference\ocr\*.old')) {
+    $installDelete.Add("Type: files; Name: `"$oldPattern`"")
+}
 
 [xml]$props = Get-Content -LiteralPath (Join-Path $root 'desktop/Directory.Build.props') -Raw
 $prefix = $props.Project.PropertyGroup.VersionPrefix | Where-Object { $_ } | Select-Object -First 1
@@ -187,10 +190,14 @@ foreach ($v in $Vendor) {
             foreach ($copy in $c.Copies) {
                 $dir = Split-Path $copy.Rel -Parent
                 $destDir = if ($dir) { "{app}\$dir" } else { '{app}' }
+                $isHostExe = $copy.Extension -eq '.exe'
+                $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
                 $flags = 'ignoreversion'
+                if ($isBridgeBinary) { $flags += ' restartreplace' }
                 if ($c.Stream -ne $currentStream) { $flags += ' solidbreak'; $currentStream = $c.Stream }
                 $line = "Source: `"$source`"; DestDir: `"$destDir`"; DestName: `"$(Split-Path $copy.Rel -Leaf)`""
                 if ($checks[$copy.Owner]) { $line += "; Check: $($checks[$copy.Owner])" }
+                if ($isHostExe -or $isBridgeBinary) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
                 $lines.Add("$line; Flags: $flags")
             }
         }
@@ -207,7 +214,13 @@ foreach ($v in $Vendor) {
             foreach ($copy in $c.Copies) {
                 $dir = Split-Path $copy.Rel -Parent
                 $destDir = if ($dir) { "{app}\$dir" } else { '{app}' }
-                $lines.Add("Source: `"$source`"; DestDir: `"$destDir`"; DestName: `"$(Split-Path $copy.Rel -Leaf)`"; Flags: ignoreversion")
+                $isHostExe = $copy.Extension -eq '.exe'
+                $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
+                $flags = 'ignoreversion'
+                if ($isBridgeBinary) { $flags += ' restartreplace' }
+                $line = "Source: `"$source`"; DestDir: `"$destDir`"; DestName: `"$(Split-Path $copy.Rel -Leaf)`""
+                if ($isHostExe -or $isBridgeBinary) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
+                $lines.Add("$line; Flags: $flags")
             }
         }
         $storedBytes = ($contents | ForEach-Object { $_.Copies[0].Length } | Measure-Object -Sum).Sum

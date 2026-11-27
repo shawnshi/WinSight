@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using WinSight.Infrastructure.Extraction;
 
@@ -18,6 +19,8 @@ public static class IndexRebuildCoordinator
     /// <summary>3 = jieba search-mode index tokens with term frequency, shared normalization, token-aware chunking.</summary>
     public const string LexiconSchema = "3";
     public const string DictionaryKey = "dictionary_fingerprint";
+    private const string SwitchJournalFile = "rebuild-switch.json";
+    private sealed record SwitchJournal(string Generation, string StagingRoot, string PreviousDirectory, string[] DbNames);
 
     /// <summary>True when the live database was built with a different lexicon or model identity.</summary>
     public static bool NeedsRebuild(string indexDirectory, string expectedProfile, string expectedDictionary)
@@ -76,7 +79,76 @@ public static class IndexRebuildCoordinator
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-        command.ExecuteNonQuery();
+        using var reader = command.ExecuteReader();
+        if (reader.Read())
+        {
+            int busy = reader.GetInt32(0);
+            int log = reader.GetInt32(1);
+            int checkpointed = reader.GetInt32(2);
+            if (busy != 0)
+            {
+                throw new IOException($"WAL checkpoint for '{Path.GetFileName(databasePath)}' was blocked (busy={busy}, log={log}, checkpointed={checkpointed}).");
+            }
+        }
+    }
+
+    public static void TryRecoverInterruptedSwitch(string indexDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(indexDirectory)) return;
+        var journalPath = Path.Combine(indexDirectory, SwitchJournalFile);
+        if (!File.Exists(journalPath)) return;
+
+        SwitchJournal? journal;
+        try
+        {
+            journal = JsonSerializer.Deserialize<SwitchJournal>(File.ReadAllText(journalPath));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return;
+        }
+
+        if (journal is null || journal.DbNames is not { Length: > 0 } || string.IsNullOrWhiteSpace(journal.PreviousDirectory))
+        {
+            try { File.Delete(journalPath); } catch { }
+            return;
+        }
+
+        bool allLivePresent = journal.DbNames.All(db => File.Exists(Path.Combine(indexDirectory, db)));
+        bool anyStagedMainRemaining = !string.IsNullOrWhiteSpace(journal.StagingRoot)
+            && journal.DbNames.Any(db => File.Exists(Path.Combine(journal.StagingRoot, db)));
+
+        // Switch had already moved every database cleanly into live before crash removed the journal.
+        if (allLivePresent && !anyStagedMainRemaining)
+        {
+            try { File.Delete(journalPath); } catch { }
+            return;
+        }
+
+        if (!Directory.Exists(journal.PreviousDirectory)) return;
+        bool hasBackup = journal.DbNames.Any(db => File.Exists(Path.Combine(journal.PreviousDirectory, db)));
+        if (!hasBackup) return;
+
+        SqliteConnection.ClearAllPools();
+        foreach (var dbName in journal.DbNames)
+        {
+            var prevMain = Path.Combine(journal.PreviousDirectory, dbName);
+            if (!File.Exists(prevMain)) continue;
+
+            var liveBase = Path.Combine(indexDirectory, dbName);
+            foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+            {
+                var liveFile = liveBase + suffix;
+                if (File.Exists(liveFile)) File.Delete(liveFile);
+            }
+            foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+            {
+                var prevFile = Path.Combine(journal.PreviousDirectory, dbName + suffix);
+                if (File.Exists(prevFile))
+                    File.Move(prevFile, liveBase + suffix, overwrite: true);
+            }
+        }
+        try { File.Delete(journalPath); } catch { }
     }
 
     /// <summary>
@@ -130,6 +202,11 @@ public static class IndexRebuildCoordinator
 
                 var previous = Path.Combine(indexDirectory, "pre-" + generation);
                 if (Directory.Exists(previous)) Directory.Delete(previous, true);
+                var journalPath = Path.Combine(indexDirectory, SwitchJournalFile);
+                var journalTmpPath = journalPath + ".tmp";
+                File.WriteAllText(journalTmpPath, JsonSerializer.Serialize(new SwitchJournal(generation, stagingRoot, previous, dbNames.ToArray())));
+                File.Move(journalTmpPath, journalPath, overwrite: true);
+
                 var movedToPrevious = new List<(string DbName, string Suffix)>();
                 var movedToLive = new List<(string DbName, string Suffix)>();
                 bool switched = false;
@@ -138,7 +215,7 @@ public static class IndexRebuildCoordinator
                     foreach (var dbName in dbNames)
                     {
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm" })
+                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
                         {
                             var source = liveBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -152,7 +229,7 @@ public static class IndexRebuildCoordinator
                     {
                         var stageBase = Path.Combine(stagingRoot, dbName);
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm" })
+                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
                         {
                             var source = stageBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -165,14 +242,26 @@ public static class IndexRebuildCoordinator
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
+                    var affectedDbs = new HashSet<string>(
+                        movedToLive.Select(m => m.DbName).Concat(movedToPrevious.Select(m => m.DbName)),
+                        StringComparer.OrdinalIgnoreCase);
                     foreach (var (dbName, suffix) in movedToLive)
                     {
                         var liveFile = Path.Combine(indexDirectory, dbName + suffix);
-                        try { if (File.Exists(liveFile)) File.Delete(liveFile); } catch { }
+                        var stageFile = Path.Combine(stagingRoot, dbName + suffix);
+                        try
+                        {
+                            if (File.Exists(liveFile))
+                                File.Move(liveFile, stageFile, overwrite: true);
+                        }
+                        catch
+                        {
+                            try { if (File.Exists(liveFile)) File.Delete(liveFile); } catch { }
+                        }
                     }
-                    foreach (var dbName in dbNames)
+                    foreach (var dbName in affectedDbs)
                     {
-                        foreach (var suffix in new[] { "-wal", "-shm" })
+                        foreach (var suffix in new[] { "-wal", "-shm", ".vecbin" })
                         {
                             var leftover = Path.Combine(indexDirectory, dbName + suffix);
                             try { if (File.Exists(leftover)) File.Delete(leftover); } catch { }
@@ -185,13 +274,16 @@ public static class IndexRebuildCoordinator
                         if (File.Exists(prevFile))
                             File.Move(prevFile, liveFile, overwrite: true);
                     }
+                    try { if (File.Exists(journalPath)) File.Delete(journalPath); } catch { }
                     return Task.FromResult(new RebuildOutcome(false, generation, null, "switch failed: " + error.Message));
                 }
                 if (switched)
                 {
+                    try { if (File.Exists(journalPath)) File.Delete(journalPath); } catch { }
                     try { Directory.Delete(stagingRoot, true); } catch { }
                     return Task.FromResult(new RebuildOutcome(true, generation, movedToPrevious.Count == 0 ? null : previous, "switched"));
                 }
+                try { if (File.Exists(journalPath)) File.Delete(journalPath); } catch { }
                 return Task.FromResult(new RebuildOutcome(false, generation, null, "switch did not complete"));
             }
 

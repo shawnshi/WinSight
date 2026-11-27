@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Text;
 using WinSight.Core;
 
 namespace WinSight.Infrastructure.Storage;
@@ -16,12 +18,126 @@ internal readonly record struct VectorMeta(
 
 /// <summary>
 /// Bounded, chunked Int8 vector store decoupling full-corpus semantic scan memory (~796 B/vector)
-/// from SQLite text excerpts and source-anchor JSON payloads (hydrated on hit only).
+/// from SQLite text excerpts and source-anchor JSON payloads (hydrated on hit only), with optional
+/// zero-copy OS memory-mapped (.vecbin) backing for instant cold load.
 /// </summary>
-internal sealed class CompactVectorIndex
+internal sealed unsafe class CompactVectorIndex
 {
     internal const int Dimension = 768;
     internal const int ChunkCapacity = 64;
+    private const uint VecBinMagic = 0x42565357; // "WSVB"
+    private const int VecBinVersion = 1;
+    private const int PackedMetaStride = 32;
+
+    internal sealed class MmapVectorStore : IDisposable
+    {
+        private readonly object sync = new();
+        private readonly MemoryMappedFile mmf;
+        private readonly MemoryMappedViewAccessor accessor;
+        private readonly byte* basePtr;
+        private readonly long metaOffset;
+        private readonly long vectorsOffset;
+        private int refCount = 1;
+        private bool pointerAcquired;
+        private bool released;
+
+        internal int VectorCount { get; }
+
+        private MmapVectorStore(MemoryMappedFile mmf, MemoryMappedViewAccessor accessor, byte* basePtr, int vectorCount, long metaOffset, long vectorsOffset)
+        {
+            this.mmf = mmf;
+            this.accessor = accessor;
+            this.basePtr = basePtr;
+            pointerAcquired = true;
+            VectorCount = vectorCount;
+            this.metaOffset = metaOffset;
+            this.vectorsOffset = vectorsOffset;
+        }
+
+        internal static MmapVectorStore Open(string path, int vectorCount, long metaOffset, long vectorsOffset)
+        {
+            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            MemoryMappedFile? mmf = null;
+            MemoryMappedViewAccessor? accessor = null;
+            byte* ptr = null;
+            bool acquired = false;
+            try
+            {
+                mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+                accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+                acquired = true;
+                return new MmapVectorStore(mmf, accessor, ptr, vectorCount, metaOffset, vectorsOffset);
+            }
+            catch
+            {
+                if (acquired && accessor is not null) accessor.SafeMemoryMappedViewHandle.ReleasePointer();
+                accessor?.Dispose();
+                mmf?.Dispose();
+                if (mmf is null) fs.Dispose();
+                throw;
+            }
+        }
+
+        internal bool TryAddRef()
+        {
+            lock (sync)
+            {
+                if (released || refCount <= 0) return false;
+                refCount++;
+                return true;
+            }
+        }
+
+        internal void Release()
+        {
+            bool disposeNow = false;
+            lock (sync)
+            {
+                if (released || refCount <= 0) return;
+                refCount--;
+                if (refCount == 0)
+                {
+                    released = true;
+                    disposeNow = true;
+                }
+            }
+            if (disposeNow)
+            {
+                if (pointerAcquired)
+                {
+                    pointerAcquired = false;
+                    try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+                }
+                accessor.Dispose();
+                mmf.Dispose();
+            }
+        }
+
+        public void Dispose() => Release();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ReadOnlySpan<sbyte> GetVectorSpan(int index) =>
+            new(basePtr + vectorsOffset + (long)index * Dimension, Dimension);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal VectorMeta GetMeta(int index)
+        {
+            byte* p = basePtr + metaOffset + (long)index * PackedMetaStride;
+            long segId = Unsafe.ReadUnaligned<long>(p);
+            long fileId = Unsafe.ReadUnaligned<long>(p + 8);
+            ulong unitHash = Unsafe.ReadUnaligned<ulong>(p + 16);
+            float scale = Unsafe.ReadUnaligned<float>(p + 24);
+            byte channelId = *(p + 28);
+            return new VectorMeta(segId, fileId, scale, unitHash, channelId);
+        }
+    }
+
+    internal sealed class MmapLease(MmapVectorStore? store) : IDisposable
+    {
+        private MmapVectorStore? store = store;
+        public void Dispose() => Interlocked.Exchange(ref store, null)?.Release();
+    }
 
     private readonly Dictionary<long, IndexedFile> files;
     private readonly Dictionary<string, long> fileIdByPath;
@@ -30,8 +146,13 @@ internal sealed class CompactVectorIndex
     private readonly List<sbyte[]> vectorChunks = [];
     private readonly List<VectorMeta[]> metaChunks = [];
     private readonly HashSet<int> ownedMetaChunks = [];
+    private readonly MmapVectorStore? mmapStore;
+    private readonly int mmapCount;
+    private HashSet<int>? mmapTombstones;
+    private Dictionary<int, (ulong UnitHash, byte ChannelId)>? mmapMetaOverrides;
     private int count;
     private int tombstones;
+    private int mmapReleased;
 
     internal CompactVectorIndex(Dictionary<long, IndexedFile> files)
     {
@@ -48,6 +169,10 @@ internal sealed class CompactVectorIndex
         Dictionary<string, byte> channelIds,
         List<sbyte[]> vectorChunks,
         List<VectorMeta[]> metaChunks,
+        MmapVectorStore? mmapStore,
+        int mmapCount,
+        HashSet<int>? mmapTombstones,
+        Dictionary<int, (ulong UnitHash, byte ChannelId)>? mmapMetaOverrides,
         int count,
         int tombstones)
     {
@@ -57,9 +182,39 @@ internal sealed class CompactVectorIndex
         this.channelIds = channelIds;
         this.vectorChunks = vectorChunks;
         this.metaChunks = metaChunks;
+        this.mmapStore = mmapStore;
+        this.mmapCount = mmapCount;
+        this.mmapTombstones = mmapTombstones is null ? null : new HashSet<int>(mmapTombstones);
+        this.mmapMetaOverrides = mmapMetaOverrides is null ? null : new Dictionary<int, (ulong, byte)>(mmapMetaOverrides);
         this.count = count;
         this.tombstones = tombstones;
     }
+
+    internal bool HasMmapBacking => mmapStore is not null;
+
+    internal void ReleaseMmap()
+    {
+        if (Interlocked.Exchange(ref mmapReleased, 1) == 0)
+            mmapStore?.Release();
+    }
+
+    internal bool TryPinMmap(out MmapLease lease)
+    {
+        if (mmapStore is null)
+        {
+            lease = new MmapLease(null);
+            return true;
+        }
+        if (mmapStore.TryAddRef())
+        {
+            lease = new MmapLease(mmapStore);
+            return true;
+        }
+        lease = new MmapLease(null);
+        return false;
+    }
+
+    internal MmapLease PinMmap() => TryPinMmap(out var lease) ? lease : throw new ObjectDisposedException(nameof(CompactVectorIndex));
 
     /// <summary>
     /// Creates an isolated copy for CoW patching so concurrent readers holding the previous snapshot
@@ -67,6 +222,13 @@ internal sealed class CompactVectorIndex
     /// </summary>
     internal CompactVectorIndex CloneForMutation()
     {
+        MmapVectorStore? sharedStore = null;
+        if (mmapStore is not null)
+        {
+            if (!mmapStore.TryAddRef())
+                throw new ObjectDisposedException(nameof(CompactVectorIndex));
+            sharedStore = mmapStore;
+        }
         var copy = new CompactVectorIndex(
             new Dictionary<long, IndexedFile>(files),
             new Dictionary<string, long>(fileIdByPath, StringComparer.Ordinal),
@@ -74,9 +236,14 @@ internal sealed class CompactVectorIndex
             new Dictionary<string, byte>(channelIds, StringComparer.Ordinal),
             new List<sbyte[]>(vectorChunks),
             new List<VectorMeta[]>(metaChunks),
+            sharedStore,
+            sharedStore is null ? 0 : mmapCount,
+            sharedStore is null ? null : mmapTombstones,
+            sharedStore is null ? null : mmapMetaOverrides,
             count,
             tombstones);
-        if (copy.vectorChunks.Count > 0 && count % ChunkCapacity != 0)
+        int deltaCount = count - mmapCount;
+        if (copy.vectorChunks.Count > 0 && deltaCount % ChunkCapacity != 0)
         {
             int tail = copy.vectorChunks.Count - 1;
             copy.vectorChunks[tail] = (sbyte[])copy.vectorChunks[tail].Clone();
@@ -103,8 +270,9 @@ internal sealed class CompactVectorIndex
 
     internal void Add(long segmentId, long fileId, ulong unitHash, byte channelId, ReadOnlySpan<sbyte> quantized, float scale)
     {
-        int chunkIdx = count / ChunkCapacity;
-        int slotIdx = count % ChunkCapacity;
+        int deltaIndex = count - mmapCount;
+        int chunkIdx = deltaIndex / ChunkCapacity;
+        int slotIdx = deltaIndex % ChunkCapacity;
         if (chunkIdx >= vectorChunks.Count)
         {
             vectorChunks.Add(new sbyte[ChunkCapacity * Dimension]);
@@ -118,8 +286,15 @@ internal sealed class CompactVectorIndex
 
     internal void UpdateAnchorMeta(int globalIndex, ulong unitHash, byte channelId)
     {
-        int c = globalIndex / ChunkCapacity;
-        int s = globalIndex % ChunkCapacity;
+        if (globalIndex < mmapCount)
+        {
+            mmapMetaOverrides ??= new Dictionary<int, (ulong UnitHash, byte ChannelId)>();
+            mmapMetaOverrides[globalIndex] = (unitHash, channelId);
+            return;
+        }
+        int deltaIndex = globalIndex - mmapCount;
+        int c = deltaIndex / ChunkCapacity;
+        int s = deltaIndex % ChunkCapacity;
         var metas = metaChunks[c];
         if (ownedMetaChunks.Add(c))
         {
@@ -127,6 +302,53 @@ internal sealed class CompactVectorIndex
             metaChunks[c] = metas;
         }
         metas[s] = metas[s] with { UnitHash = unitHash, ChannelId = channelId };
+    }
+
+    internal void MarkFilesRemoved(IEnumerable<string> paths)
+    {
+        HashSet<long>? removedIds = null;
+        foreach (var path in paths)
+        {
+            if (!fileIdByPath.TryGetValue(path, out var fileId)) continue;
+            removedIds ??= [];
+            removedIds.Add(fileId);
+            files.Remove(fileId);
+            fileIdByPath.Remove(path);
+        }
+        if (removedIds is null || removedIds.Count == 0) return;
+
+        if (mmapStore is not null)
+        {
+            for (int i = 0; i < mmapCount; i++)
+            {
+                if (mmapTombstones is not null && mmapTombstones.Contains(i)) continue;
+                var m = mmapStore.GetMeta(i);
+                if (removedIds.Contains(m.FileId))
+                {
+                    mmapTombstones ??= [];
+                    if (mmapTombstones.Add(i)) tombstones++;
+                }
+            }
+        }
+        int deltaCount = count - mmapCount;
+        for (int c = 0; c < metaChunks.Count; c++)
+        {
+            var metas = metaChunks[c];
+            int limit = c == metaChunks.Count - 1 ? deltaCount - c * ChunkCapacity : ChunkCapacity;
+            for (int i = 0; i < limit; i++)
+            {
+                if (removedIds.Contains(metas[i].FileId))
+                {
+                    if (ownedMetaChunks.Add(c))
+                    {
+                        metas = (VectorMeta[])metas.Clone();
+                        metaChunks[c] = metas;
+                    }
+                    metas[i] = metas[i] with { FileId = -1 };
+                    tombstones++;
+                }
+            }
+        }
     }
 
     internal void MarkFileRemoved(string path)
@@ -139,10 +361,24 @@ internal sealed class CompactVectorIndex
 
     internal void MarkFileRemoved(long fileId)
     {
+        if (mmapStore is not null)
+        {
+            for (int i = 0; i < mmapCount; i++)
+            {
+                if (mmapTombstones is not null && mmapTombstones.Contains(i)) continue;
+                var m = mmapStore.GetMeta(i);
+                if (m.FileId == fileId)
+                {
+                    mmapTombstones ??= [];
+                    if (mmapTombstones.Add(i)) tombstones++;
+                }
+            }
+        }
+        int deltaCount = count - mmapCount;
         for (int c = 0; c < metaChunks.Count; c++)
         {
             var metas = metaChunks[c];
-            int limit = c == metaChunks.Count - 1 ? count - c * ChunkCapacity : ChunkCapacity;
+            int limit = c == metaChunks.Count - 1 ? deltaCount - c * ChunkCapacity : ChunkCapacity;
             for (int i = 0; i < limit; i++)
             {
                 if (metas[i].FileId == fileId)
@@ -176,11 +412,22 @@ internal sealed class CompactVectorIndex
     {
         var fresh = new CompactVectorIndex(new Dictionary<long, IndexedFile>(files));
         foreach (var ch in channels) fresh.InternChannel(ch);
+        if (mmapStore is not null)
+        {
+            for (int i = 0; i < mmapCount; i++)
+            {
+                if (mmapTombstones is not null && mmapTombstones.Contains(i)) continue;
+                var m = GetMmapMeta(i);
+                if (m.FileId < 0 || !files.ContainsKey(m.FileId)) continue;
+                fresh.Add(m.SegmentId, m.FileId, m.UnitHash, m.ChannelId, mmapStore.GetVectorSpan(i), m.Scale);
+            }
+        }
+        int deltaCount = count - mmapCount;
         for (int c = 0; c < metaChunks.Count; c++)
         {
             var metas = metaChunks[c];
             var vecs = vectorChunks[c];
-            int limit = c == metaChunks.Count - 1 ? count - c * ChunkCapacity : ChunkCapacity;
+            int limit = c == metaChunks.Count - 1 ? deltaCount - c * ChunkCapacity : ChunkCapacity;
             for (int i = 0; i < limit; i++)
             {
                 var m = metas[i];
@@ -191,27 +438,207 @@ internal sealed class CompactVectorIndex
         return fresh;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private VectorMeta GetMmapMeta(int idx)
+    {
+        if (mmapTombstones is not null && mmapTombstones.Contains(idx))
+            return new VectorMeta(0, -1, 0f, 0, 0);
+        var m = mmapStore!.GetMeta(idx);
+        if (mmapMetaOverrides is not null && mmapMetaOverrides.TryGetValue(idx, out var ov))
+            return m with { UnitHash = ov.UnitHash, ChannelId = ov.ChannelId };
+        return m;
+    }
+
     internal ReadOnlySpan<sbyte> GetVectorSpan(int globalIndex)
     {
-        int c = globalIndex / ChunkCapacity;
-        int s = globalIndex % ChunkCapacity;
+        if (globalIndex < mmapCount)
+            return mmapStore!.GetVectorSpan(globalIndex);
+        int deltaIndex = globalIndex - mmapCount;
+        int c = deltaIndex / ChunkCapacity;
+        int s = deltaIndex % ChunkCapacity;
         return vectorChunks[c].AsSpan(s * Dimension, Dimension);
     }
 
     internal VectorMeta GetMeta(int globalIndex)
     {
-        int c = globalIndex / ChunkCapacity;
-        int s = globalIndex % ChunkCapacity;
+        if (globalIndex < mmapCount)
+            return GetMmapMeta(globalIndex);
+        int deltaIndex = globalIndex - mmapCount;
+        int c = deltaIndex / ChunkCapacity;
+        int s = deltaIndex % ChunkCapacity;
         return metaChunks[c][s];
     }
 
-    internal (sbyte[] VecChunk, VectorMeta[] MetaChunk, int Length) GetChunk(int chunkIndex)
+    internal int MmapChunkCount => mmapStore is null ? 0 : (mmapCount + ChunkCapacity - 1) / ChunkCapacity;
+    internal int ChunkCount => MmapChunkCount + metaChunks.Count;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsMmapChunk(int chunkIndex, out int startIdx, out int len)
     {
-        int len = chunkIndex == metaChunks.Count - 1 ? count - chunkIndex * ChunkCapacity : ChunkCapacity;
-        return (vectorChunks[chunkIndex], metaChunks[chunkIndex], len);
+        int mmapChunks = MmapChunkCount;
+        if (chunkIndex < mmapChunks)
+        {
+            startIdx = chunkIndex * ChunkCapacity;
+            len = Math.Min(ChunkCapacity, mmapCount - startIdx);
+            return true;
+        }
+        startIdx = 0;
+        len = 0;
+        return false;
     }
 
-    internal int ChunkCount => metaChunks.Count;
+    internal (sbyte[] VecChunk, VectorMeta[] MetaChunk, int Length) GetDeltaChunk(int chunkIndex)
+    {
+        int deltaIdx = chunkIndex - MmapChunkCount;
+        int deltaCount = count - mmapCount;
+        int len = deltaIdx == metaChunks.Count - 1 ? deltaCount - deltaIdx * ChunkCapacity : ChunkCapacity;
+        return (vectorChunks[deltaIdx], metaChunks[deltaIdx], len);
+    }
+
+    internal static bool TrySaveVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId)
+    {
+        if (index.HasMmapBacking || index.Tombstones > 0 || index.Count == 0) return false;
+        string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            byte[] fpBytes = Encoding.UTF8.GetBytes(fingerprint);
+            byte[] profBytes = Encoding.UTF8.GetBytes(profileId);
+            byte[][] chBytes = index.channels.Select(Encoding.UTF8.GetBytes).ToArray();
+            long headerSize = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + profBytes.Length + 4 + fpBytes.Length;
+            long channelsBytes = chBytes.Sum(b => 4L + b.Length);
+            long metaOffset = (headerSize + channelsBytes + 63L) & ~63L;
+            long metaBytes = (long)index.Count * PackedMetaStride;
+            long vectorsOffset = (metaOffset + metaBytes + 63L) & ~63L;
+            long totalFileSize = vectorsOffset + (long)index.Count * Dimension;
+
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(VecBinMagic);
+                bw.Write(VecBinVersion);
+                bw.Write(Dimension);
+                bw.Write(index.Count);
+                bw.Write(chBytes.Length);
+                bw.Write(metaOffset);
+                bw.Write(vectorsOffset);
+                bw.Write(profBytes.Length);
+                bw.Write(profBytes);
+                bw.Write(fpBytes.Length);
+                bw.Write(fpBytes);
+                foreach (var cb in chBytes)
+                {
+                    bw.Write(cb.Length);
+                    bw.Write(cb);
+                }
+                while (fs.Position < metaOffset) bw.Write((byte)0);
+
+                Span<byte> metaBuf = stackalloc byte[PackedMetaStride];
+                for (int c = 0; c < index.metaChunks.Count; c++)
+                {
+                    var (_, metas, len) = index.GetDeltaChunk(c);
+                    for (int i = 0; i < len; i++)
+                    {
+                        ref readonly var m = ref metas[i];
+                        metaBuf.Clear();
+                        BinaryPrimitives.WriteInt64LittleEndian(metaBuf, m.SegmentId);
+                        BinaryPrimitives.WriteInt64LittleEndian(metaBuf[8..], m.FileId);
+                        BinaryPrimitives.WriteUInt64LittleEndian(metaBuf[16..], m.UnitHash);
+                        BinaryPrimitives.WriteSingleLittleEndian(metaBuf[24..], m.Scale);
+                        metaBuf[28] = m.ChannelId;
+                        fs.Write(metaBuf);
+                    }
+                }
+                while (fs.Position < vectorsOffset) bw.Write((byte)0);
+
+                for (int c = 0; c < index.vectorChunks.Count; c++)
+                {
+                    var (vecs, _, len) = index.GetDeltaChunk(c);
+                    fs.Write(MemoryMarshal.AsBytes(vecs.AsSpan(0, len * Dimension)));
+                }
+                fs.Flush();
+            }
+
+            if (new FileInfo(tmp).Length != totalFileSize)
+            {
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
+            File.Move(tmp, path, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            return false;
+        }
+    }
+
+    internal static bool TryLoadVecBin(string path, Dictionary<long, IndexedFile> files, string expectedFingerprint, string expectedProfileId, out CompactVectorIndex? index)
+    {
+        index = null;
+        if (!File.Exists(path)) return false;
+        MmapVectorStore? store = null;
+        try
+        {
+            long fileLen;
+            int count, chCount;
+            long metaOffset, vectorsOffset;
+            var channels = new List<string>();
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                fileLen = fs.Length;
+                if (fileLen < 64) return false;
+                using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
+                if (br.ReadUInt32() != VecBinMagic || br.ReadInt32() != VecBinVersion || br.ReadInt32() != Dimension)
+                    return false;
+                count = br.ReadInt32();
+                chCount = br.ReadInt32();
+                metaOffset = br.ReadInt64();
+                vectorsOffset = br.ReadInt64();
+                if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
+                    return false;
+                long minVecOff = metaOffset + (long)count * PackedMetaStride;
+                long expectedSize = vectorsOffset + (long)count * Dimension;
+                if (vectorsOffset < minVecOff || fileLen < expectedSize)
+                    return false;
+
+                int profLen = br.ReadInt32();
+                if (profLen is <= 0 or > 1024) return false;
+                string profileId = Encoding.UTF8.GetString(br.ReadBytes(profLen));
+                if (!string.Equals(profileId, expectedProfileId, StringComparison.Ordinal))
+                    return false;
+
+                int fpLen = br.ReadInt32();
+                if (fpLen is <= 0 or > 1024) return false;
+                string fingerprint = Encoding.UTF8.GetString(br.ReadBytes(fpLen));
+                if (!string.Equals(fingerprint, expectedFingerprint, StringComparison.Ordinal))
+                    return false;
+
+                for (int i = 0; i < chCount; i++)
+                {
+                    int len = br.ReadInt32();
+                    if (len is < 0 or > 1024) return false;
+                    channels.Add(Encoding.UTF8.GetString(br.ReadBytes(len)));
+                }
+                if (fs.Position > metaOffset) return false;
+            }
+
+            store = MmapVectorStore.Open(path, count, metaOffset, vectorsOffset);
+            var fileIdByPath = new Dictionary<string, long>(files.Count, StringComparer.Ordinal);
+            foreach (var kv in files) fileIdByPath[kv.Value.Path] = kv.Key;
+            var channelIds = new Dictionary<string, byte>(channels.Count, StringComparer.Ordinal);
+            for (int i = 0; i < channels.Count; i++) channelIds[channels[i]] = (byte)i;
+
+            index = new CompactVectorIndex(files, fileIdByPath, channels, channelIds, [], [], store, count, null, null, count, 0);
+            store = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException)
+        {
+            store?.Release();
+            return false;
+        }
+    }
 
     internal static void QuantizeFromBlob(byte[] blob, Span<float> scratch, Span<sbyte> dest, out float scale)
     {

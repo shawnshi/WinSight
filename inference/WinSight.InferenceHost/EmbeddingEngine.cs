@@ -11,26 +11,28 @@ internal sealed class EmbeddingEngine : IDisposable
     internal const int MaxTokens = 8192;
     private static readonly DenseTensor<float> EmptyFeatureTensor = new(Array.Empty<float>(), new[] { 0, 512 });
 
-    [ThreadStatic] private static long[]? tlsPaddedIds256;
-    [ThreadStatic] private static long[]? tlsMask256;
-    [ThreadStatic] private static float[]? tlsStaticVisionPixels;
-    [ThreadStatic] private static long[]? tlsStaticVisionPos;
-    [ThreadStatic] private static float[]? tlsStaticAudioFeats;
-    [ThreadStatic] private static bool[]? tlsStaticAudioMask;
-    [ThreadStatic] private static float[]? tlsStaticImageFeats;
-    [ThreadStatic] private static long[]? tlsImageSeqIds;
-    [ThreadStatic] private static long[]? tlsImageMask;
+    private long[]? scratchPaddedIds256;
+    private long[]? scratchMask256;
+    private float[]? scratchStaticVisionPixels;
+    private long[]? scratchStaticVisionPos;
+    private float[]? scratchStaticAudioFeats;
+    private bool[]? scratchStaticAudioMask;
+    private float[]? scratchStaticImageFeats;
+    private long[]? scratchImageSeqIds;
+    private long[]? scratchImageMask;
 
     private readonly ModelManifest models;
     private readonly NativeTokenizer tokenizer;
     private readonly ExecutionProviderManager providers;
     private readonly bool hasIntelQ32Graph;
+    private readonly bool hasRyzenD256Graph;
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
+    internal bool SupportsBatchedText => hasRyzenD256Graph;
     internal string QuantizationProfile => models.IsRyzenAI ? "fp32-static" : models.IsIntelOpenVINO ? "int8-fp32" : "q4";
     internal bool TextLoaded => models.IsRyzenAI
-        ? providers.Loaded("model_text_s256.onnx")
+        ? (providers.Loaded("model_text_d256.onnx") || providers.Loaded("model_text_s256.onnx"))
         : models.IsIntelOpenVINO
         ? (providers.Loaded("model_text_d256.onnx") || providers.Loaded("model_text_q32.onnx"))
         : providers.Loaded("model_q4.onnx");
@@ -64,6 +66,7 @@ internal sealed class EmbeddingEngine : IDisposable
             Preference = preference;
             ProviderDownloadsAllowed = false;
             hasIntelQ32Graph = models.IsIntelOpenVINO && File.Exists(models.Graph("model_text_q32.onnx"));
+            hasRyzenD256Graph = models.IsRyzenAI && File.Exists(models.Graph("model_text_d256.onnx"));
             providers = new ExecutionProviderManager(models, preference);
         }
         catch
@@ -92,6 +95,10 @@ internal sealed class EmbeddingEngine : IDisposable
 
         if (models.IsRyzenAI)
         {
+            if (hasRyzenD256Graph)
+            {
+                return EmbedTextBucketedDynamic(ids);
+            }
             return EmbedTextStaticWindow(ids, "model_text_s256.onnx", graph32: null);
         }
         if (models.IsIntelOpenVINO)
@@ -100,6 +107,162 @@ internal sealed class EmbeddingEngine : IDisposable
         }
 
         return Embed(ids, [], "text");
+    }
+
+    private static int BucketSeqLen(int validTokens) => validTokens switch
+    {
+        <= 32 => 32,
+        <= 64 => 64,
+        <= 96 => 96,
+        <= 128 => 128,
+        <= 192 => 192,
+        _ => TextWindowing.WindowSeqLen
+    };
+
+    private float[] EmbedTextBucketedDynamic(long[] ids)
+    {
+        var windows = TextWindowing.ExtractWindows(ids);
+        if (windows.Count == 1)
+        {
+            var w = windows[0];
+            int seqLen = BucketSeqLen(w.ValidCount);
+            var bIds = new long[seqLen];
+            var bMask = new long[seqLen];
+            Array.Copy(w.Ids, 0, bIds, 0, w.ValidCount);
+            Array.Fill(bMask, 1L, 0, w.ValidCount);
+            var inputs = new[]
+            {
+                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds, new[] { 1, seqLen })),
+                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask, new[] { 1, seqLen }))
+            };
+            var res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: 1);
+            return NormalizeInPlace(res.Values);
+        }
+
+        var accum = new float[Dimension];
+        RunDynamicWindowBatch(windows.Select((w, _) => (0, w)), [accum]);
+        return NormalizeInPlace(accum);
+    }
+
+    internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, byte[] outputBytes)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        int count = rawInputs.Length;
+        var tokenized = new long[count][];
+        for (int i = 0; i < count; i++)
+        {
+            if (errors[i] is not null) continue;
+            var input = rawInputs[i];
+            try
+            {
+                if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
+                if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
+                    throw new ArgumentException("Text exceeds 64 KiB UTF8");
+                var ids = tokenizer.Encode(input);
+                if (ids.Length is <= 0 or > MaxTokens)
+                    throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
+                if (HasMediaPlaceholderToken(ids))
+                    throw new ArgumentException("Media placeholder tokens are not valid text-only input");
+                tokenized[i] = ids;
+            }
+            catch (ArgumentException ex)
+            {
+                errors[i] = $"{ex.GetType().Name}: {ex.Message}";
+                Console.Error.WriteLine($"Item {i} failed: {ex.GetType().Name}");
+            }
+        }
+
+        var accums = new float[count][];
+        var jobs = new List<(int ItemIndex, TextWindowing.WindowSlice Window)>();
+        for (int i = 0; i < count; i++)
+        {
+            if (errors[i] is not null || tokenized[i] is null) continue;
+            accums[i] = new float[Dimension];
+            foreach (var w in TextWindowing.ExtractWindows(tokenized[i]))
+                jobs.Add((i, w));
+        }
+
+        if (jobs.Count > 0)
+        {
+            var fallbackItems = new HashSet<int>();
+            // Group by sequence-length bucket so short windows avoid 256-token attention padding.
+            foreach (var bucketGroup in jobs.GroupBy(j => BucketSeqLen(j.Window.ValidCount)))
+            {
+                RunDynamicWindowBatch(bucketGroup, accums, bucketGroup.Key, fallbackItems);
+            }
+            foreach (int itemIdx in fallbackItems)
+            {
+                try
+                {
+                    accums[itemIdx] = EmbedTextBucketedDynamic(tokenized[itemIdx]);
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
+                    or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
+                {
+                    errors[itemIdx] = $"{ex.GetType().Name}: {ex.Message}";
+                    Console.Error.WriteLine($"Item {itemIdx} failed: {ex.GetType().Name}");
+                }
+            }
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (errors[i] is not null || accums[i] is null) continue;
+            var vec = NormalizeInPlace(accums[i]);
+            for (int col = 0; col < Dimension; col++)
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
+                    outputBytes.AsSpan((i * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+        }
+    }
+
+    private void RunDynamicWindowBatch(
+        IEnumerable<(int ItemIndex, TextWindowing.WindowSlice Window)> windowJobs,
+        float[][] accums,
+        int? forcedSeqLen = null,
+        HashSet<int>? fallbackItems = null)
+    {
+        const int MaxBatchSize = 8;
+        foreach (var batch in windowJobs.Chunk(MaxBatchSize))
+        {
+            if (fallbackItems is not null && batch.All(x => fallbackItems.Contains(x.ItemIndex))) continue;
+            int b = batch.Length;
+            int seqLen = forcedSeqLen ?? BucketSeqLen(batch.Max(x => x.Window.ValidCount));
+            var bIds = new long[b * seqLen];
+            var bMask = new long[b * seqLen];
+            for (int r = 0; r < b; r++)
+            {
+                int vc = Math.Min(seqLen, batch[r].Window.ValidCount);
+                Array.Copy(batch[r].Window.Ids, 0, bIds, r * seqLen, vc);
+                Array.Copy(batch[r].Window.Mask, 0, bMask, r * seqLen, vc);
+            }
+            var inputs = new[]
+            {
+                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds, new[] { b, seqLen })),
+                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask, new[] { b, seqLen }))
+            };
+            try
+            {
+                var res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: b);
+                for (int r = 0; r < b; r++)
+                {
+                    if (fallbackItems is not null && fallbackItems.Contains(batch[r].ItemIndex)) continue;
+                    var rowSpan = res.Values.AsSpan(r * Dimension, Dimension);
+                    double sum = 0;
+                    for (int c = 0; c < Dimension; c++) sum += (double)rowSpan[c] * rowSpan[c];
+                    float inv = (float)(1.0 / Math.Max(1e-12, Math.Sqrt(sum)));
+                    float weight = batch[r].Window.Weight;
+                    var accum = accums[batch[r].ItemIndex];
+                    for (int c = 0; c < Dimension; c++)
+                        accum[c] += rowSpan[c] * inv * weight;
+                }
+            }
+            catch (Exception ex) when (fallbackItems is not null && ex is OnnxRuntimeException or InvalidDataException or IOException)
+            {
+                Console.Error.WriteLine($"Batched text window run failed (b={b}, seq={seqLen}): {ex.GetType().Name}: {ex.Message}");
+                foreach (var entry in batch)
+                    fallbackItems.Add(entry.ItemIndex);
+            }
+        }
     }
 
     private float[] EmbedTextStaticWindow(long[] ids, string graph256, string? graph32) =>
@@ -187,12 +350,12 @@ internal sealed class EmbeddingEngine : IDisposable
             if (pixels.Length < validCount * 768 || positions.Length < validCount * 2)
                 throw new ArgumentException("Vision pixel/position buffers are smaller than valid patch count");
 
-            var staticPixels = tlsStaticVisionPixels ??= new float[1260 * 768];
+            var staticPixels = scratchStaticVisionPixels ??= new float[1260 * 768];
             int copyPixels = Math.Min(pixels.Length, staticPixels.Length);
             Array.Copy(pixels, staticPixels, copyPixels);
             if (copyPixels < staticPixels.Length) Array.Clear(staticPixels, copyPixels, staticPixels.Length - copyPixels);
 
-            var staticPos = tlsStaticVisionPos ??= new long[1260 * 2];
+            var staticPos = scratchStaticVisionPos ??= new long[1260 * 2];
             Array.Fill(staticPos, -1L);
             Array.Copy(positions, staticPos, Math.Min(positions.Length, staticPos.Length));
 
@@ -226,8 +389,8 @@ internal sealed class EmbeddingEngine : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         if (models.IsModernPlatform)
         {
-            var staticFeats = tlsStaticAudioFeats ??= new float[999 * 128];
-            var staticMask = tlsStaticAudioMask ??= new bool[999];
+            var staticFeats = scratchStaticAudioFeats ??= new float[999 * 128];
+            var staticMask = scratchStaticAudioMask ??= new bool[999];
             MediaAudio.FillStaticAudioWindow(features, mask, staticFeats, staticMask);
 
             var cpuInputs = new[] {
@@ -290,7 +453,7 @@ internal sealed class EmbeddingEngine : IDisposable
             {
                 const int seqLen = 144;
                 int nValid = Math.Clamp(rows.Length / 512, 1, 140);
-                var seqIds = tlsImageSeqIds ??= new long[seqLen];
+                var seqIds = scratchImageSeqIds ??= new long[seqLen];
                 seqIds[0] = 2;
                 seqIds[1] = 255999;
                 for (int i = 0; i < nValid; i++) seqIds[2 + i] = 258880;
@@ -298,12 +461,12 @@ internal sealed class EmbeddingEngine : IDisposable
                 seqIds[3 + nValid] = 1;
                 if (nValid + 4 < seqLen) Array.Clear(seqIds, nValid + 4, seqLen - (nValid + 4));
 
-                var mask = tlsImageMask ??= new long[seqLen];
+                var mask = scratchImageMask ??= new long[seqLen];
                 int maskCount = Math.Min(nValid + 4, seqLen);
                 Array.Fill(mask, 1L, 0, maskCount);
                 if (maskCount < seqLen) Array.Clear(mask, maskCount, seqLen - maskCount);
 
-                var staticFeats = tlsStaticImageFeats ??= new float[140 * 512];
+                var staticFeats = scratchStaticImageFeats ??= new float[140 * 512];
                 int copyFeats = Math.Min(rows.Length, staticFeats.Length);
                 Array.Copy(rows, staticFeats, copyFeats);
                 if (copyFeats < staticFeats.Length) Array.Clear(staticFeats, copyFeats, staticFeats.Length - copyFeats);
@@ -322,11 +485,11 @@ internal sealed class EmbeddingEngine : IDisposable
             else
             {
                 const int seqLen = 256;
-                var seqIds = tlsPaddedIds256 ??= new long[seqLen];
+                var seqIds = scratchPaddedIds256 ??= new long[seqLen];
                 seqIds[0] = 2;
                 seqIds[1] = 258881;
                 Array.Clear(seqIds, 2, seqLen - 2);
-                var mask = tlsMask256 ??= new long[seqLen];
+                var mask = scratchMask256 ??= new long[seqLen];
                 mask[0] = 1;
                 mask[1] = 1;
                 Array.Clear(mask, 2, seqLen - 2);
@@ -389,12 +552,31 @@ internal sealed class EmbeddingEngine : IDisposable
         }
     }
 
-    internal int TrimIdle(TimeSpan idleThreshold) => providers.TrimIdleSessions(idleThreshold);
+    internal int TrimIdle(TimeSpan idleThreshold)
+    {
+        int evicted = providers.TrimIdleSessions(idleThreshold);
+        if (evicted > 0) ReleaseScratchBuffers();
+        return evicted;
+    }
+
+    private void ReleaseScratchBuffers()
+    {
+        scratchPaddedIds256 = null;
+        scratchMask256 = null;
+        scratchStaticVisionPixels = null;
+        scratchStaticVisionPos = null;
+        scratchStaticAudioFeats = null;
+        scratchStaticAudioMask = null;
+        scratchStaticImageFeats = null;
+        scratchImageSeqIds = null;
+        scratchImageMask = null;
+    }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
+        ReleaseScratchBuffers();
         // The background owner must finish before native sessions or model read locks are released.
         try { providers.Dispose(); }
         finally

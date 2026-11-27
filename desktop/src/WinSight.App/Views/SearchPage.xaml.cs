@@ -26,6 +26,9 @@ public sealed partial class SearchPage : Page
     private int? heroTotalPages;
     private SearchItemViewModel? currentHeroItem;
     private bool heroStageInitialized;
+    private bool heroFitToPage = true;
+    private int heroRasterPixelWidth;
+    private int heroRasterPixelHeight;
 
     /// <summary>Hosts that drive the page headlessly (tests) turn the one-time tip off.</summary>
     internal bool FirstRunTipEnabled { get; set; } = true;
@@ -164,6 +167,11 @@ public sealed partial class SearchPage : Page
         if (DocumentRasterImage != null)
         {
             DocumentRasterImage.Source = null;
+            DocumentRasterImage.Width = double.NaN;
+            DocumentRasterImage.Height = double.NaN;
+            heroRasterPixelWidth = 0;
+            heroRasterPixelHeight = 0;
+            if (HeroFitModeBtn != null) HeroFitModeBtn.Visibility = Visibility.Collapsed;
             if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Collapsed;
             else DocumentRasterImage.Visibility = Visibility.Collapsed;
             if (HeroDocumentCard != null)
@@ -239,10 +247,10 @@ public sealed partial class SearchPage : Page
                 heroTotalPages = preview.TotalPages;
                 UpdateHeroPageStepper();
 
-                if (preview.SourceCurrent && preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
+                if (preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
                 {
                     var bitmap = new BitmapImage();
-                    await using (var file = new FileStream(rasterPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    await using (var file = new FileStream(path: rasterPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
                         using IRandomAccessStream stream = file.AsRandomAccessStream();
                         await bitmap.SetSourceAsync(stream);
@@ -256,10 +264,21 @@ public sealed partial class SearchPage : Page
                     if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
                     if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
                     if (HeroTier2Metadata != null) HeroTier2Metadata.Visibility = Visibility.Visible;
+                    if (!preview.SourceCurrent && HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
+                    {
+                        HeroPreviewNoticeText.Text = preview.Notice;
+                        HeroPreviewNotice.Visibility = Visibility.Visible;
+                    }
+                    heroRasterPixelWidth = preview.PixelWidth;
+                    heroRasterPixelHeight = preview.PixelHeight;
+                    if (HeroFitModeBtn != null)
+                    {
+                        HeroFitModeBtn.Content = heroFitToPage ? "适宽" : "整页";
+                        HeroFitModeBtn.Visibility = Visibility.Visible;
+                    }
                     if (HeroDocumentCard != null)
                     {
                         HeroDocumentCard.Padding = new Thickness(12, 10, 12, 10);
-                        HeroDocumentCard.MaxHeight = 740;
                     }
                     FitDocumentRasterToViewport();
                     DocumentRasterScroll?.ChangeView(0, 0, 1.0f, true);
@@ -346,17 +365,56 @@ public sealed partial class SearchPage : Page
             _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, heroCurrentPage + 1), "SearchPage.OnHeroNextPageClick", ShowPreviewError);
     }
 
+    private void OnDetailScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
+
     private void OnDocumentRasterScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
+
+    private void OnHeroFitModeToggleClick(object sender, RoutedEventArgs e)
+    {
+        heroFitToPage = !heroFitToPage;
+        if (HeroFitModeBtn != null)
+            HeroFitModeBtn.Content = heroFitToPage ? "适宽" : "整页";
+        FitDocumentRasterToViewport();
+        DocumentRasterScroll?.ChangeView(0, 0, 1.0f, true);
+    }
 
     private void FitDocumentRasterToViewport()
     {
         if (DocumentRasterImage is null || DocumentRasterScroll is null) return;
-        double width = DocumentRasterScroll.ViewportWidth;
-        if (width <= 0) width = DocumentRasterScroll.ActualWidth;
-        if (width > 32)
+        if (DocumentRasterBorder?.Visibility != Visibility.Visible && DocumentRasterImage.Visibility != Visibility.Visible) return;
+
+        double detailHeight = DetailScroll?.ActualHeight > 0
+            ? DetailScroll.ActualHeight
+            : Math.Max(420, (ResultsCard?.ActualHeight ?? 700) - 64);
+        double reserved = HeroPreviewNotice?.Visibility == Visibility.Visible ? 220 : 185;
+        double availRasterHeight = Math.Clamp(detailHeight - reserved, 220, 740);
+
+        if (HeroDocumentCard != null)
+            HeroDocumentCard.MaxHeight = availRasterHeight + 68;
+        DocumentRasterScroll.MaxHeight = availRasterHeight;
+
+        double rawWidth = DocumentRasterScroll.ViewportWidth > 0 ? DocumentRasterScroll.ViewportWidth : DocumentRasterScroll.ActualWidth;
+        if (rawWidth <= 32) return;
+        double availWidth = Math.Max(200, rawWidth - 12);
+
+        if (heroFitToPage)
         {
-            // Render page at full readable column width so portrait A4 PDF/Word text stays crisp and scrollable
-            DocumentRasterImage.Width = Math.Max(320, width - 12);
+            if (heroRasterPixelWidth > 0 && heroRasterPixelHeight > 0)
+            {
+                var (w, h) = PreviewGeometry.ComputeFitPageSize(heroRasterPixelWidth, heroRasterPixelHeight, availWidth, Math.Max(180, availRasterHeight - 8));
+                DocumentRasterImage.Width = w;
+                DocumentRasterImage.Height = h;
+            }
+            else
+            {
+                DocumentRasterImage.Width = double.NaN;
+                DocumentRasterImage.Height = Math.Max(180, availRasterHeight - 8);
+            }
+        }
+        else
+        {
+            DocumentRasterImage.Width = Math.Max(320, availWidth);
+            DocumentRasterImage.Height = double.NaN;
         }
     }
 
@@ -722,7 +780,7 @@ public sealed partial class SearchPage : Page
             SplitterColumn.Width = new GridLength(0);
             ListSplitter.Visibility = Visibility.Collapsed;
             ResultsListView.Visibility = showingDetail ? Visibility.Collapsed : Visibility.Visible;
-            DetailScroll.Visibility = showingDetail ? Visibility.Visible : Visibility.Collapsed;
+            StagePanel.Visibility = showingDetail ? Visibility.Visible : Visibility.Collapsed;
             BackToListButton.Visibility = showingDetail ? Visibility.Visible : Visibility.Collapsed;
             ListColumn.Width = showingDetail ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
             StageColumn.Width = showingDetail ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
@@ -734,7 +792,7 @@ public sealed partial class SearchPage : Page
             SplitterColumn.Width = new GridLength(9);
             ListSplitter.Visibility = Visibility.Visible;
             ResultsListView.Visibility = Visibility.Visible;
-            DetailScroll.Visibility = Visibility.Visible;
+            StagePanel.Visibility = Visibility.Visible;
             BackToListButton.Visibility = Visibility.Collapsed;
             if (layout.ListWidth is { } saved)
             {

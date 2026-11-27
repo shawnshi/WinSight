@@ -28,6 +28,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private readonly SemaphoreSlim auxReadGate = new(1, 1);
     private readonly object vectorCacheSync = new();
     private readonly Action<IndexInitializationStage>? initializationCheckpoint;
+    private readonly bool readOnlyMode;
     private SqliteConnection? connection;
     private SqliteConnection? readConnection;
     private SqliteConnection? auxReadConnection;
@@ -44,13 +45,16 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     public string DatabasePath { get; }
     public bool UseInt8Quantization { get; set; }
 
-    public SqliteIndexRepository(string databasePath) : this(databasePath, null) { }
+    public SqliteIndexRepository(string databasePath) : this(databasePath, null, false) { }
 
-    internal SqliteIndexRepository(string databasePath, Action<IndexInitializationStage>? initializationCheckpoint)
+    public SqliteIndexRepository(string databasePath, bool readOnly) : this(databasePath, null, readOnly) { }
+
+    internal SqliteIndexRepository(string databasePath, Action<IndexInitializationStage>? initializationCheckpoint, bool readOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         DatabasePath = Path.GetFullPath(databasePath);
         this.initializationCheckpoint = initializationCheckpoint;
+        readOnlyMode = readOnly;
     }
 
     public Task InitializeAsync(CancellationToken cancellationToken = default) => RunAsync(() => { InitializeCore(cancellationToken); return 0; }, cancellationToken);
@@ -59,7 +63,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     {
         if (Volatile.Read(ref connection) != null) return;
         ct.ThrowIfCancellationRequested();
-        if (!File.Exists(DatabasePath)) CreateAndPublishDatabase(ct);
+        if (!readOnlyMode && Path.GetDirectoryName(DatabasePath) is { Length: > 0 } indexDir)
+            IndexRebuildCoordinator.TryRecoverInterruptedSwitch(indexDir);
+        if (!File.Exists(DatabasePath))
+        {
+            if (readOnlyMode) throw new FileNotFoundException("Index database does not exist.", DatabasePath);
+            CreateAndPublishDatabase(ct);
+        }
         var db = Open(DatabasePath, SqliteOpenMode.ReadOnly);
         SqliteConnection? readDb = null;
         SqliteConnection? auxReadDb = null;
@@ -68,7 +78,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             ValidateSchema(db);
             string? marker = Scalar(db, null, "SELECT value FROM meta WHERE key=$key", ("$key", MarkerKey)) as string;
             if (marker != null && marker != NativeFormat) throw new InvalidDataException("Unsupported native index format.");
-            writable = marker == NativeFormat;
+            writable = !readOnlyMode && marker == NativeFormat;
             if (writable)
             {
                 db.Dispose();
@@ -91,6 +101,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         reason TEXT
                     );
                     CREATE INDEX IF NOT EXISTS ix_index_tasks_due ON index_tasks(state, due_utc);
+                    CREATE INDEX IF NOT EXISTS ix_index_tasks_seen ON index_tasks(seen_utc);
                     CREATE TABLE IF NOT EXISTS usn_checkpoints (
                         volume_serial TEXT PRIMARY KEY,
                         journal_id TEXT,
@@ -232,6 +243,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         // A read-only open (legacy fixtures, inspection) must remain byte-identical, so the create is skipped there.
         try
         {
+            Execute(db, null, "CREATE TABLE IF NOT EXISTS file_anchors(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, anchors_json TEXT NOT NULL)");
             Execute(db, null, "CREATE VIRTUAL TABLE IF NOT EXISTS fts_seg USING fts5(tokens, content='', contentless_delete=1, tokenize=\"unicode61 remove_diacritics 2\")");
             Execute(db, null, "CREATE INDEX IF NOT EXISTS ix_segments_meta ON segments(id, file, kind, loc, loc_end)");
             Execute(db, null, "CREATE INDEX IF NOT EXISTS ix_files_meta ON files(id, kind, path)");
@@ -289,7 +301,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             throw new InvalidDataException("Unsupported segmented FTS layout.");
         using var objects = Command(db, null, "SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
         using var rows = objects.ExecuteReader();
-        var allowedTables = new HashSet<string>(["meta", "files", "segments", "fts", "fts_data", "fts_idx", "fts_content", "fts_docsize", "fts_config", "index_tasks", "usn_checkpoints",
+        var allowedTables = new HashSet<string>(["meta", "files", "file_anchors", "segments", "fts", "fts_data", "fts_idx", "fts_content", "fts_docsize", "fts_config", "index_tasks", "usn_checkpoints",
             "fts_seg", "fts_seg_data", "fts_seg_idx", "fts_seg_content", "fts_seg_docsize", "fts_seg_config"], StringComparer.Ordinal);
         while (rows.Read())
             if (rows.GetString(1) is "trigger" or "view" || (rows.GetString(1) == "table" && !allowedTables.Contains(rows.GetString(0))))
@@ -396,6 +408,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         // mark write-in-flight and advance vectorWriteSeq BEFORE tx.Commit(), then finalize dirty state AFTER Commit.
         if (effectiveEffect != VectorEffect.None)
         {
+            Execute(connection, tx, "INSERT INTO meta(key,value) VALUES('vec_epoch','1') ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(NULLIF(meta.value,''),'0') AS INTEGER)+1");
             lock (vectorCacheSync)
             {
                 inflightVectorWrites++;
@@ -408,6 +421,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
         }
         bool committed = false;
+        CompactVectorIndex? evictedIndex = null;
         try
         {
             tx.Commit();
@@ -428,6 +442,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     }
                     if (!committed || effectiveEffect == VectorEffect.All)
                     {
+                        evictedIndex = vectorCache?.Index;
                         vectorCache = null;
                         vectorCacheSeq = vectorWriteSeq;
                         dirtyVectorPaths.Clear();
@@ -445,6 +460,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         }
                     }
                 }
+                evictedIndex?.ReleaseMmap();
             }
         }
     }
@@ -454,6 +470,36 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
     public Task<IReadOnlyList<IndexedFile>> ReadFileHeadersAsync(CancellationToken cancellationToken = default) =>
         RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => (IReadOnlyList<IndexedFile>)ReadHeaders(db, tx, cancellationToken, includeInfo: true, stripAnchors: true)), cancellationToken);
+
+    public Task<IReadOnlyList<ReconcileFileHeader>> ReadFileReconcileHeadersAsync(CancellationToken cancellationToken = default) =>
+        RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) =>
+        {
+            var files = new List<ReconcileFileHeader>();
+            using var cmd = Command(db, tx, """
+                SELECT id, path, kind, size, mtime, state, detail,
+                       CASE WHEN info IS NOT NULL AND instr(info, '"native_media_revision":"native-media-sampling-v1"') > 0 THEN 1 ELSE 0 END,
+                       CASE WHEN info IS NOT NULL AND instr(info, '"sourceRevision":"office-source-units-v1') > 0 THEN 1 ELSE 0 END,
+                       CASE WHEN info IS NOT NULL AND instr(info, '"sourceSha256V1"') > 0 THEN 1 ELSE 0 END
+                FROM files ORDER BY id
+                """);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                files.Add(new ReconcileFileHeader(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetInt64(3),
+                    reader.GetDouble(4),
+                    reader.GetString(5),
+                    Text(reader, 6),
+                    reader.GetInt32(7) != 0,
+                    reader.GetInt32(8) != 0,
+                    reader.GetInt32(9) != 0));
+            }
+            return (IReadOnlyList<ReconcileFileHeader>)files;
+        }), cancellationToken);
 
     public Task<IReadOnlyList<IndexedFile>> ReadFileHeadersByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
@@ -560,12 +606,32 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return files;
     }
 
+    private static bool HasTable(SqliteConnection db, SqliteTransaction? tx, string name) =>
+        Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=$name", ("$name", name))) == 1;
+
     private static IReadOnlyList<IndexedFile> ReadFiles(SqliteConnection db, SqliteTransaction tx, bool vectors, CancellationToken ct,
         string? path = null, bool vectorSegmentsOnly = false, IReadOnlyCollection<string>? paths = null)
     {
         var files = ReadHeaders(db, tx, ct, path, paths: paths);
         if (files.Count == 0) return files;
         var byId = files.ToDictionary(f => f.Id);
+        var anchorsJsonByFile = new Dictionary<long, string>();
+        if (HasTable(db, tx, "file_anchors"))
+        {
+            string anchorJoin = path != null || paths != null ? " JOIN files f ON f.id=fa.file_id" : "";
+            string anchorScope = path != null ? " WHERE f.path=$path"
+                : paths != null ? " WHERE f.path IN (SELECT value FROM json_each($paths))"
+                : "";
+            using var anchorCmd = Command(db, tx, "SELECT fa.file_id, fa.anchors_json FROM file_anchors fa" + anchorJoin + anchorScope,
+                ("$path", path),
+                ("$paths", paths == null ? null : JsonSerializer.Serialize(paths)));
+            using var anchorRows = anchorCmd.ExecuteReader();
+            while (anchorRows.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                anchorsJsonByFile[anchorRows.GetInt64(0)] = anchorRows.GetString(1);
+            }
+        }
         var anchors = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>();
         string join = path != null || paths != null ? " JOIN files f ON f.id=s.file" : "";
         string scope = path != null ? " WHERE f.path=$path"
@@ -583,7 +649,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             var fileId = rows.GetInt64(0);
             if (!byId.TryGetValue(fileId, out var file)) continue;
             if (!anchors.TryGetValue(fileId, out var fileAnchors))
-                anchors[fileId] = fileAnchors = ReadAnchors(file.Info);
+                anchors[fileId] = fileAnchors = anchorsJsonByFile.TryGetValue(fileId, out var aj)
+                    ? ReadAnchorsFromTable(aj)
+                    : ReadAnchors(file.Info);
             ((List<IndexSegment>)file.Segments).Add(Segment(rows, 1, vectors) with { Source = fileAnchors.GetValueOrDefault(rows.GetInt64(7)) });
         }
         return files;
@@ -736,16 +804,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             foreach (var dupPath in deletedCaseDuplicates)
                 DeleteFileInternal(db, tx, dupPath);
         }
+        string? cleanInfo = file.Info;
+        if (cleanInfo?.Contains("_sourceAnchorsV1", StringComparison.Ordinal) == true)
+        {
+            var metaNode = JsonNode.Parse(cleanInfo)?.AsObject();
+            if (metaNode is not null && metaNode.Remove("_sourceAnchorsV1"))
+                cleanInfo = metaNode.Count == 0 ? null : metaNode.ToJsonString();
+        }
         if (IsPendingMarkerOnly(file))
         {
             Execute(db, tx, "INSERT INTO files(path,kind,size,mtime,inode,device,state,detail,info,indexed_at) VALUES($path,$kind,$size,$mtime,0,0,$state,$detail,$info,$now) " +
                 "ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime=excluded.mtime,state=excluded.state,detail=excluded.detail,info=coalesce(excluded.info,files.info),indexed_at=excluded.indexed_at",
-                ("$path", file.Path), ("$kind", file.Kind), ("$size", file.Size), ("$mtime", file.ModifiedTime), ("$state", file.State), ("$detail", file.Detail), ("$info", file.Info), ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0));
+                ("$path", file.Path), ("$kind", file.Kind), ("$size", file.Size), ("$mtime", file.ModifiedTime), ("$state", file.State), ("$detail", file.Detail), ("$info", cleanInfo), ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0));
             return deletedCaseDuplicates;
         }
         Execute(db, tx, "INSERT INTO files(path,kind,size,mtime,inode,device,state,detail,info,indexed_at) VALUES($path,$kind,$size,$mtime,0,0,$state,$detail,$info,$now) " +
             "ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime=excluded.mtime,state=excluded.state,detail=excluded.detail,info=excluded.info,indexed_at=excluded.indexed_at",
-            ("$path", file.Path), ("$kind", file.Kind), ("$size", file.Size), ("$mtime", file.ModifiedTime), ("$state", file.State), ("$detail", file.Detail), ("$info", file.Info), ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0));
+            ("$path", file.Path), ("$kind", file.Kind), ("$size", file.Size), ("$mtime", file.ModifiedTime), ("$state", file.State), ("$detail", file.Detail), ("$info", cleanInfo), ("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0));
         long id = existing is not null
             ? Convert.ToInt64(existing)
             : Convert.ToInt64(Scalar(db, tx, "SELECT id FROM files WHERE path=$path", ("$path", file.Path)));
@@ -817,12 +892,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             var segmentId = InsertPreparedSegment(bodyRow, int8);
             if (bodyRow.Segment.Source is { } source) anchors.Add(segmentId, source);
         }
-        if (anchors.Count != 0 || file.Info?.Contains("_sourceAnchorsV1", StringComparison.Ordinal) == true)
+        if (anchors.Count != 0)
         {
-            var metadata = file.Info is null ? new JsonObject() : JsonNode.Parse(file.Info)!.AsObject();
-            metadata.Remove("_sourceAnchorsV1");
-            if (anchors.Count != 0) metadata.Add("_sourceAnchorsV1", JsonSerializer.SerializeToNode(anchors, CompactAnchorJson));
-            Execute(db, tx, "UPDATE files SET info=$info WHERE id=$id", ("$info", metadata.ToJsonString()), ("$id", id));
+            string anchorsJson = JsonSerializer.Serialize(anchors, CompactAnchorJson);
+            Execute(db, tx, "INSERT INTO file_anchors(file_id, anchors_json) VALUES($id, $json) ON CONFLICT(file_id) DO UPDATE SET anchors_json=excluded.anchors_json",
+                ("$id", id), ("$json", anchorsJson));
+        }
+        else if (existing is not null)
+        {
+            Execute(db, tx, "DELETE FROM file_anchors WHERE file_id=$id", ("$id", id));
         }
         return deletedCaseDuplicates;
     }
@@ -996,9 +1074,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     {
         var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         var prefix = normalized + Path.DirectorySeparatorChar;
-        return RunAsync(() => Read(cancellationToken, (db, tx) => Convert.ToInt32(Scalar(db, tx,
+        return RunAuxReadAsync((db, tx) => Convert.ToInt32(Scalar(db, tx,
             "SELECT COUNT(*) FROM files WHERE path = $root COLLATE NOCASE OR substr(path, 1, $length) = $prefix COLLATE NOCASE",
-            ("$root", normalized), ("$length", prefix.Length), ("$prefix", prefix)) ?? 0)), cancellationToken);
+            ("$root", normalized), ("$length", prefix.Length), ("$prefix", prefix)) ?? 0), cancellationToken);
     }
 
     public Task<long> CountVectorsAsync(CancellationToken cancellationToken = default) =>
@@ -1008,7 +1086,20 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         RunAuxReadAsync((db, tx) =>
         {
             long total = Convert.ToInt64(Scalar(db, tx, $"SELECT COUNT(*) FROM segments WHERE {EmbeddableSegmentPredicate}") ?? 0L);
-            long embedded = Convert.ToInt64(Scalar(db, tx, $"SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL AND {EmbeddableSegmentPredicate}") ?? 0L);
+            if (total == 0) return (0L, 0L);
+            bool hasPendingIndex = Convert.ToInt64(Scalar(db, tx,
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='ix_segments_pending_vec'")) == 1;
+            long embedded;
+            if (hasPendingIndex)
+            {
+                long pending = Convert.ToInt64(Scalar(db, tx,
+                    $"SELECT COUNT(*) FROM segments INDEXED BY ix_segments_pending_vec WHERE vec IS NULL AND {EmbeddableSegmentPredicate}") ?? 0L);
+                embedded = Math.Max(0L, total - pending);
+            }
+            else
+            {
+                embedded = Convert.ToInt64(Scalar(db, tx, $"SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL AND {EmbeddableSegmentPredicate}") ?? 0L);
+            }
             return (total, embedded);
         }, cancellationToken);
 
@@ -1016,7 +1107,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     public Task<IReadOnlyList<string>> ReadFailureSummaryAsync(int limit, CancellationToken cancellationToken = default)
     {
         if (limit < 1) limit = 1;
-        return RunAsync(() => Read(cancellationToken, (db, tx) =>
+        return RunAuxReadAsync((db, tx) =>
         {
             using var cmd = Command(db, tx, "SELECT COALESCE(detail,'failed'), COUNT(*) FROM files WHERE state IN ('failed','partial') GROUP BY COALESCE(detail,'failed') ORDER BY COUNT(*) DESC LIMIT $limit", ("$limit", limit));
             using var reader = cmd.ExecuteReader();
@@ -1027,7 +1118,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 rows.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{reader.GetInt64(1)}x {text}"));
             }
             return (IReadOnlyList<string>)rows;
-        }), cancellationToken);
+        }, cancellationToken);
     }
 
     public Task<IReadOnlyList<IndexTask>> ReadDueTasksAsync(int limit, CancellationToken cancellationToken = default)
@@ -1344,7 +1435,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
     public Task<IReadOnlyDictionary<string, int>> GetTaskCountsAsync(CancellationToken cancellationToken = default)
     {
-        return RunAsync(() => Read(cancellationToken, (db, tx) =>
+        return RunAuxReadAsync((db, tx) =>
         {
             var dict = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             using var cmd = Command(db, tx, "SELECT state, count(*) FROM index_tasks GROUP BY state");
@@ -1354,7 +1445,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 dict[reader.GetString(0)] = reader.GetInt32(1);
             }
             return (IReadOnlyDictionary<string, int>)dict;
-        }), cancellationToken);
+        }, cancellationToken);
     }
 
     public Task SaveUsnCheckpointAsync(string volumeSerial, string journalId, string nextUsn, DateTimeOffset reconcileUtc, CancellationToken cancellationToken = default)
@@ -1510,16 +1601,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     /// <summary>Releases in-memory decoded vectors and returns unneeded SQLite cache pages under system memory pressure.</summary>
     public void TrimMemory()
     {
+        CompactVectorIndex? evicted;
         lock (vectorCacheSync)
         {
             vectorWriteSeq++;
             lexicalWriteSeq++;
+            evicted = vectorCache?.Index;
             vectorCache = null;
             vectorCacheSeq = vectorWriteSeq;
             lastWordEvidence = null;
             dirtyVectorPaths.Clear();
             dirtyVectorSeqs.Clear();
         }
+        evicted?.ReleaseMmap();
         if (gate.Wait(200))
         {
             try
@@ -1578,13 +1672,37 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             : $"{kind}:{loc}:{locEnd}";
     }
 
-    private static CompactVectorIndex BuildCompactVectorIndex(SqliteConnection db, SqliteTransaction tx, CancellationToken ct, IReadOnlyCollection<string>? onlyPaths = null)
+    private static string ReadVecFingerprint(SqliteConnection db, SqliteTransaction tx)
+    {
+        string encoding = Scalar(db, tx, "SELECT value FROM meta WHERE key='vector_encoding'") as string ?? "";
+        string epoch = Scalar(db, tx, "SELECT value FROM meta WHERE key='vec_epoch'") as string ?? "0";
+        using var cmd = Command(db, tx, "SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(id),0) FROM segments WHERE vec IS NOT NULL");
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return $"{encoding}:{epoch}:0:0:0";
+        return $"{encoding}:{epoch}:{r.GetInt64(0)}:{r.GetInt64(1)}:{r.GetInt64(2)}";
+    }
+
+    private static CompactVectorIndex BuildCompactVectorIndex(SqliteConnection db, SqliteTransaction tx, CancellationToken ct, IReadOnlyCollection<string>? onlyPaths = null, string? vecBinPath = null, string? profileId = null, bool writable = false, bool allowLoadVecBin = true)
     {
         var headerList = ReadHeaders(db, tx, ct, includeInfo: false, paths: onlyPaths);
         var headerDict = new Dictionary<long, IndexedFile>(headerList.Count);
         foreach (var h in headerList) headerDict[h.Id] = h;
+        string? vecFingerprint = null;
+        if (onlyPaths is null && !string.IsNullOrEmpty(vecBinPath) && !string.IsNullOrEmpty(profileId))
+        {
+            vecFingerprint = ReadVecFingerprint(db, tx);
+            if (allowLoadVecBin && CompactVectorIndex.TryLoadVecBin(vecBinPath, headerDict, vecFingerprint, profileId, out var mmapped) && mmapped is not null)
+                return mmapped;
+        }
         var index = new CompactVectorIndex(headerDict);
         AppendCompactVectors(db, tx, index, ct, onlyPaths);
+        if (writable && vecFingerprint is not null && index.Count > 0
+            && CompactVectorIndex.TrySaveVecBin(vecBinPath!, index, vecFingerprint, profileId!)
+            && CompactVectorIndex.TryLoadVecBin(vecBinPath!, headerDict, vecFingerprint, profileId!, out var reloaded)
+            && reloaded is not null)
+        {
+            return reloaded;
+        }
         return index;
     }
 
@@ -1706,49 +1824,61 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return true;
     }
 
-    private static bool TryApplyAnchorUnitsFast(string info, CompactVectorIndex index, Dictionary<long, int> segToGlobal)
+    private static bool TryApplyAnchorUnitsFast(string json, CompactVectorIndex index, Dictionary<long, int> segToGlobal, bool wrappedInEnvelope = true)
     {
-        int byteCount = info.Length <= 32768 ? Encoding.UTF8.GetMaxByteCount(info.Length) : Encoding.UTF8.GetByteCount(info);
+        int byteCount = json.Length <= 32768 ? Encoding.UTF8.GetMaxByteCount(json.Length) : Encoding.UTF8.GetByteCount(json);
         byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
         try
         {
-            int written = Encoding.UTF8.GetBytes(info, rented);
+            int written = Encoding.UTF8.GetBytes(json, rented);
             var reader = new Utf8JsonReader(rented.AsSpan(0, written));
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-            bool sawAnchors = false;
             List<(int GlobalIdx, ulong UnitHash, string Channel)>? pendingUpdates = null;
-            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            void ReadMap(ref Utf8JsonReader r)
             {
-                if (reader.TokenType != JsonTokenType.PropertyName) return false;
-                if (reader.ValueTextEquals("_sourceAnchorsV1"u8))
+                while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                 {
-                    if (sawAnchors) return false;
-                    sawAnchors = true;
-                    if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                    if (r.TokenType != JsonTokenType.PropertyName || r.ValueIsEscaped)
+                        throw new JsonException();
+                    bool validId = TryParsePositiveInt64Utf8(r.ValueSpan, out long segId);
+                    if (!r.Read()) throw new JsonException();
+                    if (validId && r.TokenType == JsonTokenType.StartObject && segToGlobal.TryGetValue(segId, out int globalIdx))
                     {
-                        if (reader.TokenType != JsonTokenType.PropertyName) return false;
-                        if (reader.ValueIsEscaped) return false;
-                        bool validId = TryParsePositiveInt64Utf8(reader.ValueSpan, out long segId);
-                        if (!reader.Read()) return false;
-                        if (validId && reader.TokenType == JsonTokenType.StartObject && segToGlobal.TryGetValue(segId, out int globalIdx))
-                        {
-                            if (!TryParseAnchorUnitFromReader(ref reader, out string channel, out ulong unitHash))
-                                return false;
-                            pendingUpdates ??= new List<(int, ulong, string)>();
-                            pendingUpdates.Add((globalIdx, unitHash, channel));
-                        }
-                        else
-                        {
-                            reader.Skip();
-                        }
+                        if (!TryParseAnchorUnitFromReader(ref r, out string channel, out ulong unitHash))
+                            throw new JsonException();
+                        pendingUpdates ??= new List<(int, ulong, string)>();
+                        pendingUpdates.Add((globalIdx, unitHash, channel));
                     }
-                    if (reader.TokenType != JsonTokenType.EndObject) return false;
+                    else
+                    {
+                        r.Skip();
+                    }
                 }
-                else
+                if (r.TokenType != JsonTokenType.EndObject) throw new JsonException();
+            }
+
+            if (!wrappedInEnvelope)
+            {
+                ReadMap(ref reader);
+            }
+            else
+            {
+                bool sawAnchors = false;
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
                 {
-                    if (!reader.Read()) return false;
-                    reader.Skip();
+                    if (reader.TokenType != JsonTokenType.PropertyName) return false;
+                    if (reader.ValueTextEquals("_sourceAnchorsV1"u8))
+                    {
+                        if (sawAnchors) return false;
+                        sawAnchors = true;
+                        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+                        ReadMap(ref reader);
+                    }
+                    else
+                    {
+                        if (!reader.Read()) return false;
+                        reader.Skip();
+                    }
                 }
             }
             if (reader.TokenType != JsonTokenType.EndObject || reader.Read()) return false;
@@ -1769,12 +1899,20 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
-    private static Dictionary<long, (string Channel, ulong UnitHash)> ReadAnchorUnitsOnly(string info)
+    private static Dictionary<long, (string Channel, ulong UnitHash)> ReadAnchorUnitsOnly(string json, bool wrappedInEnvelope = true)
     {
         var map = new Dictionary<long, (string Channel, ulong UnitHash)>();
-        using var doc = JsonDocument.Parse(info);
+        using var doc = JsonDocument.Parse(json);
         if (doc.RootElement.ValueKind != JsonValueKind.Object) return map;
-        if (!doc.RootElement.TryGetProperty("_sourceAnchorsV1", out var anchors) || anchors.ValueKind != JsonValueKind.Object) return map;
+        JsonElement anchors;
+        if (wrappedInEnvelope)
+        {
+            if (!doc.RootElement.TryGetProperty("_sourceAnchorsV1", out anchors) || anchors.ValueKind != JsonValueKind.Object) return map;
+        }
+        else
+        {
+            anchors = doc.RootElement;
+        }
         foreach (var prop in anchors.EnumerateObject())
         {
             if (!long.TryParse(prop.Name, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long segId) || segId <= 0)
@@ -1846,6 +1984,33 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         if (segToGlobal.Count == 0) return;
 
+        var handledFiles = new HashSet<long>();
+        if (HasTable(db, tx, "file_anchors"))
+        {
+            string anchorSql = paths is null
+                ? "SELECT fa.file_id, fa.anchors_json FROM file_anchors fa WHERE fa.file_id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)"
+                : "SELECT fa.file_id, fa.anchors_json FROM file_anchors fa JOIN files f ON f.id = fa.file_id WHERE f.path IN (SELECT value FROM json_each($paths))";
+            using var faCmd = Command(db, tx, anchorSql, ("$paths", pathsJson));
+            using var faRows = faCmd.ExecuteReader();
+            while (faRows.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                long fileId = faRows.GetInt64(0);
+                if (!vecFiles.Contains(fileId)) continue;
+                handledFiles.Add(fileId);
+                string anchorsJson = faRows.GetString(1);
+                if (!TryApplyAnchorUnitsFast(anchorsJson, index, segToGlobal, wrappedInEnvelope: false))
+                {
+                    foreach (var kv in ReadAnchorUnitsOnly(anchorsJson, wrappedInEnvelope: false))
+                    {
+                        if (segToGlobal.TryGetValue(kv.Key, out int globalIdx))
+                            index.UpdateAnchorMeta(globalIdx, kv.Value.UnitHash, index.InternChannel(kv.Value.Channel));
+                    }
+                }
+            }
+        }
+        if (handledFiles.Count == vecFiles.Count) return;
+
         string infoSql = paths is null
             ? "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)"
             : "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND path IN (SELECT value FROM json_each($paths))";
@@ -1855,7 +2020,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             ct.ThrowIfCancellationRequested();
             long fileId = infoRows.GetInt64(0);
-            if (!vecFiles.Contains(fileId)) continue;
+            if (!vecFiles.Contains(fileId) || handledFiles.Contains(fileId)) continue;
             string info = infoRows.GetString(1);
             if (!TryApplyAnchorUnitsFast(info, index, segToGlobal))
             {
@@ -1872,12 +2037,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     {
         if (dirty.Count == 0) return cached;
         var working = cached.CloneForMutation();
-        foreach (var path in dirty) working.MarkFileRemoved(path);
-        var refreshedHeaders = ReadHeaders(db, tx, ct, includeInfo: false, paths: dirty);
-        foreach (var h in refreshedHeaders) working.UpsertHeader(h);
-        if (refreshedHeaders.Count > 0)
-            AppendCompactVectors(db, tx, working, ct, dirty);
-        return working.NeedsCompaction ? working.Compact() : working;
+        try
+        {
+            working.MarkFilesRemoved(dirty);
+            var refreshedHeaders = ReadHeaders(db, tx, ct, includeInfo: false, paths: dirty);
+            foreach (var h in refreshedHeaders) working.UpsertHeader(h);
+            if (refreshedHeaders.Count > 0)
+                AppendCompactVectors(db, tx, working, ct, dirty);
+            if (!working.NeedsCompaction) return working;
+            var compacted = working.Compact();
+            working.ReleaseMmap();
+            return compacted;
+        }
+        catch
+        {
+            working.ReleaseMmap();
+            throw;
+        }
     }
 
     private bool IsVectorSeqUnchanged(long seqBefore)
@@ -1917,6 +2093,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         // Capture cache & write-sequence state BEFORE opening the WAL read snapshot on the first SQL query,
         // guaranteeing the SQLite snapshot is at least as new as seqBefore.
         (long ReadVersion, long ConnVersion, CompactVectorIndex Index)? cachedSnapshot = null;
+        CompactVectorIndex.MmapLease? cachedSnapshotLease = null;
         (long ReadVersion, long ConnVersion, long LexicalSeq, string Query, string? Kind, string? Root, int WordLimit, bool NeedsSourceAnchors, Func<string, bool>? Authorize, IReadOnlyList<WordEvidence> Matches, string? FilterSignature)? cachedWord = null;
         string[] dirtySnapshot = [];
         long seqBefore = 0;
@@ -1930,7 +2107,11 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             writeInFlightAtStart = inflightVectorWrites > 0;
             if (!writeInFlightAtStart)
             {
-                cachedSnapshot = vectorCache;
+                if (vectorCache is { } snap && snap.Index.TryPinMmap(out var lease))
+                {
+                    cachedSnapshot = snap;
+                    cachedSnapshotLease = lease;
+                }
                 cachedWord = lastWordEvidence;
                 dirtyCountSnapshot = dirtyVectorPaths.Count;
                 if (vectors)
@@ -1939,6 +2120,11 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 }
             }
         }
+
+        CompactVectorIndex.MmapLease? snapshotLease = null;
+        bool snapshotReturned = false;
+        try
+        {
 
         long connVersionBefore = (vectors || allHeaders) ? TryGetConnDataVersion() : -1;
         long before = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
@@ -2012,19 +2198,51 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             else
             {
-                compactIndex = BuildCompactVectorIndex(db, tx, ct);
+                if (writable && cachedSnapshot is { } stale && stale.Index.HasMmapBacking)
+                {
+                    CompactVectorIndex? staleEvicted = null;
+                    lock (vectorCacheSync)
+                    {
+                        if (vectorCache is { } cur && ReferenceEquals(cur.Index, stale.Index))
+                        {
+                            staleEvicted = cur.Index;
+                            vectorCache = null;
+                        }
+                    }
+                    cachedSnapshotLease?.Dispose();
+                    cachedSnapshotLease = null;
+                    staleEvicted?.ReleaseMmap();
+                }
+                string? vecBinPath = string.IsNullOrEmpty(DatabasePath) ? null : DatabasePath + ".vecbin";
+                compactIndex = BuildCompactVectorIndex(db, tx, ct, vecBinPath: vecBinPath, profileId: profile, writable: writable, allowLoadVecBin: cachedSnapshot is null);
             }
 
+            bool reusedCachedIndex = cachedSnapshot is { } cs && ReferenceEquals(compactIndex, cs.Index);
+            if (reusedCachedIndex)
+            {
+                snapshotLease = cachedSnapshotLease;
+                cachedSnapshotLease = null;
+            }
+            else
+            {
+                snapshotLease = compactIndex.PinMmap();
+            }
+
+            bool publishedToCache = false;
             if (!writeInFlightAtStart)
             {
+                CompactVectorIndex? replacedMmap = null;
                 lock (vectorCacheSync)
                 {
                     if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
                     {
+                        if (vectorCache is { } prev && !ReferenceEquals(prev.Index, compactIndex))
+                            replacedMmap = prev.Index;
                         vectorCache = (version, connVersion, compactIndex);
                         vectorCacheSeq = seqBefore;
                         dirtyVectorPaths.Clear();
                         dirtyVectorSeqs.Clear();
+                        publishedToCache = true;
                     }
                     else if (vectorCache is not null && seqBefore >= vectorCacheSeq)
                     {
@@ -2036,11 +2254,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                                 dirtyVectorSeqs.Remove(p);
                             }
                         }
+                        if (!ReferenceEquals(vectorCache.Value.Index, compactIndex))
+                            replacedMmap = vectorCache.Value.Index;
                         // Invalidate read-version pin while preserving snapshot-pinned connVersion so external writes stay visible.
                         vectorCache = (-1, connVersion, compactIndex);
                         vectorCacheSeq = seqBefore;
+                        publishedToCache = true;
                     }
                 }
+                replacedMmap?.ReleaseMmap();
+            }
+            if (!publishedToCache && !reusedCachedIndex)
+            {
+                compactIndex.ReleaseMmap();
             }
             if (!includeHeaderInfo)
             {
@@ -2069,20 +2295,108 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             foreach (var f in list) dict[f.Id] = f;
             headers = dict;
         }
-        return new CompactSearchSnapshot(headers, compactIndex, matches, profile);
+        var snapshot = new CompactSearchSnapshot(headers, compactIndex, matches, profile, snapshotLease);
+        snapshotReturned = true;
+        return snapshot;
+        }
+        finally
+        {
+            cachedSnapshotLease?.Dispose();
+            if (!snapshotReturned)
+                snapshotLease?.Dispose();
+        }
     }), ct);
+
+    internal Task<List<(IndexedFile File, IndexSegment Segment)>> ReadFieldAnchorCandidatesAsync(
+        IReadOnlyDictionary<long, IndexedFile> scopedFiles,
+        DocumentSearchQuery plan,
+        int channelLimit,
+        CancellationToken ct)
+    {
+        if (scopedFiles.Count == 0 || channelLimit <= 0)
+            return Task.FromResult(new List<(IndexedFile, IndexSegment)>());
+        return RunReadAsync(() => ReadOnReader(ct, (db, tx) =>
+        {
+            var filesWithAnchors = new HashSet<long>();
+            var matchedAnchorsByFile = new Dictionary<long, List<SourceAnchor>>();
+            if (HasTable(db, tx, "file_anchors"))
+            {
+                using var faCmd = Command(db, tx, "SELECT file_id, anchors_json FROM file_anchors ORDER BY file_id");
+                using var faRows = faCmd.ExecuteReader();
+                while (faRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    long fileId = faRows.GetInt64(0);
+                    if (!scopedFiles.TryGetValue(fileId, out var f)) continue;
+                    var anchors = ReadAnchorsFromTable(faRows.GetString(1));
+                    if (anchors.Count == 0) continue;
+                    filesWithAnchors.Add(fileId);
+                    foreach (var source in anchors.Values)
+                    {
+                        if (!plan.Matches(f.Path, f.Info, source)) continue;
+                        if (!matchedAnchorsByFile.TryGetValue(fileId, out var list))
+                            matchedAnchorsByFile[fileId] = list = [];
+                        list.Add(source);
+                    }
+                }
+            }
+            using (var legacyCmd = Command(db, tx, "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 ORDER BY id"))
+            using (var legacyRows = legacyCmd.ExecuteReader())
+            {
+                while (legacyRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    long fileId = legacyRows.GetInt64(0);
+                    if (filesWithAnchors.Contains(fileId) || !scopedFiles.TryGetValue(fileId, out var f)) continue;
+                    var anchors = ReadAnchors(legacyRows.GetString(1));
+                    if (anchors.Count == 0) continue;
+                    filesWithAnchors.Add(fileId);
+                    foreach (var source in anchors.Values)
+                    {
+                        if (!plan.Matches(f.Path, f.Info, source)) continue;
+                        if (!matchedAnchorsByFile.TryGetValue(fileId, out var list))
+                            matchedAnchorsByFile[fileId] = list = [];
+                        list.Add(source);
+                    }
+                }
+            }
+
+            var result = new List<(IndexedFile File, IndexSegment Segment)>(Math.Min(channelLimit, scopedFiles.Count));
+            foreach (var file in scopedFiles.Values.OrderBy(f => f.Id))
+            {
+                if (result.Count >= channelLimit) break;
+                ct.ThrowIfCancellationRequested();
+                if (matchedAnchorsByFile.TryGetValue(file.Id, out var matchedSources))
+                {
+                    foreach (var source in matchedSources)
+                    {
+                        if (result.Count >= channelLimit) break;
+                        result.Add((file, new IndexSegment("chunk", "none", source.Location.Page ?? source.Location.Paragraph, null, null, Source: source)));
+                    }
+                }
+                else if (!filesWithAnchors.Contains(file.Id) && plan.Matches(file.Path, file.Info, null))
+                {
+                    result.Add((file, new IndexSegment("name", "none", null, null, null)));
+                }
+            }
+            return result;
+        }), ct);
+    }
 
     internal Task<Dictionary<long, (IndexedFile File, IndexSegment Segment)>> HydrateSemanticHitsAsync(IReadOnlyList<long> segmentIds, CancellationToken ct)
     {
         if (segmentIds.Count == 0) return Task.FromResult(new Dictionary<long, (IndexedFile, IndexSegment)>());
         return RunReadAsync(() => ReadOnReader(ct, (db, tx) =>
         {
+            bool hasFileAnchors = HasTable(db, tx, "file_anchors");
             var idsJson = JsonSerializer.Serialize(segmentIds);
-            var rowsData = new List<(long SegId, long FileId, string Kind, string Modality, double? Loc, double? LocEnd, string? Excerpt, string Path, string FKind, long Size, double MTime, string State, string? Detail, string? Info)>(segmentIds.Count);
+            var rowsData = new List<(long SegId, long FileId, string Kind, string Modality, double? Loc, double? LocEnd, string? Excerpt, string Path, string FKind, long Size, double MTime, string State, string? Detail, string? Info, string? AnchorsJson)>(segmentIds.Count);
             var idsByFile = new Dictionary<long, HashSet<long>>();
+            string anchorCol = hasFileAnchors ? "fa.anchors_json" : "NULL";
+            string anchorJoin = hasFileAnchors ? " LEFT JOIN file_anchors fa ON fa.file_id = f.id" : "";
             using var cmd = Command(db, tx,
-                "SELECT s.id, s.file, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, f.path, f.kind, f.size, f.mtime, f.state, f.detail, f.info " +
-                "FROM segments s JOIN files f ON f.id = s.file WHERE s.id IN (SELECT value FROM json_each($ids))",
+                $"SELECT s.id, s.file, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, f.path, f.kind, f.size, f.mtime, f.state, f.detail, f.info, {anchorCol} " +
+                $"FROM segments s JOIN files f ON f.id = s.file{anchorJoin} WHERE s.id IN (SELECT value FROM json_each($ids))",
                 ("$ids", idsJson));
             using var rows = cmd.ExecuteReader();
             while (rows.Read())
@@ -2091,7 +2405,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 long segId = rows.GetInt64(0);
                 long fileId = rows.GetInt64(1);
                 rowsData.Add((segId, fileId, rows.GetString(2), rows.GetString(3), Number(rows, 4), Number(rows, 5), Text(rows, 6),
-                    rows.GetString(7), rows.GetString(8), rows.GetInt64(9), rows.GetDouble(10), rows.GetString(11), Text(rows, 12), Text(rows, 13)));
+                    rows.GetString(7), rows.GetString(8), rows.GetInt64(9), rows.GetDouble(10), rows.GetString(11), Text(rows, 12), Text(rows, 13), Text(rows, 14)));
                 if (!idsByFile.TryGetValue(fileId, out var set))
                     idsByFile[fileId] = set = [];
                 set.Add(segId);
@@ -2103,7 +2417,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (!fileCache.TryGetValue(r.FileId, out var fc))
                 {
                     var f = new IndexedFile(r.FileId, r.Path, r.FKind, r.Size, r.MTime, r.State, r.Detail, r.Info, Array.Empty<IndexSegment>());
-                    fc = (f, ReadAnchors(r.Info, idsByFile[r.FileId]));
+                    var anchorMap = !string.IsNullOrEmpty(r.AnchorsJson)
+                        ? ReadAnchorsFromTable(r.AnchorsJson, idsByFile[r.FileId])
+                        : ReadAnchors(r.Info, idsByFile[r.FileId]);
+                    fc = (f, anchorMap);
                     fileCache[r.FileId] = fc;
                 }
                 var seg = new IndexSegment(r.Kind, r.Modality, r.Loc, r.LocEnd, r.Excerpt, Source: fc.Anchors.GetValueOrDefault(r.SegId));
@@ -2196,19 +2513,37 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             bool useTargetedFileScope = remainingFiles.Count < scopedFiles.Count || remainingFiles.Count <= 2048;
             if (needAnchorInfo)
             {
-                using var infoCmd = useTargetedFileScope
-                    ? Command(db, tx,
-                        "SELECT id, info FROM files WHERE id IN (SELECT value FROM json_each($fids)) AND info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0",
-                        ("$fids", JsonSerializer.Serialize(remainingFiles.Keys)))
-                    : Command(db, tx,
-                        "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)");
-                using var infoRows = infoCmd.ExecuteReader();
-                while (infoRows.Read())
+                string? remainingFidsJson = useTargetedFileScope ? JsonSerializer.Serialize(remainingFiles.Keys) : null;
+                if (HasTable(db, tx, "file_anchors"))
                 {
-                    ct.ThrowIfCancellationRequested();
-                    long fid = infoRows.GetInt64(0);
-                    if (!remainingFiles.ContainsKey(fid)) continue;
-                    anchorsCache[fid] = ReadAnchors(infoRows.GetString(1));
+                    using var faCmd = useTargetedFileScope
+                        ? Command(db, tx, "SELECT file_id, anchors_json FROM file_anchors WHERE file_id IN (SELECT value FROM json_each($fids))", ("$fids", remainingFidsJson))
+                        : Command(db, tx, "SELECT file_id, anchors_json FROM file_anchors WHERE file_id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)");
+                    using var faRows = faCmd.ExecuteReader();
+                    while (faRows.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        long fid = faRows.GetInt64(0);
+                        if (!remainingFiles.ContainsKey(fid)) continue;
+                        anchorsCache[fid] = ReadAnchorsFromTable(faRows.GetString(1));
+                    }
+                }
+                if (anchorsCache.Count < remainingFiles.Count)
+                {
+                    using var infoCmd = useTargetedFileScope
+                        ? Command(db, tx,
+                            "SELECT id, info FROM files WHERE id IN (SELECT value FROM json_each($fids)) AND info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0",
+                            ("$fids", remainingFidsJson))
+                        : Command(db, tx,
+                            "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)");
+                    using var infoRows = infoCmd.ExecuteReader();
+                    while (infoRows.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        long fid = infoRows.GetInt64(0);
+                        if (!remainingFiles.ContainsKey(fid) || anchorsCache.ContainsKey(fid)) continue;
+                        anchorsCache[fid] = ReadAnchors(infoRows.GetString(1));
+                    }
                 }
             }
 
@@ -2242,6 +2577,17 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             var list = ReadHeaders(db, tx, ct, ids: fileIds, includeInfo: true);
             if (list.Count == 0) return (IReadOnlyList<IndexedFile>)list;
             var byId = list.ToDictionary(f => f.Id);
+            var anchorsJsonByFile = new Dictionary<long, string>();
+            if (HasTable(db, tx, "file_anchors"))
+            {
+                using var faCmd = Command(db, tx, "SELECT file_id, anchors_json FROM file_anchors WHERE file_id IN (SELECT value FROM json_each($ids))", ("$ids", idsJson));
+                using var faRows = faCmd.ExecuteReader();
+                while (faRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    anchorsJsonByFile[faRows.GetInt64(0)] = faRows.GetString(1);
+                }
+            }
             var anchors = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>();
             using var cmd = Command(db, tx,
                 "SELECT s.file, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, s.vec, s.id " +
@@ -2254,7 +2600,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 long fileId = rows.GetInt64(0);
                 if (!byId.TryGetValue(fileId, out var file)) continue;
                 if (!anchors.TryGetValue(fileId, out var fileAnchors))
-                    anchors[fileId] = fileAnchors = ReadAnchors(file.Info);
+                    anchors[fileId] = fileAnchors = anchorsJsonByFile.TryGetValue(fileId, out var aj)
+                        ? ReadAnchorsFromTable(aj)
+                        : ReadAnchors(file.Info);
                 ((List<IndexSegment>)file.Segments).Add(Segment(rows, 1, true) with { Source = fileAnchors.GetValueOrDefault(rows.GetInt64(7)) });
             }
             return (IReadOnlyList<IndexedFile>)list;
@@ -2301,14 +2649,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         var sources = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>();
         bool needInfo = matchesSource != null;
         bool needAnchors = needInfo && needsSourceAnchors;
+        bool joinFileAnchors = needAnchors && HasTable(db, tx, "file_anchors");
         bool needPath = authorize != null || matchesSource != null || literals.Length != 0;
         bool needFileJoin = needPath || needInfo || kind != null || normalizedRoot != null;
-        string infoCol = needAnchors ? "f.info" : needInfo ? "json_extract(f.info,'$.indexRoot')" : "NULL";
+        string infoCol = joinFileAnchors
+            ? "CASE WHEN fa.anchors_json IS NOT NULL THEN json_set(coalesce(f.info,'{}'), '$._sourceAnchorsV1', json(fa.anchors_json)) ELSE f.info END"
+            : needAnchors ? "f.info" : needInfo ? "json_extract(f.info,'$.indexRoot')" : "NULL";
         var rootJsonCache = needInfo && !needAnchors ? new Dictionary<string, string>(StringComparer.Ordinal) : null;
         bool hasCovering = !needInfo && Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('ix_segments_meta','ix_files_meta')")) == 2;
         string segJoinHint = hasCovering ? " INDEXED BY ix_segments_meta" : "";
         string fileJoinHint = hasCovering ? " INDEXED BY ix_files_meta" : "";
-        string fileJoinClause = needFileJoin ? " JOIN files f" + fileJoinHint + " ON f.id=s.file" : "";
+        string fileJoinClause = needFileJoin
+            ? " JOIN files f" + fileJoinHint + " ON f.id=s.file" + (joinFileAnchors ? " LEFT JOIN file_anchors fa ON fa.file_id=f.id" : "")
+            : "";
         string whereScope = needFileJoin ? scope : "";
         string pathCol = needPath ? "f.path" : "''";
         string ftsMaskSql = literals.Length == 0 ? "0" : maskSql;
@@ -2590,15 +2943,32 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         if (selectedIdsByFile.Count > 0)
         {
-            var missingFileIdsJson = JsonSerializer.Serialize(selectedIdsByFile.Keys);
-            using var infoCmd = Command(db, tx, "SELECT id, info FROM files WHERE id IN (SELECT value FROM json_each($fids))", ("$fids", missingFileIdsJson));
-            using var infoRows = infoCmd.ExecuteReader();
-            while (infoRows.Read())
+            if (HasTable(db, tx, "file_anchors"))
             {
-                ct.ThrowIfCancellationRequested();
-                long fileId = infoRows.GetInt64(0);
-                string? infoText = Text(infoRows, 1);
-                sources[fileId] = ReadAnchors(infoText, selectedIdsByFile[fileId]);
+                var faIdsJson = JsonSerializer.Serialize(selectedIdsByFile.Keys);
+                using var faCmd = Command(db, tx, "SELECT file_id, anchors_json FROM file_anchors WHERE file_id IN (SELECT value FROM json_each($fids))", ("$fids", faIdsJson));
+                using var faRows = faCmd.ExecuteReader();
+                while (faRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    long fileId = faRows.GetInt64(0);
+                    string anchorsJson = faRows.GetString(1);
+                    sources[fileId] = ReadAnchorsFromTable(anchorsJson, selectedIdsByFile[fileId]);
+                }
+            }
+            var unresolvedIds = selectedIdsByFile.Keys.Where(fid => !sources.ContainsKey(fid)).ToArray();
+            if (unresolvedIds.Length > 0)
+            {
+                var missingFileIdsJson = JsonSerializer.Serialize(unresolvedIds);
+                using var infoCmd = Command(db, tx, "SELECT id, info FROM files WHERE id IN (SELECT value FROM json_each($fids))", ("$fids", missingFileIdsJson));
+                using var infoRows = infoCmd.ExecuteReader();
+                while (infoRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    long fileId = infoRows.GetInt64(0);
+                    string? infoText = Text(infoRows, 1);
+                    sources[fileId] = ReadAnchors(infoText, selectedIdsByFile[fileId]);
+                }
             }
             foreach (var fileId in selectedIdsByFile.Keys)
             {
@@ -2661,15 +3031,26 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
-    internal static IReadOnlyDictionary<long, SourceAnchor> ReadAnchors(string? info, IReadOnlySet<long>? onlyIds = null)
+    internal static IReadOnlyDictionary<long, SourceAnchor> ReadAnchorsFromTable(string? anchorsJson, IReadOnlySet<long>? onlyIds = null) =>
+        ReadAnchors(anchorsJson, onlyIds, wrappedInEnvelope: false);
+
+    internal static IReadOnlyDictionary<long, SourceAnchor> ReadAnchors(string? info, IReadOnlySet<long>? onlyIds = null, bool wrappedInEnvelope = true)
     {
-        if (info is null) return new Dictionary<long, SourceAnchor>();
-        if (onlyIds is { Count: > 0 } && info.Length > 2048 && TryParseTargetedAnchors(info, onlyIds, out var targeted))
+        if (string.IsNullOrEmpty(info)) return new Dictionary<long, SourceAnchor>();
+        if (onlyIds is { Count: > 0 } && info.Length > 2048 && TryParseTargetedAnchors(info, onlyIds, out var targeted, wrappedInEnvelope))
             return targeted;
         using var document = JsonDocument.Parse(info);
         if (document.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException("File info must be an object.");
-        if (!document.RootElement.TryGetProperty("_sourceAnchorsV1", out var value)) return new Dictionary<long, SourceAnchor>();
-        if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Malformed source-anchor metadata.");
+        JsonElement value;
+        if (wrappedInEnvelope)
+        {
+            if (!document.RootElement.TryGetProperty("_sourceAnchorsV1", out value)) return new Dictionary<long, SourceAnchor>();
+            if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Malformed source-anchor metadata.");
+        }
+        else
+        {
+            value = document.RootElement;
+        }
         var result = new Dictionary<long, SourceAnchor>();
         var seenIds = onlyIds is null ? null : new HashSet<long>();
         int count = 0;
@@ -2686,7 +3067,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return result;
     }
 
-    private static bool TryParseTargetedAnchors(string info, IReadOnlySet<long> onlyIds, out Dictionary<long, SourceAnchor> result)
+    private static bool TryParseTargetedAnchors(string info, IReadOnlySet<long> onlyIds, out Dictionary<long, SourceAnchor> result, bool wrappedInEnvelope = true)
     {
         result = new Dictionary<long, SourceAnchor>(onlyIds.Count);
         int byteCount = info.Length <= 32768 ? Encoding.UTF8.GetMaxByteCount(info.Length) : Encoding.UTF8.GetByteCount(info);
@@ -2696,42 +3077,55 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             int written = Encoding.UTF8.GetBytes(info, rented);
             var reader = new Utf8JsonReader(rented.AsSpan(0, written));
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-            bool sawAnchors = false;
-            HashSet<long>? seenIds = null;
             int count = 0;
-            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            void ReadAnchorEntries(ref Utf8JsonReader r, Dictionary<long, SourceAnchor> dst)
             {
-                if (reader.TokenType != JsonTokenType.PropertyName) return false;
-                if (reader.ValueTextEquals("_sourceAnchorsV1"u8))
+                var seenIds = new HashSet<long>();
+                while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                 {
-                    if (sawAnchors) return false;
-                    sawAnchors = true;
-                    if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-                    seenIds = new HashSet<long>();
-                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                    if (r.TokenType != JsonTokenType.PropertyName || r.ValueIsEscaped)
+                        throw new JsonException();
+                    if (++count > 5000 || !TryParsePositiveInt64Utf8(r.ValueSpan, out long id) || !seenIds.Add(id))
+                        throw new JsonException();
+                    if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+                        throw new JsonException();
+                    if (onlyIds.Contains(id))
                     {
-                        if (reader.TokenType != JsonTokenType.PropertyName || reader.ValueIsEscaped) return false;
-                        if (++count > 5000 || !TryParsePositiveInt64Utf8(reader.ValueSpan, out long id) || !seenIds.Add(id))
-                            return false;
-                        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-                        if (onlyIds.Contains(id))
-                        {
-                            using var doc = JsonDocument.ParseValue(ref reader);
-                            var source = ParseAnchor(doc.RootElement);
-                            ValidateAnchor(source);
-                            result.Add(id, source);
-                        }
-                        else
-                        {
-                            reader.Skip();
-                        }
+                        using var doc = JsonDocument.ParseValue(ref r);
+                        var source = ParseAnchor(doc.RootElement);
+                        ValidateAnchor(source);
+                        dst.Add(id, source);
                     }
-                    if (reader.TokenType != JsonTokenType.EndObject) return false;
+                    else
+                    {
+                        r.Skip();
+                    }
                 }
-                else
+                if (r.TokenType != JsonTokenType.EndObject) throw new JsonException();
+            }
+
+            if (!wrappedInEnvelope)
+            {
+                ReadAnchorEntries(ref reader, result);
+            }
+            else
+            {
+                bool sawAnchors = false;
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
                 {
-                    if (!reader.Read()) return false;
-                    reader.Skip();
+                    if (reader.TokenType != JsonTokenType.PropertyName) return false;
+                    if (reader.ValueTextEquals("_sourceAnchorsV1"u8))
+                    {
+                        if (sawAnchors) return false;
+                        sawAnchors = true;
+                        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+                        ReadAnchorEntries(ref reader, result);
+                    }
+                    else
+                    {
+                        if (!reader.Read()) return false;
+                        reader.Skip();
+                    }
                 }
             }
             if (reader.TokenType != JsonTokenType.EndObject || reader.Read()) return false;
@@ -2956,46 +3350,99 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     migratedFtsSeg = true;
                 }
 
-                var infoBatch = new List<(long Id, string Info)>(500);
-                long lastFileId = 0;
-                using var infoSelectCmd = Command(db, tx,
-                    "SELECT id, info FROM files WHERE id > $lastId AND info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND (instr(info, '\"Page\":null') > 0 OR instr(info, '\"Paragraph\":null') > 0 OR instr(info, '\"Fields\":[]') > 0) ORDER BY id LIMIT 500",
+                Execute(db, tx, "CREATE TABLE IF NOT EXISTS file_anchors(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, anchors_json TEXT NOT NULL)");
+
+                var migrateBatch = new List<(long Id, string? CleanInfo, string AnchorsJson)>(500);
+                long lastMigFileId = 0;
+                using var migSelectCmd = Command(db, tx,
+                    "SELECT id, info FROM files WHERE id > $lastId AND info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 ORDER BY id LIMIT 500",
                     ("$lastId", 0L));
-                var pLastFileId = infoSelectCmd.Parameters["$lastId"];
-                using var infoUpdateCmd = Command(db, tx, "UPDATE files SET info = $info WHERE id = $id", ("$info", ""), ("$id", 0L));
-                var pUpdInfo = infoUpdateCmd.Parameters["$info"];
-                var pUpdFileId = infoUpdateCmd.Parameters["$id"];
-                infoUpdateCmd.Prepare();
+                var pMigLastId = migSelectCmd.Parameters["$lastId"];
+                using var migUpdateFileCmd = Command(db, tx, "UPDATE files SET info = $info WHERE id = $id", ("$info", DBNull.Value), ("$id", 0L));
+                var pMigInfo = migUpdateFileCmd.Parameters["$info"];
+                var pMigId = migUpdateFileCmd.Parameters["$id"];
+                migUpdateFileCmd.Prepare();
+                using var migUpsertAnchorCmd = Command(db, tx,
+                    "INSERT INTO file_anchors(file_id, anchors_json) VALUES($id, $json) ON CONFLICT(file_id) DO UPDATE SET anchors_json=excluded.anchors_json",
+                    ("$id", 0L), ("$json", ""));
+                var pMigAnchorId = migUpsertAnchorCmd.Parameters["$id"];
+                var pMigAnchorJson = migUpsertAnchorCmd.Parameters["$json"];
+                migUpsertAnchorCmd.Prepare();
                 while (true)
                 {
-                    infoBatch.Clear();
-                    pLastFileId.Value = lastFileId;
-                    using (var r = infoSelectCmd.ExecuteReader())
+                    migrateBatch.Clear();
+                    pMigLastId.Value = lastMigFileId;
+                    using (var r = migSelectCmd.ExecuteReader())
                     {
                         while (r.Read())
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             long fileId = r.GetInt64(0);
                             string infoText = r.GetString(1);
-                            lastFileId = fileId;
+                            lastMigFileId = fileId;
                             var parsedAnchors = ReadAnchors(infoText);
                             var compactedAnchors = new Dictionary<long, SourceAnchor>(parsedAnchors.Count);
                             foreach (var kv in parsedAnchors)
                                 compactedAnchors[kv.Key] = NormalizeAnchorForStorage(kv.Value);
                             var metadata = JsonNode.Parse(infoText)!.AsObject();
                             metadata.Remove("_sourceAnchorsV1");
-                            if (compactedAnchors.Count != 0)
-                                metadata["_sourceAnchorsV1"] = JsonSerializer.SerializeToNode(compactedAnchors, CompactAnchorJson);
-                            infoBatch.Add((fileId, metadata.ToJsonString()));
+                            string? cleanInfo = metadata.Count == 0 ? null : metadata.ToJsonString();
+                            string anchorsJson = compactedAnchors.Count == 0 ? "" : JsonSerializer.Serialize(compactedAnchors, CompactAnchorJson);
+                            migrateBatch.Add((fileId, cleanInfo, anchorsJson));
                         }
                     }
-                    if (infoBatch.Count == 0) break;
-                    foreach (var (fileId, compactInfo) in infoBatch)
+                    if (migrateBatch.Count == 0) break;
+                    foreach (var (fileId, cleanInfo, anchorsJson) in migrateBatch)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        pUpdInfo.Value = compactInfo;
-                        pUpdFileId.Value = fileId;
-                        infoUpdateCmd.ExecuteNonQuery();
+                        pMigInfo.Value = (object?)cleanInfo ?? DBNull.Value;
+                        pMigId.Value = fileId;
+                        migUpdateFileCmd.ExecuteNonQuery();
+                        if (anchorsJson.Length > 0)
+                        {
+                            pMigAnchorId.Value = fileId;
+                            pMigAnchorJson.Value = anchorsJson;
+                            migUpsertAnchorCmd.ExecuteNonQuery();
+                        }
+                    }
+                }
+
+                var anchorBatch = new List<(long Id, string AnchorsJson)>(500);
+                long lastAnchorFileId = 0;
+                using var anchorSelectCmd = Command(db, tx,
+                    "SELECT file_id, anchors_json FROM file_anchors WHERE file_id > $lastId AND (instr(anchors_json, '\"Page\":null') > 0 OR instr(anchors_json, '\"Paragraph\":null') > 0 OR instr(anchors_json, '\"Fields\":[]') > 0) ORDER BY file_id LIMIT 500",
+                    ("$lastId", 0L));
+                var pAnchorLastId = anchorSelectCmd.Parameters["$lastId"];
+                using var anchorUpdateCmd = Command(db, tx, "UPDATE file_anchors SET anchors_json = $json WHERE file_id = $id", ("$json", ""), ("$id", 0L));
+                var pAnchorUpdJson = anchorUpdateCmd.Parameters["$json"];
+                var pAnchorUpdId = anchorUpdateCmd.Parameters["$id"];
+                anchorUpdateCmd.Prepare();
+                while (true)
+                {
+                    anchorBatch.Clear();
+                    pAnchorLastId.Value = lastAnchorFileId;
+                    using (var r = anchorSelectCmd.ExecuteReader())
+                    {
+                        while (r.Read())
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            long fileId = r.GetInt64(0);
+                            string aj = r.GetString(1);
+                            lastAnchorFileId = fileId;
+                            var parsedAnchors = ReadAnchorsFromTable(aj);
+                            var compactedAnchors = new Dictionary<long, SourceAnchor>(parsedAnchors.Count);
+                            foreach (var kv in parsedAnchors)
+                                compactedAnchors[kv.Key] = NormalizeAnchorForStorage(kv.Value);
+                            anchorBatch.Add((fileId, JsonSerializer.Serialize(compactedAnchors, CompactAnchorJson)));
+                        }
+                    }
+                    if (anchorBatch.Count == 0) break;
+                    foreach (var (fileId, aj) in anchorBatch)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        pAnchorUpdJson.Value = aj;
+                        pAnchorUpdId.Value = fileId;
+                        anchorUpdateCmd.ExecuteNonQuery();
                     }
                 }
 
@@ -3015,7 +3462,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 readAcquired = true;
                 auxReadGate.Wait(cancellationToken);
                 auxAcquired = true;
+                if (!string.IsNullOrEmpty(DatabasePath))
+                {
+                    try { if (File.Exists(DatabasePath + ".vecbin")) File.Delete(DatabasePath + ".vecbin"); } catch { }
+                }
                 Execute(connection, null, "VACUUM;");
+                Execute(connection, null, "PRAGMA wal_checkpoint(TRUNCATE);");
             }
             finally
             {
@@ -3171,27 +3623,48 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 }
 
                 // Promote only files whose 'partial' status was caused solely by deferred/missing text embeddings.
-                foreach (var fileId in affectedFiles)
+                if (affectedFiles.Count > 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    long remaining = Convert.ToInt64(Scalar(db, tx,
-                        $"SELECT COUNT(*) FROM segments WHERE file=$file AND vec IS NULL AND {EmbeddableSegmentPredicate}",
-                        ("$file", fileId)));
-                    if (remaining == 0)
+                    var fidsJson = JsonSerializer.Serialize(affectedFiles);
+                    bool hasPendingIndex = Convert.ToInt64(Scalar(db, tx,
+                        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='ix_segments_pending_vec'")) == 1;
+                    string pendingHint = hasPendingIndex ? " INDEXED BY ix_segments_pending_vec" : "";
+                    var stillPendingFiles = new HashSet<long>();
+                    using (var pendingCmd = Command(db, tx,
+                        $"SELECT file FROM segments{pendingHint} WHERE file IN (SELECT value FROM json_each($fids)) AND vec IS NULL AND {EmbeddableSegmentPredicate} GROUP BY file",
+                        ("$fids", fidsJson)))
+                    using (var pendingRows = pendingCmd.ExecuteReader())
                     {
-                        (string State, string? Detail)? currentFile = null;
-                        using (var fileCmd = Command(db, tx, "SELECT state, detail FROM files WHERE id=$file", ("$file", fileId)))
+                        while (pendingRows.Read())
+                            stillPendingFiles.Add(pendingRows.GetInt64(0));
+                    }
+
+                    var completedFiles = new List<long>();
+                    foreach (var fileId in affectedFiles)
+                    {
+                        if (!stillPendingFiles.Contains(fileId))
+                            completedFiles.Add(fileId);
+                    }
+
+                    if (completedFiles.Count > 0)
+                    {
+                        using var fileCmd = Command(db, tx,
+                            "SELECT id, detail FROM files WHERE id IN (SELECT value FROM json_each($fids)) AND state='partial'",
+                            ("$fids", JsonSerializer.Serialize(completedFiles)));
+                        var partialCandidates = new List<(long FileId, string? Detail)>();
                         using (var fileRows = fileCmd.ExecuteReader())
                         {
-                            if (fileRows.Read())
-                                currentFile = (fileRows.GetString(0), fileRows.IsDBNull(1) ? null : fileRows.GetString(1));
+                            while (fileRows.Read())
+                                partialCandidates.Add((fileRows.GetInt64(0), fileRows.IsDBNull(1) ? null : fileRows.GetString(1)));
                         }
-                        if (currentFile is { State: "partial" } pf)
+
+                        foreach (var (fileId, detail) in partialCandidates)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             bool allSegmentsEmbedded = Convert.ToInt64(Scalar(db, tx,
                                 "SELECT COUNT(*) FROM segments WHERE file=$file AND vec IS NULL AND kind <> 'name'",
                                 ("$file", fileId))) == 0;
-                            if (TryResolveVectorOnlyPartial(pf.Detail, allSegmentsEmbedded, out var updatedDetail, out var promoteToDone))
+                            if (TryResolveVectorOnlyPartial(detail, allSegmentsEmbedded, out var updatedDetail, out var promoteToDone))
                             {
                                 if (promoteToDone)
                                     Execute(db, tx, "UPDATE files SET state='done', detail=NULL WHERE id=$file AND state='partial'", ("$file", fileId));
@@ -3226,13 +3699,16 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             if (disposed) return;
             disposed = true;
+            CompactVectorIndex? evicted;
             lock (vectorCacheSync)
             {
+                evicted = vectorCache?.Index;
                 vectorCache = null;
                 lastWordEvidence = null;
                 dirtyVectorPaths.Clear();
                 dirtyVectorSeqs.Clear();
             }
+            evicted?.ReleaseMmap();
             auxReadConnection?.Dispose();
             auxReadConnection = null;
             readConnection?.Dispose();
@@ -3267,10 +3743,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         CREATE INDEX ix_segments_vec ON segments(file, id, kind, modality, loc, loc_end) WHERE vec IS NOT NULL;
         CREATE INDEX ix_segments_embeddable ON segments(id) WHERE {{EmbeddableSegmentPredicate}};
         CREATE INDEX ix_segments_pending_vec ON segments(id, file, kind) WHERE vec IS NULL AND {{EmbeddableSegmentPredicate}};
+        CREATE TABLE file_anchors(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, anchors_json TEXT NOT NULL);
         CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED,tokenize="{{Tokenizer}}");
         CREATE VIRTUAL TABLE fts_seg USING fts5(tokens,content='',contentless_delete=1,tokenize="unicode61 remove_diacritics 2");
         CREATE TABLE IF NOT EXISTS index_tasks (path TEXT PRIMARY KEY,root TEXT NOT NULL,code INTEGER NOT NULL,kind TEXT NOT NULL,tombstone TEXT,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,due_utc TEXT NOT NULL,seen_utc TEXT NOT NULL,reason TEXT);
         CREATE INDEX IF NOT EXISTS ix_index_tasks_due ON index_tasks(state, due_utc);
+        CREATE INDEX IF NOT EXISTS ix_index_tasks_seen ON index_tasks(seen_utc);
         CREATE TABLE IF NOT EXISTS usn_checkpoints (volume_serial TEXT PRIMARY KEY, journal_id TEXT, next_usn TEXT, reconcile_utc TEXT);
         INSERT OR IGNORE INTO meta(key,value) VALUES('lexicon_schema','3');
         INSERT OR IGNORE INTO meta(key,value) VALUES('dictionary_fingerprint','');
@@ -3285,4 +3763,8 @@ internal sealed record CompactSearchSnapshot(
     IReadOnlyDictionary<long, IndexedFile> Headers,
     CompactVectorIndex? Vectors,
     IReadOnlyList<WordEvidence> Words,
-    string? Profile);
+    string? Profile,
+    CompactVectorIndex.MmapLease? MmapLease = null) : IDisposable
+{
+    public void Dispose() => MmapLease?.Dispose();
+}

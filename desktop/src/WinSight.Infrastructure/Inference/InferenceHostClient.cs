@@ -296,7 +296,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var argument in BuildArguments(modelDirectory, manifestPath, accelerator))
             start.ArgumentList.Add(argument);
-        session = Session.Start(start);
+        session = Session.Start(start, accelerator);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(startupTimeout);
         try
@@ -519,26 +519,29 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         private readonly WindowsChildJob? job;
         private readonly EventHandler onExit;
 
-        private Session(Process process)
+        private Session(Process process, string accelerator)
         {
             Process = process;
             output = process.StandardOutput.BaseStream;
             var lowEnv = Environment.GetEnvironmentVariable("WINSIGHT_INFERENCE_LOW_PRIORITY");
-            var lowPriority = !string.Equals(lowEnv, "0", StringComparison.Ordinal)
-                && !string.Equals(lowEnv, "false", StringComparison.OrdinalIgnoreCase);
+            bool defaultLowPriority = string.Equals(accelerator, "cpu", StringComparison.OrdinalIgnoreCase);
+            var lowPriority = lowEnv is not null
+                ? !string.Equals(lowEnv, "0", StringComparison.Ordinal)
+                    && !string.Equals(lowEnv, "false", StringComparison.OrdinalIgnoreCase)
+                : defaultLowPriority;
             if (OperatingSystem.IsWindows()) job = WindowsChildJob.Attach(process, lowPriority: lowPriority);
             stderr = DrainAsync(process.StandardError.BaseStream);
             onExit = (_, _) => Kill();
             AppDomain.CurrentDomain.ProcessExit += onExit;
         }
 
-        internal static Session Start(ProcessStartInfo start)
+        internal static Session Start(ProcessStartInfo start, string accelerator = "auto")
         {
             var process = new Process { StartInfo = start };
             try
             {
                 if (!process.Start()) throw new IOException("Inference host did not start.");
-                return new Session(process);
+                return new Session(process, accelerator);
             }
             catch (Exception ex)
             {

@@ -59,6 +59,7 @@ public partial class App : Application
             if (backend is DesktopBackend concrete)
                 concrete.SettingsSaved += saved =>
                 {
+                    settings = saved;
                     ApplyAutostart(saved.OpenAtLogin);
                     dispatcherQueue?.TryEnqueue(() => quickSearchWindow?.ApplyTheme(saved.Theme));
                     _ = ProvisionExecutionProvidersAsync(saved.InstallExecutionProviders);

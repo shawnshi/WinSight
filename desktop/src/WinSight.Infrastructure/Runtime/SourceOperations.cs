@@ -169,13 +169,55 @@ public sealed partial class DesktopBackend
         }
         finally{lifecycle.Release();}
     }
-    private sealed record CachedRasterEntry(string RasterPath, int PixelWidth, int PixelHeight, string Notice, string SourceText, DateTime CachedAt, int PageNumber = 1, int? TotalPages = null);
+    private sealed record CachedRasterEntry(string RasterPath, int PixelWidth, int PixelHeight, string Notice, DateTime CachedAt, int PageNumber = 1, int? TotalPages = null);
     private readonly ConcurrentDictionary<string, CachedRasterEntry> RasterLruCache = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentDictionary<string, (long Size, double Mtime, ulong EdgeHash, string ExpectedSha256, bool Current)> VerifiedSourceFingerprints = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> previewSelfHealTicks = new(StringComparer.OrdinalIgnoreCase);
+    private int pruningDiskCache;
     private static readonly HashSet<string> PlainTextPreviewExtensions = FilePolicy.Set("txt text md markdown csv tsv log html htm json xml yaml yml toml ini cfg conf");
     private readonly ConcurrentDictionary<long, Task> activePrefetches = new();
     private long nextPrefetchId;
+
+    private enum SourceVerification { Verified, MissingFingerprint, Modified }
+
+    private void PutRasterCache(string cacheKey, CachedRasterEntry entry)
+    {
+        if (RasterLruCache.Count >= 64 && !RasterLruCache.ContainsKey(cacheKey))
+        {
+            foreach (var old in RasterLruCache.ToArray().OrderBy(kv => kv.Value.CachedAt).Take(Math.Max(1, RasterLruCache.Count - 63)))
+                RasterLruCache.TryRemove(old.Key, out _);
+        }
+        RasterLruCache[cacheKey] = entry;
+    }
+
+    private void TrySchedulePreviewSelfHeal(string filePath)
+    {
+        if (disposed || stopping != 0 || background?.Queue is not { } queue) return;
+        long now = Environment.TickCount64;
+        if (previewSelfHealTicks.TryGetValue(filePath, out long lastTick) && now - lastTick < 60_000) return;
+        if (previewSelfHealTicks.Count > 1024) previewSelfHealTicks.Clear();
+        previewSelfHealTicks[filePath] = now;
+
+        string? matchedRoot = null;
+        foreach (var r in settings.Folders)
+        {
+            if (IsUnder(filePath, r) && (matchedRoot is null || r.Length > matchedRoot.Length))
+                matchedRoot = r;
+        }
+        if (matchedRoot is null) return;
+
+        var coord = background;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await queue.EnqueueEventAsync(filePath, matchedRoot, false, WatcherChangeTypes.Changed, null, lifetimeStop.Token).ConfigureAwait(false);
+                coord?.RequestReconciliation();
+            }
+            catch { /* best-effort background self-heal */ }
+        });
+    }
 
     private static ulong ComputeEdgeChecksum(Stream stream)
     {
@@ -220,34 +262,47 @@ public sealed partial class DesktopBackend
         return hash;
     }
 
-    private async Task<bool> CurrentSourceAsync(IndexedFile file, SafeFile pin, CancellationToken token)
+    private async Task<(SourceVerification State, long DiskSize, double DiskMtime)> VerifySourceAsync(IndexedFile file, SafeFile pin, bool code, CancellationToken token)
     {
-        if (file.Info is null || pin.Stream is null) return false;
-        if (pin.Stream.Length != file.Size) return false;
+        if (pin.Stream is null) return (SourceVerification.Modified, 0, 0);
+        long diskSize = pin.Stream.Length;
         double diskMtime = (File.GetLastWriteTimeUtc(pin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
-        if (Math.Abs(diskMtime - file.ModifiedTime) >= 0.001) return false;
+        if (diskSize != file.Size || Math.Abs(diskMtime - file.ModifiedTime) >= 0.002)
+            return (SourceVerification.Modified, diskSize, diskMtime);
 
-        string expected;
-        using (var info = JsonDocument.Parse(file.Info))
+        string? expected = null;
+        if (!string.IsNullOrWhiteSpace(file.Info))
         {
-            if (!info.RootElement.TryGetProperty("sourceSha256V1", out var value)
-                || value.ValueKind != JsonValueKind.String
-                || value.GetString() is not { Length: 64 } hex
-                || !hex.All(Uri.IsHexDigit))
+            try
             {
-                return false;
+                using var info = JsonDocument.Parse(file.Info);
+                if (info.RootElement.ValueKind == JsonValueKind.Object
+                    && info.RootElement.TryGetProperty("sourceSha256V1", out var value)
+                    && value.ValueKind == JsonValueKind.String
+                    && value.GetString() is { Length: 64 } hex
+                    && hex.All(Uri.IsHexDigit))
+                {
+                    expected = hex;
+                }
             }
-            expected = hex;
+            catch (JsonException) { }
+        }
+
+        if (expected is null)
+        {
+            if (code || !FilePolicy.NeedsSourceSnapshot(file.Path))
+                return (SourceVerification.Verified, diskSize, diskMtime);
+            return (SourceVerification.MissingFingerprint, diskSize, diskMtime);
         }
 
         ulong edgeHash = ComputeEdgeChecksum(pin.Stream);
         if (VerifiedSourceFingerprints.TryGetValue(file.Path, out var cached)
             && cached.Size == file.Size
-            && Math.Abs(cached.Mtime - diskMtime) < 0.001
+            && Math.Abs(cached.Mtime - diskMtime) < 0.002
             && cached.EdgeHash == edgeHash
             && string.Equals(cached.ExpectedSha256, expected, StringComparison.OrdinalIgnoreCase))
         {
-            return cached.Current;
+            return (cached.Current ? SourceVerification.Verified : SourceVerification.Modified, diskSize, diskMtime);
         }
 
         pin.Stream.Position = 0;
@@ -256,7 +311,7 @@ public sealed partial class DesktopBackend
         bool matched = CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(expected));
         if (VerifiedSourceFingerprints.Count > 4096) VerifiedSourceFingerprints.Clear();
         VerifiedSourceFingerprints[file.Path] = (file.Size, diskMtime, edgeHash, expected, matched);
-        return matched;
+        return (matched ? SourceVerification.Verified : SourceVerification.Modified, diskSize, diskMtime);
     }
     private readonly SemaphoreSlim prefetchGate = new(1, 1);
 
@@ -275,18 +330,10 @@ public sealed partial class DesktopBackend
     public bool HasCachedPreview(SearchHit hit, int? overridePage = null)
     {
         if (hit is null || string.IsNullOrWhiteSpace(hit.Path)) return false;
-        ResolvePreviewTarget(hit.Path, hit.Source?.Location, hit.Location, overridePage, out var extension, out int targetPage, out int? targetParagraph, out string? targetSheet);
+        ResolvePreviewTarget(hit.Path, hit.Source?.Location, hit.Location, overridePage, out _, out int targetPage, out int? targetParagraph, out string? targetSheet);
         if (hit.FileSize is not { } sz || hit.ModifiedTime is not { } mt) return false;
         string cacheKey = $"{hit.Path}|{sz}|{mt:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
-        if (RasterLruCache.TryGetValue(cacheKey, out var entry) && File.Exists(entry.RasterPath))
-            return true;
-        if (extension is not ("pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls"))
-            return false;
-        string cacheDir = Path.Combine(dataDirectory, "source-preview", "cache");
-        if (!Directory.Exists(cacheDir)) return false;
-        string cachePrefix = $"{HashCacheKey(cacheKey)}_{targetPage}";
-        return Directory.EnumerateFiles(cacheDir, $"{cachePrefix}_of_*.png").Any()
-            || File.Exists(Path.Combine(cacheDir, $"{cachePrefix}.png"));
+        return RasterLruCache.TryGetValue(cacheKey, out var entry) && File.Exists(entry.RasterPath);
     }
 
     public void PrefetchPreview(SearchHit hit, int? overridePage = null, bool code = false)
@@ -371,20 +418,43 @@ public sealed partial class DesktopBackend
                 return missingSnapshot;
             }
             pin=SafeFile.Open(source.File.Path);
-            bool current=await CurrentSourceAsync(source.File,pin,token);string? raster=null;int width=0,height=0;string notice="已就绪，索引文本预览。";
+            var (verification, diskSize, diskMtime) = await VerifySourceAsync(source.File, pin, code, token);
+            bool current = verification == SourceVerification.Verified;
+            string? raster = null; int width = 0, height = 0; string notice = "已就绪，索引文本预览。";
             string sourceText = source.Text;
             int resolvedPageNumber = overridePage ?? 1;
             int? totalPages = null;
-            if(!current)notice="源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。";
-            else
+            string docExt = FilePolicy.Extension(source.File.Path);
+            bool allowLiveDocRaster = docExt is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
+            string? staleNotice = null;
+            if (!current)
+            {
+                if (!code) TrySchedulePreviewSelfHeal(source.File.Path);
+                staleNotice = source.File.State == "pending"
+                    ? (allowLiveDocRaster
+                        ? "源文件正在排队更新索引；已为您呈现最新只读页面。"
+                        : "源文件正在排队更新索引；精确导航将在同步后恢复。")
+                    : verification == SourceVerification.MissingFingerprint
+                        ? (allowLiveDocRaster
+                            ? "旧索引缺少指纹，已呈现只读页面；后台正在自动补齐指纹以恢复精确导航。"
+                            : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。")
+                        : (allowLiveDocRaster
+                            ? "源文件已更新，已呈现最新只读页面；精确导航与 OCR 框将在后台同步索引后恢复。"
+                            : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。");
+                notice = staleNotice;
+            }
+            if (current || allowLiveDocRaster)
             {
                 string workspace=Path.Combine(dataDirectory,"source-preview");Directory.CreateDirectory(workspace);
                 string hostExe = source.Settings.InferenceExecutable ?? ResolveInferenceExecutable();
                 var client = GetPreviewServer(hostExe, workspace);
                 ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
                     out var extension, out int targetPage, out int? targetParagraph, out string? targetSheet);
+                if (!current) targetParagraph = null;
                 resolvedPageNumber = targetPage;
-                string cacheKey = $"{source.File.Path}|{source.File.Size}|{source.File.ModifiedTime:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
+                long cacheSize = current ? source.File.Size : diskSize;
+                double cacheMtime = current ? source.File.ModifiedTime : diskMtime;
+                string cacheKey = $"{source.File.Path}|{cacheSize}|{cacheMtime:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
                 string cacheDir = Path.Combine(workspace, "cache");
                 string cachePrefix = $"{HashCacheKey(cacheKey)}_{targetPage}";
                 string? persistentRaster = null;
@@ -414,6 +484,7 @@ public sealed partial class DesktopBackend
                     notice = cachedRaster.Notice;
                     resolvedPageNumber = cachedRaster.PageNumber;
                     totalPages = cachedRaster.TotalPages;
+                    PutRasterCache(cacheKey, cachedRaster with { CachedAt = DateTime.UtcNow });
                 }
                 else if (persistentRaster is not null && TryReadPngDimensions(persistentRaster, out int diskW, out int diskH))
                 {
@@ -425,7 +496,7 @@ public sealed partial class DesktopBackend
                         ? $"已从本地缓存瞬时载入第 {targetPage} / {totalPages} 页高清预览。"
                         : $"已从本地缓存瞬时载入第 {targetPage} 页高清预览。";
                     try { File.SetLastWriteTimeUtc(persistentRaster, DateTime.UtcNow); } catch { }
-                    RasterLruCache[cacheKey] = new(persistentRaster, diskW, diskH, notice, sourceText, DateTime.UtcNow, resolvedPageNumber, totalPages);
+                    PutRasterCache(cacheKey, new(persistentRaster, diskW, diskH, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
                 }
                 else
                 {
@@ -587,17 +658,19 @@ public sealed partial class DesktopBackend
                             }
                             if (File.Exists(savedDiskPath))
                             {
-                                if (RasterLruCache.Count > 64)
+                                PutRasterCache(cacheKey, new(savedDiskPath, width, height, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
+                                if (Interlocked.CompareExchange(ref pruningDiskCache, 1, 0) == 0)
                                 {
-                                    var oldest = RasterLruCache.OrderBy(kv => kv.Value.CachedAt).FirstOrDefault();
-                                    if (oldest.Key is not null) RasterLruCache.TryRemove(oldest.Key, out _);
+                                    _ = Task.Run(() => { try { PruneDiskCache(cacheDir); } finally { Volatile.Write(ref pruningDiskCache, 0); } });
                                 }
-                                RasterLruCache[cacheKey] = new(savedDiskPath, width, height, notice, string.Empty, DateTime.UtcNow, resolvedPageNumber, totalPages);
-                                PruneDiskCache(cacheDir);
                             }
                         }
                         catch { /* non-fatal cache persistence */ }
                     }
+                }
+                if (!current && staleNotice is not null && !notice.Contains("加密", StringComparison.Ordinal))
+                {
+                    notice = staleNotice;
                 }
             }
             token.ThrowIfCancellationRequested();
@@ -619,7 +692,8 @@ public sealed partial class DesktopBackend
         try
         {
             using var pin=SafeFile.Open(snapshot.File.Path);
-            if(!await CurrentSourceAsync(snapshot.File,pin,token))throw new InvalidOperationException("Source changed or has no fingerprint; re-index before precise open.");
+            var (verification, _, _) = await VerifySourceAsync(snapshot.File, pin, code, token);
+            if (verification != SourceVerification.Verified) throw new InvalidOperationException("Source changed or has no fingerprint; re-index before precise open.");
             using var metadata=JsonDocument.Parse(snapshot.File.Info!);string hash=metadata.RootElement.GetProperty("sourceSha256V1").GetString()!;
             var request=new NativeOfficeNavigationRequest(snapshot.File.Path,hash,location);request.Validate();
             string workspace=Path.Combine(dataDirectory,"source-navigation");Directory.CreateDirectory(workspace);

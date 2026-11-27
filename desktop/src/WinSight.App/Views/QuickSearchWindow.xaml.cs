@@ -323,7 +323,7 @@ public sealed partial class QuickSearchWindow : Window
                     await Task.Delay(50, ct);
                 preview = await ViewModel.PreviewAsync(selected, ct);
                 if (ct.IsCancellationRequested) return;
-                if (preview.SourceCurrent && preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
+                if (preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
                 {
                     var bitmap = new BitmapImage();
                     await using (var file = new FileStream(rasterPath, FileMode.Open, FileAccess.Read, FileShare.Read))

@@ -201,7 +201,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         DiscoverInitialProviders();
 
         var graphList = models.IsRyzenAI
-            ? new[] { "model_text_s256.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx", "model_image_s144.onnx", "model_audio_10s.onnx" }
+            ? new[] { "model_text_s256.onnx", "model_text_d256.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx", "model_image_s144.onnx", "model_audio_10s.onnx" }
+                .Where(g => g == "model_text_s256.onnx" || File.Exists(models.Graph(g))).ToArray()
             : models.IsIntelOpenVINO
             ? new[] { "model_text_d256.onnx", "model_text_q32.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx", "model_image_140.onnx", "model_audio_10s.onnx" }.Where(g => File.Exists(models.Graph(g))).ToArray()
             : new[] { "model_q4.onnx", "vision_encoder_q4.onnx", "audio_encoder_q4.onnx" };
@@ -290,25 +291,59 @@ internal sealed class ExecutionProviderManager : IDisposable
                 ?? devices.FirstOrDefault(d => d.EpName.Contains("RyzenAI", StringComparison.OrdinalIgnoreCase));
         }
 
-        // 1. GPU (DirectML) 承接: 文本主干立即加载 (保持搜索零延迟)，图像融合与音频融合按需惰性加载 (释放 3GB+ 显存与内存)
+        // 1. GPU (DirectML) 承接: 优先加载动态批处理/长度分桶文本主干 (model_text_d256.onnx)，回退兼容 s256；图像与音频融合图按需惰性加载
         if (dmlDevice != null)
         {
-            // 文本主干立即就绪
-            if (slots.TryGetValue("model_text_s256.onnx", out var textSlot))
+            bool dynTextLoaded = false;
+            if (slots.TryGetValue("model_text_d256.onnx", out var dynTextSlot))
             {
                 try
                 {
                     using var dmlOpts = ModelProbe.AcceleratorOptions();
+                    dmlOpts.EnableMemoryPattern = false;
                     dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
-                    var session = new InferenceSession(models.Graph("model_text_s256.onnx"), dmlOpts);
-                    textSlot.Active = session;
-                    textSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
-                    textSlot.LastRunName = textSlot.ActiveName;
-                    states["model_text_s256.onnx"] = "eligible " + textSlot.ActiveName + " [Strategy B]";
+                    var session = new InferenceSession(models.Graph("model_text_d256.onnx"), dmlOpts);
+                    dynTextSlot.Active = session;
+                    dynTextSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                    dynTextSlot.LastRunName = dynTextSlot.ActiveName;
+                    states["model_text_d256.onnx"] = "eligible " + dynTextSlot.ActiveName + " [Batched Dynamic Strategy B]";
+                    dynTextLoaded = true;
                 }
                 catch (Exception ex)
                 {
-                    states["model_text_s256.onnx"] = "DML init fallback to CPU: " + ex.Message;
+                    states["model_text_d256.onnx"] = "DML init fallback to s256/CPU: " + ex.Message;
+                }
+            }
+
+            if (slots.TryGetValue("model_text_s256.onnx", out var textSlot))
+            {
+                if (dynTextLoaded)
+                {
+                    textSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                    textSlot.ReInitFactory = textSlot.Initializer = () =>
+                    {
+                        using var dmlOpts = ModelProbe.AcceleratorOptions();
+                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                        return new InferenceSession(models.Graph("model_text_s256.onnx"), dmlOpts);
+                    };
+                    states["model_text_s256.onnx"] = "eligible " + textSlot.ActiveName + " [Lazy Fallback]";
+                }
+                else
+                {
+                    try
+                    {
+                        using var dmlOpts = ModelProbe.AcceleratorOptions();
+                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                        var session = new InferenceSession(models.Graph("model_text_s256.onnx"), dmlOpts);
+                        textSlot.Active = session;
+                        textSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                        textSlot.LastRunName = textSlot.ActiveName;
+                        states["model_text_s256.onnx"] = "eligible " + textSlot.ActiveName + " [Strategy B]";
+                    }
+                    catch (Exception ex)
+                    {
+                        states["model_text_s256.onnx"] = "DML init fallback to CPU: " + ex.Message;
+                    }
                 }
             }
 
@@ -327,7 +362,11 @@ internal sealed class ExecutionProviderManager : IDisposable
             }
         }
 
-        // 2. NPU (VitisAI) 承接: 静态视觉编码器（按需惰性绑定 eg2_vis_140.rai 微码，避免空载常驻）
+        // 2. NPU (VitisAI) 承接: 静态视觉编码器（按需惰性绑定 eg2_vis_140.rai）；eg2_text_s256.rai 实测 xcompiler 版本不匹配且精度/速度未达门限，仅保留 GPU 批处理文本主干
+        if (File.Exists(Path.Combine(models.VaipCacheDir, "eg2_text_s256", "eg2_text_s256.rai")))
+        {
+            states["eg2_text_s256_npu"] = "skipped: empirical gate rejected (xcompiler version mismatch / cosine < 0.99); using DirectML batched text";
+        }
         var raiPath = Path.Combine(models.VaipCacheDir, "eg2_vis_140", "eg2_vis_140.rai");
         if (File.Exists(raiPath))
         {
@@ -1125,8 +1164,24 @@ internal sealed class ExecutionProviderManager : IDisposable
     {
         if (!result.Values.All(float.IsFinite)) return false;
         if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s.onnx")
-            return result.Shape.SequenceEqual(new[] { 1, 768 })
-                && Math.Abs(Math.Sqrt(result.Values.Sum(value => (double)value * value)) - 1) <= .05;
+        {
+            int rows = expectedRows ?? 1;
+            if (!result.Shape.SequenceEqual(new[] { rows, 768 }) || result.Values.Length != rows * 768)
+                return false;
+            for (int r = 0; r < rows; r++)
+            {
+                double normSq = 0;
+                int offset = r * 768;
+                for (int c = 0; c < 768; c++)
+                {
+                    double v = result.Values[offset + c];
+                    normSq += v * v;
+                }
+                if (Math.Abs(Math.Sqrt(normSq) - 1.0) > .05)
+                    return false;
+            }
+            return true;
+        }
         return result.Shape.Length == 2 && result.Shape[0] > 0 && result.Shape[1] == 512
             && (!expectedRows.HasValue || result.Shape[0] == expectedRows.Value);
     }
@@ -1140,13 +1195,13 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     private static string Signature(string graph, NamedOnnxValue[] inputs, int? rows)
     {
-        bool isDynamic = InputSignature.IsDynamicGraph(graph);
+        bool isDynamic = InputSignature.IsDynamicGraph(graph) || graph == "model_text_d256.onnx";
         var parts = inputs.Select(input =>
         {
             if (input.Value is Tensor<float> floatTensor)
                 return input.Name + "=f:" + InputSignature.FormatDims(isDynamic, input.Name, floatTensor.Dimensions);
             if (input.Value is Tensor<long> longTensor)
-                return input.Name + "=i:" + InputSignature.FormatDims(isDynamic, input.Name, longTensor.Dimensions);
+                return input.Name + "=i:" + (graph == "model_text_d256.onnx" ? "*,*" : InputSignature.FormatDims(isDynamic, input.Name, longTensor.Dimensions));
             if (input.Value is Tensor<bool> boolTensor)
                 return input.Name + "=b:" + InputSignature.FormatDims(isDynamic, input.Name, boolTensor.Dimensions);
             throw new ArgumentException("unsupported graph input type");
@@ -1239,7 +1294,9 @@ internal sealed class ExecutionProviderManager : IDisposable
     private static readonly HashSet<string> TrustedCatalogOrgs = new(StringComparer.OrdinalIgnoreCase)
     {
         "Microsoft Corporation",
+        "Advanced Micro Devices",
         "Advanced Micro Devices, Inc.",
+        "AMD (Advanced Micro Devices, Inc.)",
         "Intel Corporation",
         "NVIDIA Corporation",
         "Qualcomm Technologies, Inc.",

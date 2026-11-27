@@ -44,16 +44,32 @@ internal static partial class NativeMediaCommand
 
     internal static async Task<PdfDocument> LoadPdfSafeAsync(string path, long size, CancellationToken token)
     {
+        var (doc, _) = await LoadPdfSafeWithStreamAsync(path, size, token).ConfigureAwait(false);
+        return doc;
+    }
+
+    internal static async Task<(PdfDocument Document, IDisposable? Stream)> LoadPdfSafeWithStreamAsync(string path, long size, CancellationToken token)
+    {
         if (size is > 0 and <= 64L * 1024 * 1024)
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var memStream = new InMemoryRandomAccessStream();
-            await RandomAccessStream.CopyAsync(fs.AsInputStream(), memStream).AsTask(token).ConfigureAwait(false);
-            memStream.Seek(0);
-            return await PdfDocument.LoadFromStreamAsync(memStream).AsTask(token).ConfigureAwait(false);
+            try
+            {
+                await RandomAccessStream.CopyAsync(fs.AsInputStream(), memStream).AsTask(token).ConfigureAwait(false);
+                memStream.Seek(0);
+                var doc = await PdfDocument.LoadFromStreamAsync(memStream).AsTask(token).ConfigureAwait(false);
+                return (doc, memStream);
+            }
+            catch
+            {
+                memStream.Dispose();
+                throw;
+            }
         }
         var source = await StorageFile.GetFileFromPathAsync(path).AsTask(token).ConfigureAwait(false);
-        return await PdfDocument.LoadFromFileAsync(source).AsTask(token).ConfigureAwait(false);
+        var fileDoc = await PdfDocument.LoadFromFileAsync(source).AsTask(token).ConfigureAwait(false);
+        return (fileDoc, null);
     }
 
     internal static async Task<(uint Width, uint Height)> RenderPdfPageToOutputAsync(PdfPage page, int edge, string outputPath, CancellationToken token, bool createDirectory = true)

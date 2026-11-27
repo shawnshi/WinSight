@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -13,19 +14,45 @@ internal static class PreviewServer
 {
     private static readonly JsonSerializerOptions CamelJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
-    private sealed class PdfCacheState
+    private sealed class PdfCacheState : IDisposable
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal PdfDocument? Document;
+        internal IDisposable? Stream;
         internal string? Path;
         internal long Size = -1;
         internal DateTime Mtime = DateTime.MinValue;
+        internal long LastAccessTick;
+
+        internal void ClearCached()
+        {
+            Document = null;
+            Path = null;
+            Size = -1;
+            Mtime = DateTime.MinValue;
+            var stream = Stream;
+            Stream = null;
+            try { stream?.Dispose(); } catch { }
+        }
+
+        public void Dispose() => ClearCached();
     }
 
     internal static int Run()
     {
         using var officeSta = new WarmOfficeStaWorker();
-        var pdfCache = new PdfCacheState();
+        using var pdfCache = new PdfCacheState();
+        using var pdfIdleTimer = new Timer(_ =>
+        {
+            if (pdfCache.Document is null || Environment.TickCount64 - Volatile.Read(ref pdfCache.LastAccessTick) < 120_000) return;
+            if (!pdfCache.Gate.Wait(0)) return;
+            try
+            {
+                if (pdfCache.Document is not null && Environment.TickCount64 - Volatile.Read(ref pdfCache.LastAccessTick) >= 120_000)
+                    pdfCache.ClearCached();
+            }
+            finally { pdfCache.Gate.Release(); }
+        }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
         var rasterGate = new SemaphoreSlim(4, 4);
         var stdoutLock = new object();
         var inflight = new ConcurrentDictionary<long, Task>();
@@ -66,6 +93,7 @@ internal static class PreviewServer
                 {
                     try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(3)); } catch { }
                     officeSta.Shutdown();
+                    pdfCache.Dispose();
                     Emit(new { id = hasId ? (object)idClone : null, ok = true });
                     return 0;
                 }
@@ -88,7 +116,7 @@ internal static class PreviewServer
                         "render-pdf-page" => await RenderPdfWarmAsync(requestPath, pdfCache).ConfigureAwait(false),
                         "render-word-page" => await RenderWordWarmAsync(requestPath, officeSta).ConfigureAwait(false),
                         "render-excel-page" => await RenderExcelWarmAsync(requestPath, officeSta).ConfigureAwait(false),
-                        "render-presentation-page" => await officeSta.RunAsync(() => RenderPresentationWarm(requestPath)).ConfigureAwait(false),
+                        "render-presentation-page" => await officeSta.RunAsync("ppt", () => RenderPresentationWarm(requestPath)).ConfigureAwait(false),
                         "render-raster-preview" => await RenderRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false),
                         _ => throw new ArgumentException($"Unknown preview op: {op}")
                     };
@@ -143,14 +171,35 @@ internal static class PreviewServer
         await cache.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (fi.Length > 64L * 1024 * 1024)
+            {
+                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    if (number < 1 || number > doc.PageCount)
+                        throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
+                    using var largePage = doc.GetPage((uint)(number - 1));
+                    var (w, h) = await NativeMediaCommand.RenderPdfPageToOutputAsync(largePage, edge, outputPath, CancellationToken.None).ConfigureAwait(false);
+                    return new(1, sourcePath, number, doc.PageCount, w, h, "winrt-pdf-dip-normalized-v1", "page.png");
+                }
+                finally
+                {
+                    try { stream?.Dispose(); } catch { }
+                }
+            }
+
             if (cache.Document is null || !string.Equals(cache.Path, sourcePath, StringComparison.OrdinalIgnoreCase)
                 || cache.Size != fi.Length || cache.Mtime != fi.LastWriteTimeUtc)
             {
-                cache.Document = await NativeMediaCommand.LoadPdfSafeAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
+                cache.ClearCached();
+                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
+                cache.Document = doc;
+                cache.Stream = stream;
                 cache.Path = sourcePath;
                 cache.Size = fi.Length;
                 cache.Mtime = fi.LastWriteTimeUtc;
             }
+            Volatile.Write(ref cache.LastAccessTick, Environment.TickCount64);
 
             if (number < 1 || number > cache.Document.PageCount)
                 throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
@@ -184,13 +233,15 @@ internal static class PreviewServer
         NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
-        var (resolvedPage, totalPages) = await sta.RunAsync(() => sta.ExportWordSlice(input, tempPdf, pageNumber, paragraphNumber));
+        var (resolvedPage, totalPages) = await sta.RunAsync("word", () => sta.ExportWordSlice(input, tempPdf, pageNumber, paragraphNumber));
 
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Word export failed to produce single-page PDF slice.");
+        IDisposable? pdfStream = null;
         try
         {
             var pdfLen = new FileInfo(tempPdf).Length;
-            var pdfDoc = await NativeMediaCommand.LoadPdfSafeAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
+            PdfDocument pdfDoc;
+            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Word PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
             var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
@@ -198,6 +249,7 @@ internal static class PreviewServer
         }
         finally
         {
+            try { pdfStream?.Dispose(); } catch { }
             try { File.Delete(tempPdf); } catch { }
         }
     }
@@ -221,13 +273,15 @@ internal static class PreviewServer
         NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
-        await sta.RunAsync(() => sta.ExportExcelSlice(input, tempPdf, pageNumber, sheetName));
+        await sta.RunAsync("excel", () => sta.ExportExcelSlice(input, tempPdf, pageNumber, sheetName));
 
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Excel export failed to produce single-page PDF slice.");
+        IDisposable? pdfStream = null;
         try
         {
             var pdfLen = new FileInfo(tempPdf).Length;
-            var pdfDoc = await NativeMediaCommand.LoadPdfSafeAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
+            PdfDocument pdfDoc;
+            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Excel PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
             var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
@@ -235,6 +289,7 @@ internal static class PreviewServer
         }
         finally
         {
+            try { pdfStream?.Dispose(); } catch { }
             try { File.Delete(tempPdf); } catch { }
         }
     }
@@ -266,6 +321,7 @@ internal static class PreviewServer
         internal static WarmOfficeStaWorker? Current;
 
         private readonly BlockingCollection<(Action Run, TaskCompletionSource<object?> Done)> queue = new();
+        private readonly ConcurrentDictionary<string, long> latestSeqByOp = new(StringComparer.Ordinal);
         private readonly Thread staThread;
         private readonly Timer idleTimer;
         private readonly string warmCacheDir = Path.Combine(Path.GetTempPath(), $"ws-office-warm-{Environment.ProcessId}");
@@ -361,11 +417,27 @@ internal static class PreviewServer
             return tcs.Task;
         }
 
-        internal Task<T> RunAsync<T>(Func<T> func)
+        internal Task RunAsync(string opKey, Action action, CancellationToken token = default)
         {
+            long mySeq = latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1);
             var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
             queue.Add((() =>
             {
+                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != mySeq))
+                    throw new OperationCanceledException(token);
+                action();
+            }, tcs));
+            return tcs.Task;
+        }
+
+        internal Task<T> RunAsync<T>(string opKey, Func<T> func, CancellationToken token = default)
+        {
+            long mySeq = latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1);
+            var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.Add((() =>
+            {
+                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != mySeq))
+                    throw new OperationCanceledException(token);
                 var res = func();
                 tcs.TrySetResult(res);
             }, tcs));
@@ -374,6 +446,33 @@ internal static class PreviewServer
                 if (t.IsFaulted) throw t.Exception!.InnerException!;
                 return (T)t.Result!;
             }, TaskContinuationOptions.ExecuteSynchronously);
+        }
+
+        private static bool HasMacroProject(string path)
+        {
+            var ext = Path.GetExtension(path);
+            if (ext.Equals(".docm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".pptm", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!ext.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase))
+                return false;
+            try
+            {
+                using var archive = ZipFile.OpenRead(path);
+                foreach (var entry in archive.Entries)
+                {
+                    if (entry.FullName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void CloseWarmHandle(ref object? comHandle, ref string? source, ref string? copy, string closeMethod, params object?[] closeArgs)
@@ -415,6 +514,8 @@ internal static class PreviewServer
                 try
                 {
                     var appObj = EnsureWord();
+                    if (!ownsWord && HasMacroProject(input))
+                        throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                     var com = new List<object>();
                     NativeMediaCommand.OfficeObject? transientDoc = null;
                     string? transientCopy = null;
@@ -533,6 +634,8 @@ internal static class PreviewServer
                 try
                 {
                     var appObj = EnsureExcel();
+                    if (!ownsExcel && HasMacroProject(input))
+                        throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                     var com = new List<object>();
                     NativeMediaCommand.OfficeObject? transientBook = null;
                     string? transientCopy = null;
@@ -685,6 +788,8 @@ internal static class PreviewServer
                     try
                     {
                         var appObj = EnsurePowerPoint();
+                        if (!ownsPpt && HasMacroProject(input))
+                            throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                         var com = new List<object>();
                         NativeMediaCommand.OfficeObject? transientDeck = null;
                         string? transientCopy = null;
@@ -706,10 +811,13 @@ internal static class PreviewServer
                                 using (var writer = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                     source.CopyTo(writer);
                                 var decks = app.Object("Presentations");
-                                int security = app.Get<int>("AutomationSecurity");
+                                int? security = null;
+                                if (ownsPpt)
+                                {
+                                    try { security = app.Get<int>("AutomationSecurity"); app.Set("AutomationSecurity", 3); } catch { security = null; }
+                                }
                                 try
                                 {
-                                    app.Set("AutomationSecurity", 3);
                                     deck = decks.Object("Open", true, copy, -1, -1, 0);
                                     if (ownsPpt)
                                     {
@@ -732,7 +840,10 @@ internal static class PreviewServer
                                 }
                                 finally
                                 {
-                                    try { app.Set("AutomationSecurity", security); } catch { }
+                                    if (ownsPpt && security.HasValue)
+                                    {
+                                        try { app.Set("AutomationSecurity", security.Value); } catch { }
+                                    }
                                 }
                             }
                             var slides = deck.Object("Slides");

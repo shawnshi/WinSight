@@ -410,6 +410,39 @@ internal static class IncrementalQueueBehaviourTests
             await queue.ReconcileRootAsync(sandbox, false, force: true);
             Require(await repo.GetTaskAsync(normDenied) is not null, "Modified deterministic failure file must be re-enqueued on reconcile.");
         });
+
+        await test("SLICE3-SAFE-SAVE-DELETE-RECOVERED-AS-UPDATE", async () =>
+        {
+            var sandbox = Sandbox(root);
+            await using var repo = new SqliteIndexRepository(Path.Combine(sandbox, "safesave.sqlite"));
+            await repo.InitializeAsync();
+            var reindexed = new List<string>();
+            await using var queue = new IncrementalIndexQueue(
+                repo,
+                indexPaths: (_, paths, _, _) => { reindexed.AddRange(paths); return Task.CompletedTask; },
+                quietPeriod: TimeSpan.FromMilliseconds(20),
+                maxWait: TimeSpan.FromSeconds(5));
+            await queue.InitializeAsync();
+
+            var docPath = Path.Combine(sandbox, "report.docx");
+            await File.WriteAllTextAsync(docPath, "safe-save updated content");
+            var normDoc = FilePolicy.Normalize(docPath);
+            var docInfo = new FileInfo(docPath);
+            double docMtime = (docInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds;
+            await repo.UpsertFileAsync(new IndexedFile(0, normDoc, "doc", docInfo.Length, docMtime,
+                "done", null, null, [new IndexSegment("chunk", "none", 1, null, "safe-save updated content", null)]));
+
+            // Simulate Safe-Save: Delete event queued even though the replaced file now exists on disk.
+            await repo.EnqueueIndexTaskAsync(new IndexTask(
+                normDoc, sandbox, false, "Delete", null, "Stabilizing", 0,
+                DateTimeOffset.UtcNow.AddSeconds(-1), DateTimeOffset.UtcNow.AddMilliseconds(-500)));
+            int count = await queue.ProcessReadyTasksAsync(10, batchSize: 10);
+            Require(count >= 1, $"Expected converted update task to be processed, count={count}.");
+            Require(reindexed.Any(p => string.Equals(FilePolicy.Normalize(p), normDoc, StringComparison.OrdinalIgnoreCase)),
+                "Safe-save replacement must be routed to indexPaths as Update rather than deleted.");
+            var headers = await repo.ReadFileHeadersByPathsAsync([normDoc]);
+            Require(headers.Count == 1, "Existing file must remain in the index after safe-save Delete recovery.");
+        });
     }
 
 

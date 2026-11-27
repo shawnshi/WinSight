@@ -234,10 +234,16 @@ await using(var sql=new SqliteConnection($"Data Source={repository.DatabasePath}
     await sql.OpenAsync();
     using var command=sql.CreateCommand();command.CommandText="PRAGMA user_version";
     Check("No schema migration",Convert.ToInt64(await command.ExecuteScalarAsync())==5);
-    command.CommandText="SELECT info FROM files WHERE path=$path";command.Parameters.AddWithValue("$path",word);var originalInfo=(string)(await command.ExecuteScalarAsync())!;
-    command.CommandText="UPDATE files SET info=$info WHERE path=$path";command.Parameters.AddWithValue("$info","{\"_sourceAnchorsV1\":[]}");await command.ExecuteNonQueryAsync();
-    try{await repository.GetFileAsync(word);Check("Malformed source metadata is not empty",false);}catch(InvalidDataException){Check("Malformed source metadata is not empty",true);}
-    command.Parameters["$info"].Value=originalInfo;await command.ExecuteNonQueryAsync();
+    command.CommandText="SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$path",word);var originalAnchors=(string)(await command.ExecuteScalarAsync())!;
+    command.CommandText="UPDATE file_anchors SET anchors_json=$aj WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$aj","[]");await command.ExecuteNonQueryAsync();
+    try{await repository.GetFileAsync(word);Check("Malformed out-of-line anchor metadata is not empty",false);}catch(InvalidDataException){Check("Malformed out-of-line anchor metadata is not empty",true);}
+    command.Parameters["$aj"].Value=originalAnchors;await command.ExecuteNonQueryAsync();
+
+    var legacyCorruptPath=Path.Combine(root,"legacy-corrupt-info.txt");
+    await repository.UpsertFileAsync(new(0,legacyCorruptPath,"doc",1,1,"done",null,"{\"_sourceAnchorsV1\":{\"1\":{\"Location\":{\"Type\":\"text\"},\"Channel\":\"body\"}}}",[]));
+    command.CommandText="UPDATE files SET info=$info WHERE path=$path";command.Parameters["$path"].Value=legacyCorruptPath;command.Parameters.AddWithValue("$info","{\"_sourceAnchorsV1\":[]}");await command.ExecuteNonQueryAsync();
+    try{await repository.GetFileAsync(legacyCorruptPath);Check("Malformed legacy _sourceAnchorsV1 metadata is not empty",false);}catch(InvalidDataException){Check("Malformed legacy _sourceAnchorsV1 metadata is not empty",true);}
+    await repository.DeleteFileAsync(legacyCorruptPath);
 }
 Check("Source map intact after malformed-data rejection",(await repository.GetFileAsync(word))!.Segments.Any(s=>s.Source?.Location.Paragraph==4));
 var duplicate=Path.Combine(root,"duplicate.docx");
@@ -373,6 +379,48 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
     Check("Normal document search remains unaffected by folder search",
         normalHits.Hits.Any(h => string.Equals(h.Path, docInAuth, StringComparison.OrdinalIgnoreCase) && h.Kind == "doc"));
     await folderDb.DisposeAsync();
+}
+{
+    var (a4W, a4H) = WinSight.App.Services.PreviewGeometry.ComputeFitPageSize(1131, 1600, 620, 480);
+    Check("Portrait A4 Fit-Page fits within both viewport width and height without vertical overflow",
+        a4W <= 620 && a4H <= 480 && a4W > 300 && Math.Abs(a4W / a4H - 1131.0 / 1600.0) < 0.02);
+    var (landW, landH) = WinSight.App.Services.PreviewGeometry.ComputeFitPageSize(1600, 900, 620, 480);
+    Check("Landscape 16:9 Fit-Page fits within both viewport width and height",
+        landW <= 620 && landH <= 480 && landW >= 618);
+    var (tallW, tallH) = WinSight.App.Services.PreviewGeometry.ComputeFitPageSize(800, 2400, 620, 480);
+    Check("Tall page Fit-Page fits within viewport height without clipping",
+        tallW <= 620 && tallH <= 480 && tallH >= 478);
+    float zoomPage = WinSight.App.Services.PreviewGeometry.ComputeFitZoom(1131, 1600, 400, 500, fitToPage: true, minZoom: 0.15f, maxZoom: 1.5f);
+    float zoomWidth = WinSight.App.Services.PreviewGeometry.ComputeFitZoom(1131, 1600, 400, 500, fitToPage: false, minZoom: 0.15f, maxZoom: 1.5f);
+    Check("Fit-Page zoom scales portrait page inside viewport height while Fit-Width fills width",
+        1600 * zoomPage <= 500.5 && 1131 * zoomWidth <= 400.5 && zoomPage < zoomWidth);
+}
+{
+    // S4: plain un-fielded Excel rows coalesce into bounded multi-row chunks, while fielded rows stay isolated.
+    var s4RowsXml = new StringBuilder($"<worksheet xmlns=\"{sheetNs}\"><sheetData>");
+    var labels = new[] { "甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸", "子", "丑" };
+    for (int r = 1; r <= 12; r++)
+        s4RowsXml.Append($"<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>第{labels[r - 1]}条 医院信息化 普通备注</t></is></c></row>");
+    s4RowsXml.Append("<row r=\"13\"><c r=\"A13\" t=\"inlineStr\"><is><t>金额</t></is></c></row>");
+    s4RowsXml.Append("<row r=\"14\"><c r=\"A14\"><v>54321.00</v></c></row>");
+    s4RowsXml.Append("<row r=\"15\"><c r=\"A15\"><v>67890.00</v></c></row>");
+    s4RowsXml.Append("</sheetData></worksheet>");
+    var coalescedXlsx = Package("s4-plain-coalesce.xlsx", new()
+    {
+        ["[Content_Types].xml"] = Types(("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"), ("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")),
+        ["_rels/.rels"] = RootRels("xl/workbook.xml"),
+        ["xl/workbook.xml"] = $"<workbook xmlns=\"{sheetNs}\" xmlns:r=\"{office}\"><sheets><sheet name=\"明细\" sheetId=\"1\" r:id=\"s1\"/></sheets></workbook>",
+        ["xl/_rels/workbook.xml.rels"] = $"<Relationships xmlns=\"{rels}\"><Relationship Id=\"s1\" Type=\"{office}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+        ["xl/worksheets/sheet1.xml"] = s4RowsXml.ToString(),
+    });
+    var coalesced = await extractor.ExtractAsync(coalescedXlsx, false);
+    var diag = $"state={coalesced.State};detail={coalesced.Detail};count={coalesced.Segments.Count};segs=[{string.Join(" || ", coalesced.Segments.Select(s => $"{s.Location}..{s.LocationEnd}|fields={string.Join(',', s.Source?.Fields?.Select(f => f.Name + "=" + f.Value) ?? [])}|len={s.Excerpt?.Length}"))}]";
+    Check("Plain Excel rows coalesce while fielded rows remain separate (" + diag + ")",
+        coalesced.State == "done"
+        && coalesced.Segments.Count <= 4
+        && coalesced.Segments.Any(s => (s.LocationEnd ?? s.Location) >= 12 && s.Excerpt!.Contains("第甲条") && s.Excerpt!.Contains("第丑条"))
+        && coalesced.Segments.Any(s => s.Location == 14 && s.Source?.Fields?.Any(f => f.Name == "amount" && f.Value == "54321.00") == true)
+        && coalesced.Segments.Any(s => s.Location == 15 && s.Source?.Fields?.Any(f => f.Name == "amount" && f.Value == "67890.00") == true));
 }
 var result = new { scope = "synthetic Office + real SQLite/index/search; fake vectors only; no OCR/model/Office process execution", passed = checks.Count, failed = 0, checks };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));

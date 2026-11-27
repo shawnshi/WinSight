@@ -568,10 +568,13 @@ internal static class RetrievalCases
                 Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT count(*) FROM fts WHERE original IS NOT NULL")) == 0,
                     "fts.original must remain NULL to avoid duplicate text storage");
                 var infoJson = SqlScalar(rawSql, "SELECT info FROM files WHERE path='C:/wcache/a.txt'") as string;
-                Require(infoJson is not null && infoJson.Contains("\"_sourceAnchorsV1\"", StringComparison.Ordinal)
-                    && !infoJson.Contains("\"Page\":null", StringComparison.Ordinal)
-                    && !infoJson.Contains("\"Fields\":[]", StringComparison.Ordinal),
-                    "Compact anchor JSON must omit null Page and empty Fields");
+                Require(infoJson is null || !infoJson.Contains("\"_sourceAnchorsV1\"", StringComparison.Ordinal),
+                    "Out-of-line anchors must not bloat files.info with _sourceAnchorsV1");
+                var anchorsJson = SqlScalar(rawSql, "SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path='C:/wcache/a.txt')") as string;
+                Require(anchorsJson is not null
+                    && !anchorsJson.Contains("\"Page\":null", StringComparison.Ordinal)
+                    && !anchorsJson.Contains("\"Fields\":[]", StringComparison.Ordinal),
+                    "Compact anchor JSON in file_anchors must omit null Page and empty Fields");
                 Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT length(vec) FROM segments WHERE file=(SELECT id FROM files WHERE path='C:/wcache/b.txt') AND vec IS NOT NULL")) == 1536,
                     "Pre-backfill vector should initially be FP16 (1536 bytes)");
                 Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT length(vec) FROM segments WHERE file=(SELECT id FROM files WHERE path='C:/wcache/a.txt') AND vec IS NOT NULL")) == 772,

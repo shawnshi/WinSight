@@ -121,7 +121,7 @@ pub unsafe extern "C" fn ws_segment_new(
     }
     *handle_out = ptr::null_mut();
 
-    if dict_json_utf8.is_null() {
+    if dict_json_utf8.is_null() || len > 64 * 1024 * 1024 {
         return 1;
     }
 
@@ -253,17 +253,21 @@ pub unsafe extern "C" fn ws_segment_text_ex(
 /// Free a tokens buffer returned by `ws_segment_text`.
 #[no_mangle]
 pub unsafe extern "C" fn ws_segment_free_tokens(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
-        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)));
+        }
+    }));
 }
 
 /// Free a segmenter instance returned by `ws_segment_new`.
 #[no_mangle]
 pub unsafe extern "C" fn ws_segment_free(handle: *mut c_void) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle as *mut Segmenter));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle as *mut Segmenter));
+        }
+    }));
 }
 
 #[cfg(test)]

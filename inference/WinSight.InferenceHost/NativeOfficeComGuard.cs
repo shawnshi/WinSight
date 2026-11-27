@@ -109,6 +109,7 @@ internal static partial class NativeMediaCommand
 
         var refs = new List<object>();
         bool transferOwnership = false;
+        bool confirmedEmptyHidden = false;
         ownedPid = 0;
         try
         {
@@ -121,6 +122,7 @@ internal static partial class NativeMediaCommand
                 throw new InvalidOperationException(
                     $"Refusing COM attachment to existing {procName} session (openDocs={openDocs}, visible={isVisible}).");
             }
+            confirmedEmptyHidden = true;
 
             Process? ownedProcess = ResolveOwnedOfficeProcess(app, procName, beforePids);
             try
@@ -158,6 +160,27 @@ internal static partial class NativeMediaCommand
 
             if (!transferOwnership)
             {
+                if (confirmedEmptyHidden)
+                {
+                    var quitRefs = new List<object>();
+                    try
+                    {
+                        var quitApp = new OfficeObject(instance, quitRefs);
+                        if (string.Equals(docsCollectionProp, "Documents", StringComparison.Ordinal))
+                            quitApp.Call("Quit", false);
+                        else
+                            quitApp.Call("Quit");
+                    }
+                    catch { }
+                    finally
+                    {
+                        for (int q = quitRefs.Count - 1; q >= 0; q--)
+                        {
+                            if (!ReferenceEquals(quitRefs[q], instance) && Marshal.IsComObject(quitRefs[q]))
+                                try { Marshal.FinalReleaseComObject(quitRefs[q]); } catch { }
+                        }
+                    }
+                }
                 try
                 {
                     if (Marshal.IsComObject(instance)) Marshal.FinalReleaseComObject(instance);

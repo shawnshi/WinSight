@@ -464,9 +464,14 @@
                                        Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
                         </views:SplitterHandle>
 
-                        <!-- Right Column: DigUp 4-Tier Evidence Stage -->
-                        <ScrollViewer x:Name="DetailScroll" Grid.Column="2" Padding="24,18" VerticalScrollBarVisibility="Auto">
-                            <StackPanel Spacing="16">
+                        <!-- Right Column: DigUp 4-Tier Evidence Stage (Row 0 scrollable canvas + Row 1 pinned action bar) -->
+                        <Grid x:Name="StagePanel" Grid.Column="2">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                        <ScrollViewer x:Name="DetailScroll" Grid.Row="0" Padding="20,14" VerticalScrollBarVisibility="Auto" SizeChanged="OnDetailScrollSizeChanged">
+                            <StackPanel Spacing="12">
                                 <HyperlinkButton x:Name="BackToListButton" Visibility="Collapsed" Click="OnBackToListClick" Padding="0,2"
                                                  AutomationProperties.Name="返回结果列表">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
@@ -518,6 +523,7 @@
                                                         <ColumnDefinition Width="*"/>
                                                         <ColumnDefinition Width="Auto"/>
                                                         <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.SelectedItem.FileName, Mode=OneWay, FallbackValue=''}"
                                                                Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
@@ -533,7 +539,12 @@
                                                             <FontIcon Glyph="&#xE76C;" FontSize="10"/>
                                                         </Button>
                                                     </StackPanel>
-                                                    <TextBlock Grid.Column="2"
+                                                    <Button x:Name="HeroFitModeBtn" Grid.Column="2" Click="OnHeroFitModeToggleClick"
+                                                            Content="适宽" Padding="7,2" MinHeight="22" CornerRadius="4"
+                                                            FontSize="11" Visibility="Collapsed" VerticalAlignment="Center"
+                                                            ToolTipService.ToolTip="在适应整页与适应宽度间切换"
+                                                            AutomationProperties.Name="切换页面适应模式"/>
+                                                    <TextBlock Grid.Column="3"
                                                                Text="{x:Bind ViewModel.SelectedItem.LocationDisplay, Mode=OneWay, FallbackValue=''}"
                                                                Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
                                                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
@@ -717,9 +728,17 @@
                                                    VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
 
-                                <!-- Tier 4: Flat Direct Action Buttons (No Secondary Overflow Hiding) -->
-                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2,0,0">
+                        <!-- Tier 4: Pinned Bottom Action Bar (Always Reachable without Scrolling) -->
+                        <Border x:Name="StageActionBar" Grid.Row="1"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                BorderThickness="0,1,0,0"
+                                Padding="20,10">
+                            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button Style="{ThemeResource AccentButtonStyle}"
                                             Click="OnOpenSelectedClick"
                                             CornerRadius="6" Padding="15,7" VerticalAlignment="Center">
@@ -772,8 +791,9 @@
                                         </StackPanel>
                                     </Button>
                                 </StackPanel>
-                            </StackPanel>
-                        </ScrollViewer>
+                            </ScrollViewer>
+                        </Border>
+                        </Grid>
                     </Grid>
                 </Border>
             </Grid>

@@ -505,6 +505,32 @@ await Test("PHASE3-PREWIRE-VALIDATION-PRESERVES-WARM-HOST", async () =>
     Check(followUp.Count == 1 && followUp[0].Vector is not null && Pids(directory).SequenceEqual(pidsBefore),
         "Warm host did not serve follow-up request on original PID.");
 });
+await Test("S3-TEXT-WINDOWING-AND-BATCHED-SIGNATURE-PARITY", () =>
+{
+    var shortIds = Enumerable.Range(10, 40).Select(i => (long)i).ToArray();
+    var shortWins = WinSight.InferenceHost.TextWindowing.ExtractWindows(shortIds);
+    Check(shortWins.Count == 1 && shortWins[0].ValidCount == 40 && shortWins[0].Weight == 40f
+        && shortWins[0].Ids.Length == WinSight.InferenceHost.TextWindowing.WindowSeqLen
+        && shortWins[0].Ids[..40].SequenceEqual(shortIds)
+        && shortWins[0].Mask.Take(40).All(m => m == 1) && shortWins[0].Mask.Skip(40).All(m => m == 0),
+        $"Expected single 40-valid-token slice, got count={shortWins.Count}, valid={shortWins[0].ValidCount}.");
+
+    var longIds = Enumerable.Range(1, 500).Select(i => (long)i).ToArray();
+    var longWins = WinSight.InferenceHost.TextWindowing.ExtractWindows(longIds);
+    Check(longWins.Count == 3
+        && longWins[0].ValidCount == 256 && longWins[0].Weight == 256f
+        && longWins[1].ValidCount == 256 && longWins[1].Ids[..16].SequenceEqual(longIds[..16]) && longWins[1].Ids[16..20].SequenceEqual(longIds[192..196])
+        && longWins[2].ValidCount == 132 && longWins[2].Weight == 132f && longWins[2].Mask.Take(132).All(m => m == 1),
+        $"Unexpected multi-window slices: count={longWins.Count}, lastValid={longWins[^1].ValidCount}.");
+
+    var dynText1 = InputSignature.Build("model_text_d256.onnx",
+        [("input_ids", 'i', [1, 32]), ("attention_mask", 'i', [1, 32])], rows: 1);
+    var dynText8 = InputSignature.Build("model_text_d256.onnx",
+        [("input_ids", 'i', [8, 128]), ("attention_mask", 'i', [8, 128])], rows: 8);
+    Check(!dynText1.Contains('*') && dynText1 != dynText8 && dynText8.Contains("8,128"),
+        $"Dynamic text bucket signatures must track exact bucket shapes: '{dynText1}' vs '{dynText8}'.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {
