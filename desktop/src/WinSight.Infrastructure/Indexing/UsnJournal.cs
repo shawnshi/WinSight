@@ -10,6 +10,7 @@ public interface IUsnCheckpointRepository
 {
     Task SaveUsnCheckpointAsync(string volumeSerial, string journalId, string nextUsn, DateTimeOffset reconcileUtc, CancellationToken cancellationToken = default);
     Task<(string JournalId, string NextUsn, DateTimeOffset ReconcileUtc)?> GetUsnCheckpointAsync(string volumeSerial, CancellationToken cancellationToken = default);
+    Task ClearUsnCheckpointsAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 public sealed record UsnJournalInfo(ulong JournalId, long LowestValidUsn, long NextUsn);

@@ -107,8 +107,9 @@ internal static class StdioServer
         if (request.TryGetProperty("budget", out var requestedBudget)
             && (requestedBudget.ValueKind != JsonValueKind.Number || !requestedBudget.TryGetInt32(out budget) || budget is < 1 or > 1120))
             throw new ArgumentException("budget must be an integer in 1..1120");
-        if (!request.TryGetProperty("inputs", out var inputs) || inputs.ValueKind != JsonValueKind.Array || inputs.GetArrayLength() is < 1 or > 32)
-            throw new ArgumentException("inputs must be an array with 1..32 items");
+        int maxInputs = operation == "text" ? 192 : 32;
+        if (!request.TryGetProperty("inputs", out var inputs) || inputs.ValueKind != JsonValueKind.Array || inputs.GetArrayLength() < 1 || inputs.GetArrayLength() > maxInputs)
+            throw new ArgumentException($"inputs must be an array with 1..{maxInputs} items");
         var count = inputs.GetArrayLength();
         var epoch = engine.ProviderEpoch;
         var errors = new string?[count];
@@ -190,7 +191,12 @@ internal static class StdioServer
         }
 
         int effectiveBudget = Math.Min(budget, 140);
-        var channel = Channel.CreateBounded<(int Index, float[]? Features, string? Error)>(new BoundedChannelOptions(2)
+        var decodedChannel = Channel.CreateBounded<(int Index, VisionInputs? Image, string? Error)>(new BoundedChannelOptions(2)
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+        var featuresChannel = Channel.CreateBounded<(int Index, float[]? Features, string? Error)>(new BoundedChannelOptions(2)
         {
             SingleReader = true,
             SingleWriter = true
@@ -198,7 +204,8 @@ internal static class StdioServer
         using var cts = new CancellationTokenSource();
         var ct = cts.Token;
 
-        var producer = Task.Run(() =>
+        // Stage 1 (CPU): WIC decode + separable SIMD bicubic resize + patch packing
+        var decodeTask = Task.Run(() =>
         {
             try
             {
@@ -210,11 +217,7 @@ internal static class StdioServer
                     try
                     {
                         var image = MediaPreprocessor.LoadImage(path, effectiveBudget);
-                        var validPatches = EmbeddingEngine.CountValidPatches(image.Positions);
-                        var features = engine.EncodeVision(image.Pixels, image.Positions, image.PatchCount);
-                        if (validPatches <= 0 || validPatches % 9 != 0 || features.Length != validPatches / 9 * 512)
-                            throw new InvalidDataException("Vision feature count differs from valid, unpadded patch count");
-                        channel.Writer.WriteAsync((i, features, null), ct).AsTask().GetAwaiter().GetResult();
+                        decodedChannel.Writer.WriteAsync((i, image, null), ct).AsTask().GetAwaiter().GetResult();
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -223,22 +226,66 @@ internal static class StdioServer
                     catch (Exception error) when (IsItemEmbeddingException(error))
                     {
                         Console.Error.WriteLine($"Item {i} failed: {error.GetType().Name}");
-                        try { channel.Writer.WriteAsync((i, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
+                        try { decodedChannel.Writer.WriteAsync((i, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                     }
                 }
             }
             finally
             {
-                channel.Writer.TryComplete();
+                decodedChannel.Writer.TryComplete();
             }
         });
 
+        // Stage 2 (XDNA 2 NPU / ViT): encodes packed patches to [valid/9, 512] vision features concurrently with Stage 1 & Stage 3
+        var visionTask = Task.Run(() =>
+        {
+            try
+            {
+                while (decodedChannel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                {
+                    while (decodedChannel.Reader.TryRead(out var entry))
+                    {
+                        if (entry.Error is not null)
+                        {
+                            featuresChannel.Writer.WriteAsync((entry.Index, null, entry.Error), ct).AsTask().GetAwaiter().GetResult();
+                            continue;
+                        }
+                        try
+                        {
+                            var image = entry.Image!;
+                            var validPatches = EmbeddingEngine.CountValidPatches(image.Positions);
+                            var features = engine.EncodeVision(image.Pixels, image.Positions, image.PatchCount);
+                            if (validPatches <= 0 || validPatches % 9 != 0 || features.Length != validPatches / 9 * 512)
+                                throw new InvalidDataException("Vision feature count differs from valid, unpadded patch count");
+                            featuresChannel.Writer.WriteAsync((entry.Index, features, null), ct).AsTask().GetAwaiter().GetResult();
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (Exception error) when (IsItemEmbeddingException(error))
+                        {
+                            Console.Error.WriteLine($"Item {entry.Index} failed: {error.GetType().Name}");
+                            try { featuresChannel.Writer.WriteAsync((entry.Index, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            finally
+            {
+                featuresChannel.Writer.TryComplete();
+            }
+        });
+
+        // Stage 3 (Caller / DirectML GPU): multimodal fusion over featuresChannel
         try
         {
-            while (channel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            while (featuresChannel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
             {
-                while (channel.Reader.TryRead(out var entry))
+                while (featuresChannel.Reader.TryRead(out var entry))
                 {
                     if (entry.Error is not null)
                     {
@@ -259,13 +306,17 @@ internal static class StdioServer
                 }
             }
 
-            producer.GetAwaiter().GetResult();
+            decodeTask.GetAwaiter().GetResult();
+            visionTask.GetAwaiter().GetResult();
         }
         finally
         {
             cts.Cancel();
-            channel.Writer.TryComplete();
-            try { producer.GetAwaiter().GetResult(); }
+            decodedChannel.Writer.TryComplete();
+            featuresChannel.Writer.TryComplete();
+            try { decodeTask.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            try { visionTask.GetAwaiter().GetResult(); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         }
     }

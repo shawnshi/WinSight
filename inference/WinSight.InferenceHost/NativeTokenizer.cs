@@ -73,6 +73,105 @@ internal sealed class NativeTokenizer : SafeHandleZeroOrMinusOneIsInvalid
         }
     }
 
+    internal long[][] EncodeBatch(IReadOnlyList<string> texts, bool addSpecialTokens = true)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed, this);
+        int itemCount = texts.Count;
+        if (itemCount == 0) return [];
+        if (itemCount > 4096) throw new ArgumentOutOfRangeException(nameof(texts), "Batch exceeds 4096 items.");
+
+        var offsets = ArrayPool<nuint>.Shared.Rent(itemCount);
+        var lengths = ArrayPool<nuint>.Shared.Rent(itemCount);
+        int totalBytes = 0;
+        for (int i = 0; i < itemCount; i++)
+        {
+            int b = StrictUtf8.GetByteCount(texts[i]);
+            offsets[i] = (nuint)totalBytes;
+            lengths[i] = (nuint)b;
+            totalBytes = checked(totalBytes + b);
+        }
+
+        var flatUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalBytes));
+        nint outIds = 0;
+        nuint outTotalIds = 0;
+        nint outCounts = 0;
+        try
+        {
+            int writeOffset = 0;
+            for (int i = 0; i < itemCount; i++)
+            {
+                int len = (int)lengths[i];
+                if (len > 0)
+                {
+                    int written = StrictUtf8.GetBytes(texts[i].AsSpan(), flatUtf8.AsSpan(writeOffset, len));
+                    if (written != len) throw new InvalidDataException("UTF-8 encoding length mismatch");
+                    writeOffset += len;
+                }
+            }
+
+            var status = ws_tokenizer_encode_batch(
+                this,
+                flatUtf8,
+                offsets,
+                lengths,
+                (nuint)itemCount,
+                addSpecialTokens ? (byte)1 : (byte)0,
+                out outIds,
+                out outTotalIds,
+                out outCounts,
+                out var error);
+            Check(status, error);
+
+            if (outTotalIds > 16 * 1024 * 1024 || (outTotalIds != 0 && outIds == 0) || outCounts == 0)
+                throw new InvalidDataException("Invalid native batch tokenizer result");
+
+            int totalLen = (int)outTotalIds;
+            var rentedCounts = ArrayPool<nint>.Shared.Rent(itemCount);
+            var rentedFlatIds = totalLen > 0 ? ArrayPool<int>.Shared.Rent(totalLen) : null;
+            try
+            {
+                Marshal.Copy(outCounts, rentedCounts, 0, itemCount);
+                if (totalLen > 0)
+                    Marshal.Copy(outIds, rentedFlatIds!, 0, totalLen);
+
+                var results = new long[itemCount][];
+                int cursor = 0;
+                for (int i = 0; i < itemCount; i++)
+                {
+                    int len = checked((int)rentedCounts[i]);
+                    if (len < 0 || cursor + len > totalLen)
+                        throw new InvalidDataException("Tokenizer batch count mismatch.");
+                    if (len == 0)
+                    {
+                        results[i] = [];
+                        continue;
+                    }
+                    var arr = new long[len];
+                    for (int k = 0; k < len; k++)
+                        arr[k] = (uint)rentedFlatIds![cursor + k];
+                    results[i] = arr;
+                    cursor += len;
+                }
+                if (cursor != totalLen)
+                    throw new InvalidDataException("Tokenizer batch total length mismatch.");
+                return results;
+            }
+            finally
+            {
+                ArrayPool<nint>.Shared.Return(rentedCounts);
+                if (rentedFlatIds is not null) ArrayPool<int>.Shared.Return(rentedFlatIds);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(flatUtf8);
+            ArrayPool<nuint>.Shared.Return(offsets);
+            ArrayPool<nuint>.Shared.Return(lengths);
+            ws_tokenizer_ids_free(outIds, outTotalIds);
+            ws_tokenizer_counts_free(outCounts, (nuint)itemCount);
+        }
+    }
+
     private static void Check(int status, nint error)
     {
         try
@@ -89,9 +188,14 @@ internal sealed class NativeTokenizer : SafeHandleZeroOrMinusOneIsInvalid
     private static extern int ws_tokenizer_encode(NativeTokenizer handle, byte[] text, nuint len, byte special,
         out nint ids, out nuint count, out nint error);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ws_tokenizer_encode_batch(NativeTokenizer handle, byte[] texts, nuint[] offsets, nuint[] lengths,
+        nuint itemCount, byte special, out nint outIds, out nuint outTotalIds, out nint outTokenCounts, out nint error);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ws_tokenizer_free(nint handle);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ws_tokenizer_ids_free(nint ids, nuint count);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void ws_tokenizer_counts_free(nint counts, nuint count);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ws_tokenizer_error_free(nint error);
 }

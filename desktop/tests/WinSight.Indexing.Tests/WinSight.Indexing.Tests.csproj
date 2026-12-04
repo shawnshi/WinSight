@@ -8,6 +8,7 @@
   <ItemGroup>
     <!-- Link the frozen contracts and owned sources; never generate outputs in sibling projects. -->
     <Compile Include="../../src/WinSight.Core/Contracts.cs" Link="Core/Contracts.cs" />
+    <Compile Include="../../src/WinSight.Core/SkipTypesPolicy.cs" Link="Core/SkipTypesPolicy.cs" />
     <Compile Include="../../../inference/OcrIdentity.cs" Link="Shared/OcrIdentity.cs" />
     <EmbeddedResource Include="../../../inference/WinSight.OcrHost/model-manifest.json" LogicalName="WinSight.OcrHost.model-manifest.json" />
     <Compile Include="../../src/WinSight.Infrastructure/Extraction/**/*.cs" Link="Extraction/%(Filename)%(Extension)" />

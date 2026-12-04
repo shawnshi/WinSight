@@ -566,6 +566,26 @@ internal sealed partial class Suite
             Check(sampledResult.State == "partial" && sampledResult.Detail == FilePolicy.SampledInlineBackfillDetail,
                 $"Expected preserved sampled backfill detail, got {sampledResult.State}: {sampledResult.Detail}");
         });
+        await Test("P0-2 inlineEmbeddingCap=0 defers text embeddings cleanly during backlog indexing", async () =>
+        {
+            var dir = Path.Combine(fixtures, "p0-fast-first");
+            Directory.CreateDirectory(dir);
+            var docPath = Path.Combine(dir, "sample.txt");
+            await File.WriteAllTextAsync(docPath, "First backlog text paragraph for lexical indexing.\n\nSecond paragraph deferred to backfill.");
+            var repo = new FakeRepository();
+            var emb = new FakeEmbedding();
+            var extractor = new StubExtractor((_, _) => new ExtractionResult(
+                [new("chunk", "text", 1, null, "First backlog text paragraph for lexical indexing."), new("chunk", "text", 2, null, "Second paragraph deferred to backfill.")],
+                "done", null));
+            var svc = new IndexingService(repo, extractor, emb, null, null, null, allowDeferredStages: true, inlineEmbeddingCap: 0);
+            await svc.IndexPathsAsync([dir], [docPath], code: false, progress: null, CancellationToken.None);
+            Check(emb.Inputs.Count == 0, $"Expected 0 inline embedding calls when cap=0, got {emb.Inputs.Count}.");
+            var stored = await repo.GetFileAsync(docPath);
+            Check(stored is not null && stored.State == "partial" && stored.Detail == FilePolicy.DeferredBackfillOnlyDetail,
+                $"Expected partial/DeferredBackfillOnlyDetail, got {stored?.State}/{stored?.Detail}.");
+            Check(stored!.Segments.Count == 2 && stored.Segments.All(s => s.Vector is null),
+                "Expected both text segments retained with null vectors for backfill.");
+        });
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {
             Console.WriteLine($"RESULT {passed} passed; 0 failed. Synthetic fixtures retained at {fixtures}");

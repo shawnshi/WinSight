@@ -8,6 +8,7 @@
   <ItemGroup>
     <!-- Compile only the exclusive slice: no shared project build/obj writes. -->
     <Compile Include="../../src/WinSight.Core/Contracts.cs" Link="Core/Contracts.cs" />
+    <Compile Include="../../src/WinSight.Core/SkipTypesPolicy.cs" Link="Core/SkipTypesPolicy.cs" />
     <Compile Include="../../src/WinSight.Infrastructure/Storage/**/*.cs" Link="Storage/%(Filename)%(Extension)" />
     <Compile Include="../../src/WinSight.Infrastructure/Search/**/*.cs" Link="Search/%(Filename)%(Extension)" />
     <!-- S1 queue semantics live in Indexing; the queue deliberately has no runtime dependency. -->

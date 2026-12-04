@@ -27,6 +27,7 @@ public sealed class TextClassifier : IDisposable
 
     private InferenceSession _angleNet;
     private string _inputName;
+    private bool _supportsBatch;
 
     public void InitModel(string path, SessionOptions op)
     {
@@ -43,6 +44,7 @@ public sealed class TextClassifier : IDisposable
         int[] dims = _angleNet.InputMetadata[_inputName].Dimensions;
         if (dims is { Length: 4 })
         {
+            _supportsBatch = dims[0] <= 0;
             if (dims[2] > 0)
             {
                 _angleDstHeight = dims[2];
@@ -72,10 +74,60 @@ public sealed class TextClassifier : IDisposable
         var angles = new Angle[partImgs.Length];
         if (doAngle)
         {
-            for (int i = 0; i < partImgs.Length; i++)
+            if (_supportsBatch && partImgs.Length > 1)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                angles[i] = GetAngle(partImgs[i], preserveAspectRatio, cancellationToken);
+                const int clsBatchSize = 16;
+                for (int start = 0; start < partImgs.Length; start += clsBatchSize)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int batchCount = Math.Min(clsBatchSize, partImgs.Length - start);
+                    var batchBitmaps = new SKBitmap[batchCount];
+                    var sw = ValueStopwatch.StartNew();
+                    try
+                    {
+                        for (int b = 0; b < batchCount; b++)
+                        {
+                            batchBitmaps[b] = PrepareClassifierBitmap(partImgs[start + b], preserveAspectRatio);
+                        }
+
+                        var inputTensors = OcrUtils.SubtractMeanNormalizeBatch(batchBitmaps, _angleDstHeight, _angleDstWidth, MeanValues, NormValues);
+                        IReadOnlyCollection<NamedOnnxValue> inputs =
+                        [
+                            NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
+                        ];
+
+                        using var results = OrtRun.Run(_angleNet, inputs, cancellationToken);
+                        var outputTensor = results[0];
+                        ReadOnlySpan<float> outputData = outputTensor.AsTensor<float>() is DenseTensor<float> dt
+                            ? dt.Buffer.Span
+                            : outputTensor.AsEnumerable<float>().ToArray();
+                        float batchMs = (float)sw.ElapsedMilliseconds;
+                        for (int b = 0; b < batchCount; b++)
+                        {
+                            var angle = ScoreToAngle(outputData.Slice(b * AngleCols, AngleCols), AngleCols);
+                            angle.Time = batchMs / batchCount;
+                            angles[start + b] = angle;
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // WinSight OCR-RAPID-ERROR-01: failed inference is not an unconfident angle.
+                        throw;
+                    }
+                    finally
+                    {
+                        for (int b = 0; b < batchCount; b++)
+                            batchBitmaps[b]?.Dispose();
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < partImgs.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    angles[i] = GetAngle(partImgs[i], preserveAspectRatio, cancellationToken);
+                }
             }
 
             // Most Possible AngleIndex
@@ -119,45 +171,34 @@ public sealed class TextClassifier : IDisposable
     /// <exception cref="OperationCanceledException">
     /// <paramref name="cancellationToken"/> was cancelled before or during the inference.
     /// </exception>
-    public Angle GetAngle(SKBitmap src, bool preserveAspectRatio, CancellationToken cancellationToken = default)
+    private SKBitmap PrepareClassifierBitmap(SKBitmap src, bool preserveAspectRatio)
     {
-        var sw = ValueStopwatch.StartNew();
-        Tensor<float> inputTensors;
-
         if (preserveAspectRatio)
         {
-            // PP-OCR cls preprocessing (Python ch_ppocr_cls/main.py:83-106):
-            //   1. resize preserving aspect to (resized_w, _angleDstHeight) where
-            //      resized_w = min(_angleDstWidth, ceil(_angleDstHeight * w/h))
-            //   2. zero-pad in normalized space (right side stays 0 in the [-1,1] tensor)
-            //
-            // In raw pixel space, "normalized 0" corresponds to midgray (127.5). So we
-            // clear the canvas to midgray BEFORE drawing the resized strip, then run
-            // the standard (pixel - 127.5) / 127.5 normalization on the whole image.
             float ratio = src.Width / (float)src.Height;
             int resizedW = Math.Min(_angleDstWidth, (int)Math.Ceiling(_angleDstHeight * ratio));
             resizedW = Math.Max(resizedW, 1);
 
             var angleInfo = new SKImageInfo(_angleDstWidth, _angleDstHeight, SKColorType.Bgra8888, SKAlphaType.Opaque);
-            using (var resized = src.Resize(new SKSizeI(resizedW, _angleDstHeight), OcrUtils.NetworkSampling))
-            using (var angleImg = new SKBitmap(angleInfo))
+            using var resized = src.Resize(new SKSizeI(resizedW, _angleDstHeight), OcrUtils.NetworkSampling);
+            var angleImg = new SKBitmap(angleInfo);
+            using (var canvas = new SKCanvas(angleImg))
             {
-                using (var canvas = new SKCanvas(angleImg))
-                {
-                    canvas.Clear(new SKColor(128, 128, 128));
-                    canvas.DrawBitmap(resized, 0, 0);
-                }
-                inputTensors = OcrUtils.SubtractMeanNormalize(angleImg, MeanValues, NormValues);
+                canvas.Clear(new SKColor(128, 128, 128));
+                canvas.DrawBitmap(resized, 0, 0);
             }
+            return angleImg;
         }
-        else
+        return src.Resize(new SKSizeI(_angleDstWidth, _angleDstHeight), new SKSamplingOptions(SKCubicResampler.Mitchell));
+    }
+
+    public Angle GetAngle(SKBitmap src, bool preserveAspectRatio, CancellationToken cancellationToken = default)
+    {
+        var sw = ValueStopwatch.StartNew();
+        Tensor<float> inputTensors;
+        using (var angleImg = PrepareClassifierBitmap(src, preserveAspectRatio))
         {
-            // Legacy: non-uniform stretch to (_angleDstWidth, _angleDstHeight) with
-            // Mitchell cubic.
-            using (var angleImg = src.Resize(new SKSizeI(_angleDstWidth, _angleDstHeight), new SKSamplingOptions(SKCubicResampler.Mitchell)))
-            {
-                inputTensors = OcrUtils.SubtractMeanNormalize(angleImg, MeanValues, NormValues);
-            }
+            inputTensors = OcrUtils.SubtractMeanNormalize(angleImg, MeanValues, NormValues);
         }
 
         IReadOnlyCollection<NamedOnnxValue> inputs =

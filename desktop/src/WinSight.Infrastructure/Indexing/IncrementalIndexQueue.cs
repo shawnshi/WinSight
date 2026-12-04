@@ -50,9 +50,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
     public IReadOnlySet<string> SkipExtensions
     {
         get => skipExtensions;
-        init => skipExtensions = value is null
-            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            : value.Select(s => s.Trim().TrimStart('*', '.')).Where(s => !string.IsNullOrWhiteSpace(s)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        init => skipExtensions = SkipTypesPolicy.ToExtensionSet(value);
     }
 
     private IReadOnlyList<string> authorizedRoots = Array.Empty<string>();

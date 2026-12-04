@@ -349,13 +349,32 @@ await using (var policyBridge = new StdioBridge(bridge, policyDb, policyData, ex
         EnableMcpServer = true,
         Folders = [policyAllowed],
         Skipped = [policySkipped],
-        SkipTypes = ["log"],
+        SkipTypes = [".log, *.tmp"],
         CodeFolders = [policyRoot],
         IndexDirectory = Path.Combine(policyData, "index")
     }, camelJson), new UTF8Encoding(false));
     File.SetLastWriteTimeUtc(policySettingsPath, DateTime.UtcNow.AddSeconds(3));
+    Check("mcp policy read blocks comma/glob SkipTypes", Code(await policyBridge.Tool("read_file_context", new { path = policySkipType })) == "excluded_file");
     Check("mcp cross-scope CodeFolders does not bypass doc Skipped", Code(await policyBridge.Tool("read_file_context", new { path = policySkippedFile })) == "excluded_file");
     Check("mcp cross-scope CodeFolders does not bypass doc root", Code(await policyBridge.Tool("read_file_context", new { path = policyOutside })) == "excluded_file");
+
+    var codePolicyDb = Path.Combine(policyData, "index", "code.sqlite");
+    var codeLog = Path.Combine(policyRoot, "code-debug.log");
+    await File.WriteAllTextAsync(codeLog, "CODELOG2026 line one", new UTF8Encoding(false));
+    await using (var codeRepo = new SqliteIndexRepository(codePolicyDb))
+    {
+        await codeRepo.InitializeAsync();
+        await codeRepo.SetMetaAsync("profile_id", "bridge-fixture-profile");
+        await codeRepo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+        await codeRepo.UpsertFileAsync(new IndexedFile(0, codeLog, "code", 20, 1, "done", null, null,
+            [new IndexSegment("lines", "none", 1, 1, "CODELOG2026 line one")]));
+    }
+    await using (var codePolicyBridge = new StdioBridge(bridge, codePolicyDb, policyData, explicitStdio: true))
+    {
+        await codePolicyBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "policy-code", version = "1" } });
+        var codeHits = Hits(await codePolicyBridge.Tool("search_files", new { query = "CODELOG2026", topK = 10 }));
+        Check("mcp code.sqlite ignores doc SkipTypes", codeHits.Length == 1 && Path.GetFileName(codeHits[0].GetProperty("path").GetString()!) == "code-debug.log", codeHits.Length.ToString());
+    }
 
     await File.WriteAllTextAsync(policySettingsPath, JsonSerializer.Serialize(new AppSettings
     {

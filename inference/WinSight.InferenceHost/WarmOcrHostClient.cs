@@ -1,3 +1,5 @@
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
 using Windows.Graphics.Imaging;
 using WinSight.Infrastructure.Media;
@@ -6,18 +8,26 @@ namespace WinSight.InferenceHost;
 
 internal sealed class WarmOcrHostClient : IAsyncDisposable
 {
-    private const int MaxRequestsPerWorker = 1000;
+    private const int MaxRequestsPerWorker = 250;
+    private const long MaxWorkerPrivateMemoryBytes = 512L * 1024 * 1024;
+    private static readonly TimeSpan MaxWorkerIdle = TimeSpan.FromMinutes(3);
     private const int MaxReplyBytes = 160 * 1024;
     private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan TerminationTimeout = TimeSpan.FromSeconds(2);
 
+    private const int ShmCapacityBytes = 32 * 1024 * 1024;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object disposeSync = new();
     private readonly List<Exception> settlementErrors = [];
     private WindowsPersistentStdioWorker? worker;
     private FileStream? executablePin;
+    private MemoryMappedFile? shmFile;
+    private MemoryMappedViewAccessor? shmView;
+    private string? shmName;
+    private byte[]? shmStagingBuffer;
     private int requestCount;
+    private DateTime lastUsedUtc = DateTime.MinValue;
     private long nextId;
     private bool disposed;
     private Task? disposalTask;
@@ -37,14 +47,32 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
 
             await EnsureStartedAsync(token).ConfigureAwait(false);
 
-            var directory = Directory.CreateTempSubdirectory("winsight-ocr-").FullName;
+            var reqId = ++nextId;
+            string? directory = null;
+            byte[] payload;
+            if (TryStageSharedMemoryFrame(pixels, out var width, out var height, out var stride, out var byteLength, out var mapName))
+            {
+                payload = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    id = reqId,
+                    op = "inspect-ocr-shm",
+                    mapName,
+                    width,
+                    height,
+                    stride,
+                    byteLength
+                });
+            }
+            else
+            {
+                directory = Directory.CreateTempSubdirectory("winsight-ocr-").FullName;
+                var (_, requestPath) = await NativeMediaCommand.WriteOcrTaskFilesAsync(pixels, directory, token).ConfigureAwait(false);
+                payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "inspect-ocr", requestPath });
+            }
+
             bool retained = false;
             try
             {
-                var (_, requestPath) = await NativeMediaCommand.WriteOcrTaskFilesAsync(pixels, directory, token).ConfigureAwait(false);
-                var reqId = ++nextId;
-                var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "inspect-ocr", requestPath });
-
                 string replyLine;
                 try
                 {
@@ -105,13 +133,15 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
                     throw new InvalidDataException(workerError ?? "OCR worker failed.");
 
                 requestCount++;
-                if (requestCount >= MaxRequestsPerWorker)
+                lastUsedUtc = DateTime.UtcNow;
+                long pmBytes = worker?.TryGetPrivateMemoryBytes() ?? 0;
+                if (requestCount >= MaxRequestsPerWorker || pmBytes >= MaxWorkerPrivateMemoryBytes)
                     await RetireWorkerGracefullyAsync().ConfigureAwait(false);
                 return parsed;
             }
             finally
             {
-                if (!retained)
+                if (!retained && directory is not null)
                 {
                     try { Directory.Delete(directory, recursive: true); } catch { }
                 }
@@ -123,9 +153,93 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
         }
     }
 
+    private bool TryStageSharedMemoryFrame(
+        SoftwareBitmap pixels,
+        out int width,
+        out int height,
+        out int stride,
+        out int byteLength,
+        out string mapName)
+    {
+        width = pixels.PixelWidth;
+        height = pixels.PixelHeight;
+        stride = checked(width * 4);
+        byteLength = checked(stride * height);
+        mapName = "";
+
+        if (width is <= 0 or > 2600 || height is <= 0 or > 2600
+            || (long)width * height > 6_760_000
+            || byteLength <= 0 || byteLength > ShmCapacityBytes)
+        {
+            return false;
+        }
+
+        SoftwareBitmap? converted = null;
+        try
+        {
+            var bgra = pixels;
+            if (pixels.BitmapPixelFormat != BitmapPixelFormat.Bgra8 || pixels.BitmapAlphaMode != BitmapAlphaMode.Premultiplied)
+            {
+                converted = SoftwareBitmap.Convert(pixels, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+                bgra = converted;
+            }
+
+            if (shmFile is null || shmView is null || shmName is null)
+            {
+                string name = $"Local\\WinSight-Ocr-{Environment.ProcessId}-{Guid.NewGuid():N}";
+                var file = MemoryMappedFile.CreateNew(name, ShmCapacityBytes, MemoryMappedFileAccess.ReadWrite);
+                try
+                {
+                    var view = file.CreateViewAccessor(0, ShmCapacityBytes, MemoryMappedFileAccess.ReadWrite);
+                    shmFile = file;
+                    shmView = view;
+                    shmName = name;
+                }
+                catch
+                {
+                    file.Dispose();
+                    throw;
+                }
+            }
+
+            if (shmStagingBuffer is null || shmStagingBuffer.Length < byteLength)
+                shmStagingBuffer = new byte[Math.Min(ShmCapacityBytes, Math.Max(byteLength, 4 * 1024 * 1024))];
+
+            bgra.CopyToBuffer(shmStagingBuffer.AsBuffer(0, byteLength));
+            shmView.WriteArray(0, shmStagingBuffer, 0, byteLength);
+            mapName = shmName;
+            return true;
+        }
+        catch
+        {
+            ReleaseSharedMemory();
+            return false;
+        }
+        finally
+        {
+            converted?.Dispose();
+        }
+    }
+
+    private void ReleaseSharedMemory()
+    {
+        try { shmView?.Dispose(); } catch { }
+        try { shmFile?.Dispose(); } catch { }
+        shmView = null;
+        shmFile = null;
+        shmName = null;
+        shmStagingBuffer = null;
+    }
+
     private async Task EnsureStartedAsync(CancellationToken token)
     {
-        if (worker is { IsAlive: true }) return;
+        if (worker is { IsAlive: true })
+        {
+            if (lastUsedUtc != DateTime.MinValue && DateTime.UtcNow - lastUsedUtc >= MaxWorkerIdle)
+                await RetireWorkerGracefullyAsync().ConfigureAwait(false);
+            else
+                return;
+        }
         if (worker is not null)
         {
             if (await ResetWorkerOnFaultAsync(extraRetainedDirectory: null).ConfigureAwait(false))
@@ -152,6 +266,7 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
             worker = candidate;
             executablePin = pin;
             requestCount = 0;
+            lastUsedUtc = DateTime.UtcNow;
         }
         catch (Exception ex)
         {
@@ -265,6 +380,7 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
         }
         finally
         {
+            ReleaseSharedMemory();
             gate.Release();
         }
     }

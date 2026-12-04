@@ -5,9 +5,11 @@ namespace WinSight.Infrastructure.Extraction;
 internal static class FilePolicy
 {
     internal const int InlineEmbeddingCap = 8;
+    internal const int BacklogDeferInlineThreshold = 1000;
     internal const string LegacySampledInlineBackfillDetail = "Semantic vectors sampled inline (64 chunks); remaining chunks queued for background vector backfill.";
     internal const string Legacy16SampledInlineBackfillDetail = "Semantic vectors sampled inline (16 chunks); remaining chunks queued for background vector backfill.";
     internal const string SampledInlineBackfillDetail = "Semantic vectors sampled inline (8 chunks); remaining chunks queued for background vector backfill.";
+    internal const string DeferredBackfillOnlyDetail = "Semantic vectors deferred during backlog indexing; queued for background vector backfill.";
     internal const string SemanticUnavailableDetail = "Semantic extraction unavailable: no embedding service or required modality capability; keyword content retained.";
     /// <summary>OLE/BIFF Office files and WPS equivalents: recognised so they are reported honestly (and stay findable by name), not extracted.</summary>
     internal static readonly HashSet<string> LegacyBinaryOffice = Set("doc dot xls xlt ppt pot pps wps et dps");
@@ -114,7 +116,7 @@ internal static class FilePolicy
         return title;
     }
 
-    internal const int DefaultMaxNonPageEmbeddingChars = 4000;
+    internal const int DefaultMaxNonPageEmbeddingChars = 1200;
 
     internal static string FormatTextEmbeddingPrompt(string title, string excerpt, string kind, int? maxNonPageChars = DefaultMaxNonPageEmbeddingChars)
     {

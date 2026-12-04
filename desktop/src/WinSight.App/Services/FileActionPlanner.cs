@@ -137,17 +137,8 @@ public static class FileActionPlanner
                 return (false, "File is not under any authorized document folder, or is within an excluded subfolder.");
 
             var ext = Path.GetExtension(path);
-            if (!string.IsNullOrEmpty(ext))
-            {
-                var normExt = ext.StartsWith('.') ? ext : "." + ext;
-                bool isSkipType = settings.SkipTypes.Any(st =>
-                {
-                    var s = st.StartsWith('.') ? st : "." + st;
-                    return string.Equals(normExt, s, StringComparison.OrdinalIgnoreCase);
-                });
-                if (isSkipType)
-                    return (false, $"File extension '{ext}' is excluded by skip types setting.");
-            }
+            if (SkipTypesPolicy.MatchesPath(path, settings.SkipTypes))
+                return (false, $"File extension '{ext}' is excluded by skip types setting.");
 
             return (true, null);
         }

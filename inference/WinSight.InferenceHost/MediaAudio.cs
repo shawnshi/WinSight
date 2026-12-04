@@ -8,6 +8,10 @@ internal sealed record AudioInputs(float[] Features, bool[] Mask, int FrameCount
 // using the daa72c5 processor_config.json (no dither, preemphasis, normalization or input scale).
 internal static class MediaAudio
 {
+    internal const int StaticAudioSeqLen = 256;
+    internal const int StaticAudioSlots = 250;
+    internal const int AudioFeatureDim = 512;
+
     private const int Window = 320, Hop = 160, FftSize = 512, Bins = 257, Mels = 128;
     private static readonly double[] Hann = Enumerable.Range(0, Window)
         .Select(i => 0.5 - 0.5 * Math.Cos(i * (2 * Math.PI / Window))).ToArray();
@@ -169,5 +173,44 @@ internal static class MediaAudio
         {
             staticMask[f] = mask[f];
         }
+    }
+
+    internal static int PrepareStaticAudioFusionInputs(
+        ReadOnlySpan<float> rows,
+        Span<long> seqIds,
+        Span<long> mask,
+        Span<float> staticFeats)
+    {
+        if (seqIds.Length < StaticAudioSeqLen)
+            throw new ArgumentException($"Audio seqIds buffer must hold at least {StaticAudioSeqLen} tokens.", nameof(seqIds));
+        if (mask.Length < StaticAudioSeqLen)
+            throw new ArgumentException($"Audio mask buffer must hold at least {StaticAudioSeqLen} tokens.", nameof(mask));
+        if (staticFeats.Length < StaticAudioSlots * AudioFeatureDim)
+            throw new ArgumentException($"Audio feature buffer must hold at least {StaticAudioSlots}x{AudioFeatureDim} floats.", nameof(staticFeats));
+        if (rows.Length < AudioFeatureDim || rows.Length % AudioFeatureDim != 0)
+            throw new ArgumentException($"Audio feature rows must be a positive multiple of {AudioFeatureDim}.", nameof(rows));
+
+        int nValid = Math.Clamp(rows.Length / AudioFeatureDim, 1, StaticAudioSlots);
+        int tokenCount = nValid + 4; // <bos> + <|audio> + <|audio|>*nValid + <audio|> + <eos>
+
+        var targetIds = seqIds[..StaticAudioSeqLen];
+        targetIds[0] = 2L;      // <bos>
+        targetIds[1] = 256000L; // <|audio>
+        for (int i = 0; i < nValid; i++)
+            targetIds[2 + i] = 258881L; // <|audio|>
+        targetIds[2 + nValid] = 258883L; // <audio|>
+        targetIds[3 + nValid] = 1L;      // <eos>
+        if (tokenCount < targetIds.Length)
+            targetIds[tokenCount..].Clear();
+
+        var targetMask = mask[..StaticAudioSeqLen];
+        targetMask[..tokenCount].Fill(1L);
+        if (tokenCount < targetMask.Length)
+            targetMask[tokenCount..].Clear();
+
+        var targetFeats = staticFeats[..(StaticAudioSlots * AudioFeatureDim)];
+        targetFeats.Clear();
+        rows[..(nValid * AudioFeatureDim)].CopyTo(targetFeats);
+        return nValid;
     }
 }

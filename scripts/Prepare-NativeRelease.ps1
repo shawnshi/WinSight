@@ -445,13 +445,26 @@ try {
     }
 
     # 2. Remove debug symbols (.pdb), MSVC import libraries (.lib), diagnostic dump/debugger libraries,
-    #    and model build tooling (*.py, README.md) that the C# inference host never loads
+    #    and model build tooling (*.py, *.pyc, README.md, intermediate *_unskip.onnx, legacy *.rai) that the C# inference host never loads
     $diagNames = @('mscordbi.dll', 'mscordaccore.dll', 'microsoft.diasymreader.native.amd64.dll', 'createdump.exe')
     $modelsPrefix = (Join-Path $appRoot 'models').ToLowerInvariant() + [IO.Path]::DirectorySeparatorChar
+    $legacyRaiDirs = @('eg2_vis_140', 'eg2_aud_fuse_10s', 'eg2_text_s256', 'eg2_img_fuse_s144')
+    if (Test-Path -LiteralPath (Join-Path $appRoot 'models')) {
+        Get-ChildItem -LiteralPath (Join-Path $appRoot 'models') -Recurse -Directory | Where-Object {
+            $_.Name -ieq '__pycache__' -or ($legacyRaiDirs -contains $_.Name.ToLowerInvariant())
+        } | ForEach-Object {
+            if (Test-Path -LiteralPath $_.FullName) {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }
+        }
+    }
     Get-ChildItem -LiteralPath $appRoot -Recurse -File | Where-Object {
         $n = $_.Name.ToLowerInvariant()
         $n.EndsWith('.pdb') -or $n.EndsWith('.lib') -or ($diagNames -contains $n) -or $n.StartsWith('mscordaccore_amd64_') -or
-            ($_.FullName.ToLowerInvariant().StartsWith($modelsPrefix) -and ($n.EndsWith('.py') -or $n -eq 'readme.md'))
+            ($_.FullName.ToLowerInvariant().StartsWith($modelsPrefix) -and (
+                $n.EndsWith('.py') -or $n.EndsWith('.pyc') -or $n -eq 'readme.md' -or
+                $n.EndsWith('_unskip.onnx') -or $n.EndsWith('.rai')
+            ))
     } | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force
     }

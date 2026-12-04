@@ -481,11 +481,11 @@ internal static class WsRegressions
         });
         await test("VEC-P0-P2 consistent prompt cap, single-IPC warm SearchAsync, non-interactive info, and job interactive boost", async () =>
         {
-            // 1. VEC-04: initial indexing default prompt cap == backfill prompt cap (4000 chars)
+            // 1. VEC-04: initial indexing default prompt cap == backfill prompt cap (DefaultMaxNonPageEmbeddingChars)
             var longExcerpt = new string('x', 5200);
             var defaultPrompt = FilePolicy.FormatTextEmbeddingPrompt("doc-title", longExcerpt, "chunk");
             var backfillPrompt = FilePolicy.FormatTextEmbeddingPrompt("doc-title", longExcerpt, "chunk", maxNonPageChars: FilePolicy.DefaultMaxNonPageEmbeddingChars);
-            Require(defaultPrompt == backfillPrompt && defaultPrompt.Length == "title: doc-title | text: ".Length + 4000,
+            Require(defaultPrompt == backfillPrompt && defaultPrompt.Length == "title: doc-title | text: ".Length + FilePolicy.DefaultMaxNonPageEmbeddingChars,
                 $"Prompt formatting mismatch: default={defaultPrompt.Length}, backfill={backfillPrompt.Length}");
 
             // 2. PERF-02: warm SearchService reuses verified host identity -> exactly 1 "text" IPC and 0 redundant "info" IPCs

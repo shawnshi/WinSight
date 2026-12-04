@@ -1209,6 +1209,126 @@ await Test("S5.2 .vecbin mmap persistence, CoW patching, search parity, and dete
     Check(!File.Exists(vecBinPath), ".vecbin could not be deleted after repository disposal (mmap handle leak).");
 });
 
+await Test("P1-1 contentless fts omits fts_content on new DB and CompactStorageAsync migrates legacy content fts", async () =>
+{
+    var freshDb = Db("p1-fts-fresh");
+    await using (var rw = new SqliteIndexRepository(freshDb))
+    {
+        await rw.InitializeAsync();
+        await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        await rw.UpsertFileAsync(SampleFile("C:/p1/doc1.txt", "hospital digital transformation ZX99123 retrieval", Unit(0)));
+        await rw.UpsertFileAsync(SampleFile("C:/p1/doc2.txt", "radiology imaging archival pipeline", Unit(1)));
+
+        var hits = await rw.KeywordSearchAsync("transformation", 10, CancellationToken.None);
+        Check(hits.Count == 1, "Contentless fts keyword search failed.");
+        var litHits = await rw.KeywordSearchAsync("ZX99123", 10, CancellationToken.None);
+        Check(litHits.Count == 1, "Contentless fts literal-token search failed.");
+
+        await rw.DeleteFileAsync("C:/p1/doc1.txt");
+        var afterDel = await rw.KeywordSearchAsync("transformation", 10, CancellationToken.None);
+        Check(afterDel.Count == 0, "Contentless fts DELETE FROM fts failed.");
+    }
+    using (var sql = Open(freshDb))
+    {
+        Check(Convert.ToInt64(Scalar(sql, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 0,
+            "Fresh DB must use content='' fts without fts_content.");
+    }
+
+    var legacyDb = Db("p1-fts-legacy-mig");
+    await using (var rw = new SqliteIndexRepository(legacyDb))
+    {
+        await rw.InitializeAsync();
+        await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    }
+    using (var sql = Open(legacyDb))
+    {
+        Sql(sql, "DROP TABLE fts;");
+        Sql(sql, "CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED,tokenize=\"porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'\");");
+        Check(Convert.ToInt64(Scalar(sql, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 1,
+            "Legacy fixture missing fts_content.");
+    }
+    await using (var rw2 = new SqliteIndexRepository(legacyDb))
+    {
+        await rw2.InitializeAsync();
+        await rw2.UpsertFileAsync(SampleFile("C:/p1/legacy.txt", "xdna heterogeneous quantize_row_q8_0_ref verification", Unit(0)));
+        var preCompact = await rw2.KeywordSearchAsync("heterogeneous", 10, CancellationToken.None);
+        Check(preCompact.Count == 1, "Legacy fts pre-compact match failed.");
+        await rw2.CompactStorageAsync();
+        var postCompact = await rw2.KeywordSearchAsync("heterogeneous", 10, CancellationToken.None);
+        Check(postCompact.Count == 1, "Migrated contentless fts post-compact match failed.");
+        var postLit = await rw2.KeywordSearchAsync("quantize_row_q8_0_ref", 10, CancellationToken.None);
+        Check(postLit.Count == 1, "Migrated contentless fts literal-token match failed.");
+        await rw2.DeleteFileAsync("C:/p1/legacy.txt");
+        var postDel = await rw2.KeywordSearchAsync("heterogeneous", 10, CancellationToken.None);
+        Check(postDel.Count == 0, "Migrated contentless fts delete failed.");
+    }
+    using (var sql = Open(legacyDb))
+    {
+        Check(Convert.ToInt64(Scalar(sql, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 0,
+            "CompactStorageAsync did not migrate legacy fts to content=''.");
+    }
+});
+
+await Test("P1-2 & P0-2 RefreshVecBinAsync updates .vecbin after backfill and promotes DeferredBackfillOnlyDetail", async () =>
+{
+    var dbPath = Db("p1-refresh-vecbin");
+    await using var rw = new SqliteIndexRepository(dbPath);
+    await rw.InitializeAsync();
+    await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await rw.UpsertFileAsync(new(0, "C:/p1/backfill.txt", "doc", 10, 1, "partial", WinSight.Infrastructure.Extraction.FilePolicy.DeferredBackfillOnlyDetail, null,
+        [new("chunk", "none", 1, null, "deferred chunk content", null)]));
+
+    var pending = await rw.ReadPendingEmbeddingSegmentsAsync(10, 0, CancellationToken.None);
+    Check(pending.Count == 1, "Expected 1 pending segment.");
+    int saved = await rw.SaveBackfilledVectorsAsync([new(pending[0].Id, pending[0].FileId, Unit(3))], CancellationToken.None);
+    Check(saved == 1, "Expected 1 backfilled vector saved.");
+
+    var promoted = await rw.GetFileAsync("C:/p1/backfill.txt");
+    Check(promoted is { State: "done", Detail: null },
+        $"Expected promotion to done/null after DeferredBackfillOnlyDetail backfill, got {promoted?.State}/{promoted?.Detail}.");
+
+    bool refreshed = await rw.RefreshVecBinAsync(CancellationToken.None);
+    Check(refreshed && File.Exists(dbPath + ".vecbin"), "RefreshVecBinAsync did not generate .vecbin.");
+
+    using var snap = await rw.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 5, CancellationToken.None);
+    Check(snap.Vectors is not null && snap.Vectors.HasMmapBacking && snap.Vectors.Count == 1,
+        "Expected mmap-backed .vecbin with 1 backfilled vector.");
+});
+
+await Test("CompactStorageAsync physically truncates NTFS SQLite file even with concurrent readOnly repository open", async () =>
+{
+    var dbPath = Db("vacuum-ntfs-truncate");
+    await using var rw = new SqliteIndexRepository(dbPath);
+    await rw.InitializeAsync();
+    await rw.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    string bigText = string.Concat(Enumerable.Repeat("clinical semantic evidence mesh indexing segment payload ", 600));
+    for (int i = 0; i < 60; i++)
+    {
+        await rw.UpsertFileAsync(SampleFile($"C:/vac/doc_{i}.txt", bigText, Unit(i % 8)));
+    }
+    _ = await rw.KeywordSearchAsync("clinical", 5, CancellationToken.None);
+    _ = await rw.GetStatusAsync(CancellationToken.None);
+
+    await using var mcpReadOnly = new SqliteIndexRepository(dbPath, readOnly: true);
+    await mcpReadOnly.InitializeAsync();
+    _ = await mcpReadOnly.KeywordSearchAsync("semantic", 5, CancellationToken.None);
+
+    long sizePeak = new FileInfo(dbPath).Length + (File.Exists(dbPath + "-wal") ? new FileInfo(dbPath + "-wal").Length : 0);
+    Check(sizePeak > 1_500_000, $"Expected >1.5MB peak footprint before delete+compact, got {sizePeak}.");
+
+    for (int i = 1; i < 60; i++)
+    {
+        await rw.DeleteFileAsync($"C:/vac/doc_{i}.txt");
+    }
+
+    int reclaimed = await rw.CompactStorageAsync();
+    long sizeAfter = new FileInfo(dbPath).Length;
+    Check(reclaimed > 0 && sizeAfter < sizePeak / 2,
+        $"Expected physical DB file to truncate below 50% of peak ({sizePeak} B) while readOnly repo is open, got {sizeAfter} B (reclaimed={reclaimed} pages).");
+    Check((await mcpReadOnly.KeywordSearchAsync("clinical", 5, CancellationToken.None)).Count == 1,
+        "Concurrent readOnly repository must still read remaining file after VACUUM.");
+});
+
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

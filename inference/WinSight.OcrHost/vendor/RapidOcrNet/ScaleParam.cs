@@ -89,14 +89,21 @@ public sealed record ScaleParam
     /// <c>config.yaml: Det.limit_side_len: 736</c>.</param>
     public static ScaleParam GetAdaptiveScaleParam(SKBitmap src, int limitSideLen = 736)
     {
+        const int MaxScaledLongSide = 4096;
         int srcWidth = src.Width;
         int srcHeight = src.Height;
 
         float ratio = 1.0f;
         int minWh = Math.Min(srcWidth, srcHeight);
-        if (limitSideLen > 0 && minWh < limitSideLen)
+        int maxWh = Math.Max(srcWidth, srcHeight);
+        if (limitSideLen > 0 && minWh > 0 && minWh < limitSideLen)
         {
             ratio = limitSideLen / (float)minWh;
+            // Cap upscaling so degenerate narrow strips (e.g. 1x400, 1442x2) cannot explode into multi-GB detector tensors.
+            if (maxWh * ratio > MaxScaledLongSide)
+            {
+                ratio = Math.Max(1.0f, MaxScaledLongSide / (float)maxWh);
+            }
         }
 
         int dstWidth = (int)(srcWidth * ratio);

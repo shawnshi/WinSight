@@ -134,6 +134,18 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         {
             ObjectDisposedException.ThrowIf(stopping != 0, this);
             await StopWatchingAsync();
+            using var backfillPreemption = SuppressAndCancelBackfillWithStatus(out bool cancelledActiveBackfill);
+            if (cancelledActiveBackfill)
+            {
+                if (await backfillGate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
+                    backfillGate.Release();
+                var waitDeadline = Environment.TickCount64 + 1000;
+                while (indexing.HasWork && Environment.TickCount64 < waitDeadline)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+                }
+            }
             await SaveSettingsCoreLockedAsync(updated, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -157,11 +169,37 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
             if (indexing.IsUnsettled || (requiresEngineReset && indexing.HasWork))
                 throw new InvalidOperationException("Stop indexing before changing settings.");
 
+            var previousSkipExtensions = SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
+            var updatedSkipExtensions = SkipTypesPolicy.ToExtensionSet(updated.SkipTypes);
+            bool skipTypesChanged = !previousSkipExtensions.SetEquals(updatedSkipExtensions);
+
             await settingsStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
             settings = await settingsStore.LoadAsync(CancellationToken.None).ConfigureAwait(false);
             if (requiresEngineReset)
             {
                 await ReleaseResourcesAsync().ConfigureAwait(false);
+            }
+            if (skipTypesChanged && !readOnlyRepositories)
+            {
+                var docDbPath = Path.Combine(IndexDirectory, "index.sqlite");
+                if (File.Exists(docDbPath))
+                {
+                    try
+                    {
+                        await using var docRepo = new SqliteIndexRepository(docDbPath);
+                        await docRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+                        if (updatedSkipExtensions.Count > 0)
+                        {
+                            var purged = await docRepo.PurgeExcludedExtensionsAsync(updatedSkipExtensions, CancellationToken.None).ConfigureAwait(false);
+                            if (purged > 0) AppLog.Info($"Purged {purged} excluded document file(s) after SkipTypes change.");
+                        }
+                        await docRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        AppLog.Warn("Failed to purge excluded document files or clear USN checkpoints after SkipTypes update.", ex);
+                    }
+                }
             }
             AppLog.Info("settings saved");
             try { SettingsSaved?.Invoke(settings); }
@@ -316,7 +354,7 @@ private async Task StartWatchingAsync()
                 indexPaths: IndexPathsBackgroundAsync,
                 releaseCaches: ReleaseCachesForMemoryPressureAsync,
                 codeRepository: codeRepository,
-                canUpgradeMediaSampling: () => Volatile.Read(ref backgroundEmbeddingUnavailable) == 0 && File.Exists(mediaHostPath));
+                canUpgradeMediaSampling: () => !settings.DeferComplexParse && Volatile.Read(ref backgroundEmbeddingUnavailable) == 0 && File.Exists(mediaHostPath));
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
@@ -665,13 +703,16 @@ public async ValueTask DisposeAsync()
         public void Dispose() => Interlocked.Exchange(ref owner, null)?.ReleaseRunLock();
     }
 
-    private IDisposable SuppressAndCancelBackfill()
+    private IDisposable SuppressAndCancelBackfill() => SuppressAndCancelBackfillWithStatus(out _);
+
+    private IDisposable SuppressAndCancelBackfillWithStatus(out bool cancelledActive)
     {
         CancellationTokenSource? cts;
         lock (backfillCancelSync)
         {
             backfillPreemptions++;
             cts = activeBackfillCts;
+            cancelledActive = cts is not null;
         }
         if (cts is not null)
         {

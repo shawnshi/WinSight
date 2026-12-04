@@ -102,7 +102,13 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
         var excluded = new[] { Canonical(dataDirectory), Canonical(IndexDirectory) };
         var skips = (code ? settings.CodeSkipped : settings.Skipped).Select(Canonical).ToArray();
         var roots = (code ? settings.CodeFolders : settings.Folders).Select(Canonical).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var signature = string.Join('\0', excluded) + "\x01" + string.Join('\0', roots) + "\x01" + string.Join('\0', skips);
+        var skipExtensions = code
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
+        var skipSignature = skipExtensions.Count == 0
+            ? string.Empty
+            : string.Join('\0', skipExtensions.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        var signature = string.Join('\0', excluded) + "\x01" + string.Join('\0', roots) + "\x01" + string.Join('\0', skips) + "\x01" + skipSignature;
         lock (authorizerCacheLock)
         {
             var existing = code ? cachedCodeAuthorizer : cachedDocAuthorizer;
@@ -119,6 +125,8 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
             var plain = path.IndexOf('/') < 0 && !path.Contains("\\.", StringComparison.Ordinal) && !path.EndsWith('\\');
             var target = plain && Path.IsPathFullyQualified(path) ? path : Canonical(path);
             foreach (var blocked in excluded) if (Within(target, blocked)) return false;
+            if (!code && skipExtensions.Count > 0 && SkipTypesPolicy.MatchesPath(target, skipExtensions))
+                return false;
             foreach (var (root, rootSkips) in scopes)
             {
                 if (!Within(target, root)) continue;

@@ -81,22 +81,39 @@ internal static partial class NativeMediaCommand
         }
         var edge = MaxOcrEdge;
         double scale = Math.Min(1, (double)edge / Math.Max(width, height));
-        var transform = new BitmapTransform
+        uint minDim = Math.Min(width, height);
+        uint maxDim = Math.Max(width, height);
+        // Skip OCR on degenerate 1-7px UI strips/spacers or extreme aspect ratios (>30:1) that hold no readable text and trigger detector upscaling OOMs.
+        bool skipDegenerateOcr = minDim < 8 || (maxDim / (double)minDim) > 30.0;
+        int ocrWidth, ocrHeight;
+        OcrWorkerResult ocr;
+        if (skipDegenerateOcr)
         {
-            ScaledWidth = Math.Max(1, (uint)Math.Round(width * scale)),
-            ScaledHeight = Math.Max(1, (uint)Math.Round(height * scale)),
-            InterpolationMode = BitmapInterpolationMode.Fant
-        };
-        using var pixels = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
-            transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(cancellationToken);
-        var ocr = warmOcr is not null
-            ? await warmOcr.RunAsync(pixels, cancellationToken).ConfigureAwait(false)
-            : await RunIsolatedOcrAsync(pixels, cancellationToken).ConfigureAwait(false);
+            ocrWidth = checked((int)Math.Max(1, (uint)Math.Round(width * scale)));
+            ocrHeight = checked((int)Math.Max(1, (uint)Math.Round(height * scale)));
+            ocr = new OcrWorkerResult("", false, [], false);
+        }
+        else
+        {
+            var transform = new BitmapTransform
+            {
+                ScaledWidth = Math.Max(1, (uint)Math.Round(width * scale)),
+                ScaledHeight = Math.Max(1, (uint)Math.Round(height * scale)),
+                InterpolationMode = BitmapInterpolationMode.Fant
+            };
+            using var pixels = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(cancellationToken);
+            ocrWidth = pixels.PixelWidth;
+            ocrHeight = pixels.PixelHeight;
+            ocr = warmOcr is not null
+                ? await warmOcr.RunAsync(pixels, cancellationToken).ConfigureAwait(false)
+                : await RunIsolatedOcrAsync(pixels, cancellationToken).ConfigureAwait(false);
+        }
         if (ocr.Truncated) warnings.Add("OCR text exceeded the 8000-character bound.");
         cancellationToken.ThrowIfCancellationRequested();
         if (ocr.RegionsTruncated) warnings.Add("OCR text-box coverage reached its bound.");
         var result = new ImageInspectResult(3, file.Path, checked((int)width), checked((int)height), orientation,
-            checked((int)decoder.FrameCount), exif, ocr.Text, ["zh-Hans-CN", "en-US"], pixels.PixelWidth, pixels.PixelHeight,
+            checked((int)decoder.FrameCount), exif, ocr.Text, ["zh-Hans-CN", "en-US"], ocrWidth, ocrHeight,
             warnings.Count == 0 ? "done" : "partial", warnings.Count == 0 ? null : string.Join(" ", warnings),
             OcrIdentity.Engine, OcrIdentity.EngineVersion, OcrIdentity.ModelProfile, ocr.Regions, ocr.RegionsTruncated);
         while (JsonSerializer.SerializeToUtf8Bytes(result, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }).Length > 64 * 1024)

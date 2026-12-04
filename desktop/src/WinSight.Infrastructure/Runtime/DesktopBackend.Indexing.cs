@@ -14,6 +14,28 @@ namespace WinSight.Infrastructure.Runtime;
 
 public sealed partial class DesktopBackend
 {
+    private readonly object backlogCacheSync = new();
+    private long cachedBacklogCount;
+    private long cachedBacklogTick64 = long.MinValue;
+
+    private async Task<int> GetEffectiveInlineEmbeddingCapAsync(IIndexRepository repository, CancellationToken cancellationToken)
+    {
+        long now = Environment.TickCount64;
+        lock (backlogCacheSync)
+        {
+            if (cachedBacklogTick64 != long.MinValue && now - cachedBacklogTick64 < 5000)
+                return cachedBacklogCount >= FilePolicy.BacklogDeferInlineThreshold ? 0 : FilePolicy.InlineEmbeddingCap;
+        }
+        var counts = await repository.GetTaskCountsAsync(cancellationToken).ConfigureAwait(false);
+        long backlog = counts.GetValueOrDefault("Pending") + counts.GetValueOrDefault("Ready") + counts.GetValueOrDefault("Stabilizing");
+        lock (backlogCacheSync)
+        {
+            cachedBacklogCount = backlog;
+            cachedBacklogTick64 = Environment.TickCount64;
+        }
+        return backlog >= FilePolicy.BacklogDeferInlineThreshold ? 0 : FilePolicy.InlineEmbeddingCap;
+    }
+
 public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress = null,
         CancellationToken cancellationToken = default) =>
         IndexCoreAsync(request, progress, allowRebuild: true, cancellationToken);
@@ -119,12 +141,16 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                 // Page rasterisation is the expensive stage. It now also needs an explicit opt-in,
                 // because it is what made a corpus pass take days rather than minutes.
                 var pages = approved.GeneratePageImages && mediaClient is not null;
+                int inlineCap = defer
+                    ? await GetEffectiveInlineEmbeddingCapAsync(repository, token).ConfigureAwait(false)
+                    : FilePolicy.InlineEmbeddingCap;
                 var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
                     defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
                     pages ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true) : null,
                     pages ? new NativePresentationPages(mediaClient!) : null,
                     allowDeferredStages: !pages,
-                    reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null);
+                    reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null,
+                    inlineEmbeddingCap: inlineCap);
                 if (!defer)
                 {
                     await service.IndexAsync(approved, progress, token);
@@ -144,9 +170,21 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                         progress.Report(new IndexProgress(p.Phase, p.Path, Volatile.Read(ref totalCompleted), Volatile.Read(ref totalFailed), Volatile.Read(ref totalPartial), p.Detail));
                     });
 
+                    var skipExtensions = approved.Code
+                        ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                        : SkipTypesPolicy.ToExtensionSet(approved.SkipTypes);
+
                     // Manual and watcher passes share one durable queue so progress survives a restart.
                     var queue = new IncrementalIndexQueue(repository,
-                        indexPaths: (roots, paths, code, ct) => service.IndexPathsAsync(roots, paths, code, batchProgress, ct, approved.Documents, approved.Force),
+                        indexPaths: (roots, paths, code, ct) =>
+                        {
+                            var filteredPaths = (!code && skipExtensions.Count > 0)
+                                ? paths.Where(p => !SkipTypesPolicy.MatchesPath(p, skipExtensions)).ToArray()
+                                : paths;
+                            return filteredPaths.Count == 0
+                                ? Task.CompletedTask
+                                : service.IndexPathsAsync(roots, filteredPaths, code, batchProgress, ct, approved.Documents, approved.Force);
+                        },
                         onError: error => {
                             if (error is not ObjectDisposedException)
                             {
@@ -160,7 +198,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                             .Distinct(StringComparer.OrdinalIgnoreCase)
                             .ToArray(),
                         ExcludedRoots = approved.Excluded ?? [],
-                        SkipExtensions = approved.SkipTypes?.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                        SkipExtensions = skipExtensions
                     };
                     await queue.InitializeAsync(token);
 
@@ -243,11 +281,14 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
+        int waitingEntered = 1;
         Interlocked.Increment(ref activeNewFileIndexWaiting);
         try
         {
         await indexing.RunAsync(async token =>
         {
+            if (Interlocked.Exchange(ref waitingEntered, 0) != 0)
+                Interlocked.Decrement(ref activeNewFileIndexWaiting);
             if (Volatile.Read(ref migrationRunning) != 0) return;
             using var runLock = AcquireRunLock()
                 ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
@@ -256,17 +297,16 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
             string mediaHost;
             string[] approvedPaths;
             DocumentExtractionOptions docOptions;
+            bool deferComplex;
             await lifecycle.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
-                var skipTypes = settings.SkipTypes
-                    .SelectMany(s => s.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-                    .Select(s => s.TrimStart('*', '.'))
-                    .Where(s => !string.IsNullOrWhiteSpace(s))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var skipTypes = code
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
                 approvedPaths = paths
-                    .Where(p => IsAuthorizedResult(p, code) && !skipTypes.Contains(FilePolicy.Extension(p)))
+                    .Where(p => IsAuthorizedResult(p, code) && (code || !SkipTypesPolicy.MatchesPath(p, skipTypes)))
                     .ToArray();
                 if (approvedPaths.Length == 0) return;
                 var stores = await GetRepositoriesAsync(token).ConfigureAwait(false);
@@ -274,6 +314,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                 model = GetEmbeddings();
                 mediaHost = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
                 docOptions = new DocumentExtractionOptions(settings.IncludeWordComments, settings.IncludeWordHeadersFooters);
+                deferComplex = settings.DeferComplexParse;
             }
             finally { lifecycle.Release(); }
 
@@ -282,7 +323,8 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
             try
             {
                 bool needsNativeHost = !code && approvedPaths.Any(p =>
-                    FilePolicy.Kind(p, false) is "image" or "screenshot" or "audio" or "video"
+                    FilePolicy.Kind(p, false) is "image" or "screenshot"
+                    || (!deferComplex && FilePolicy.Kind(p, false) is "audio" or "video")
                     || FilePolicy.LegacyOfficeText.Contains(FilePolicy.Extension(p)));
                 if (needsNativeHost && File.Exists(mediaHost))
                 {
@@ -319,9 +361,13 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
 
                 try
                 {
+                    int inlineCap = deferComplex
+                        ? await GetEffectiveInlineEmbeddingCapAsync(repository, token).ConfigureAwait(false)
+                        : FilePolicy.InlineEmbeddingCap;
                     var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
-                        !code && mediaClient is not null && info is not null ? new NativeMediaSamplingService(mediaClient) : null,
-                        null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && mediaClient is null);
+                        !deferComplex && !code && mediaClient is not null && info is not null ? new NativeMediaSamplingService(mediaClient) : null,
+                        null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && !deferComplex && mediaClient is null,
+                        inlineEmbeddingCap: inlineCap);
                     await service.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (info is not null && ex is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException)
@@ -386,7 +432,8 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
         }
         finally
         {
-            Interlocked.Decrement(ref activeNewFileIndexWaiting);
+            if (Interlocked.Exchange(ref waitingEntered, 0) != 0)
+                Interlocked.Decrement(ref activeNewFileIndexWaiting);
         }
     }
 

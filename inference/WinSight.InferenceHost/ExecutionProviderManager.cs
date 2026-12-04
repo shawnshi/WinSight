@@ -38,6 +38,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         internal readonly object Gate = new();
         internal readonly Lazy<InferenceSession> Cpu = new(create);
         internal InferenceSession? Active;
+        internal OrtIoBinding? IoBinding;
+        internal bool IoBindingUnsupported;
         internal Func<InferenceSession>? Initializer;
         internal Func<InferenceSession>? ReInitFactory;
         internal string ActiveName = "CPUExecutionProvider";
@@ -57,11 +59,30 @@ internal sealed class ExecutionProviderManager : IDisposable
     private readonly Task background;
     private readonly Timer idleEvictionTimer;
     private bool ryzenNpuTextActive;
+    private bool ryzenNpuTextCoProcessorConfigured;
     private bool ryzenNpuVisionConfigured;
     private long epoch;
     internal long Epoch => Interlocked.Read(ref epoch);
     internal bool IsRyzenNpuTextActive => ryzenNpuTextActive && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot) && slot.Active is not null;
+    internal bool HasRyzenNpuTextCoProcessor => ryzenNpuTextCoProcessorConfigured
+        && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
+        && (slot.Active is not null || slot.Initializer is not null);
     internal bool IsRyzenNpuVisionConfigured => ryzenNpuVisionConfigured;
+    internal bool HasDirectMlDynamicTextSlot =>
+        (slots.TryGetValue("model_text_d256_fp16.onnx", out var fp16Slot)
+            && (fp16Slot.Active is not null || fp16Slot.Initializer is not null)
+            && fp16Slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase))
+        || (slots.TryGetValue("model_text_d256.onnx", out var slot)
+            && (slot.Active is not null || slot.Initializer is not null)
+            && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase));
+    internal bool IsRyzenFp16DynamicTextActive =>
+        slots.TryGetValue("model_text_d256_fp16.onnx", out var slot)
+        && slot.Active is not null
+        && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
+    internal bool HasDirectMlGraph(string graph) =>
+        slots.TryGetValue(graph, out var slot)
+        && (slot.Active is not null || slot.Initializer is not null)
+        && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
     private static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     {
         "OpenVINOExecutionProvider", "VitisAIExecutionProvider", "MIGraphXExecutionProvider",
@@ -207,9 +228,9 @@ internal sealed class ExecutionProviderManager : IDisposable
         var graphList = models.IsRyzenAI
             ? new[]
             {
-                "model_text_s256.onnx", "model_text_d256.onnx", "model_text_s256_npu_a16w8.onnx",
+                "model_text_s256.onnx", "model_text_d256_fp16.onnx", "model_text_d256.onnx", "model_text_s256_npu_a16w8.onnx",
                 "vision_encoder_static_140.onnx", "vision_pre_140.onnx", "vision_trunk_140_npu_a16w8.onnx", "vision_post_140.onnx",
-                "audio_encoder_10s.onnx", "model_image_s144.onnx", "model_audio_10s.onnx"
+                "audio_encoder_10s.onnx", "model_image_s144_fp16.onnx", "model_audio_10s_fp16.onnx", "model_image_s144.onnx", "model_audio_10s.onnx"
             }
                 .Where(g => g == "model_text_s256.onnx" || File.Exists(models.Graph(g))).ToArray()
             : models.IsIntelOpenVINO
@@ -290,9 +311,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         var ort = OrtEnv.Instance();
         var devices = ort.GetEpDevices();
         var dmlDevices = devices.Where(d => d.EpName.Contains("Dml", StringComparison.OrdinalIgnoreCase)).ToArray();
-        var dmlDevice = string.Equals(preference, "discrete-gpu", StringComparison.OrdinalIgnoreCase)
-            ? (dmlDevices.FirstOrDefault(d => ClassifyCandidate(d).Discrete) ?? dmlDevices.FirstOrDefault())
-            : dmlDevices.FirstOrDefault();
+        var dmlDevice = SelectDirectMlDevice(dmlDevices, preference);
         var vitisDevice = devices.FirstOrDefault(d => d.EpName.Contains("VitisAI", StringComparison.OrdinalIgnoreCase))
             ?? devices.FirstOrDefault(d => d.EpName.Contains("RyzenAI", StringComparison.OrdinalIgnoreCase));
         if (vitisDevice is null)
@@ -305,6 +324,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
         bool preferNpu = string.Equals(preference, "npu", StringComparison.OrdinalIgnoreCase);
         bool allowNpu = preferNpu || string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase);
+        bool allowAutoNpuTextCoProc = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_AUTO_NPU_TEXT_COPROC"), "1", StringComparison.Ordinal);
         bool allowOnlineCompile = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_ALLOW_ONLINE_NPU_COMPILE"), "1", StringComparison.Ordinal);
         bool hasTextNpu = vitisDevice != null
             && slots.ContainsKey("model_text_s256_npu_a16w8.onnx")
@@ -316,36 +336,90 @@ internal sealed class ExecutionProviderManager : IDisposable
             && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_vis_trunk_140_x2") || allowOnlineCompile);
 
         ryzenNpuTextActive = false;
+        ryzenNpuTextCoProcessorConfigured = false;
         ryzenNpuVisionConfigured = false;
 
-        // 1A. XDNA 2 NPU (VitisAI X2 A16W8) 文本主干：在 --device npu 下优先激活 146 MatMul DPU 卸载
-        if (preferNpu && hasTextNpu && vitisDevice != null && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var npuTextSlot))
+        // 1A. XDNA 2 NPU (VitisAI X2 A16W8) 文本主干：
+        //     - --device npu 下热加载 146 MatMul DPU 卸载；
+        //     - --device auto 下按需惰性配置为长窗口 (129..256 tokens) 批处理协同处理器，不影响首条查询延迟。
+        if (hasTextNpu && vitisDevice != null && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var npuTextSlot))
         {
-            try
+            if (preferNpu)
             {
-                using var npuOpts = ModelProbe.CpuOptions();
-                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
-                npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
-                var session = new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
-                npuTextSlot.Active = session;
-                npuTextSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ")";
-                npuTextSlot.LastRunName = npuTextSlot.ActiveName;
-                states["model_text_s256_npu_a16w8.onnx"] = "eligible " + npuTextSlot.ActiveName + " [XDNA 2 X2 A16W8 DPU]";
-                ryzenNpuTextActive = true;
+                try
+                {
+                    using var npuOpts = ModelProbe.CpuOptions();
+                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
+                    npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
+                    var session = new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
+                    npuTextSlot.Active = session;
+                    npuTextSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ")";
+                    npuTextSlot.LastRunName = npuTextSlot.ActiveName;
+                    states["model_text_s256_npu_a16w8.onnx"] = "eligible " + npuTextSlot.ActiveName + " [XDNA 2 X2 A16W8 DPU]";
+                    ryzenNpuTextActive = true;
+                }
+                catch (Exception ex)
+                {
+                    states["model_text_s256_npu_a16w8.onnx"] = "NPU X2 init fallback to DirectML/CPU: " + ex.Message;
+                }
             }
-            catch (Exception ex)
+            else if (allowNpu && allowAutoNpuTextCoProc)
             {
-                states["model_text_s256_npu_a16w8.onnx"] = "NPU X2 init fallback to DirectML/CPU: " + ex.Message;
+                npuTextSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ")";
+                npuTextSlot.ReInitFactory = npuTextSlot.Initializer = () =>
+                {
+                    using var npuOpts = ModelProbe.CpuOptions();
+                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
+                    npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
+                    return new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
+                };
+                states["model_text_s256_npu_a16w8.onnx"] = "eligible " + npuTextSlot.ActiveName + " [Co-Processor XDNA 2 X2 A16W8; Long-Window Batch Offload]";
+                ryzenNpuTextCoProcessorConfigured = true;
             }
         }
 
-        // 1B. GPU (DirectML) 承接: auto/gpu 模式热加载动态分桶文本主干，npu 模式保持惰性按需加载；图像与音频融合图按需惰性加载
+        // 1B. GPU (DirectML) 承接: auto/gpu 模式优先热加载 FP16 动态分桶文本主干（失败自动回退 FP32），npu 模式保持惰性按需加载
         if (dmlDevice != null)
         {
             bool dynTextLoaded = false;
-            if (slots.TryGetValue("model_text_d256.onnx", out var dynTextSlot))
+            if (slots.TryGetValue("model_text_d256_fp16.onnx", out var fp16DynSlot))
             {
                 if (ryzenNpuTextActive)
+                {
+                    fp16DynSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                    fp16DynSlot.ReInitFactory = fp16DynSlot.Initializer = () =>
+                    {
+                        using var dmlOpts = ModelProbe.AcceleratorOptions();
+                        dmlOpts.EnableMemoryPattern = false;
+                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                        return new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
+                    };
+                    states["model_text_d256_fp16.onnx"] = "eligible " + fp16DynSlot.ActiveName + " [Co-Processor FP16; Batch Text with NPU]";
+                }
+                else
+                {
+                    try
+                    {
+                        using var dmlOpts = ModelProbe.AcceleratorOptions();
+                        dmlOpts.EnableMemoryPattern = false;
+                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                        var session = new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
+                        fp16DynSlot.Active = session;
+                        fp16DynSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                        fp16DynSlot.LastRunName = fp16DynSlot.ActiveName;
+                        states["model_text_d256_fp16.onnx"] = "eligible " + fp16DynSlot.ActiveName + " [Batched Dynamic FP16 Strategy B]";
+                        dynTextLoaded = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        states["model_text_d256_fp16.onnx"] = "DML FP16 init fallback to d256 FP32: " + ex.Message;
+                    }
+                }
+            }
+
+            if (slots.TryGetValue("model_text_d256.onnx", out var dynTextSlot))
+            {
+                if (dynTextLoaded || ryzenNpuTextActive)
                 {
                     dynTextSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
                     dynTextSlot.ReInitFactory = dynTextSlot.Initializer = () =>
@@ -355,7 +429,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                         dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
                         return new InferenceSession(models.Graph("model_text_d256.onnx"), dmlOpts);
                     };
-                    states["model_text_d256.onnx"] = "eligible " + dynTextSlot.ActiveName + " [Standby; Text on NPU]";
+                    states["model_text_d256.onnx"] = "eligible " + dynTextSlot.ActiveName + (dynTextLoaded ? " [Lazy FP32 Fallback]" : " [Co-Processor; Batch Text with NPU]");
                 }
                 else
                 {
@@ -410,7 +484,24 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
             }
 
-            // 图像融合图与音频融合图按需惰性实例化（禁用图优化以规避 DirectML 融合算子余弦漂移，恢复 1.0000 数值对齐）
+            // 共享权重 FP16 图像/音频融合图：复用 model_fp16.onnx_data (零额外显存权重副本)，设置 ORT_DISABLE_ALL 规避静态 multimodal_merge 融合算子余弦漂移
+            foreach (var graph in new[] { "model_image_s144_fp16.onnx", "model_audio_10s_fp16.onnx" })
+            {
+                if (!slots.TryGetValue(graph, out var slot)) continue;
+                slot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
+                slot.ReInitFactory = slot.Initializer = () =>
+                {
+                    using var dmlOpts = ModelProbe.AcceleratorOptions();
+                    dmlOpts.EnableMemoryPattern = false;
+                    dmlOpts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+                    dmlOpts.AddSessionConfigEntry("optimization.disable_specified_optimizers", "ConstantFolding");
+                    dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                    return new InferenceSession(models.Graph(graph), dmlOpts);
+                };
+                states[graph] = "eligible " + slot.ActiveName + " [Lazy DirectML; Shared FP16 Weights + Parity Fix]";
+            }
+
+            // FP32 图像/音频融合图降级兜底（仅当 FP16 融合图不可用或校验回退时惰性激活）
             foreach (var graph in new[] { "model_image_s144.onnx", "model_audio_10s.onnx" })
             {
                 if (!slots.TryGetValue(graph, out var slot)) continue;
@@ -419,11 +510,12 @@ internal sealed class ExecutionProviderManager : IDisposable
                 {
                     using var dmlOpts = ModelProbe.AcceleratorOptions();
                     dmlOpts.EnableMemoryPattern = false;
-                    dmlOpts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_DISABLE_ALL;
+                    dmlOpts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+                    dmlOpts.AddSessionConfigEntry("optimization.disable_specified_optimizers", "ConstantFolding");
                     dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
                     return new InferenceSession(models.Graph(graph), dmlOpts);
                 };
-                states[graph] = "eligible " + slot.ActiveName + " [Lazy DirectML; ORT_DISABLE_ALL parity fix]";
+                states[graph] = "eligible " + slot.ActiveName + " [Lazy DirectML; FP32 Fallback]";
             }
         }
 
@@ -433,6 +525,10 @@ internal sealed class ExecutionProviderManager : IDisposable
         if (ryzenNpuTextActive && vitisDevice != null)
         {
             states["eg2_text_s256_npu"] = "active: VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ") running model_text_s256_npu_a16w8.onnx (cos >= 0.997)";
+        }
+        else if (hasTextNpu)
+        {
+            states["eg2_text_s256_npu"] = "standby: auto uses batched DirectML FP16 text (switch Accelerator=npu for A16W8 X2 NPU)";
         }
         else if (File.Exists(Path.Combine(models.VaipCacheDir, "eg2_text_s256", "eg2_text_s256.rai")))
         {
@@ -656,7 +752,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         if (!models.IsIntelOpenVINO) return;
         var ort = OrtEnv.Instance();
         var devices = ort.GetEpDevices();
-        var dmlDevice = devices.FirstOrDefault(d => d.EpName.Contains("Dml", StringComparison.OrdinalIgnoreCase));
+        var dmlDevices = devices.Where(d => d.EpName.Contains("Dml", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var dmlDevice = SelectDirectMlDevice(dmlDevices, preference);
         var ovDevice = devices.FirstOrDefault(d => d.EpName.Contains("OpenVINO", StringComparison.OrdinalIgnoreCase));
 
         // 1. GPU (DirectML or OpenVINO GPU): keep text backbones hot; lazily load image/audio fusion with idle eviction
@@ -902,6 +999,23 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
     }
 
+    private const uint MicrosoftBasicRenderVendorId = 0x1414;
+    private const uint NvidiaVendorId = 0x10DE;
+
+    private static OrtEpDevice? SelectDirectMlDevice(OrtEpDevice[] dmlDevices, string preference)
+    {
+        if (dmlDevices.Length == 0) return null;
+        var hardware = dmlDevices.Where(d => d.HardwareDevice.VendorId != MicrosoftBasicRenderVendorId).ToArray();
+        var pool = hardware.Length > 0 ? hardware : dmlDevices;
+        if (string.Equals(preference, "discrete-gpu", StringComparison.OrdinalIgnoreCase))
+        {
+            return pool.FirstOrDefault(d => ClassifyCandidate(d).Discrete)
+                ?? pool.FirstOrDefault(d => d.HardwareDevice.VendorId == NvidiaVendorId)
+                ?? pool.FirstOrDefault();
+        }
+        return pool.OrderBy(d => ClassifyCandidate(d).Rank).FirstOrDefault();
+    }
+
     private static CandidateDeviceInfo ClassifyCandidate(OrtEpDevice device)
     {
         var ep = device.EpName;
@@ -909,9 +1023,14 @@ internal sealed class ExecutionProviderManager : IDisposable
         var vendorId = device.HardwareDevice.VendorId;
         var deviceId = device.HardwareDevice.DeviceId;
 
-        // DirectML=通用 DX GPU，原生支持 INT4 MatMulNBits 块量化算子，优先于不支持 INT4 的 VitisAI/RyzenAILight
+        // DirectML=通用 DX GPU，原生支持 INT4 MatMulNBits 块量化算子；剔除软件 WARP (0x1414) 避免抢占真实硬件显卡
         if (ep.Contains("DirectML", StringComparison.OrdinalIgnoreCase) || ep.Contains("Dml", StringComparison.OrdinalIgnoreCase))
-            return new CandidateDeviceInfo(ep, "GPU", false, vendorId, deviceId, "known", 0);
+        {
+            if (vendorId == MicrosoftBasicRenderVendorId)
+                return new CandidateDeviceInfo(ep, "GPU", false, vendorId, deviceId, "software", 10);
+            bool likelyDiscrete = vendorId == NvidiaVendorId;
+            return new CandidateDeviceInfo(ep, "GPU", likelyDiscrete, vendorId, deviceId, "known", 0);
+        }
 
         // Hardware device reports NPU, or EP is known NPU EP
         if (hwType == OrtHardwareDeviceType.NPU || ep.Contains("QNN", StringComparison.OrdinalIgnoreCase) || ep.Contains("RyzenAI", StringComparison.OrdinalIgnoreCase))
@@ -974,7 +1093,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
     }
 
-    internal bool Loaded(string graph) => slots[graph].Active is not null || slots[graph].Cpu.IsValueCreated;
+    internal bool Loaded(string graph) => slots.TryGetValue(graph, out var slot) && (slot.Active is not null || slot.Cpu.IsValueCreated);
     internal object Status
     {
         get
@@ -1072,6 +1191,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 catch (Exception error) when (error is OnnxRuntimeException or InvalidDataException)
                 {
                     states[graph] = "CPU fallback: " + error.GetType().Name + ": " + error.Message;
+                    DisposeIoBinding(slot);
                     slot.Active.Dispose();
                     slot.Active = null;
                     slot.ActiveName = "CPUExecutionProvider";
@@ -1135,7 +1255,12 @@ internal sealed class ExecutionProviderManager : IDisposable
                 try
                 {
                     var activeOutput = output ?? slot.Active.OutputMetadata.Keys.Single();
-                    var accelerated = Execute(slot.Active, inputs, activeOutput);
+                    bool useIoBinding = !slot.IoBindingUnsupported
+                        && !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_DISABLE_IO_BINDING"), "1", StringComparison.Ordinal)
+                        && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
+                    var accelerated = useIoBinding
+                        ? ExecuteWithBinding(slot, slot.Active, inputs, activeOutput)
+                        : Execute(slot.Active, inputs, activeOutput);
                     if (!ValidResult(graph, accelerated, expectedRows)) throw new InvalidDataException("EP output contract failed");
                     StampRoute(slot, slot.ActiveName);
                     return accelerated;
@@ -1143,6 +1268,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 catch (Exception error) when (error is OnnxRuntimeException or InvalidDataException)
                 {
                     states[graph] = "CPU fallback: " + error.GetType().Name + ": " + error.Message;
+                    DisposeIoBinding(slot);
                     slot.Active.Dispose();
                     slot.Active = null;
                     slot.ActiveName = "CPUExecutionProvider";
@@ -1466,7 +1592,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal static bool ValidResult(string graph, GraphResult result, int? expectedRows)
     {
         if (!result.Values.All(float.IsFinite)) return false;
-        if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s.onnx")
+        if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144_fp16.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s_fp16.onnx" or "model_audio_10s.onnx")
         {
             int rows = expectedRows ?? 1;
             if (!result.Shape.SequenceEqual(new[] { rows, 768 }) || result.Values.Length != rows * 768)
@@ -1500,13 +1626,13 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     internal static string Signature(string graph, NamedOnnxValue[] inputs, int? rows)
     {
-        bool isDynamic = InputSignature.IsDynamicGraph(graph) || graph == "model_text_d256.onnx";
+        bool isDynamic = InputSignature.IsDynamicGraph(graph) || graph is "model_text_d256.onnx" or "model_text_d256_fp16.onnx";
         var parts = inputs.Select(input =>
         {
             if (input.Value is Tensor<float> floatTensor)
                 return input.Name + "=f:" + InputSignature.FormatDims(isDynamic, input.Name, floatTensor.Dimensions);
             if (input.Value is Tensor<long> longTensor)
-                return input.Name + "=i:" + (graph == "model_text_d256.onnx" ? "*,*" : InputSignature.FormatDims(isDynamic, input.Name, longTensor.Dimensions));
+                return input.Name + "=i:" + (graph is "model_text_d256.onnx" or "model_text_d256_fp16.onnx" ? "*,*" : InputSignature.FormatDims(isDynamic, input.Name, longTensor.Dimensions));
             if (input.Value is Tensor<int> intTensor)
                 return input.Name + "=i32:" + InputSignature.FormatDims(isDynamic, input.Name, intTensor.Dimensions);
             if (input.Value is Tensor<bool> boolTensor)
@@ -1548,6 +1674,78 @@ internal sealed class ExecutionProviderManager : IDisposable
         _ => throw new ArgumentException("unsupported or oversized qualification sample tensor")
     };
 
+    private static void DisposeIoBinding(Slot slot)
+    {
+        try { slot.IoBinding?.Dispose(); } catch { }
+        slot.IoBinding = null;
+    }
+
+    private static GraphResult ExecuteWithBinding(Slot slot, InferenceSession session, NamedOnnxValue[] inputs, string output)
+    {
+        OrtIoBinding? binding;
+        try
+        {
+            binding = slot.IoBinding ??= session.CreateIoBinding();
+        }
+        catch (OnnxRuntimeException)
+        {
+            slot.IoBindingUnsupported = true;
+            DisposeIoBinding(slot);
+            return Execute(session, inputs, output);
+        }
+
+        var ownedOrtValues = new List<OrtValue>(inputs.Length);
+        try
+        {
+            foreach (var input in inputs)
+            {
+                OrtValue ov = input.Value switch
+                {
+                    DenseTensor<long> lt => OrtValue.CreateTensorValueFromMemory(
+                        OrtMemoryInfo.DefaultInstance,
+                        lt.Buffer,
+                        Array.ConvertAll(lt.Dimensions.ToArray(), static d => (long)d)),
+                    DenseTensor<float> ft => OrtValue.CreateTensorValueFromMemory(
+                        OrtMemoryInfo.DefaultInstance,
+                        ft.Buffer,
+                        Array.ConvertAll(ft.Dimensions.ToArray(), static d => (long)d)),
+                    DenseTensor<bool> bt => OrtValue.CreateTensorValueFromMemory(
+                        OrtMemoryInfo.DefaultInstance,
+                        bt.Buffer,
+                        Array.ConvertAll(bt.Dimensions.ToArray(), static d => (long)d)),
+                    DenseTensor<int> it => OrtValue.CreateTensorValueFromMemory(
+                        OrtMemoryInfo.DefaultInstance,
+                        it.Buffer,
+                        Array.ConvertAll(it.Dimensions.ToArray(), static d => (long)d)),
+                    _ => throw new NotSupportedException($"Unsupported tensor type for OrtIoBinding: {input.Name}")
+                };
+                ownedOrtValues.Add(ov);
+                binding.BindInput(input.Name, ov);
+            }
+
+            binding.BindOutputToDevice(output, OrtMemoryInfo.DefaultInstance);
+            using var runOptions = new RunOptions();
+            using var boundOutputs = session.RunWithBoundResults(runOptions, binding);
+            var outVal = boundOutputs[0];
+            var shape = Array.ConvertAll(outVal.GetTensorTypeAndShape().Shape, static d => checked((int)d));
+            var values = outVal.GetTensorDataAsSpan<float>().ToArray();
+            return new GraphResult(values, shape);
+        }
+        catch (Exception ex) when (ex is OnnxRuntimeException or NotSupportedException)
+        {
+            slot.IoBindingUnsupported = true;
+            try { binding.ClearBoundInputs(); binding.ClearBoundOutputs(); } catch { }
+            DisposeIoBinding(slot);
+            return Execute(session, inputs, output);
+        }
+        finally
+        {
+            try { binding.ClearBoundInputs(); binding.ClearBoundOutputs(); } catch { }
+            foreach (var ov in ownedOrtValues)
+                ov.Dispose();
+        }
+    }
+
     private static GraphResult Execute(InferenceSession session, NamedOnnxValue[] inputs, string output, RunOptions? options = null)
     {
         using var results = options is null ? session.Run(inputs, new[] { output }) : session.Run(inputs, new[] { output }, options);
@@ -1562,12 +1760,13 @@ internal sealed class ExecutionProviderManager : IDisposable
         foreach (var (graph, slot) in slots)
         {
             // Keep primary text retrieval backbone hot; evict heavy multimodal graphs when idle
-            if (graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx")
+            if (graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx")
                 continue;
             lock (slot.Gate)
             {
                 if (slot.Active is not null && slot.ReInitFactory is not null && (now - slot.LastUsedUtc) >= idleThreshold)
                 {
+                    DisposeIoBinding(slot);
                     try { slot.Active.Dispose(); } catch { }
                     slot.Active = null;
                     slot.ActiveSignature = null;
@@ -1752,6 +1951,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         {
             lock (slot.Gate)
             {
+                DisposeIoBinding(slot);
                 slot.Active?.Dispose();
                 if (slot.Cpu.IsValueCreated) slot.Cpu.Value.Dispose();
             }

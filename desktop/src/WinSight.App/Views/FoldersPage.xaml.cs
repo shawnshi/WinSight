@@ -157,7 +157,17 @@ public sealed partial class FoldersPage : Page
         }, "FoldersPage.OnRemoveSkippedClick", msg => ViewModel.StatusMessage = $"移除跳过目录失败：{msg}");
 
     private async void OnAddSkipTypeClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(async () =>
+        await AddSkipTypeFromInputAsync();
+
+    private async void OnNewExtBoxKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter) return;
+        e.Handled = true;
+        await AddSkipTypeFromInputAsync();
+    }
+
+    private Task AddSkipTypeFromInputAsync() =>
+        UiErrorGuard.RunSafeAsync(async () =>
         {
             var text = NewExtBox.Text?.Trim();
             if (!string.IsNullOrEmpty(text))

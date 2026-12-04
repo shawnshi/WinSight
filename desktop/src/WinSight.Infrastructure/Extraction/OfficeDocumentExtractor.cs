@@ -39,7 +39,7 @@ internal static class OfficeDocumentExtractor
             GuardPackage(packageStream, token);
             var output = new Collector(token);
             int? sourceUnits = null;
-            var settings = new OpenSettings { MaxCharactersInPart = 8L << 20 };
+            var settings = new OpenSettings { MaxCharactersInPart = 64L << 20 };
             switch (extension)
             {
                 case "docx":
@@ -67,21 +67,36 @@ internal static class OfficeDocumentExtractor
 
     private static void GuardPackage(Stream stream, CancellationToken token)
     {
-        const long MaxPackageBytes = 64L << 20;
-        const long MaxXmlPartBytes = 8L << 20;
+        const long MaxPackageBytes = 128L << 20;
+        const long MaxXmlPartBytes = 64L << 20;
+        const long MaxMediaExpandedBytes = 256L << 20;
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true))
         {
             if (zip.Entries.Count > 10000) throw new InvalidDataException("Office package exceeds 10000 entries.");
-            long declaredExpanded = 0, nodes = 0;
+            long declaredExpanded = 0, declaredMedia = 0, nodes = 0;
             var names = new HashSet<string>(StringComparer.Ordinal);
             var controlEntries = new List<ZipArchiveEntry>();
             var otherEntries = new List<ZipArchiveEntry>();
+
+            static bool IsMediaEntry(string fullName) =>
+                fullName.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
+                || fullName.StartsWith("xl/media/", StringComparison.OrdinalIgnoreCase)
+                || fullName.StartsWith("ppt/media/", StringComparison.OrdinalIgnoreCase);
 
             foreach (var entry in zip.Entries)
             {
                 token.ThrowIfCancellationRequested();
                 if (entry.Length < 0) throw new InvalidDataException("Office package has negative entry length.");
-                declaredExpanded = checked(declaredExpanded + entry.Length);
+                if (IsMediaEntry(entry.FullName))
+                {
+                    declaredMedia = checked(declaredMedia + entry.Length);
+                    if (declaredMedia > MaxMediaExpandedBytes)
+                        throw new InvalidDataException("Office package has ambiguous entries or exceeds 64 MiB expanded.");
+                }
+                else
+                {
+                    declaredExpanded = checked(declaredExpanded + entry.Length);
+                }
                 if (declaredExpanded > MaxPackageBytes || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                     || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
                     throw new InvalidDataException("Office package has ambiguous entries or exceeds 64 MiB expanded.");
@@ -126,10 +141,20 @@ internal static class OfficeDocumentExtractor
                 return string.Join('/', stack.Reverse());
             }
 
-            static bool IsXmlContentType(string? contentType) =>
-                !string.IsNullOrEmpty(contentType)
-                && (contentType.Contains("xml", StringComparison.OrdinalIgnoreCase)
-                    || contentType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase));
+            static bool IsXmlContentType(string? contentType)
+            {
+                if (string.IsNullOrWhiteSpace(contentType)) return false;
+                int semi = contentType.IndexOf(';');
+                ReadOnlySpan<char> mediaType = (semi >= 0 ? contentType.AsSpan(0, semi) : contentType.AsSpan()).Trim();
+                // Embedded SVG media (image/svg+xml) frequently carries W3C DOCTYPE headers and is never parsed as Office text.
+                if (mediaType.Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase)) return false;
+                // Binary OOXML MIME types such as application/vnd.openxmlformats-officedocument.oleObject contain "xml"
+                // inside "openxmlformats"; only true XML media types (+xml, /xml, or VML drawing XML) may enter XmlReader.
+                return mediaType.Equals("application/xml", StringComparison.OrdinalIgnoreCase)
+                    || mediaType.Equals("text/xml", StringComparison.OrdinalIgnoreCase)
+                    || mediaType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase)
+                    || mediaType.EndsWith("/vmlDrawing", StringComparison.OrdinalIgnoreCase);
+            }
 
             static bool IsKnownBinaryRelationshipType(string? relType) =>
                 !string.IsNullOrEmpty(relType)
@@ -137,6 +162,7 @@ internal static class OfficeDocumentExtractor
                     || relType.EndsWith("/audio", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/video", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/thumbnail", StringComparison.OrdinalIgnoreCase)
+                    || relType.EndsWith("/hdphoto", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/oleObject", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/package", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/printerSettings", StringComparison.OrdinalIgnoreCase)
@@ -145,19 +171,22 @@ internal static class OfficeDocumentExtractor
                     || relType.EndsWith("/customProperty", StringComparison.OrdinalIgnoreCase)
                     || relType.EndsWith("/media", StringComparison.OrdinalIgnoreCase));
 
+            var xmlOverrideTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var nonXmlOverrideTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var nonXmlDefaultExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             void ParseXmlEntry(ZipArchiveEntry entry, bool collectTargets)
             {
                 if (entry.Length > MaxXmlPartBytes) throw new InvalidDataException("Office XML part exceeds 8 MiB.");
                 using var bounded = new BoundedReadStream(entry.Open(), MaxXmlPartBytes, packageBudget);
-                using var reader = XmlReader.Create(bounded, new XmlReaderSettings
-                { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxXmlPartBytes });
+                using var scrubbed = new XmlControlScrubStream(bounded);
+                using var reader = XmlReader.Create(scrubbed, new XmlReaderSettings
+                { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxXmlPartBytes, CheckCharacters = false });
                 bool isContentTypes = collectTargets && entry.FullName.Equals("[Content_Types].xml", StringComparison.OrdinalIgnoreCase);
                 bool isRels = collectTargets && entry.FullName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
                 while (reader.Read())
                 {
-                    if (++nodes > 1_000_000 || reader.Depth > 128) throw new InvalidDataException("Office XML node/depth limit exceeded.");
+                    if (++nodes > 5_000_000 || reader.Depth > 128) throw new InvalidDataException("Office XML node/depth limit exceeded.");
                     if (nodes % 1024 == 0) token.ThrowIfCancellationRequested();
                     if (reader.NodeType != XmlNodeType.Element) continue;
                     if (isContentTypes)
@@ -166,14 +195,22 @@ internal static class OfficeDocumentExtractor
                         if (reader.LocalName == "Override" && reader.GetAttribute("PartName") is { Length: > 0 } partName)
                         {
                             var normalized = partName.TrimStart('/');
-                            if (IsXmlContentType(contentType)) xmlTargets.Add(normalized);
-                            else if (!string.IsNullOrEmpty(contentType)) nonXmlOverrideTargets.Add(normalized);
+                            if (IsXmlContentType(contentType))
+                            {
+                                xmlOverrideTargets.Add(normalized);
+                                xmlTargets.Add(normalized);
+                            }
+                            else if (!string.IsNullOrEmpty(contentType))
+                            {
+                                nonXmlOverrideTargets.Add(normalized);
+                            }
                         }
                         else if (reader.LocalName == "Default"
-                            && IsXmlContentType(contentType)
                             && reader.GetAttribute("Extension") is { Length: > 0 } extName)
                         {
-                            xmlExtensions.Add("." + extName.TrimStart('.'));
+                            var normalizedExt = "." + extName.TrimStart('.');
+                            if (IsXmlContentType(contentType)) xmlExtensions.Add(normalizedExt);
+                            else if (!string.IsNullOrEmpty(contentType)) nonXmlDefaultExtensions.Add(normalizedExt);
                         }
                     }
                     else if (isRels && reader.LocalName == "Relationship")
@@ -194,7 +231,9 @@ internal static class OfficeDocumentExtractor
                                 || relType.EndsWith("/header", StringComparison.OrdinalIgnoreCase)
                                 || relType.EndsWith("/footer", StringComparison.OrdinalIgnoreCase)
                                 || relType.EndsWith("/notesSlide", StringComparison.OrdinalIgnoreCase);
-                            if (isCoreXmlRel || !nonXmlOverrideTargets.Contains(resolved))
+                            bool isDeclaredBinary = nonXmlOverrideTargets.Contains(resolved)
+                                || (!xmlOverrideTargets.Contains(resolved) && nonXmlDefaultExtensions.Contains(Path.GetExtension(resolved)));
+                            if (isCoreXmlRel || !isDeclaredBinary)
                                 xmlTargets.Add(resolved);
                         }
                     }
@@ -215,20 +254,22 @@ internal static class OfficeDocumentExtractor
                 {
                     token.ThrowIfCancellationRequested();
                     if (entry.FullName.EndsWith('/')) continue; // ZIP directory entry
+                    if (IsMediaEntry(entry.FullName))
+                    {
+                        // Embedded media (images, SVG diagrams, audio/video) is never parsed as Office XML; enforce ratio guard only.
+                        if (entry.CompressedLength > 0 && entry.Length > 0 && entry.CompressedLength >= (entry.Length + 19L) / 20L)
+                            continue;
+                        long[] mediaBudget = [MaxMediaExpandedBytes];
+                        using var boundedMedia = new BoundedReadStream(entry.Open(), MaxMediaExpandedBytes, mediaBudget);
+                        while (boundedMedia.Read(drainBuffer, 0, drainBuffer.Length) > 0)
+                            token.ThrowIfCancellationRequested();
+                        continue;
+                    }
                     var ext = Path.GetExtension(entry.FullName);
                     bool isXmlPart = xmlExtensions.Contains(ext) || xmlTargets.Contains(entry.FullName);
                     if (isXmlPart)
                     {
                         ParseXmlEntry(entry, collectTargets: false);
-                    }
-                    else if ((entry.FullName.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
-                            || entry.FullName.StartsWith("xl/media/", StringComparison.OrdinalIgnoreCase)
-                            || entry.FullName.StartsWith("ppt/media/", StringComparison.OrdinalIgnoreCase))
-                        && entry.CompressedLength > 0 && entry.Length > 0
-                        && entry.CompressedLength >= (entry.Length + 19L) / 20L
-                        && packageBudget[0] >= entry.Length)
-                    {
-                        packageBudget[0] -= entry.Length;
                     }
                     else
                     {
@@ -248,10 +289,83 @@ internal static class OfficeDocumentExtractor
         stream.Position = 0;
     }
 
+    private static readonly Regex InvalidXmlControlOrCharRef = new(
+        @"[\x01-\x08\x0B\x0C\x0E-\x1F]|&#(?:x0*(?:[1-8BbCcEeFf]|1[0-9A-Fa-f])|0*(?:[1-8]|1[124-9]|2[0-9]|3[01]));",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant,
+        TimeSpan.FromSeconds(2));
+
+    private sealed class XmlControlScrubStream(Stream inner) : Stream
+    {
+        private int headerState; // 0 = undecided, 1 = verified XML start ('<' after optional BOM/ws), -1 = non-XML
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = inner.Read(buffer, offset, count);
+            if (n <= 0 || headerState < 0) return n;
+            int i = offset;
+            int end = offset + n;
+            if (headerState == 0)
+            {
+                // Allow optional UTF-8 BOM (EF BB BF) and XML whitespace before root '<'.
+                if (end - i >= 3 && buffer[i] == 0xEF && buffer[i + 1] == 0xBB && buffer[i + 2] == 0xBF) i += 3;
+                while (i < end && buffer[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') i++;
+                if (i < end)
+                {
+                    headerState = buffer[i] == (byte)'<' ? 1 : -1;
+                    if (headerState < 0) return n;
+                }
+            }
+            if (headerState == 1)
+            {
+                for (; i < end; i++)
+                {
+                    byte b = buffer[i];
+                    // Scrub non-NUL C0 control bytes (e.g. 0x0B/0x0C emitted by legacy Office converters); keep 0x00 invalid.
+                    if (b is (>= 0x01 and <= 0x08) or 0x0B or 0x0C or (>= 0x0E and <= 0x1F))
+                        buffer[i] = (byte)' ';
+                }
+            }
+            return n;
+        }
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+    }
+
+    private static TRoot? LoadRootLenient<TRoot>(OpenXmlPart part, Func<TRoot?> directAccessor, Func<string, TRoot> fromOuterXml)
+        where TRoot : OpenXmlPartRootElement
+    {
+        try
+        {
+            return directAccessor();
+        }
+        catch (XmlException)
+        {
+            using var rawStream = part.GetStream(FileMode.Open, FileAccess.Read);
+            using var reader = new StreamReader(rawStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            string rawXml = reader.ReadToEnd();
+            if (rawXml.Contains('\0')) throw;
+            string sanitized = InvalidXmlControlOrCharRef.Replace(rawXml, " ").TrimStart();
+            if (sanitized.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase))
+            {
+                int piEnd = sanitized.IndexOf("?>", StringComparison.Ordinal);
+                if (piEnd >= 0) sanitized = sanitized[(piEnd + 2)..].TrimStart();
+            }
+            return fromOuterXml(sanitized);
+        }
+    }
+
     private static void ReadWord(WordprocessingDocument document, DocumentExtractionOptions options, Collector output)
     {
         var main = document.MainDocumentPart ?? throw new InvalidDataException("DOCX has no main document part.");
-        var body = main.Document?.Body ?? throw new InvalidDataException("DOCX has no body.");
+        var docRoot = LoadRootLenient(main, () => main.Document, xml => new W.Document(xml));
+        var body = docRoot?.Body ?? throw new InvalidDataException("DOCX has no body.");
         WordPart(body, "body", output);
         if (options.IncludeWordHeadersFooters)
         {
@@ -356,7 +470,8 @@ internal static class OfficeDocumentExtractor
             if (slideId.RelationshipId?.Value is not { } id || presentation.GetPartById(id) is not SlidePart slide)
                 throw new InvalidDataException("PPTX slide relationship is invalid.");
             var location = new SourceLocation("slide", Page: number);
-            var slideRoot = slide.Slide ?? throw new InvalidDataException("PPTX slide has no XML root.");
+            var slideRoot = LoadRootLenient(slide, () => slide.Slide, xml => new P.Slide(xml))
+                ?? throw new InvalidDataException("PPTX slide has no XML root.");
             var bodyBuffer = new StringBuilder();
             void FlushSlideBody(SourceLocation loc, int slideNum)
             {
@@ -401,7 +516,7 @@ internal static class OfficeDocumentExtractor
                 }
             }
             FlushSlideBody(location, number);
-            if (slide.NotesSlidePart?.NotesSlide is { } notes)
+            if (slide.NotesSlidePart is { } notesPart && LoadRootLenient(notesPart, () => notesPart.NotesSlide, xml => new P.NotesSlide(xml)) is { } notes)
             {
                 var notesBuffer = new StringBuilder();
                 void FlushSlideNotes(SourceLocation loc, int slideNum)
@@ -435,7 +550,10 @@ internal static class OfficeDocumentExtractor
     private static void ReadSheets(SpreadsheetDocument document, Collector output)
     {
         var book = document.WorkbookPart ?? throw new InvalidDataException("XLSX has no workbook part.");
-        var strings = book.SharedStringTablePart?.SharedStringTable?.Elements<S.SharedStringItem>().Select(s => s.InnerText).ToArray() ?? [];
+        var sstRoot = book.SharedStringTablePart is { } sstPart
+            ? LoadRootLenient(sstPart, () => sstPart.SharedStringTable, xml => new S.SharedStringTable(xml))
+            : null;
+        var strings = sstRoot?.Elements<S.SharedStringItem>().Select(s => s.InnerText).ToArray() ?? [];
         if (strings.Length > 200000) throw new InvalidDataException("XLSX shared string count exceeds limit.");
         var workbook = book.Workbook ?? throw new InvalidDataException("XLSX has no workbook XML.");
         bool date1904 = workbook.WorkbookProperties?.Date1904?.Value == true;
@@ -445,23 +563,49 @@ internal static class OfficeDocumentExtractor
             if (output.Full) break;
             if (sheet.State?.Value == S.SheetStateValues.Hidden || sheet.State?.Value == S.SheetStateValues.VeryHidden)
             { output.Omit("Hidden worksheets were not indexed."); continue; }
-            if (sheet.Id?.Value is not { } id || book.GetPartById(id) is not WorksheetPart worksheet)
-                throw new InvalidDataException("XLSX worksheet relationship is invalid.");
+            if (sheet.Id?.Value is not { } id)
+            {
+                output.Omit("XLSX contained a worksheet with missing relationship id; remaining sheets indexed.");
+                continue;
+            }
+            WorksheetPart worksheet;
+            try
+            {
+                if (book.GetPartById(id) is not WorksheetPart resolvedSheet)
+                {
+                    output.Omit("XLSX contained a non-worksheet sheet relationship; remaining sheets indexed.");
+                    continue;
+                }
+                worksheet = resolvedSheet;
+            }
+            catch (Exception ex) when (ex is ArgumentOutOfRangeException or InvalidOperationException or OpenXmlPackageException)
+            {
+                output.Omit("XLSX referenced a missing or corrupt worksheet part; remaining sheets indexed.");
+                continue;
+            }
             var name = sheet.Name?.Value ?? throw new InvalidDataException("XLSX sheet has no name.");
             Dictionary<int, string> headers = [];
             int inferredRow = 0;
-            var sheetRoot = worksheet.Worksheet ?? throw new InvalidDataException("XLSX worksheet has no XML root.");
+            var sheetRoot = LoadRootLenient(worksheet, () => worksheet.Worksheet, xml => new S.Worksheet(xml))
+                ?? throw new InvalidDataException("XLSX worksheet has no XML root.");
             const int CoalesceSheetChars = 800;
             const int CoalesceSheetRows = 16;
+            const int MaxIndividualFieldedRowsPerSheet = 128;
             var plainBuffer = new StringBuilder();
+            var plainFields = new List<SearchField>();
+            var plainFieldKeys = new HashSet<string>(StringComparer.Ordinal);
             int plainRowFirst = 0, plainRowLast = 0, plainMinCol = int.MaxValue, plainMaxCol = 0, plainRowCount = 0;
+            int fieldedRowsEmitted = 0;
 
             void FlushPlainRows()
             {
-                if (plainRowCount == 0 || output.Full) { plainBuffer.Clear(); plainRowCount = 0; return; }
+                if (plainRowCount == 0 || output.Full) { plainBuffer.Clear(); plainFields.Clear(); plainFieldKeys.Clear(); plainRowCount = 0; return; }
                 var range = $"{ColumnName(plainMinCol)}{plainRowFirst}:{ColumnName(plainMaxCol)}{plainRowLast}";
-                output.Add(plainBuffer.ToString(), new(new("sheet", Sheet: name, Range: range), "table", null), "cells", plainRowFirst, plainRowLast);
+                IReadOnlyList<SearchField>? mergedFields = plainFields.Count > 0 ? plainFields.ToArray() : null;
+                output.Add(plainBuffer.ToString(), new(new("sheet", Sheet: name, Range: range), "table", mergedFields), "cells", plainRowFirst, plainRowLast);
                 plainBuffer.Clear();
+                plainFields.Clear();
+                plainFieldKeys.Clear();
                 plainRowFirst = 0;
                 plainRowLast = 0;
                 plainMinCol = int.MaxValue;
@@ -503,8 +647,9 @@ internal static class OfficeDocumentExtractor
                 int firstCol = cells.Keys.First();
                 int lastCol = cells.Keys.Last();
                 bool hasStructuredFields = fields.Count > 0 || DocumentSearchQuery.FieldsFromText(text).Count > 0;
-                if (hasStructuredFields)
+                if (hasStructuredFields && fieldedRowsEmitted < MaxIndividualFieldedRowsPerSheet)
                 {
+                    fieldedRowsEmitted++;
                     FlushPlainRows();
                     var range = $"{ColumnName(firstCol)}{rowIndex}:{ColumnName(lastCol)}{rowIndex}";
                     output.Add(text, new(new("sheet", Sheet: name, Range: range), "table", fields), "cells", rowIndex);
@@ -521,6 +666,15 @@ internal static class OfficeDocumentExtractor
                     plainMaxCol = Math.Max(plainMaxCol, lastCol);
                     plainRowCount++;
                     plainBuffer.Append(text);
+                    if (fields.Count > 0 && plainFields.Count < 64)
+                    {
+                        foreach (var f in fields)
+                        {
+                            if (plainFields.Count >= 64) break;
+                            if (plainFieldKeys.Add($"{f.Name}\0{f.Value}"))
+                                plainFields.Add(f);
+                        }
+                    }
                 }
             }
             FlushPlainRows();
@@ -537,7 +691,10 @@ internal static class OfficeDocumentExtractor
         if (cell.DataType?.Value == S.CellValues.SharedString)
         {
             if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var index) || index < 0 || index >= strings.Length)
-                throw new InvalidDataException("Invalid XLSX shared-string index.");
+            {
+                output.Omit("XLSX contained an out-of-range shared-string index; cell omitted.");
+                return "";
+            }
             return strings[index];
         }
         if (cell.DataType?.Value == S.CellValues.InlineString) return cell.InlineString?.InnerText ?? "";

@@ -203,7 +203,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (mode != SqliteOpenMode.ReadOnly)
                     Execute(db, null, "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;");
                 else
-                    Execute(db, null, "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768; PRAGMA mmap_size=268435456;");
+                    Execute(db, null, "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768; PRAGMA mmap_size=0;");
             }
             catch (SqliteException) { }
             // Query-only collation: Windows ordinal path casing without changing the on-disk tokenizer or indexes.
@@ -915,6 +915,67 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }, cancellationToken);
     }
 
+    public Task<int> PurgeExcludedExtensionsAsync(IReadOnlySet<string> normalizedExtensions, CancellationToken cancellationToken = default)
+    {
+        if (normalizedExtensions is null || normalizedExtensions.Count == 0)
+            return Task.FromResult(0);
+        return RunAsync(() =>
+        {
+            int deletedCount = 0;
+            Write(cancellationToken, (db, tx) =>
+            {
+                var deletedFilePaths = new List<string>();
+                using (var cmd = Command(db, tx, "SELECT path FROM files"))
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var path = reader.GetString(0);
+                        if (SkipTypesPolicy.MatchesPath(path, normalizedExtensions))
+                            deletedFilePaths.Add(path);
+                    }
+                }
+                foreach (var path in deletedFilePaths)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    DeleteFileInternal(db, tx, path);
+                }
+
+                var deletedTaskPaths = new List<string>();
+                using (var cmd = Command(db, tx, "SELECT path FROM index_tasks"))
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var path = reader.GetString(0);
+                        if (SkipTypesPolicy.MatchesPath(path, normalizedExtensions))
+                            deletedTaskPaths.Add(path);
+                    }
+                }
+                if (deletedTaskPaths.Count > 0)
+                {
+                    using var delCmd = db.CreateCommand();
+                    delCmd.Transaction = tx;
+                    delCmd.CommandText = "DELETE FROM index_tasks WHERE path=$path";
+                    var pPath = delCmd.Parameters.Add("$path", SqliteType.Text);
+                    delCmd.Prepare();
+                    foreach (var taskPath in deletedTaskPaths)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        pPath.Value = taskPath;
+                        delCmd.ExecuteNonQuery();
+                    }
+                }
+
+                deletedCount = deletedFilePaths.Count;
+                return deletedFilePaths;
+            }, VectorEffect.None, invalidatesLexical: false);
+            return deletedCount;
+        }, cancellationToken);
+    }
+
     private static void DeleteFileInternal(SqliteConnection db, SqliteTransaction tx, string path)
     {
         Execute(db, tx, "DELETE FROM fts WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path); DELETE FROM fts_seg WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path); DELETE FROM files WHERE path=$path;", ("$path", path));
@@ -1494,6 +1555,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             });
         }, cancellationToken);
     }
+
+    public Task ClearUsnCheckpointsAsync(CancellationToken cancellationToken = default) =>
+        RunAsync(() =>
+        {
+            Write(cancellationToken, (db, tx) => Execute(db, tx, "DELETE FROM usn_checkpoints"), VectorEffect.None);
+            return 0;
+        }, cancellationToken);
 
     public Task<string?> GetMetaAsync(string key, CancellationToken cancellationToken = default)
     {
@@ -2368,9 +2436,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 ct.ThrowIfCancellationRequested();
                 if (matchedAnchorsByFile.TryGetValue(file.Id, out var matchedSources))
                 {
+                    var seenUnits = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var source in matchedSources)
                     {
                         if (result.Count >= channelLimit) break;
+                        var loc = source.Location;
+                        string unit = loc.Type is "text" or "image"
+                            ? "file"
+                            : $"{loc.Type}:{loc.Page}:{loc.Paragraph}:{loc.Sheet}:{loc.Range}:{loc.Part}";
+                        if (!seenUnits.Add(unit)) continue;
                         result.Add((file, new IndexSegment("chunk", "none", source.Location.Page ?? source.Location.Paragraph, null, null, Source: source)));
                     }
                 }
@@ -2641,7 +2715,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         if (patterns.Length == 0 && segPatterns.Length == 0) return [];
         int termCount = patterns.Length + segPatterns.Length;
         string scope = " AND ($kind IS NULL OR f.kind=$kind) AND ($root IS NULL OR replace(f.path,char(92),'/')=$root COLLATE WINSIGHT_PATH OR substr(replace(f.path,char(92),'/'),1,length($prefix))=$prefix COLLATE WINSIGHT_PATH)";
-        string maskSql = "CASE WHEN $literals='[]' THEN 0 ELSE WINSIGHT_LITERAL_MASK(coalesce(fts.body,fts.original),f.path,$literals) END";
+        string maskSql = "CASE WHEN $literals='[]' THEN 0 ELSE WINSIGHT_LITERAL_MASK(s.excerpt,f.path,$literals) END";
         string? normalizedRoot = root?.Replace('\\', '/').TrimEnd('/');
         var candidateIndexByKey = new Dictionary<(long File, string Unit), int>();
         var candidateList = new List<(long File, string Unit, long Segment, double Rank, long Mask, ulong TermMask, int BestSegMatches, int BestLitMatches)>();
@@ -2657,7 +2731,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             : needAnchors ? "f.info" : needInfo ? "json_extract(f.info,'$.indexRoot')" : "NULL";
         var rootJsonCache = needInfo && !needAnchors ? new Dictionary<string, string>(StringComparer.Ordinal) : null;
         bool hasCovering = !needInfo && Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('ix_segments_meta','ix_files_meta')")) == 2;
-        string segJoinHint = hasCovering ? " INDEXED BY ix_segments_meta" : "";
+        string segJoinHint = hasCovering && literals.Length == 0 ? " INDEXED BY ix_segments_meta" : "";
         string fileJoinHint = hasCovering ? " INDEXED BY ix_files_meta" : "";
         string fileJoinClause = needFileJoin
             ? " JOIN files f" + fileJoinHint + " ON f.id=s.file" + (joinFileAnchors ? " LEFT JOIN file_anchors fa ON fa.file_id=f.id" : "")
@@ -2763,9 +2837,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         else if (segPatterns.Length > 1 && patterns.Length == 0 && segPatterns.Length <= 8)
         {
-            string join = literals.Length == 0 ? "" : " JOIN fts ON fts.rowid=s.id";
             using var andCmd = Command(db, tx, "SELECT s.file,s.id,bm25(fts_seg)," + pathCol + "," + infoCol + ",s.kind,s.loc,s.loc_end," + ftsMaskSql + " FROM fts_seg " +
-                "JOIN segments s" + segJoinHint + " ON s.id=fts_seg.rowid" + join + fileJoinClause + " WHERE fts_seg MATCH $q" + whereScope + " ORDER BY bm25(fts_seg) LIMIT $cap",
+                "JOIN segments s" + segJoinHint + " ON s.id=fts_seg.rowid" + fileJoinClause + " WHERE fts_seg MATCH $q" + whereScope + " ORDER BY bm25(fts_seg) LIMIT $cap",
                 ("$literals", literalJson), ("$q", string.Join(" ", segPatterns)), ("$kind", kind), ("$root", normalizedRoot), ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"), ("$cap", candCap));
             using var andRows = andCmd.ExecuteReader();
             ulong allMask = (1UL << segPatterns.Length) - 1;
@@ -2783,10 +2856,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         if (!usedAndFastPath && segPatterns.Length > 0)
         {
-            // fts_seg holds jieba index-mode tokens with real term frequency; the literal-mask column needs the fts row.
-            string join = literals.Length == 0 ? "" : " JOIN fts ON fts.rowid=s.id";
+            // fts_seg holds jieba index-mode tokens with real term frequency; literal mask reads segments.excerpt directly.
             using var cmd = Command(db, tx, "SELECT s.file,s.id,bm25(fts_seg)," + pathCol + "," + infoCol + ",s.kind,s.loc,s.loc_end," + ftsMaskSql + " FROM fts_seg " +
-                "JOIN segments s" + segJoinHint + " ON s.id=fts_seg.rowid" + join + fileJoinClause + " WHERE fts_seg MATCH $q" + whereScope + " ORDER BY bm25(fts_seg) LIMIT $cap",
+                "JOIN segments s" + segJoinHint + " ON s.id=fts_seg.rowid" + fileJoinClause + " WHERE fts_seg MATCH $q" + whereScope + " ORDER BY bm25(fts_seg) LIMIT $cap",
                 ("$literals", literalJson), ("$q", string.Join(" OR ", segPatterns)), ("$kind", kind), ("$root", normalizedRoot), ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"), ("$cap", candCap));
             using var rows = cmd.ExecuteReader();
             ulong segKnownMask = segPatterns.Length == 1 ? (patterns.Length < 64 ? 1UL << patterns.Length : 1UL << 63) : 0UL;
@@ -3298,6 +3370,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             if (!writable || connection == null) return 0;
             long pagesBefore = Convert.ToInt64(Scalar(connection, null, "PRAGMA page_count"));
             long freelistBefore = Convert.ToInt64(Scalar(connection, null, "PRAGMA freelist_count"));
+            bool migratedFts = false;
             bool migratedFtsSeg = false;
             Write(cancellationToken, (db, tx) =>
             {
@@ -3336,8 +3409,20 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     }
                 }
 
-                if (Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 1)
+                if (Scalar(db, tx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='fts'") is string ftsSql &&
+                    !ftsSql.Contains("content=''", StringComparison.OrdinalIgnoreCase) &&
+                    Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 1)
+                {
+                    Execute(db, tx, $"CREATE VIRTUAL TABLE fts_new USING fts5(name,body,original UNINDEXED,content='',contentless_delete=1,tokenize=\"{Tokenizer}\")");
+                    Execute(db, tx, "INSERT INTO fts_new(rowid, name, body, original) SELECT id, c0, c1, NULL FROM fts_content WHERE c0 IS NOT NULL OR c1 IS NOT NULL");
+                    Execute(db, tx, "DROP TABLE fts");
+                    Execute(db, tx, "ALTER TABLE fts_new RENAME TO fts");
+                    migratedFts = true;
+                }
+                else if (Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 1)
+                {
                     Execute(db, tx, "UPDATE fts_content SET c2 = NULL WHERE c2 IS NOT NULL");
+                }
 
                 if (Scalar(db, tx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='fts_seg'") is string ftsSegSql &&
                     !ftsSegSql.Contains("content=''", StringComparison.OrdinalIgnoreCase) &&
@@ -3449,7 +3534,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 Execute(db, tx, "INSERT INTO fts(fts) VALUES('optimize')");
                 Execute(db, tx, "INSERT INTO fts_seg(fts_seg) VALUES('optimize')");
                 return [];
-            }, VectorEffect.All, invalidatesLexical: migratedFtsSeg);
+            }, VectorEffect.All, invalidatesLexical: migratedFts || migratedFtsSeg);
 
             // Full VACUUM repacks partially-empty B-tree pages left behind by in-place vec/c2/info updates,
             // which PRAGMA incremental_vacuum alone cannot compact. Acquire reader gates in canonical lock order
@@ -3466,11 +3551,20 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 {
                     try { if (File.Exists(DatabasePath + ".vecbin")) File.Delete(DatabasePath + ".vecbin"); } catch { }
                 }
+                // Release writer CreateFileMapping view before VACUUM so Windows NTFS allows SetEndOfFile truncation.
+                try { Execute(connection, null, "PRAGMA mmap_size=0;"); } catch (SqliteException) { }
+                try { if (readConnection != null) Execute(readConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+                try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+                Execute(connection, null, "PRAGMA wal_checkpoint(TRUNCATE);");
                 Execute(connection, null, "VACUUM;");
                 Execute(connection, null, "PRAGMA wal_checkpoint(TRUNCATE);");
             }
             finally
             {
+                if (!disposed && connection != null)
+                {
+                    try { Execute(connection, null, "PRAGMA mmap_size=268435456;"); } catch (SqliteException) { }
+                }
                 if (auxAcquired) auxReadGate.Release();
                 if (readAcquired) readGate.Release();
             }
@@ -3529,6 +3623,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             .Replace(FilePolicy.SampledInlineBackfillDetail, "", StringComparison.Ordinal)
             .Replace(FilePolicy.Legacy16SampledInlineBackfillDetail, "", StringComparison.Ordinal)
             .Replace(FilePolicy.LegacySampledInlineBackfillDetail, "", StringComparison.Ordinal)
+            .Replace(FilePolicy.DeferredBackfillOnlyDetail, "", StringComparison.Ordinal)
             .Replace(FilePolicy.SemanticUnavailableDetail, "", StringComparison.Ordinal);
         if (allSegmentsEmbedded)
         {
@@ -3626,12 +3721,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (affectedFiles.Count > 0)
                 {
                     var fidsJson = JsonSerializer.Serialize(affectedFiles);
-                    bool hasPendingIndex = Convert.ToInt64(Scalar(db, tx,
-                        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='ix_segments_pending_vec'")) == 1;
-                    string pendingHint = hasPendingIndex ? " INDEXED BY ix_segments_pending_vec" : "";
                     var stillPendingFiles = new HashSet<long>();
                     using (var pendingCmd = Command(db, tx,
-                        $"SELECT file FROM segments{pendingHint} WHERE file IN (SELECT value FROM json_each($fids)) AND vec IS NULL AND {EmbeddableSegmentPredicate} GROUP BY file",
+                        $"SELECT DISTINCT file FROM segments WHERE file IN (SELECT value FROM json_each($fids)) AND vec IS NULL AND {EmbeddableSegmentPredicate}",
                         ("$fids", fidsJson)))
                     using (var pendingRows = pendingCmd.ExecuteReader())
                     {
@@ -3690,6 +3782,27 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }, cancellationToken);
     }
 
+    public Task<bool> RefreshVecBinAsync(CancellationToken cancellationToken = default)
+    {
+        if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
+            return Task.FromResult(false);
+        return RunReadAsync(() =>
+        {
+            if (!writable || connection is null || string.IsNullOrEmpty(DatabasePath))
+                return false;
+            string vecBinPath = DatabasePath + ".vecbin";
+            return ReadOnReader(cancellationToken, (db, tx) =>
+            {
+                string? profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+                if (string.IsNullOrWhiteSpace(profile))
+                    return false;
+                var built = BuildCompactVectorIndex(db, tx, cancellationToken, vecBinPath: vecBinPath, profileId: profile, writable: true, allowLoadVecBin: false);
+                built.ReleaseMmap();
+                return File.Exists(vecBinPath);
+            });
+        }, cancellationToken);
+    }
+
     public async ValueTask DisposeAsync()
     {
         await gate.WaitAsync().ConfigureAwait(false);
@@ -3744,7 +3857,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         CREATE INDEX ix_segments_embeddable ON segments(id) WHERE {{EmbeddableSegmentPredicate}};
         CREATE INDEX ix_segments_pending_vec ON segments(id, file, kind) WHERE vec IS NULL AND {{EmbeddableSegmentPredicate}};
         CREATE TABLE file_anchors(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, anchors_json TEXT NOT NULL);
-        CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED,tokenize="{{Tokenizer}}");
+        CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED,content='',contentless_delete=1,tokenize="{{Tokenizer}}");
         CREATE VIRTUAL TABLE fts_seg USING fts5(tokens,content='',contentless_delete=1,tokenize="unicode61 remove_diacritics 2");
         CREATE TABLE IF NOT EXISTS index_tasks (path TEXT PRIMARY KEY,root TEXT NOT NULL,code INTEGER NOT NULL,kind TEXT NOT NULL,tombstone TEXT,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,due_utc TEXT NOT NULL,seen_utc TEXT NOT NULL,reason TEXT);
         CREATE INDEX IF NOT EXISTS ix_index_tasks_due ON index_tasks(state, due_utc);

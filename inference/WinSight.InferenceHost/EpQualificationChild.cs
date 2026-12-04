@@ -203,30 +203,11 @@ internal static class EpQualificationChild
             && (!expectedRows.HasValue || result.Shape[0] == expectedRows.Value);
     }
 
-    internal static bool HasComputePlacement(string trace, string name)
-    {
-        using var document = JsonDocument.Parse(File.ReadAllText(trace));
-        foreach (var node in document.RootElement.EnumerateArray())
-        {
-            if (!node.TryGetProperty("args", out var args) || !args.TryGetProperty("provider", out var provider)
-                || !args.TryGetProperty("op_name", out var operation)) continue;
-            var providerStr = provider.GetString() ?? "";
-            if (!MatchesProvider(providerStr, name)) continue;
-            var op = operation.GetString() ?? "";
-            if (!string.IsNullOrWhiteSpace(op) && !new[] { "Memcpy", "Identity", "Cast", "Shape", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Gather" }
-                .Any(prefix => op.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) return true;
-        }
-        return false;
-    }
+    internal static bool HasComputePlacement(string trace, string name) =>
+        EpPlacementPolicy.HasComputePlacement(trace, name);
 
-    internal static bool MatchesProvider(string traceProvider, string targetEp)
-    {
-        if (string.Equals(traceProvider, targetEp, StringComparison.OrdinalIgnoreCase)) return true;
-        if ((targetEp.Contains("DirectML", StringComparison.OrdinalIgnoreCase) || targetEp.Contains("Dml", StringComparison.OrdinalIgnoreCase))
-            && (traceProvider.Contains("DirectML", StringComparison.OrdinalIgnoreCase) || traceProvider.Contains("Dml", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        return false;
-    }
+    internal static bool MatchesProvider(string traceProvider, string targetEp) =>
+        EpPlacementPolicy.MatchesProvider(traceProvider, targetEp);
 
     internal static GraphResult Execute(InferenceSession session, NamedOnnxValue[] inputs, string output, RunOptions? options = null)
     {

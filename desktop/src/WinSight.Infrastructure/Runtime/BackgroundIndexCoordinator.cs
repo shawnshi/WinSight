@@ -116,11 +116,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         this.policyPoll = policyPoll ?? TimeSpan.FromSeconds(30);
         this.releaseCaches = releaseCaches;
         this.indexPaths = indexPaths;
-        var skipExtensions = (settings.SkipTypes ?? [])
-            .SelectMany(s => s.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            .Select(s => s.TrimStart('*', '.'))
-            .Where(s => !string.IsNullOrWhiteSpace(s))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var skipExtensions = SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
         var docExcluded = (settings.Skipped ?? []).Concat(this.ignoredRoots).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var codeExcluded = (settings.CodeSkipped ?? []).Concat(this.ignoredRoots).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var effectiveReconcile = reconcile ?? TimeSpan.FromMinutes(15);
@@ -137,8 +133,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
             ? new IncrementalIndexQueue(codeRepository, indexPaths, onError, reconcileInterval: effectiveReconcile)
             {
                 AuthorizedRoots = settings.CodeFolders,
-                ExcludedRoots = codeExcluded,
-                SkipExtensions = skipExtensions
+                ExcludedRoots = codeExcluded
             }
             : null;
         if (hostSignals != null)

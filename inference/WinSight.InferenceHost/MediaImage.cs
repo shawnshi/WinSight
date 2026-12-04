@@ -2,6 +2,8 @@ namespace WinSight.InferenceHost;
 
 internal static class MediaImage
 {
+    private static readonly float[] ByteToNormFloat = Enumerable.Range(0, 256).Select(i => (float)(i * (1.0 / 255))).ToArray();
+
     internal static VisionInputs Load(string path, int softTokens)
     {
         // Bound tensor allocation; 140 is used for video, 280 for still images in the pinned profile.
@@ -39,8 +41,9 @@ internal static class MediaImage
                     for (int dx = 0; dx < 16; ++dx)
                     {
                         int src = ((row * 16 + dy) * width + col * 16 + dx) * 3;
-                        for (int c = 0; c < 3; ++c)
-                            pixels[dest++] = (float)(image.Data[src + c] * (1.0 / 255));
+                        pixels[dest++] = ByteToNormFloat[image.Data[src]];
+                        pixels[dest++] = ByteToNormFloat[image.Data[src + 1]];
+                        pixels[dest++] = ByteToNormFloat[image.Data[src + 2]];
                     }
             }
         return new VisionInputs(pixels, positions, maxPatches);

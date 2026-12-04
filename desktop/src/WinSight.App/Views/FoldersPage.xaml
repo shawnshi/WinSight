@@ -28,6 +28,12 @@
                     </SelectorBar>
                 </Grid>
 
+                <!-- Status Notice -->
+                <InfoBar IsOpen="{x:Bind HasStatus(ViewModel.StatusMessage), Mode=OneWay}"
+                         Severity="Informational"
+                         Message="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
+                         IsClosable="False"/>
+
                 <!-- Primary Card: Indexed Folders Section (Supports Drag & Drop) -->
                 <Border Style="{StaticResource WsCardStyle}"
                         AllowDrop="True" DragOver="OnFoldersDragOver" Drop="OnFoldersDrop">
@@ -174,7 +180,7 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="NewExtBox" PlaceholderText="输入要忽略的扩展名，如 .tmp, .bak, .log…"/>
+                                <TextBox x:Name="NewExtBox" PlaceholderText="输入要忽略的扩展名，如 .tmp, .bak, .log…" KeyDown="OnNewExtBoxKeyDown"/>
                                 <Button Grid.Column="1" Content="添加扩展名" CornerRadius="6" Click="OnAddSkipTypeClick"/>
                             </Grid>
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -208,12 +214,6 @@
                         </StackPanel>
                     </StackPanel>
                 </Border>
-
-                <!-- Status Notice -->
-                <InfoBar IsOpen="{x:Bind HasStatus(ViewModel.StatusMessage), Mode=OneWay}"
-                         Severity="Informational"
-                         Message="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
-                         IsClosable="False"/>
             </StackPanel>
         </ContentControl>
     </ScrollViewer>

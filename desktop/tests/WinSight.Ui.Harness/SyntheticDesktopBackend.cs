@@ -18,6 +18,7 @@ public sealed class SyntheticDesktopBackend : IDesktopBackend
     public Func<SearchRequest,CancellationToken,Task<SearchResponse>>? SearchHandler { get; set; }
     public int LoadSettingsCount { get; private set; }
     public Func<CancellationToken, Task<AppSettings>>? LoadSettingsHandler { get; set; }
+    public Func<AppSettings, CancellationToken, Task>? SaveSettingsHandler { get; set; }
     public Func<SearchHit,CancellationToken,Task<ISourcePreview>>? PreviewHandler {get;set;}
     public Func<SearchHit,CancellationToken,Task<SourceNavigationResult>>? NavigationHandler {get;set;}
     public Task<ISourcePreview> PreviewSourceAsync(SearchHit hit,bool code=false,CancellationToken cancellationToken=default)=>PreviewHandler?.Invoke(hit,cancellationToken)??Task.FromException<ISourcePreview>(new NotSupportedException("Synthetic preview not configured."));
@@ -121,9 +122,11 @@ public sealed class SyntheticDesktopBackend : IDesktopBackend
             : Task.FromResult(DeepClone(settings));
     }
 
-    public Task SaveSettingsAsync(AppSettings updated, CancellationToken cancellationToken = default)
+    public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cancellationToken = default)
     {
         SaveSettingsCount++;
+        if (SaveSettingsHandler is not null)
+            await SaveSettingsHandler(updated, cancellationToken);
 
         // NM-UI-06: Real CAS (Compare-And-Swap) revision validation
         if (updated.Revision != settings.Revision)
@@ -134,7 +137,6 @@ public sealed class SyntheticDesktopBackend : IDesktopBackend
 
         updated.Revision = settings.Revision + 1;
         settings = DeepClone(updated);
-        return Task.CompletedTask;
     }
 
     public Task<SearchResponse> SearchAsync(SearchRequest request, CancellationToken cancellationToken = default)

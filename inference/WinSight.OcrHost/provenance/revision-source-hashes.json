@@ -16,8 +16,8 @@
   },
   {
     "file": "OcrUtils.cs",
-    "sha256": "72e4f61070e2b4b02dcd48b07d71817f0a7464676db564aa967771d301bc0d0c",
-    "modified": false
+    "sha256": "a729cf4dbae74fcd2cdb86d2b5b45feba4fb4f195212e15c3fa89c3e5cb6f398",
+    "modified": true
   },
   {
     "file": "OrtRun.cs",
@@ -36,8 +36,8 @@
   },
   {
     "file": "RapidOcr.cs",
-    "sha256": "0d1c32c5b1fcce8bcd67c9a342b52c7bc2580c2f8b105958d034543dd33fc49a",
-    "modified": false
+    "sha256": "668fe0a815be68e4d557ed7aa6f7c24efdbf7e2ef399a5dbc3efd9fc5c12d07a",
+    "modified": true
   },
   {
     "file": "RapidOcrModelSet.cs",
@@ -51,12 +51,12 @@
   },
   {
     "file": "ScaleParam.cs",
-    "sha256": "0bd6c881f335e4dbe18646c2b19255c0b3fec25045dc110b892dec62f2a53b53",
-    "modified": false
+    "sha256": "32f72593e186ae61cf4ec53674ffee72e9b162d11d3dd51ede09db34dcf705f0",
+    "modified": true
   },
   {
     "file": "TextClassifier.cs",
-    "sha256": "dfd0814506e368572f9aa204110b417c48934c2bcda8078091280fcd302c89dd",
+    "sha256": "c94388bda388be182d429a0beb5f2d691a396880a925db96cb0f37754bd57808",
     "modified": true
   },
   {
@@ -66,7 +66,7 @@
   },
   {
     "file": "TextRecognizer.cs",
-    "sha256": "91e8378e09490ec9d73b2e1832f922c55410d3e16df5005c83c6e42cfddc2194",
+    "sha256": "f3ce3854e12f1309e745130c41cd1f89522f4f55ac50ea4dce552966ce60a5e2",
     "modified": true
   },
   {

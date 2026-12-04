@@ -134,7 +134,7 @@ class NativeSourceTests(unittest.TestCase):
         self.assertEqual(fork.findtext(".//Version"), "4.2.0-winsight.1")
         records = json.loads((base / "provenance/revision-source-hashes.json").read_text(encoding="utf-8"))
         self.assertEqual({row["file"] for row in records if row["modified"]},
-                         {"TextRecognizer.cs", "TextDetector.cs", "TextClassifier.cs"})
+                         {"OcrUtils.cs", "RapidOcr.cs", "ScaleParam.cs", "TextRecognizer.cs", "TextDetector.cs", "TextClassifier.cs"})
         self.assertTrue((base / "vendor/RapidOcrNet/LICENSE.txt").is_file())
         self.assertTrue((base / "vendor/RapidOcrNet/NOTICE").is_file())
         bridge = (ROOT / "inference/WinSight.InferenceHost/IsolatedOcr.cs").read_text(encoding="utf-8")

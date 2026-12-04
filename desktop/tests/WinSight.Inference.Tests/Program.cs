@@ -446,6 +446,58 @@ await Test("PHASE3-AUDIO-STATIC-WINDOW-MASK", () =>
     Check(staticFeats.Skip(validFrames * 128).All(v => v == 0f), "Padded tail audio features must be zeroed.");
     return Task.CompletedTask;
 });
+await Test("PHASE3-AUDIO-STATIC-FUSION-INPUTS", () =>
+{
+    var seqIds = new long[MediaAudio.StaticAudioSeqLen];
+    var mask = new long[MediaAudio.StaticAudioSeqLen];
+    var staticFeats = new float[MediaAudio.StaticAudioSlots * MediaAudio.AudioFeatureDim];
+
+    void FillDirty()
+    {
+        Array.Fill(seqIds, -99L);
+        Array.Fill(mask, -1L);
+        Array.Fill(staticFeats, 99f);
+    }
+
+    // 1. 短音频 (~5s -> 125 帧/特征行)：应填充 125 个 <|audio|> token，序列总有效长度 129，尾部与 250 行特征槽清零
+    FillDirty();
+    var shortRows = new float[125 * MediaAudio.AudioFeatureDim];
+    for (int i = 0; i < shortRows.Length; i++) shortRows[i] = 0.5f;
+    int shortValid = MediaAudio.PrepareStaticAudioFusionInputs(shortRows, seqIds, mask, staticFeats);
+    Check(shortValid == 125, $"Expected 125 valid rows, got {shortValid}.");
+    Check(seqIds[0] == 2 && seqIds[1] == 256000, "Audio fusion BOS/<|audio> header mismatch.");
+    Check(seqIds.Skip(2).Take(125).All(id => id == 258881), "Short audio must inject 125 <|audio|> tokens.");
+    Check(seqIds[127] == 258883 && seqIds[128] == 1, "Short audio <audio|>/<eos> trailer mismatch.");
+    Check(seqIds.Skip(129).All(id => id == 0), "Short audio padded seqIds tail must be zero.");
+    Check(mask.Take(129).All(m => m == 1) && mask.Skip(129).All(m => m == 0), "Short audio attention mask mismatch.");
+    Check(staticFeats.Take(shortRows.Length).All(v => v == 0.5f), "Short audio valid feature rows were corrupted.");
+    Check(staticFeats.Skip(shortRows.Length).All(v => v == 0f), "Short audio padded feature slots must be zeroed.");
+
+    // 2. 极短音频 (1 行特征)：有效 token=5，尾部清零
+    FillDirty();
+    var minRows = new float[MediaAudio.AudioFeatureDim];
+    Array.Fill(minRows, 1.25f);
+    int minValid = MediaAudio.PrepareStaticAudioFusionInputs(minRows, seqIds, mask, staticFeats);
+    Check(minValid == 1 && seqIds[0] == 2 && seqIds[1] == 256000 && seqIds[2] == 258881 && seqIds[3] == 258883 && seqIds[4] == 1, "Minimum 1-row audio token sequence mismatch.");
+    Check(seqIds.Skip(5).All(id => id == 0) && mask.Take(5).All(m => m == 1) && mask.Skip(5).All(m => m == 0), "Minimum 1-row audio mask/tail mismatch.");
+    Check(staticFeats.Take(MediaAudio.AudioFeatureDim).All(v => v == 1.25f) && staticFeats.Skip(MediaAudio.AudioFeatureDim).All(v => v == 0f), "Minimum 1-row audio features mismatch.");
+
+    // 3. 满窗音频 (250 行)：有效长度 254 (250+4)，最后 2 个 token 位清零
+    FillDirty();
+    var fullRows = new float[250 * MediaAudio.AudioFeatureDim];
+    Array.Fill(fullRows, -0.25f);
+    int fullValid = MediaAudio.PrepareStaticAudioFusionInputs(fullRows, seqIds, mask, staticFeats);
+    Check(fullValid == 250 && seqIds[251] == 258881 && seqIds[252] == 258883 && seqIds[253] == 1, "Full 250-row audio trailer mismatch.");
+    Check(seqIds[254] == 0 && seqIds[255] == 0 && mask.Take(254).All(m => m == 1) && mask[254] == 0 && mask[255] == 0, "Full 250-row tail padding mismatch.");
+
+    // 4. 超窗钳位 (260 行)：截断至 250 行而不溢出 256 序列长度
+    FillDirty();
+    var overRows = new float[260 * MediaAudio.AudioFeatureDim];
+    Array.Fill(overRows, 0.75f);
+    int overValid = MediaAudio.PrepareStaticAudioFusionInputs(overRows, seqIds, mask, staticFeats);
+    Check(overValid == 250 && seqIds[253] == 1 && seqIds[254] == 0 && mask.Take(254).All(m => m == 1) && mask[254] == 0, "Overflow audio rows must clamp to 250 slots.");
+    return Task.CompletedTask;
+});
 await Test("PHASE3-DYNAMIC-AXIS-SIGNATURE", () =>
 {
     var dyn1 = InputSignature.Build("model_q4.onnx",
@@ -554,6 +606,111 @@ await Test("NPU-PLACEMENT-POLICY rejects Q/DQ-only traces and accepts DPU subgra
     """);
     Check(EpPlacementPolicy.HasComputePlacement(dpuActive, "VitisAIExecutionProvider"),
         "DPU subgraph execution must qualify as real NPU compute offload.");
+    return Task.CompletedTask;
+});
+await Test("P0-1 heterogeneous NPU+GPU batch partitioner routes longest single-windows to NPU and handles auto co-process", () =>
+{
+    var small = new long[]?[] { new long[40], new long[120], new long[250] };
+    var smallErr = new string?[3];
+    var (sNpu, sGpu) = EpPlacementPolicy.PartitionHeterogeneousTextBatch(small, smallErr);
+    Check(sNpu.SequenceEqual([0, 1, 2]) && sGpu.Count == 0, "Batches <= 3 in NPU-primary mode must remain 100% on NPU.");
+
+    // Auto co-processor mode keeps small batches on GPU
+    var (autoSmallNpu, autoSmallGpu) = EpPlacementPolicy.PartitionHeterogeneousTextBatch(small, smallErr, keepSmallOnNpu: false, minNpuTokens: 129);
+    Check(autoSmallNpu.Count == 0 && autoSmallGpu.SequenceEqual([0, 1, 2]), "Auto co-processor mode must keep small batches 100% on low-latency GPU.");
+
+    var mixed = new long[]?[32];
+    var mixedErr = new string?[32];
+    for (int i = 0; i < 32; i++)
+        mixed[i] = new long[i % 2 == 0 ? 40 + i * 10 : 360];
+    var (mNpu, mGpu) = EpPlacementPolicy.PartitionHeterogeneousTextBatch(mixed, mixedErr);
+    Check(mNpu.Count == 6 && mNpu.All(idx => mixed[idx]!.Length <= 256),
+        $"Expected 6 single-window items on NPU, got {mNpu.Count}.");
+    // Longest single-window lengths in mixed (even i with 40+10*i <= 256) are i=20(240),18(220),16(200),14(180),12(160),10(140)
+    Check(mNpu.SequenceEqual([10, 12, 14, 16, 18, 20]),
+        $"Expected longest single-window items [10,12,14,16,18,20] on NPU, got [{string.Join(",", mNpu)}].");
+    Check(mGpu.Count == 26 && mNpu.Concat(mGpu).OrderBy(x => x).SequenceEqual(Enumerable.Range(0, 32)),
+        "Partition must cover all 32 items with zero overlap.");
+
+    var allLong = Enumerable.Range(0, 8).Select(_ => new long[400]).ToArray();
+    var longErr = new string?[8];
+    var (lNpu, lGpu) = EpPlacementPolicy.PartitionHeterogeneousTextBatch(allLong, longErr);
+    Check(lNpu.Count == 0 && lGpu.SequenceEqual(Enumerable.Range(0, 8)),
+        "All-multi-window batches >= 4 must route cleanly to DirectML GPU.");
+    return Task.CompletedTask;
+});
+await Test("P0-C power-of-2 batch bucketing covers 1..32 with strict upper cap", () =>
+{
+    int[] expected32 = [1, 2, 4, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16, 32, 32, 32];
+    for (int i = 0; i < expected32.Length; i++)
+    {
+        int b = i + 1;
+        int actual = EpPlacementPolicy.BucketBatchSize(b, 32);
+        Check(actual == expected32[i], $"BucketBatchSize({b}, 32) expected {expected32[i]}, got {actual}.");
+    }
+    Check(EpPlacementPolicy.BucketBatchSize(17, 16) == 16, "BucketBatchSize must cap at maxBatchSize=16.");
+    Check(EpPlacementPolicy.BucketBatchSize(32, 32) == 32, "BucketBatchSize(32, 32) must stay 32.");
+    return Task.CompletedTask;
+});
+await Test("P1-B separable SIMD MediaBicubic is bit-exact against 2D scalar reference", () =>
+{
+    static byte[] ReferenceScalarResize(byte[] srcData, int srcW, int srcH, int dstW, int dstH)
+    {
+        var coeffs = new int[65, 4];
+        for (int phase = 0; phase <= 64; ++phase)
+        {
+            double t = phase / 64.0, t2 = t * t, t3 = t2 * t;
+            coeffs[phase, 0] = (int)(4096 * (-0.5 * t + t2 - 0.5 * t3));
+            coeffs[phase, 1] = (int)(4096 * (1 - 2.5 * t2 + 1.5 * t3));
+            coeffs[phase, 2] = (int)(4096 * (0.5 * t + 2 * t2 - 1.5 * t3));
+            coeffs[phase, 3] = (int)(4096 * (-0.5 * t2 + 0.5 * t3));
+        }
+        var result = new byte[dstW * dstH * 3];
+        double ax = (double)dstW / srcW, ay = (double)dstH / srcH;
+        double determinant = ax * ay;
+        double stepX = ay / determinant, stepY = ax / determinant;
+        for (int y = 0; y < dstH; ++y)
+        {
+            double sy = y * stepY + 2;
+            int iy = (int)sy - 2;
+            int phaseY = (((int)(sy * 128) & 127) + 1) >> 1;
+            double sx = 2;
+            for (int x = 0; x < dstW; ++x, sx += stepX)
+            {
+                int ix = (int)sx - 2;
+                int phaseX = (((int)(sx * 128) & 127) + 1) >> 1;
+                for (int c = 0; c < 3; ++c)
+                {
+                    int columnSum = 0;
+                    for (int ky = 0; ky < 4; ++ky)
+                    {
+                        int rowSum = 0, yy = iy + ky - 1;
+                        if (yy >= 0 && yy < srcH)
+                            for (int kx = 0; kx < 4; ++kx)
+                            {
+                                int xx = ix + kx - 1;
+                                if (xx >= 0 && xx < srcW)
+                                    rowSum += coeffs[phaseX, kx] * srcData[(yy * srcW + xx) * 3 + c];
+                            }
+                        columnSum += coeffs[phaseY, ky] * ((rowSum + 2048) >> 12);
+                    }
+                    result[(y * dstW + x) * 3 + c] = (byte)Math.Clamp((columnSum + 2048) >> 12, 0, 255);
+                }
+            }
+        }
+        return result;
+    }
+
+    var rng = new Random(20261203);
+    foreach (var (srcW, srcH, dstW, dstH) in new[] { (137, 89, 96, 48), (64, 64, 144, 96), (31, 19, 31, 48) })
+    {
+        var raw = new byte[srcW * srcH * 3];
+        rng.NextBytes(raw);
+        var actual = MediaBicubic.Resize(new MediaRgb(raw, srcW, srcH), dstW, dstH);
+        var expected = ReferenceScalarResize(raw, srcW, srcH, dstW, dstH);
+        Check(actual.Data.AsSpan().SequenceEqual(expected),
+            $"MediaBicubic SIMD mismatch on ({srcW}x{srcH} -> {dstW}x{dstH}).");
+    }
     return Task.CompletedTask;
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");

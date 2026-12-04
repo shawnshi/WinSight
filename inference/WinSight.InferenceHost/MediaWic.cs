@@ -2,8 +2,6 @@ using System.Runtime.InteropServices;
 
 namespace WinSight.InferenceHost;
 
-internal sealed record MediaRgb(byte[] Data, int Width, int Height);
-
 // Windows SDK 10.0.26100 wincodec.h ABI. WIC is only the decoder; resize is not delegated to WIC.
 internal static class MediaWic
 {

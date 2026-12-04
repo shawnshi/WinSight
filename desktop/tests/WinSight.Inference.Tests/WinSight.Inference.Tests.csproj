@@ -12,6 +12,7 @@
     <Compile Include="../../../inference/WinSight.InferenceHost/TextWindowing.cs" Link="InferenceHost/TextWindowing.cs" />
     <Compile Include="../../../inference/WinSight.InferenceHost/InputSignature.cs" Link="InferenceHost/InputSignature.cs" />
     <Compile Include="../../../inference/WinSight.InferenceHost/EpPlacementPolicy.cs" Link="InferenceHost/EpPlacementPolicy.cs" />
+    <Compile Include="../../../inference/WinSight.InferenceHost/MediaBicubic.cs" Link="InferenceHost/MediaBicubic.cs" />
     <Compile Include="../../../inference/WinSight.InferenceHost/MediaAudio.cs" Link="InferenceHost/MediaAudio.cs" />
     <ProjectReference Include="FakeHost/FakeHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>

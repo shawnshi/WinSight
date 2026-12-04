@@ -9,6 +9,7 @@ namespace WinSight.App.ViewModels;
 public sealed class FoldersViewModel : INotifyPropertyChanged
 {
     private readonly ISettingsBackend backend;
+    private readonly SemaphoreSlim saveGate = new(1, 1);
     private AppSettings settings;
     private bool backgroundIndexingEnabled;
     private string statusMessage = string.Empty;
@@ -148,6 +149,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
             return false;
         }
 
+        await saveGate.WaitAsync();
         try
         {
             var latest = await backend.LoadSettingsAsync();
@@ -177,7 +179,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("Stop indexing before changing settings", StringComparison.OrdinalIgnoreCase))
         {
-            StatusMessage = "正在全量索引中，已为您保持监听就绪。";
+            await ReloadAfterSaveFailureAsync("正在索引中，请先暂停索引或稍后再变更目录或排除规则。");
             return false;
         }
         catch (Exception ex)
@@ -185,65 +187,118 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
             await ReloadAfterSaveFailureAsync($"Confirmation error: {ex.Message}");
             return false;
         }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> AddFolderAsync(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
-        var target = isCodeScope ? CodeFolders : Folders;
-        if (target.Contains(path, StringComparer.OrdinalIgnoreCase)) return false;
+        await saveGate.WaitAsync();
+        try
+        {
+            var target = isCodeScope ? CodeFolders : Folders;
+            if (target.Contains(path, StringComparer.OrdinalIgnoreCase)) return false;
 
-        target.Add(path);
-        return await SaveAsync();
+            target.Add(path);
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> RemoveFolderAsync(string path)
     {
-        var target = isCodeScope ? CodeFolders : Folders;
-        var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
-        if (!target.Remove(path)) return false;
+        await saveGate.WaitAsync();
+        try
+        {
+            var target = isCodeScope ? CodeFolders : Folders;
+            var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
+            if (!target.Remove(path)) return false;
 
-        // NM-UI-09: Clean up skipped items using boundary separator check (prevents deleting C:\docs2 when removing C:\docs)
-        var toRemove = skippedTarget.Where(sk => FileActionPlanner.IsSameOrChildOf(sk, path)).ToList();
-        foreach (var item in toRemove) skippedTarget.Remove(item);
+            // NM-UI-09: Clean up skipped items using boundary separator check (prevents deleting C:\docs2 when removing C:\docs)
+            var toRemove = skippedTarget.Where(sk => FileActionPlanner.IsSameOrChildOf(sk, path)).ToList();
+            foreach (var item in toRemove) skippedTarget.Remove(item);
 
-        return await SaveAsync();
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> AddSkippedAsync(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
-        var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
-        if (skippedTarget.Contains(path, StringComparer.OrdinalIgnoreCase)) return false;
+        await saveGate.WaitAsync();
+        try
+        {
+            var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
+            if (skippedTarget.Contains(path, StringComparer.OrdinalIgnoreCase)) return false;
 
-        skippedTarget.Add(path);
-        return await SaveAsync();
+            skippedTarget.Add(path);
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> RemoveSkippedAsync(string path)
     {
-        var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
-        if (!skippedTarget.Remove(path)) return false;
-        return await SaveAsync();
+        await saveGate.WaitAsync();
+        try
+        {
+            var skippedTarget = isCodeScope ? CodeSkipped : Skipped;
+            if (!skippedTarget.Remove(path)) return false;
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> AddSkipTypeAsync(string ext)
     {
-        var normalized = ext.Trim();
-        if (!normalized.StartsWith('.')) normalized = "." + normalized;
-        if (SkipTypes.Contains(normalized, StringComparer.OrdinalIgnoreCase)) return false;
+        var parsed = SkipTypesPolicy.ParseDisplayExtensions(ext);
+        if (parsed.Count == 0)
+        {
+            StatusMessage = "请输入有效的扩展名（如 .log 或 .pdf，多个可用逗号分隔）。";
+            return false;
+        }
 
-        SkipTypes.Add(normalized);
-        return await SaveAsync();
+        await saveGate.WaitAsync();
+        try
+        {
+            var added = parsed.Where(item => !SkipTypes.Contains(item, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (added.Count == 0)
+            {
+                StatusMessage = "该扩展名已在排除列表中。";
+                return false;
+            }
+            foreach (var item in added)
+                SkipTypes.Add(item);
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> RemoveSkipTypeAsync(string ext)
     {
-        if (!SkipTypes.Remove(ext)) return false;
-        return await SaveAsync();
+        if (string.IsNullOrWhiteSpace(ext)) return false;
+        await saveGate.WaitAsync();
+        try
+        {
+            var match = SkipTypes.FirstOrDefault(s => string.Equals(s, ext, StringComparison.OrdinalIgnoreCase));
+            if (match is null || !SkipTypes.Remove(match)) return false;
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
     }
 
     public async Task<bool> SaveAsync()
+    {
+        await saveGate.WaitAsync();
+        try
+        {
+            return await SaveCoreAsync();
+        }
+        finally { saveGate.Release(); }
+    }
+
+    private async Task<bool> SaveCoreAsync()
     {
         try
         {
@@ -275,7 +330,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("Stop indexing before changing settings", StringComparison.OrdinalIgnoreCase))
         {
-            StatusMessage = "正在全量索引中，请先暂停索引或稍后再变更目录。";
+            await ReloadAfterSaveFailureAsync("正在索引中，请先暂停索引或稍后再变更目录或排除规则。");
             return false;
         }
         catch (Exception ex)

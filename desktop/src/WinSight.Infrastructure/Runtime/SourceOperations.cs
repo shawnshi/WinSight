@@ -144,8 +144,8 @@ public sealed partial class DesktopBackend
             if(!PathsEqual(freshIndex,IndexDirectory))throw new InvalidOperationException("Index configuration changed; reload settings before preview.");
             bool allowed=!IsUnder(hit.Path,dataDirectory)&&!IsUnder(hit.Path,freshIndex)
                 &&(code?fresh.CodeFolders:fresh.Folders).Any(root=>IsUnder(hit.Path,root)&&!(code?fresh.CodeSkipped:fresh.Skipped).Any(skip=>IsUnder(skip,root)&&!PathsEqual(skip,root)&&IsUnder(hit.Path,skip)));
-            string extension=FilePolicy.Extension(hit.Path);
-            if(!allowed||!code&&fresh.SkipTypes.Any(skip=>skip.TrimStart('.').Equals(extension,StringComparison.OrdinalIgnoreCase)||skip.Equals(hit.Kind,StringComparison.OrdinalIgnoreCase)))
+            if (!allowed || (!code && (SkipTypesPolicy.MatchesPath(hit.Path, fresh.SkipTypes)
+                || fresh.SkipTypes.Any(skip => !string.IsNullOrWhiteSpace(skip) && skip.Trim().Equals(hit.Kind, StringComparison.OrdinalIgnoreCase)))))
                 throw new UnauthorizedAccessException("Source is outside the current authorized selection or excluded.");
             var repository=(await GetRepositoriesAsync(token))[code?1:0];
             var file=(repository is Storage.SqliteIndexRepository sqliteRepo

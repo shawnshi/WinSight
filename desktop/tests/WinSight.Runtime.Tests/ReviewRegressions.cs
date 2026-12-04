@@ -302,7 +302,7 @@ internal static class ReviewRegressions
             {
                 await seed.InitializeAsync();
                 await seed.SetMetaAsync("profile_id", "fake-backfill-profile");
-                var segs = Enumerable.Range(1, 33).Select(i => new IndexSegment("chunk", "text", i, i, $"backfill chunk {i}")).ToArray();
+                var segs = Enumerable.Range(1, 193).Select(i => new IndexSegment("chunk", "text", i, i, $"backfill chunk {i}")).ToArray();
                 await seed.UpsertFileAsync(new IndexedFile(0, doc1, "doc", fi.Length, mtime, "partial", null, null, segs));
             }
 
@@ -333,7 +333,7 @@ internal static class ReviewRegressions
             Check(searchResp is not null, "Hybrid SearchAsync failed while backfill was preempted.");
 
             int backfilled = await backfillTask.WaitAsync(TimeSpan.FromSeconds(10));
-            Check(backfilled == 33, $"Expected all 33 segments backfilled after yielding to SearchAsync, got {backfilled}.");
+            Check(backfilled == 193, $"Expected all 193 segments backfilled after yielding to SearchAsync, got {backfilled}.");
             Check(Volatile.Read(ref embedCalls) >= 3, $"Expected yielded chunk retry (>=3 embed calls: 1 preempted + 2 chunks), got {embedCalls}.");
         });
         await test("P0-P2-REAL-HOST-PREEMPTION-KEEPS-WARM-PID InferenceHostClient preemption keeps FakeHost PID warm without Reset()", async () =>
@@ -406,6 +406,130 @@ internal static class ReviewRegressions
                 .Select(e => e.GetProperty("started").GetInt32())
                 .ToArray();
             Check(startedPids.Length == 1, $"Preemption must NOT kill/restart InferenceHost child (expected 1 started PID, got {startedPids.Length}).");
+        });
+        await test("SKIPTYPES-P0-P2-DOC-SEARCH-PURGE-RECOVER-AND-CODE-SCOPE", async () =>
+        {
+            var parent = Path.Combine(root, "skiptypes-e2e");
+            var data = Path.Combine(parent, "data");
+            var docs = Path.Combine(parent, "docs");
+            var code = Path.Combine(parent, "code");
+            Directory.CreateDirectory(docs);
+            Directory.CreateDirectory(code);
+            var keepTxt = Path.Combine(docs, "keep.txt");
+            var ignoredLog = Path.Combine(docs, "ignored.log");
+            var notesMd = Path.Combine(docs, "notes.md");
+            var codeMd = Path.Combine(code, "readme.md");
+            var codeCs = Path.Combine(code, "app.cs");
+            await File.WriteAllTextAsync(keepTxt, "SKIPKEEP2026 doc keep content");
+            await File.WriteAllTextAsync(ignoredLog, "SKIPLOG2026 doc log content");
+            await File.WriteAllTextAsync(notesMd, "SKIPNOTES2026 doc markdown content");
+            await File.WriteAllTextAsync(codeMd, "CODEMD2026 code markdown content");
+            await File.WriteAllTextAsync(codeCs, "namespace CodeApp { class CODEAPP2026 { } }");
+
+            await new JsonSettingsStore(Path.Combine(data, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [docs], CodeFolders = [code], SkipTypes = [], SetUp = true, BackgroundIndexingEnabled = false
+            });
+
+            await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false));
+            SetField(backend, "embeddings", new FakeBackfillEmbeddings());
+
+            await backend.IndexAsync(new IndexRequest([docs], Code: false, DeferComplexParse: true));
+            await backend.IndexAsync(new IndexRequest([code], Code: true, DeferComplexParse: true));
+
+            Check((await backend.SearchAsync(new SearchRequest("SKIPKEEP2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, keepTxt, StringComparison.OrdinalIgnoreCase)),
+                "Initial doc index missing keep.txt.");
+            Check((await backend.SearchAsync(new SearchRequest("SKIPLOG2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, ignoredLog, StringComparison.OrdinalIgnoreCase)),
+                "Initial doc index missing ignored.log.");
+            Check((await backend.SearchAsync(new SearchRequest("SKIPNOTES2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, notesMd, StringComparison.OrdinalIgnoreCase)),
+                "Initial doc index missing notes.md.");
+            Check((await backend.SearchAsync(new SearchRequest("code: CODEMD2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, codeMd, StringComparison.OrdinalIgnoreCase)),
+                "Initial code index missing readme.md.");
+
+            var docStores = await ((Task<IReadOnlyList<IIndexRepository>>)typeof(DesktopBackend)
+                .GetMethod("GetRepositoriesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(backend, [CancellationToken.None])!);
+            var docSqlite = (SqliteIndexRepository)docStores[0];
+            await docSqlite.SaveUsnCheckpointAsync("VOL1", "JID1", "100", DateTimeOffset.UtcNow);
+            await docSqlite.EnqueueIndexTaskAsync(new IndexTask(ignoredLog, docs, false, "Update", null, "Pending", 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+
+            var updated = await backend.LoadSettingsAsync();
+            updated.SkipTypes = [".log, *.md"];
+            await backend.SaveSettingsAsync(updated);
+
+            Check((await backend.SearchAsync(new SearchRequest("SKIPKEEP2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, keepTxt, StringComparison.OrdinalIgnoreCase)),
+                "keep.txt disappeared after SkipTypes update.");
+            Check((await backend.SearchAsync(new SearchRequest("SKIPLOG2026", Mode: SearchMode.Keyword))).Hits.Count == 0,
+                "Desktop SearchAsync still returned .log excluded by SkipTypes.");
+            Check((await backend.SearchAsync(new SearchRequest("SKIPNOTES2026", Mode: SearchMode.Keyword))).Hits.Count == 0,
+                "Desktop SearchAsync still returned *.md excluded by comma-separated SkipTypes.");
+            Check((await backend.SearchAsync(new SearchRequest("code: CODEMD2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, codeMd, StringComparison.OrdinalIgnoreCase)),
+                "Document SkipTypes wrongly excluded matching extension from code: scope.");
+
+            var postPurgeStores = await ((Task<IReadOnlyList<IIndexRepository>>)typeof(DesktopBackend)
+                .GetMethod("GetRepositoriesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(backend, [CancellationToken.None])!);
+            var postDocRepo = (SqliteIndexRepository)postPurgeStores[0];
+            Check(await postDocRepo.GetFileAsync(ignoredLog) is null, "Excluded .log file row was not purged from index.sqlite.");
+            Check(await postDocRepo.GetFileAsync(notesMd) is null, "Excluded .md file row was not purged from index.sqlite.");
+            Check(await postDocRepo.GetTaskAsync(ignoredLog) is null, "Excluded .log task was not purged from index_tasks.");
+            Check(await postDocRepo.GetUsnCheckpointAsync("VOL1") is null, "USN checkpoint was not cleared after SkipTypes update.");
+
+            var relaxed = await backend.LoadSettingsAsync();
+            relaxed.SkipTypes = [".log"];
+            await backend.SaveSettingsAsync(relaxed);
+            await backend.IndexAsync(new IndexRequest([docs], Excluded: [], SkipTypes: [".log"], Code: false, DeferComplexParse: true));
+
+            Check((await backend.SearchAsync(new SearchRequest("SKIPNOTES2026", Mode: SearchMode.Keyword))).Hits.Any(h => string.Equals(h.Path, notesMd, StringComparison.OrdinalIgnoreCase)),
+                "Removing .md from SkipTypes did not recover notes.md on subsequent index pass.");
+            Check((await backend.SearchAsync(new SearchRequest("SKIPLOG2026", Mode: SearchMode.Keyword))).Hits.Count == 0,
+                "Remaining .log exclusion failed after removing .md.");
+        });
+        await test("SKIPTYPES-BACKFILL-PREEMPTION-SAVE", async () =>
+        {
+            var parent = Path.Combine(root, "skiptypes-backfill-preempt");
+            var data = Path.Combine(parent, "data");
+            var docs = Path.Combine(parent, "docs");
+            Directory.CreateDirectory(docs);
+            var docFile = Path.Combine(docs, "sample.txt");
+            await File.WriteAllTextAsync(docFile, "backfill preemption sample");
+
+            await new JsonSettingsStore(Path.Combine(data, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [docs], SetUp = true, BackgroundIndexingEnabled = false, ProcessorOnly = false
+            });
+
+            var dbPath = Path.Combine(data, "index", "index.sqlite");
+            await using (var seed = new SqliteIndexRepository(dbPath))
+            {
+                await seed.InitializeAsync();
+                await seed.SetMetaAsync("profile_id", "fake-backfill-profile");
+                await seed.UpsertFileAsync(new IndexedFile(0, docFile, "doc", 24, 1, "partial", null, null,
+                    [new IndexSegment("chunk", "none", 1, null, "pending vec")]));
+            }
+
+            await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false));
+            var embedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fake = new FakeBackfillEmbeddings
+            {
+                OnEmbed = async ct =>
+                {
+                    embedEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                }
+            };
+            SetField(backend, "embeddings", fake);
+
+            var backfillTask = backend.RunVectorBackfillAsync(0);
+            await embedEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var s = await backend.LoadSettingsAsync();
+            s.SkipTypes.Add(".log");
+            await backend.SaveSettingsAsync(s);
+
+            var reloaded = await backend.LoadSettingsAsync();
+            Check(reloaded.SkipTypes.Contains(".log", StringComparer.OrdinalIgnoreCase), "SkipTypes change was not persisted after preempting backfill.");
+            await Throws<OperationCanceledException>(() => backfillTask);
         });
     }
 

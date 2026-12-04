@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.ComponentModel;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -54,7 +56,7 @@ internal static class Program
         var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
         options.AppendExecutionProvider_CPU(0);
         options.EnableMemoryPattern = true;
-        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
         return options;
     }
 
@@ -99,6 +101,11 @@ internal static class Program
                 var seenKeys = new HashSet<string>(StringComparer.Ordinal);
                 string? op = null;
                 string? requestPath = null;
+                string? mapName = null;
+                int? width = null;
+                int? height = null;
+                int? stride = null;
+                int? byteLength = null;
                 foreach (var prop in root.EnumerateObject())
                 {
                     if (!seenKeys.Add(prop.Name)) throw new InvalidDataException("Duplicate request field.");
@@ -115,23 +122,51 @@ internal static class Program
                         case "requestPath" when prop.Value.ValueKind == JsonValueKind.String:
                             requestPath = prop.Value.GetString();
                             break;
+                        case "mapName" when prop.Value.ValueKind == JsonValueKind.String:
+                            mapName = prop.Value.GetString();
+                            break;
+                        case "width" when prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int wVal):
+                            width = wVal;
+                            break;
+                        case "height" when prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int hVal):
+                            height = hVal;
+                            break;
+                        case "stride" when prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int sVal):
+                            stride = sVal;
+                            break;
+                        case "byteLength" when prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int bVal):
+                            byteLength = bVal;
+                            break;
                         default:
                             throw new InvalidDataException("Unknown or invalid property.");
                     }
                 }
 
-                if (op == "quit" && requestPath is null)
+                if (op == "quit" && requestPath is null && mapName is null)
                 {
                     WriteEnvelope(stdout, idClone, ok: true, resultJson: null, error: null);
                     return 0;
                 }
-                if (op != "inspect-ocr" || string.IsNullOrEmpty(requestPath))
-                    throw new InvalidDataException("Expected inspect-ocr with requestPath.");
 
-                using var bitmap = DecodeRequestAndBitmap(requestPath, ref reqPhase);
-                reqPhase = "engine";
-                byte[] resultJson = DetectAndSerialize(bitmap, engine, models.Profile);
-                WriteEnvelope(stdout, idClone, ok: true, resultJson: resultJson, error: null);
+                SKBitmap bitmap;
+                if (op == "inspect-ocr-shm")
+                {
+                    if (string.IsNullOrEmpty(mapName) || width is null || height is null || stride is null || byteLength is null)
+                        throw new InvalidDataException("Expected inspect-ocr-shm with mapName, width, height, stride, byteLength.");
+                    bitmap = ReadSharedMemoryBitmap(mapName, width.Value, height.Value, stride.Value, byteLength.Value, ref reqPhase);
+                }
+                else
+                {
+                    if (op != "inspect-ocr" || string.IsNullOrEmpty(requestPath))
+                        throw new InvalidDataException("Expected inspect-ocr with requestPath.");
+                    bitmap = DecodeRequestAndBitmap(requestPath, ref reqPhase);
+                }
+                using (bitmap)
+                {
+                    reqPhase = "engine";
+                    byte[] resultJson = DetectAndSerialize(bitmap, engine, models.Profile);
+                    WriteEnvelope(stdout, idClone, ok: true, resultJson: resultJson, error: null);
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
             {
@@ -212,6 +247,59 @@ internal static class Program
                 return (true, oversized);
             }
             pos = avail;
+        }
+    }
+
+    private static SKBitmap ReadSharedMemoryBitmap(string mapName, int width, int height, int stride, int byteLength, ref string phase)
+    {
+        phase = "image";
+        if (!mapName.StartsWith("Local\\WinSight-Ocr-", StringComparison.Ordinal) || mapName.Length > 128)
+            throw new InvalidDataException("Invalid OCR shared-memory map name.");
+        for (int i = "Local\\WinSight-Ocr-".Length; i < mapName.Length; i++)
+        {
+            char c = mapName[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))
+                throw new InvalidDataException("Unsafe OCR shared-memory map name character.");
+        }
+        if (width is <= 0 or > 2600 || height is <= 0 or > 2600 || (long)width * height > 6_760_000)
+            throw new InvalidDataException("Invalid shared-memory image dimensions.");
+        int minRowBytes = checked(width * 4);
+        if (stride < minRowBytes || stride > minRowBytes + 4096)
+            throw new InvalidDataException("Invalid shared-memory stride.");
+        long expectedLength = (long)stride * height;
+        if (expectedLength != byteLength || byteLength <= 0 || byteLength > 32 * 1024 * 1024)
+            throw new InvalidDataException("Invalid shared-memory buffer length.");
+
+        using var mmf = MemoryMappedFile.OpenExisting(mapName, MemoryMappedFileRights.Read);
+        using var view = mmf.CreateViewAccessor(0, byteLength, MemoryMappedFileAccess.Read);
+        var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
+        byte[]? rented = null;
+        try
+        {
+            rented = ArrayPool<byte>.Shared.Rent(byteLength);
+            view.ReadArray(0, rented, 0, byteLength);
+            int dstRowBytes = bitmap.RowBytes;
+            IntPtr dstPtr = bitmap.GetPixels();
+            if (stride == dstRowBytes && stride == minRowBytes)
+            {
+                Marshal.Copy(rented, 0, dstPtr, byteLength);
+            }
+            else
+            {
+                for (int y = 0; y < height; y++)
+                    Marshal.Copy(rented, y * stride, dstPtr + y * dstRowBytes, minRowBytes);
+            }
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
         }
     }
 

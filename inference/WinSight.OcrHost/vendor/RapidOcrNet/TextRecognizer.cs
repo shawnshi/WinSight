@@ -15,12 +15,12 @@ public sealed class TextRecognizer : IDisposable
     private static readonly float[] MeanValues = [127.5F, 127.5F, 127.5F];
     private static readonly float[] NormValues = [1.0F / 127.5F, 1.0F / 127.5F, 1.0F / 127.5F];
     private const int CrnnDstHeight = 48;
-    //private const int CrnnDefaultWidth = 320; // matches PP-OCR rec_img_shape [3, 48, 320]
-    //private const int RecBatchNum = 6;
+    private const int RecBatchNum = 8;
 
     private InferenceSession _crnnNet;
     private string[] _keys;
     private string _inputName;
+    private bool _supportsBatch;
 
     public void InitModel(string path, string keysPath, SessionOptions op)
     {
@@ -36,6 +36,8 @@ public sealed class TextRecognizer : IDisposable
 
         _crnnNet = new InferenceSession(path, op);
         _inputName = _crnnNet.InputMetadata.Keys.First();
+        int[] dims = _crnnNet.InputMetadata[_inputName].Dimensions;
+        _supportsBatch = dims is { Length: 4 } && dims[0] <= 0;
         _keys = InitKeys(keysPath);
     }
 
@@ -161,6 +163,11 @@ public sealed class TextRecognizer : IDisposable
             return textLinesP;
         }
 
+        if (maxDegreeOfParallelism == 1 && partImages.Length > 1 && _supportsBatch)
+        {
+            return GetTextLinesBatched(partImages, progress, cancellationToken);
+        }
+
         var textLines = new TextLine[partImages.Length];
         for (int i = 0; i < partImages.Length; i++)
         {
@@ -169,6 +176,102 @@ public sealed class TextRecognizer : IDisposable
             progress?.Report((i + 1, partImages.Length));
         }
         return textLines;
+    }
+
+    private TextLine[] GetTextLinesBatched(SKBitmap[] partImages,
+        IProgress<(int Completed, int Total)>? progress,
+        CancellationToken cancellationToken)
+    {
+        int total = partImages.Length;
+        var results = new TextLine[total];
+        var order = new (int Index, int DstWidth)[total];
+        for (int i = 0; i < total; i++)
+        {
+            float scale = CrnnDstHeight / (float)partImages[i].Height;
+            int dstWidth = Math.Max(1, (int)(partImages[i].Width * scale));
+            order[i] = (i, dstWidth);
+        }
+
+        // Width-bucket sort avoids padding narrow lines out to the widest line in the batch.
+        Array.Sort(order, static (a, b) =>
+        {
+            int cmp = a.DstWidth.CompareTo(b.DstWidth);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+
+        int completed = 0;
+        int cursor = 0;
+        while (cursor < total)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int minW = order[cursor].DstWidth;
+            int batchEnd = cursor + 1;
+            while (batchEnd < total && batchEnd - cursor < RecBatchNum)
+            {
+                if (order[batchEnd].DstWidth > minW * 1.5f)
+                    break;
+                batchEnd++;
+            }
+
+            int batchCount = batchEnd - cursor;
+            if (batchCount == 1)
+            {
+                int origIdx = order[cursor].Index;
+                results[origIdx] = GetTextLine(partImages[origIdx], cancellationToken);
+                progress?.Report((++completed, total));
+                cursor = batchEnd;
+                continue;
+            }
+
+            var sw = ValueStopwatch.StartNew();
+            int maxW = order[batchEnd - 1].DstWidth;
+            var resized = new SKBitmap[batchCount];
+            try
+            {
+                for (int b = 0; b < batchCount; b++)
+                {
+                    var item = order[cursor + b];
+                    resized[b] = partImages[item.Index].Resize(new SKSizeI(item.DstWidth, CrnnDstHeight), OcrUtils.NetworkSampling);
+                }
+
+                var inputTensors = OcrUtils.SubtractMeanNormalizeBatch(resized, CrnnDstHeight, maxW, MeanValues, NormValues);
+                IReadOnlyCollection<NamedOnnxValue> inputs =
+                [
+                    NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
+                ];
+
+                using var ortResults = OrtRun.Run(_crnnNet, inputs, cancellationToken);
+                var outTensor = ortResults[0].AsTensor<float>();
+                int timeSteps = outTensor.Dimensions[1];
+                int vocabSize = outTensor.Dimensions[2];
+                ReadOnlySpan<float> span = outTensor is DenseTensor<float> dense ? dense.Buffer.Span : outTensor.ToArray();
+                float batchMs = (float)sw.ElapsedMilliseconds;
+
+                for (int b = 0; b < batchCount; b++)
+                {
+                    var item = order[cursor + b];
+                    int validSteps = Math.Min(timeSteps, Math.Max(1, (int)Math.Ceiling(timeSteps * ((double)item.DstWidth / maxW)) + 2));
+                    var tl = ScoreToTextLine(span, b, timeSteps, vocabSize, validSteps);
+                    tl.Time = batchMs / batchCount;
+                    results[item.Index] = tl;
+                    progress?.Report((++completed, total));
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // WinSight OCR-RAPID-ERROR-01: failed inference is not successful blank text.
+                throw;
+            }
+            finally
+            {
+                for (int b = 0; b < batchCount; b++)
+                    resized[b]?.Dispose();
+            }
+
+            cursor = batchEnd;
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -224,19 +327,24 @@ public sealed class TextRecognizer : IDisposable
         var dimensions = srcData.Dimensions;
         int h = dimensions[1];
         int w = dimensions[2];
-
         ReadOnlySpan<float> span = srcData is DenseTensor<float> dense ? dense.Buffer.Span : srcData.ToArray();
+        return ScoreToTextLine(span, 0, h, w, h);
+    }
 
+    private TextLine ScoreToTextLine(ReadOnlySpan<float> span, int batchIndex, int h, int w, int validSteps)
+    {
         int lastIndex = 0;
         var scores = new List<float>();
         var chars = new List<string>();
         var cols = new List<int>();
+        int batchBase = batchIndex * h * w;
+        int steps = Math.Min(h, validSteps);
 
-        for (int i = 0; i < h; i++)
+        for (int i = 0; i < steps; i++)
         {
             int maxIndex = 0;
             float maxValue = float.NegativeInfinity;
-            int offset = i * w;
+            int offset = batchBase + i * w;
 
             for (int j = 0; j < w; j++)
             {
@@ -263,8 +371,8 @@ public sealed class TextRecognizer : IDisposable
             Chars = chars.ToArray(),
             CharScores = scores.ToArray(),
             CharCols = cols.ToArray(),
-            ColCount = h,
-            LineTxtLen = h
+            ColCount = steps,
+            LineTxtLen = steps
         };
     }
 

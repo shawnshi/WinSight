@@ -1,4 +1,9 @@
+using System.Buffers;
+using System.Numerics;
+
 namespace WinSight.InferenceHost;
+
+internal sealed record MediaRgb(byte[] Data, int Width, int Height);
 
 // Catmull-Rom numerical contract consulted from
 // libvips 8.18.7 (24ad4d042940e6bf99a68871ba886ca8847c9c82): 64 phases, Q12
@@ -15,35 +20,138 @@ internal static class MediaBicubic
         double ax = (double)width / source.Width, ay = (double)height / source.Height;
         double determinant = ax * ay;
         double stepX = ay / determinant, stepY = ax / determinant;
-        for (int y = 0; y < height; ++y)
+
+        int srcW = source.Width;
+        int srcH = source.Height;
+        byte[] srcData = source.Data;
+
+        // Precompute exact horizontal coordinates & Catmull-Rom phases (preserving sequential sx IEEE-754 accumulation).
+        var ixArr = ArrayPool<int>.Shared.Rent(width);
+        var phaseXArr = ArrayPool<int>.Shared.Rent(width);
+        int rowStride = checked(width * 3);
+        var horizBuf = ArrayPool<int>.Shared.Rent(checked(srcH * rowStride));
+
+        try
         {
-            double sy = y * stepY + 2;
-            int iy = (int)sy - 2;
-            int phaseY = (((int)(sy * 128) & 127) + 1) >> 1;
             double sx = 2;
             for (int x = 0; x < width; ++x, sx += stepX)
             {
-                int ix = (int)sx - 2;
-                int phaseX = (((int)(sx * 128) & 127) + 1) >> 1;
-                for (int c = 0; c < 3; ++c)
+                ixArr[x] = (int)sx - 2;
+                phaseXArr[x] = (((int)(sx * 128) & 127) + 1) >> 1;
+            }
+
+            // Pass 1: Horizontal 4-tap Q12 filter into intermediate [srcH, width, 3] buffer.
+            for (int yy = 0; yy < srcH; ++yy)
+            {
+                int srcRowBase = yy * srcW;
+                int dstRowBase = yy * rowStride;
+                for (int x = 0; x < width; ++x)
                 {
-                    int columnSum = 0;
-                    for (int ky = 0; ky < 4; ++ky)
+                    int ix = ixArr[x];
+                    int px = phaseXArr[x];
+                    int w0 = Coefficients[px, 0];
+                    int w1 = Coefficients[px, 1];
+                    int w2 = Coefficients[px, 2];
+                    int w3 = Coefficients[px, 3];
+                    int dstIdx = dstRowBase + x * 3;
+
+                    if (ix >= 1 && ix + 2 < srcW)
                     {
-                        int rowSum = 0, yy = iy + ky - 1;
-                        if (yy >= 0 && yy < source.Height)
+                        int p = (srcRowBase + ix - 1) * 3;
+                        horizBuf[dstIdx]     = (w0 * srcData[p]     + w1 * srcData[p + 3] + w2 * srcData[p + 6] + w3 * srcData[p + 9]  + 2048) >> 12;
+                        horizBuf[dstIdx + 1] = (w0 * srcData[p + 1] + w1 * srcData[p + 4] + w2 * srcData[p + 7] + w3 * srcData[p + 10] + 2048) >> 12;
+                        horizBuf[dstIdx + 2] = (w0 * srcData[p + 2] + w1 * srcData[p + 5] + w2 * srcData[p + 8] + w3 * srcData[p + 11] + 2048) >> 12;
+                    }
+                    else
+                    {
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            int rowSum = 0;
                             for (int kx = 0; kx < 4; ++kx)
                             {
                                 int xx = ix + kx - 1;
-                                if (xx >= 0 && xx < source.Width)
-                                    rowSum += Coefficients[phaseX, kx] * source.Data[(yy * source.Width + xx) * 3 + c];
+                                if ((uint)xx < (uint)srcW)
+                                    rowSum += Coefficients[px, kx] * srcData[(srcRowBase + xx) * 3 + c];
                             }
-                        columnSum += Coefficients[phaseY, ky] * ((rowSum + 2048) >> 12);
+                            horizBuf[dstIdx + c] = (rowSum + 2048) >> 12;
+                        }
                     }
-                    result[(y * width + x) * 3 + c] = (byte)Math.Clamp((columnSum + 2048) >> 12, 0, 255);
+                }
+            }
+
+            // Pass 2: Vertical 4-tap Q12 filter with Vector<int> SIMD across contiguous row elements.
+            int vecLen = Vector<int>.Count;
+            var v2048 = new Vector<int>(2048);
+            var vZero = Vector<int>.Zero;
+            var v255 = new Vector<int>(255);
+
+            for (int y = 0; y < height; ++y)
+            {
+                double sy = y * stepY + 2;
+                int iy = (int)sy - 2;
+                int phaseY = (((int)(sy * 128) & 127) + 1) >> 1;
+                int dstBase = y * rowStride;
+
+                int wy0 = Coefficients[phaseY, 0];
+                int wy1 = Coefficients[phaseY, 1];
+                int wy2 = Coefficients[phaseY, 2];
+                int wy3 = Coefficients[phaseY, 3];
+                int y0 = iy - 1;
+                int y1 = iy;
+                int y2 = iy + 1;
+                int y3 = iy + 2;
+
+                if (y0 >= 0 && y3 < srcH)
+                {
+                    int o0 = y0 * rowStride;
+                    int o1 = y1 * rowStride;
+                    int o2 = y2 * rowStride;
+                    int o3 = y3 * rowStride;
+                    var vw0 = new Vector<int>(wy0);
+                    var vw1 = new Vector<int>(wy1);
+                    var vw2 = new Vector<int>(wy2);
+                    var vw3 = new Vector<int>(wy3);
+
+                    int i = 0;
+                    for (; i + vecLen <= rowStride; i += vecLen)
+                    {
+                        var sum = new Vector<int>(horizBuf, o0 + i) * vw0
+                                + new Vector<int>(horizBuf, o1 + i) * vw1
+                                + new Vector<int>(horizBuf, o2 + i) * vw2
+                                + new Vector<int>(horizBuf, o3 + i) * vw3
+                                + v2048;
+                        var shifted = Vector.ShiftRightArithmetic(sum, 12);
+                        var clamped = Vector.Min(Vector.Max(shifted, vZero), v255);
+                        for (int k = 0; k < vecLen; ++k)
+                            result[dstBase + i + k] = (byte)clamped[k];
+                    }
+                    for (; i < rowStride; ++i)
+                    {
+                        int colSum = wy0 * horizBuf[o0 + i] + wy1 * horizBuf[o1 + i] + wy2 * horizBuf[o2 + i] + wy3 * horizBuf[o3 + i];
+                        result[dstBase + i] = (byte)Math.Clamp((colSum + 2048) >> 12, 0, 255);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < rowStride; ++i)
+                    {
+                        int colSum = 0;
+                        if ((uint)y0 < (uint)srcH) colSum += wy0 * horizBuf[y0 * rowStride + i];
+                        if ((uint)y1 < (uint)srcH) colSum += wy1 * horizBuf[y1 * rowStride + i];
+                        if ((uint)y2 < (uint)srcH) colSum += wy2 * horizBuf[y2 * rowStride + i];
+                        if ((uint)y3 < (uint)srcH) colSum += wy3 * horizBuf[y3 * rowStride + i];
+                        result[dstBase + i] = (byte)Math.Clamp((colSum + 2048) >> 12, 0, 255);
+                    }
                 }
             }
         }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(ixArr);
+            ArrayPool<int>.Shared.Return(phaseXArr);
+            ArrayPool<int>.Shared.Return(horizBuf);
+        }
+
         return new MediaRgb(result, width, height);
     }
 

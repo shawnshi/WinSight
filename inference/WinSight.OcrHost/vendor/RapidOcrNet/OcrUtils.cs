@@ -98,37 +98,37 @@ internal static class OcrUtils
         }
         else if (src.Info.ColorType == SKColorType.Bgra8888)
         {
+            float mean0 = meanVals[0], mean1 = meanVals[1], mean2 = meanVals[2];
+            float norm0 = normVals[0], norm1 = normVals[1], norm2 = normVals[2];
             for (int r = 0; r < rows; ++r)
             {
                 int rowBase = r * rowBytes;
                 int pixelRowBase = r * cols;
                 for (int c = 0; c < cols; ++c)
                 {
-                    int pixelBase = rowBase + c * channels;
+                    int pixelBase = rowBase + c * 4;
                     int p = pixelRowBase + c;
-                    for (int ch = 0; ch < expChannels; ++ch)
-                    {
-                        byte value = span[pixelBase + ch];
-                        dst[ch * channelStride + p] = (value - meanVals[ch]) * normVals[ch];
-                    }
+                    dst[p] = (span[pixelBase] - mean0) * norm0;
+                    dst[channelStride + p] = (span[pixelBase + 1] - mean1) * norm1;
+                    dst[2 * channelStride + p] = (span[pixelBase + 2] - mean2) * norm2;
                 }
             }
         }
         else if (src.Info.ColorType == SKColorType.Rgba8888)
         {
+            float mean0 = meanVals[0], mean1 = meanVals[1], mean2 = meanVals[2];
+            float norm0 = normVals[0], norm1 = normVals[1], norm2 = normVals[2];
             for (int r = 0; r < rows; ++r)
             {
                 int rowBase = r * rowBytes;
                 int pixelRowBase = r * cols;
                 for (int c = 0; c < cols; ++c)
                 {
-                    int pixelBase = rowBase + c * channels;
+                    int pixelBase = rowBase + c * 4;
                     int p = pixelRowBase + c;
-                    for (int ch = 0; ch < expChannels; ++ch)
-                    {
-                        byte value = span[pixelBase + (expChannels - 1 - ch)];
-                        dst[ch * channelStride + p] = (value - meanVals[ch]) * normVals[ch];
-                    }
+                    dst[p] = (span[pixelBase + 2] - mean0) * norm0;
+                    dst[channelStride + p] = (span[pixelBase + 1] - mean1) * norm1;
+                    dst[2 * channelStride + p] = (span[pixelBase] - mean2) * norm2;
                 }
             }
         }
@@ -137,6 +137,85 @@ internal static class OcrUtils
             throw new ArgumentException(
                 $"This image needs to be '{SKColorType.Bgra8888}', '{SKColorType.Rgba8888}' or " +
                 $"'{SKColorType.Gray8}', but got '{src.Info.ColorType}'.");
+        }
+
+        return inputTensor;
+    }
+
+    public static DenseTensor<float> SubtractMeanNormalizeBatch(SKBitmap[] srcs, int height, int maxWidth, float[] meanVals, float[] normVals)
+    {
+        int batchSize = srcs.Length;
+        var inputTensor = new DenseTensor<float>([batchSize, 3, height, maxWidth]);
+        Span<float> dst = inputTensor.Buffer.Span;
+        int channelStride = height * maxWidth;
+        int itemStride = 3 * channelStride;
+        float mean0 = meanVals[0], mean1 = meanVals[1], mean2 = meanVals[2];
+        float norm0 = normVals[0], norm1 = normVals[1], norm2 = normVals[2];
+
+        for (int b = 0; b < batchSize; b++)
+        {
+            var src = srcs[b];
+            int cols = Math.Min(src.Width, maxWidth);
+            int rows = Math.Min(src.Height, height);
+            int channels = src.BytesPerPixel;
+            int rowBytes = src.RowBytes;
+            int itemBase = b * itemStride;
+            ReadOnlySpan<byte> span = src.GetPixelSpan();
+
+            if (src.Info.ColorType == SKColorType.Bgra8888)
+            {
+                for (int r = 0; r < rows; ++r)
+                {
+                    int rowBase = r * rowBytes;
+                    int pixelRowBase = itemBase + r * maxWidth;
+                    for (int c = 0; c < cols; ++c)
+                    {
+                        int pixelBase = rowBase + c * 4;
+                        int p = pixelRowBase + c;
+                        dst[p] = (span[pixelBase] - mean0) * norm0;
+                        dst[channelStride + p] = (span[pixelBase + 1] - mean1) * norm1;
+                        dst[2 * channelStride + p] = (span[pixelBase + 2] - mean2) * norm2;
+                    }
+                }
+            }
+            else if (src.Info.ColorType == SKColorType.Rgba8888)
+            {
+                for (int r = 0; r < rows; ++r)
+                {
+                    int rowBase = r * rowBytes;
+                    int pixelRowBase = itemBase + r * maxWidth;
+                    for (int c = 0; c < cols; ++c)
+                    {
+                        int pixelBase = rowBase + c * 4;
+                        int p = pixelRowBase + c;
+                        dst[p] = (span[pixelBase + 2] - mean0) * norm0;
+                        dst[channelStride + p] = (span[pixelBase + 1] - mean1) * norm1;
+                        dst[2 * channelStride + p] = (span[pixelBase] - mean2) * norm2;
+                    }
+                }
+            }
+            else if (src.Info.ColorType == SKColorType.Gray8)
+            {
+                for (int r = 0; r < rows; ++r)
+                {
+                    int rowBase = r * rowBytes;
+                    int pixelRowBase = itemBase + r * maxWidth;
+                    for (int c = 0; c < cols; ++c)
+                    {
+                        byte v = span[rowBase + c];
+                        int p = pixelRowBase + c;
+                        dst[p] = (v - mean0) * norm0;
+                        dst[channelStride + p] = (v - mean1) * norm1;
+                        dst[2 * channelStride + p] = (v - mean2) * norm2;
+                    }
+                }
+            }
+            else
+            {
+                throw new ArgumentException(
+                    $"This image needs to be '{SKColorType.Bgra8888}', '{SKColorType.Rgba8888}' or " +
+                    $"'{SKColorType.Gray8}', but got '{src.Info.ColorType}'.");
+            }
         }
 
         return inputTensor;

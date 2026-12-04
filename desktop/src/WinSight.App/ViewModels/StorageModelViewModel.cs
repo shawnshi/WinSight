@@ -341,7 +341,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                 }
                 if (s.CodeFolders.Count > 0)
                 {
-                    _ = backend.IndexAsync(new IndexRequest(s.CodeFolders, Excluded: s.CodeSkipped, SkipTypes: s.SkipTypes, Code: true, AllowPowerPointAutomation: false));
+                    _ = backend.IndexAsync(new IndexRequest(s.CodeFolders, Excluded: s.CodeSkipped, SkipTypes: null, Code: true, AllowPowerPointAutomation: false));
                 }
             }
         }

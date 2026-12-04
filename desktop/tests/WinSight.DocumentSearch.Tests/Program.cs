@@ -140,6 +140,44 @@ var malicious = Package("dtd.docx", new() { ["[Content_Types].xml"] = "<!DOCTYPE
 await Reject("Office DTD is prohibited", malicious, typeof(System.Xml.XmlException));
 var invalid = Package("bad.xlsx", new() { ["[Content_Types].xml"] = "<Types" });
 await Reject("Malformed XML is failure not empty", invalid, typeof(System.Xml.XmlException));
+var olePptx = Path.Combine(root, "embedded-ole-hdphoto.pptx");
+using (var zip = ZipFile.Open(olePptx, ZipArchiveMode.Create))
+{
+    void PutUtf8(string entryName, string content)
+    {
+        using var s = zip.CreateEntry(entryName).Open();
+        s.Write(Encoding.UTF8.GetBytes(content));
+    }
+    void PutBytes(string entryName, byte[] content)
+    {
+        using var s = zip.CreateEntry(entryName).Open();
+        s.Write(content);
+    }
+    PutUtf8("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        + "<Default Extension=\"bin\" ContentType=\"application/vnd.openxmlformats-officedocument.oleObject\"/>"
+        + "<Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>"
+        + "<Default Extension=\"wdp\" ContentType=\"image/vnd.ms-photo\"/>"
+        + "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>"
+        + "<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+        + "</Types>");
+    PutUtf8("_rels/.rels", RootRels("ppt/presentation.xml"));
+    PutUtf8("ppt/presentation.xml", $"<p:presentation xmlns:p=\"{pptNs}\" xmlns:r=\"{office}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"r1\"/></p:sldIdLst></p:presentation>");
+    PutUtf8("ppt/_rels/presentation.xml.rels", $"<Relationships xmlns=\"{rels}\"><Relationship Id=\"r1\" Type=\"{office}/slide\" Target=\"slides/slide1.xml\"/></Relationships>");
+    PutUtf8("ppt/slides/slide1.xml", $"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<p:sld xmlns:p=\"{pptNs}\" xmlns:a=\"{drawNs}\"><p:cSld><p:spTree>{PShape("异构计算底座&#x0B;\x0C投标方案")}</p:spTree></p:cSld></p:sld>");
+    PutUtf8("ppt/slides/_rels/slide1.xml.rels", $"<Relationships xmlns=\"{rels}\">"
+        + $"<Relationship Id=\"o1\" Type=\"{office}/oleObject\" Target=\"../embeddings/oleObject1.bin\"/>"
+        + $"<Relationship Id=\"p1\" Type=\"{office}/package\" Target=\"../embeddings/Microsoft_Excel_1.xlsx\"/>"
+        + "<Relationship Id=\"h1\" Type=\"http://schemas.microsoft.com/office/2007/relationships/hdphoto\" Target=\"../media/hdphoto1.wdp\"/>"
+        + "</Relationships>");
+    PutBytes("ppt/embeddings/oleObject1.bin", [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 1, 2, 3, 4, 5, 6, 7]);
+    PutBytes("ppt/embeddings/Microsoft_Excel_1.xlsx", [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00, 0, 1, 2, 3, 4, 5, 6, 7]);
+    PutBytes("ppt/media/hdphoto1.wdp", [0x49, 0x49, 0xBC, 0x01, 0x20, 0x00, 0x00, 0x00, 0, 1, 2, 3, 4, 5, 6, 7]);
+}
+var oleExtracted = await extractor.ExtractAsync(olePptx, false);
+Check("OOXML with OLE .bin, embedded .xlsx, hdphoto .wdp, and &#x0B; extracts cleanly",
+    oleExtracted.State == "done" && oleExtracted.Segments.Any(s => s.Excerpt!.Contains("异构计算底座")));
 var tokenSource = new CancellationTokenSource(); tokenSource.Cancel();
 try { await extractor.ExtractAsync(word, false, tokenSource.Token); Check("Cancellation propagates", false); }
 catch (OperationCanceledException) { Check("Cancellation propagates", true); }

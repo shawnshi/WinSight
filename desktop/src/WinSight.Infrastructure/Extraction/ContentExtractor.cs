@@ -72,7 +72,24 @@ public sealed class ContentExtractor : IContentExtractor
                 + "; save it as .docx/.xlsx/.pptx (or PDF) to make its content searchable. The file name remains searchable.");
         }
         if (!code && ext is "docx" or "pptx" or "xlsx")
+        {
+            // Legacy OLE2 .doc/.xls/.ppt files renamed to .docx/.xlsx/.pptx lack a ZIP EOCD; route them to the isolated legacy reader.
+            if (nativeMedia is not null && stream.CanSeek && stream.Length >= 8)
+            {
+                Span<byte> magic = stackalloc byte[8];
+                int n = stream.Read(magic);
+                stream.Position = 0;
+                if (n == 8 && magic.SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+                {
+                    var legacy = await nativeMedia.ExtractLegacyOfficeTextAsync(path, cancellationToken).ConfigureAwait(false);
+                    if (legacy.State == "skipped") return new([], "skipped", legacy.Detail ?? $"No searchable text in the legacy OLE2 .{ext} file.");
+                    if (legacy.Text.Contains("PRIVATE KEY-----", StringComparison.Ordinal)) return new([], "skipped", "Content holds a private key.");
+                    var (legacyChunks, legacyOmitted) = Chunks(legacy.Text, cancellationToken);
+                    return Result(legacyChunks, legacy.State == "partial" || legacyOmitted, legacy.Detail ?? "Document text/chunk limit reached.", Path.GetFileNameWithoutExtension(path));
+                }
+            }
             return OfficeDocumentExtractor.Read(stream, ext, Path.GetFileNameWithoutExtension(path), options, cancellationToken);
+        }
         string text;
         var truncated = false;
         if (!code && ext == "odt")

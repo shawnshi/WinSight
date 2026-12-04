@@ -435,8 +435,25 @@ internal sealed class WindowsPersistentStdioWorker : IDisposable
     private readonly MemoryStream lineBuffer = new(4096);
     private int disposed;
     internal bool Settled { get; private set; }
+    internal uint ProcessId => MediaLauncher.GetProcessId(process);
     internal bool IsAlive => Volatile.Read(ref disposed) == 0 && !Settled && MediaLauncher.WaitForSingleObject(process, 0) == 258;
     internal string LastStderr { get { lock (stderrLock) return stderrTail.ToString(); } }
+
+    internal long TryGetPrivateMemoryBytes()
+    {
+        if (Volatile.Read(ref disposed) != 0 || Settled) return 0;
+        try
+        {
+            uint pid = ProcessId;
+            if (pid == 0) return 0;
+            using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+            return proc.PrivateMemorySize64;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     private WindowsPersistentStdioWorker(SafeFileHandle job, SafeFileHandle process, SafeFileHandle stdin,
         SafeFileHandle stdout, SafeFileHandle stderr, TimeSpan terminationTimeout, bool forceUnconfirmedTerminationForTesting)

@@ -88,6 +88,61 @@ public static class HarnessRunner
             return "Folders management, SetUp explicit confirmation, and path boundary pruning verified";
         }, log));
 
+        // 2b. FoldersViewModel SkipTypes Normalization, Serialization, Rollback & Planner Check
+        results.Add(await RunTestAsync("Folders_SkipTypes_Normalization_Concurrency_And_Rollback", async () =>
+        {
+            var backend = new SyntheticDesktopBackend(tempDir);
+            var vm = new FoldersViewModel(backend);
+            await vm.InitializeAsync();
+
+            if (!await vm.AddSkipTypeAsync(".tmp, *.bak; .LOG"))
+                throw new Exception("Multi-value SkipTypes input failed to add.");
+            if (!vm.SkipTypes.Contains(".bak", StringComparer.OrdinalIgnoreCase) || !vm.SkipTypes.Contains(".log", StringComparer.OrdinalIgnoreCase))
+                throw new Exception($"Normalized SkipTypes missing expected entries: {string.Join(", ", vm.SkipTypes)}");
+
+            if (await vm.AddSkipTypeAsync(".") || await vm.AddSkipTypeAsync("   "))
+                throw new Exception("Invalid SkipTypes input was accepted.");
+
+            var concurrent = await Task.WhenAll(
+                vm.AddSkipTypeAsync(".a"),
+                vm.AddSkipTypeAsync(".b"),
+                vm.AddSkipTypeAsync(".c"));
+            if (concurrent.Any(ok => !ok))
+                throw new Exception("Concurrent AddSkipTypeAsync calls failed due to save race.");
+
+            var committed = await backend.LoadSettingsAsync();
+            foreach (var expected in new[] { ".tmp", ".bak", ".log", ".a", ".b", ".c" })
+            {
+                if (!committed.SkipTypes.Contains(expected, StringComparer.OrdinalIgnoreCase))
+                    throw new Exception($"Committed settings missing SkipType '{expected}' after concurrent adds.");
+            }
+
+            backend.SaveSettingsHandler = (_, _) => throw new InvalidOperationException("Stop indexing before changing settings.");
+            if (await vm.AddSkipTypeAsync(".pdf"))
+                throw new Exception("AddSkipTypeAsync succeeded despite active indexing block.");
+            if (vm.SkipTypes.Contains(".pdf", StringComparer.OrdinalIgnoreCase))
+                throw new Exception("FoldersViewModel.SkipTypes did not roll back after SaveSettingsAsync rejection.");
+            if (string.IsNullOrWhiteSpace(vm.StatusMessage))
+                throw new Exception("Missing user-visible status message after rejected save.");
+
+            var docRoot = Path.Combine(tempDir, "PlannerDocs");
+            var codeRoot = Path.Combine(tempDir, "PlannerCode");
+            var dirtySettings = new AppSettings
+            {
+                Folders = [docRoot],
+                CodeFolders = [codeRoot],
+                SkipTypes = [".log, *.bak"]
+            };
+            if (FileActionPlanner.PlanOpen(Path.Combine(docRoot, "report.bak"), "doc", null, dirtySettings).IsAuthorized)
+                throw new Exception("FileActionPlanner allowed .bak document with comma/glob SkipTypes.");
+            if (FileActionPlanner.PlanOpen(Path.Combine(docRoot, "debug.log"), "doc", null, dirtySettings).IsAuthorized)
+                throw new Exception("FileActionPlanner allowed .log document with comma/glob SkipTypes.");
+            if (!FileActionPlanner.PlanOpen(Path.Combine(codeRoot, "debug.log"), "code", null, dirtySettings).IsAuthorized)
+                throw new Exception("FileActionPlanner blocked code file based on doc SkipTypes.");
+
+            return "SkipTypes multi-value normalization, concurrent save serialization, rejection rollback, and doc-only planner enforcement verified";
+        }, log));
+
         // 3. Storage & Model Inspection (Lazy / No auto-probe check)
         results.Add(await RunTestAsync("StorageModel_ExplicitProbe_Contract", async () =>
         {

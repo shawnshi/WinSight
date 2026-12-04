@@ -110,8 +110,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
         EmbedCoreAsync(inputs, interactive: false, cancellationToken);
 
-    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken, CancellationToken preemptToken) =>
-        EmbedCoreAsync(inputs, interactive: false, cancellationToken, preemptToken);
+    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken, CancellationToken preemptToken, int maxTextBatch = 32) =>
+        EmbedCoreAsync(inputs, interactive: false, cancellationToken, preemptToken, maxTextBatch);
 
     /// <summary>
     /// User-query path. It overtakes queued bulk batches and, once the host has accepted the request, a caller that stops
@@ -121,7 +121,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     public Task<IReadOnlyList<EmbeddingResult>> EmbedInteractiveAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
         EmbedCoreAsync(inputs, interactive: true, cancellationToken);
 
-    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default)
+    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default, int maxTextBatch = 32)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         if (inputs.Count > 4096) throw new ArgumentOutOfRangeException(nameof(inputs), "At most 4096 items per call.");
@@ -152,7 +152,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                     throw new PreWireValidationException(new NotSupportedException($"Host does not advertise {first.Operation} capability."));
                 var maxBatch = !interactive && (Volatile.Read(ref interactiveWaiting) > 0
                     || (Interlocked.Read(ref lastInteractiveTick) is >= 0 and var tick && Environment.TickCount64 - tick < 500))
-                    ? 4 : 32;
+                    ? 4
+                    : (first.Operation == "text" ? Math.Clamp(maxTextBatch, 1, 192) : 32);
                 var size = 1;
                 while (size < maxBatch && from + size < snapshot.Length && snapshot[from + size].Operation == first.Operation
                     && snapshot[from + size].Budget == first.Budget) size++;

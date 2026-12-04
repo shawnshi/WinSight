@@ -46,7 +46,7 @@ internal sealed class ModelManifest : IDisposable
         }
     }
 
-    internal ModelManifest(string root, string? manifestPath = null)
+    internal ModelManifest(string root, string? manifestPath = null, string preference = "auto")
     {
         Root = Path.GetFullPath(root);
 
@@ -162,7 +162,9 @@ internal sealed class ModelManifest : IDisposable
                             : Path.Combine(Root, "vai_ep_config.json");
                     }
                     else if (Directory.Exists(systemProgramDataCache)
-                        && File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_140", "eg2_vis_140.rai"))
+                        && (File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_trunk_140_x2", "context.json"))
+                            || File.Exists(Path.Combine(systemProgramDataCache, "eg2_text_s256_x2", "context.json"))
+                            || File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_140", "eg2_vis_140.rai")))
                         && IsTrustedSystemCacheDirectory(systemProgramDataCache))
                     {
                         VaipCacheDir = systemProgramDataCache;
@@ -189,22 +191,14 @@ internal sealed class ModelManifest : IDisposable
                     VerifyPlatformManifest(activePlatformManifest, PlatformDir, lockedPaths);
                 }
 
-                string[] modernGraphs = IsRyzenAI
-                    ? ["model_text_s256.onnx", "model_image_s144.onnx", "model_audio_10s.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx"]
-                    : ["model_text_d256.onnx", "model_text_q32.onnx", "model_image_140.onnx", "model_audio_10s.onnx", "vision_encoder_static_140.onnx", "audio_encoder_10s.onnx"];
-                foreach (var graphName in modernGraphs)
+                foreach (var assetName in GetActivePlatformAssets(Platform, preference))
                 {
-                    var graphPath = Graph(graphName);
-                    foreach (var candidate in new[] { graphPath, graphPath + "_data", graphPath + ".data" })
-                        LockModelAsset(candidate, lockedPaths);
-                }
-
-                if (Directory.Exists(OnnxDir))
-                {
-                    foreach (var pattern in new[] { "*.onnx", "*.onnx_data", "*.data" })
+                    var assetPath = Graph(assetName);
+                    LockModelAsset(assetPath, lockedPaths);
+                    if (assetName.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
                     {
-                        foreach (var filePath in Directory.EnumerateFiles(OnnxDir, pattern, SearchOption.TopDirectoryOnly))
-                            LockModelAsset(filePath, lockedPaths);
+                        LockModelAsset(assetPath + "_data", lockedPaths);
+                        LockModelAsset(assetPath + ".data", lockedPaths);
                     }
                 }
                 return;
@@ -398,6 +392,64 @@ internal sealed class ModelManifest : IDisposable
         return Hash(Encoding.UTF8.GetBytes(descriptor.ToString()));
     }
 
+    private static IEnumerable<string> GetActivePlatformAssets(PlatformKind platform, string preference)
+    {
+        if (platform == PlatformKind.RyzenAI)
+        {
+            string[] baseAssets =
+            [
+                "model_text_s256.onnx",
+                "model_text_d256.onnx",
+                "model_image_s144.onnx",
+                "model_audio_10s.onnx",
+                "vision_encoder_static_140.onnx",
+                "audio_encoder_10s.onnx",
+                "model.onnx_data",
+                "vision_encoder.onnx_data",
+                "audio_encoder.onnx_data"
+            ];
+            foreach (var asset in baseAssets)
+                yield return asset;
+
+            bool isCpuOnly = string.Equals(preference, "cpu", StringComparison.OrdinalIgnoreCase);
+            if (!isCpuOnly)
+            {
+                yield return "model_text_d256_fp16.onnx";
+                yield return "model_image_s144_fp16.onnx";
+                yield return "model_audio_10s_fp16.onnx";
+                yield return "model_fp16.onnx_data";
+            }
+
+            if (string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(preference, "npu", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return "model_text_s256_npu_a16w8.onnx";
+                yield return "vision_pre_140.onnx";
+                yield return "vision_trunk_140_npu_a16w8.onnx";
+                yield return "vision_post_140.onnx";
+            }
+            yield break;
+        }
+
+        if (platform == PlatformKind.IntelOpenVINO)
+        {
+            string[] intelAssets =
+            [
+                "model_text_d256.onnx",
+                "model_text_q32.onnx",
+                "model_image_140.onnx",
+                "model_audio_10s.onnx",
+                "vision_encoder_static_140.onnx",
+                "audio_encoder_10s.onnx",
+                "model.onnx_data",
+                "vision_encoder.onnx_data",
+                "audio_encoder.onnx_data"
+            ];
+            foreach (var asset in intelAssets)
+                yield return asset;
+        }
+    }
+
     private void LockModelAsset(string candidate, HashSet<string> lockedPaths)
     {
         var full = Path.GetFullPath(candidate);
@@ -450,8 +502,16 @@ internal sealed class ModelManifest : IDisposable
         try
         {
             if (HasReparseAncestor(dirPath)) return false;
-            var markerFile = Path.Combine(dirPath, "eg2_vis_140", "eg2_vis_140.rai");
-            if (HasReparseAncestor(markerFile)) return false;
+            foreach (var candidateMarker in new[]
+            {
+                Path.Combine(dirPath, "eg2_vis_trunk_140_x2", "context.json"),
+                Path.Combine(dirPath, "eg2_text_s256_x2", "context.json"),
+                Path.Combine(dirPath, "eg2_vis_140", "eg2_vis_140.rai")
+            })
+            {
+                if (File.Exists(candidateMarker) && HasReparseAncestor(candidateMarker))
+                    return false;
+            }
 
             var security = new DirectoryInfo(dirPath).GetAccessControl();
             if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner)

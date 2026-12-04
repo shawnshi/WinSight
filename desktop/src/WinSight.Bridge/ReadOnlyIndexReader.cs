@@ -158,19 +158,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
         if (settings.IndexDirectory is { Length: > 0 } configuredIndex && Within(target, Canonical(configuredIndex)))
             return false;
 
-        var ext = FilePolicy.Extension(target);
-        if (settings.SkipTypes is { Count: > 0 })
-        {
-            foreach (var raw in settings.SkipTypes)
-            {
-                if (string.IsNullOrWhiteSpace(raw)) continue;
-                foreach (var token in raw.Split([',', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (string.Equals(token.TrimStart('*', '.'), ext, StringComparison.OrdinalIgnoreCase))
-                        return false;
-                }
-            }
-        }
+        bool isCodeIndex = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        if (!isCodeIndex && SkipTypesPolicy.MatchesPath(target, settings.SkipTypes))
+            return false;
 
         static bool MatchesScope(string candidate, IReadOnlyList<string>? roots, IReadOnlyList<string>? skipped)
         {
@@ -195,7 +185,6 @@ public sealed class ReadOnlyIndexReader : IDisposable
             return false;
         }
 
-        bool isCodeIndex = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
         return isCodeIndex
             ? MatchesScope(target, settings.CodeFolders, settings.CodeSkipped)
             : MatchesScope(target, settings.Folders, settings.Skipped);

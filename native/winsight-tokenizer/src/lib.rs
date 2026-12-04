@@ -58,6 +58,81 @@ pub unsafe extern "C" fn ws_tokenizer_encode(handle: *const Tokenizer,
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ws_tokenizer_encode_batch(
+    handle: *const Tokenizer,
+    texts_ptr: *const u8,
+    text_offsets: *const usize,
+    text_lengths: *const usize,
+    item_count: usize,
+    special: u8,
+    out_ids: *mut *mut u32,
+    out_total_ids: *mut usize,
+    out_token_counts: *mut *mut usize,
+    error: *mut *mut c_char,
+) -> i32 {
+    if !out_ids.is_null() { *out_ids = ptr::null_mut(); }
+    if !out_total_ids.is_null() { *out_total_ids = 0; }
+    if !out_token_counts.is_null() { *out_token_counts = ptr::null_mut(); }
+    boundary(error, || {
+        if handle.is_null() || out_ids.is_null() || out_total_ids.is_null() || out_token_counts.is_null() || item_count > 4096 || special > 1 {
+            return Err("Invalid batch tokenizer arguments".into());
+        }
+        if item_count == 0 {
+            return Ok(());
+        }
+        if text_offsets.is_null() || text_lengths.is_null() {
+            return Err("Null batch offset or length buffer".into());
+        }
+        let offsets = slice::from_raw_parts(text_offsets, item_count);
+        let lengths = slice::from_raw_parts(text_lengths, item_count);
+        let mut max_end: usize = 0;
+        for i in 0..item_count {
+            if lengths[i] > 1024 * 1024 {
+                return Err("Tokenizer batch item exceeds 1 MiB".into());
+            }
+            let end = offsets[i].checked_add(lengths[i]).ok_or_else(|| "Offset overflow".to_string())?;
+            if end > max_end {
+                max_end = end;
+            }
+        }
+        if max_end > 64 * 1024 * 1024 {
+            return Err("Tokenizer batch total buffer exceeds 64 MiB".into());
+        }
+        if max_end > 0 && texts_ptr.is_null() {
+            return Err("Null batch text buffer".into());
+        }
+        let all_bytes = if max_end == 0 { &[] } else { slice::from_raw_parts(texts_ptr, max_end) };
+
+        let mut flat_ids = Vec::<u32>::with_capacity(item_count * 64);
+        let mut counts = Vec::<usize>::with_capacity(item_count);
+        let add_special = special == 1;
+        for i in 0..item_count {
+            let len = lengths[i];
+            if len == 0 && !add_special {
+                counts.push(0);
+                continue;
+            }
+            let item_bytes = if len == 0 { &[] } else { &all_bytes[offsets[i]..offsets[i] + len] };
+            let text = str::from_utf8(item_bytes).map_err(|e| e.to_string())?;
+            let encoding = (*handle).encode(text, add_special).map_err(|e| e.to_string())?;
+            let slice_ids = encoding.get_ids();
+            if flat_ids.len().saturating_add(slice_ids.len()) > 16 * 1024 * 1024 {
+                return Err("Tokenizer batch output exceeds 16M tokens".into());
+            }
+            counts.push(slice_ids.len());
+            flat_ids.extend_from_slice(slice_ids);
+        }
+
+        let ids_box = flat_ids.into_boxed_slice();
+        let counts_box = counts.into_boxed_slice();
+        *out_total_ids = ids_box.len();
+        *out_ids = if ids_box.is_empty() { ptr::null_mut() } else { Box::into_raw(ids_box) as *mut u32 };
+        *out_token_counts = Box::into_raw(counts_box) as *mut usize;
+        Ok(())
+    })
+}
+
 // Each returned buffer/handle is released exactly once by its matching function; never by C free().
 #[no_mangle]
 pub unsafe extern "C" fn ws_tokenizer_free(handle: *mut Tokenizer) {
@@ -69,6 +144,12 @@ pub unsafe extern "C" fn ws_tokenizer_free(handle: *mut Tokenizer) {
 pub unsafe extern "C" fn ws_tokenizer_ids_free(ids: *mut u32, count: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !ids.is_null() { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ids, count))); }
+    }));
+}
+#[no_mangle]
+pub unsafe extern "C" fn ws_tokenizer_counts_free(counts: *mut usize, count: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !counts.is_null() { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(counts, count))); }
     }));
 }
 #[no_mangle]
@@ -111,6 +192,72 @@ mod tests {
             ws_tokenizer_ids_free(ids, count); ws_tokenizer_free(handle);
         }
     }
+    #[test]
+    fn batch_encode_matches_single_encode() {
+        let path = std::env::var("WINSIGHT_TEST_TOKENIZER").expect("Set pinned tokenizer path");
+        let json = std::fs::read(path).unwrap();
+        let samples = [
+            "WinSight DirectML Ryzen AI XDNA2",
+            "医疗数智化转型语义检索与证据链审计",
+            "",
+            "<|image>中文<|image|><image|>",
+        ];
+        unsafe {
+            let mut handle = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            assert_eq!(ws_tokenizer_new(json.as_ptr(), json.len(), &mut handle, &mut error), 0);
+
+            let mut expected = Vec::new();
+            for s in &samples {
+                let mut ids = ptr::null_mut();
+                let mut count = 0;
+                assert_eq!(ws_tokenizer_encode(handle, s.as_ptr(), s.len(), 1, &mut ids, &mut count, &mut error), 0);
+                expected.push(slice::from_raw_parts(ids, count).to_vec());
+                ws_tokenizer_ids_free(ids, count);
+            }
+
+            let mut buf = Vec::new();
+            let mut offsets = Vec::new();
+            let mut lengths = Vec::new();
+            for s in &samples {
+                offsets.push(buf.len());
+                lengths.push(s.len());
+                buf.extend_from_slice(s.as_bytes());
+            }
+
+            let mut flat_ids = ptr::null_mut();
+            let mut total_ids = 0;
+            let mut counts_ptr = ptr::null_mut();
+            assert_eq!(
+                ws_tokenizer_encode_batch(
+                    handle,
+                    buf.as_ptr(),
+                    offsets.as_ptr(),
+                    lengths.as_ptr(),
+                    samples.len(),
+                    1,
+                    &mut flat_ids,
+                    &mut total_ids,
+                    &mut counts_ptr,
+                    &mut error
+                ),
+                0
+            );
+            let counts = slice::from_raw_parts(counts_ptr, samples.len());
+            let flat = if total_ids == 0 { &[] } else { slice::from_raw_parts(flat_ids, total_ids) };
+            let mut cursor = 0;
+            for (i, exp) in expected.iter().enumerate() {
+                assert_eq!(counts[i], exp.len());
+                assert_eq!(&flat[cursor..cursor + counts[i]], exp.as_slice());
+                cursor += counts[i];
+            }
+            assert_eq!(cursor, total_ids);
+            ws_tokenizer_ids_free(flat_ids, total_ids);
+            ws_tokenizer_counts_free(counts_ptr, samples.len());
+            ws_tokenizer_free(handle);
+        }
+    }
+
     #[test]
     fn panic_becomes_error() {
         let mut error = ptr::null_mut();
