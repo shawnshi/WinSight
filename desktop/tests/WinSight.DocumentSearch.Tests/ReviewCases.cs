@@ -149,6 +149,222 @@ internal static class ReviewCases
             Need(pptHit is not null && pptHit.Path == multiShapePptx && pptHit.Source?.Location is { Type: "slide", Page: 1 },
                 "Coalesced PPTX slide must remain searchable by exact identifier.");
         });
+        await Case("DS01-R07-empty-files", async folder =>
+        {
+            var extractor = new ContentExtractor();
+            foreach (var ext in new[] { "pdf", "docx", "pptx", "xlsx", "doc" })
+            {
+                var emptyPath = Path.Combine(folder, "empty." + ext);
+                await File.WriteAllBytesAsync(emptyPath, []);
+                var result = await extractor.ExtractAsync(emptyPath, false);
+                Need(result.State == "skipped" && result.Detail == "Empty file." && result.Segments.Count == 0,
+                    $"0-byte .{ext} must be skipped as Empty file, got {result.State}/{result.Detail}");
+            }
+        });
+        await Case("DS01-R08-pdf-corrupt-page-isolation", async folder =>
+        {
+            static string BuildMixedPdf(string targetPath, bool includeHealthyPage)
+            {
+                var objs = new List<string>();
+                if (includeHealthyPage)
+                {
+                    var p1Content = "BT /F1 10 Tf 20 700 Td (Healthy page one marker ALPHA-PAGE-1 " + string.Concat(Enumerable.Repeat("background ", 25)) + ") Tj ET";
+                    objs.Add("<< /Type /Catalog /Pages 2 0 R >>");
+                    objs.Add("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>");
+                    objs.Add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+                    objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>");
+                    objs.Add($"<< /Length {Encoding.ASCII.GetByteCount(p1Content)} >>\nstream\n{p1Content}\nendstream");
+                    objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Pattern << /P1 /BrokenPatternToken >> >> /Contents 7 0 R >>");
+                    objs.Add("<< /Length 2 >>\nstream\nBT\nendstream");
+                }
+                else
+                {
+                    objs.Add("<< /Type /Catalog /Pages 2 0 R >>");
+                    objs.Add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+                    objs.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Pattern << /P1 /BrokenPatternToken >> >> /Contents 4 0 R >>");
+                    objs.Add("<< /Length 2 >>\nstream\nBT\nendstream");
+                }
+                var sb = new StringBuilder("%PDF-1.4\n");
+                var offsets = new List<int> { 0 };
+                for (int i = 0; i < objs.Count; i++) { offsets.Add(sb.Length); sb.Append($"{i + 1} 0 obj\n{objs[i]}\nendobj\n"); }
+                int xref = sb.Length;
+                sb.Append($"xref\n0 {offsets.Count}\n0000000000 65535 f \n");
+                foreach (var offset in offsets.Skip(1)) sb.Append(offset.ToString("D10", CultureInfo.InvariantCulture) + " 00000 n \n");
+                sb.Append($"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+                File.WriteAllText(targetPath, sb.ToString(), Encoding.ASCII);
+                return targetPath;
+            }
+
+            var extractor = new ContentExtractor();
+            var mixedPdf = BuildMixedPdf(Path.Combine(folder, "mixed.pdf"), includeHealthyPage: true);
+            var mixed = await extractor.ExtractAsync(mixedPdf, false);
+            var failedPages = JsonDocument.Parse(mixed.Info!).RootElement.GetProperty("failed_pages").GetInt32();
+            Need(mixed.State == "partial" && failedPages == 1 && mixed.Segments.Any(s => s.Excerpt!.Contains("ALPHA-PAGE-1", StringComparison.Ordinal)),
+                $"Corrupt page 2 should be isolated; state={mixed.State}, failedPages={failedPages}, segs={mixed.Segments.Count}");
+
+            var allBrokenPdf = BuildMixedPdf(Path.Combine(folder, "all-broken.pdf"), includeHealthyPage: false);
+            bool threwAllBroken = false;
+            try { await extractor.ExtractAsync(allBrokenPdf, false); }
+            catch (Exception) { threwAllBroken = true; }
+            Need(threwAllBroken, "PDF where every page fails must still surface as failure instead of empty skipped.");
+        });
+        await Case("DS01-R09-ooxml-missing-optional-parts", async folder =>
+        {
+            var extractor = new ContentExtractor();
+            var brokenCustomUiDocx = Package(folder, "customui-dangling.docx", new()
+            {
+                ["[Content_Types].xml"] = Types(("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")),
+                ["_rels/.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"r1\" Type=\"{O}/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"r2\" Type=\"http://schemas.microsoft.com/office/2006/relationships/ui/extensibility\" Target=\"/userCustomization/customUI.xml\"/></Relationships>",
+                ["word/document.xml"] = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>关键合规条款 DOCX-RECOVERY-771</w:t></w:r></w:p></w:body></w:document>"
+            });
+            var docxResult = await extractor.ExtractAsync(brokenCustomUiDocx, false);
+            Need(docxResult.State == "partial" && docxResult.Segments.Any(s => s.Excerpt!.Contains("DOCX-RECOVERY-771", StringComparison.Ordinal)),
+                $"DOCX with missing customUI.xml should recover body text via fallback; state={docxResult.State}, detail={docxResult.Detail}");
+
+            var brokenPptx = Package(folder, "dangling-slide-diagram.pptx", new()
+            {
+                ["[Content_Types].xml"] = Types(("ppt/presentation.xml", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"), ("ppt/slides/slide1.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")),
+                ["_rels/.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"r\" Type=\"{O}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>",
+                ["ppt/presentation.xml"] = $"<p:presentation xmlns:p=\"{P}\" xmlns:r=\"{O}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"r0\"/><p:sldId id=\"257\" r:id=\"r1\"/></p:sldIdLst></p:presentation>",
+                ["ppt/_rels/presentation.xml.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"r0\" Type=\"{O}/slide\" Target=\"slides/slide1.xml\"/><Relationship Id=\"r1\" Type=\"{O}/slide\" Target=\"slides/missing-slide2.xml\"/></Relationships>",
+                ["ppt/slides/slide1.xml"] = $"<p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"1\" name=\"s1\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>PPTX-RECOVERY-882</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+                ["ppt/slides/_rels/slide1.xml.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"d1\" Type=\"{O}/diagramDrawing\" Target=\"../diagrams/missing-drawing1.xml\"/></Relationships>"
+            });
+            var pptxResult = await extractor.ExtractAsync(brokenPptx, false);
+            Need(pptxResult.State == "partial" && pptxResult.Segments.Any(s => s.Excerpt!.Contains("PPTX-RECOVERY-882", StringComparison.Ordinal)),
+                $"PPTX with missing slide2/diagram should recover slide 1; state={pptxResult.State}, detail={pptxResult.Detail}");
+
+            var brokenXlsx = Package(folder, "missing-sheet2.xlsx", new()
+            {
+                ["[Content_Types].xml"] = Types(("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"), ("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")),
+                ["_rels/.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"r\" Type=\"{O}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+                ["xl/workbook.xml"] = $"<workbook xmlns=\"{S}\" xmlns:r=\"{O}\"><sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"s1\"/><sheet name=\"Missing\" sheetId=\"2\" r:id=\"s2\"/></sheets></workbook>",
+                ["xl/_rels/workbook.xml.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"s1\" Type=\"{O}/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"s2\" Type=\"{O}/worksheet\" Target=\"worksheets/sheet2.xml\"/></Relationships>",
+                ["xl/worksheets/sheet1.xml"] = $"<worksheet xmlns=\"{S}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>XLSX-RECOVERY-993</t></is></c></row></sheetData></worksheet>"
+            });
+            var xlsxResult = await extractor.ExtractAsync(brokenXlsx, false);
+            Need(xlsxResult.State == "partial" && xlsxResult.Segments.Any(s => s.Excerpt!.Contains("XLSX-RECOVERY-993", StringComparison.Ordinal)),
+                $"XLSX with missing sheet2 should recover sheet1; state={xlsxResult.State}, detail={xlsxResult.Detail}");
+
+            var macroDanglingDocx = Package(folder, "macro-with-dangling.docx", new()
+            {
+                ["[Content_Types].xml"] = Types(("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")),
+                ["_rels/.rels"] = $"<Relationships xmlns=\"{R}\"><Relationship Id=\"r1\" Type=\"{O}/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"r2\" Type=\"http://schemas.microsoft.com/office/2006/relationships/ui/extensibility\" Target=\"/userCustomization/customUI.xml\"/></Relationships>",
+                ["word/document.xml"] = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>blocked</w:t></w:r></w:p></w:body></w:document>",
+                ["word/vbaProject.bin"] = "synthetic-macro-marker"
+            });
+            bool macroBlocked = false;
+            try { await extractor.ExtractAsync(macroDanglingDocx, false); }
+            catch (InvalidDataException ex) when (ex.Message.Contains("Macro-bearing", StringComparison.Ordinal)) { macroBlocked = true; }
+            Need(macroBlocked, "Macro guard must still reject vbaProject.bin even when optional parts are missing.");
+        });
+        await Case("DS01-R10-host-exif-zero-and-ole2-docx", async folder =>
+        {
+            string? repoRoot = null;
+            for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "desktop", "tests", "Fixtures", "LegacyOffice", "sample.doc")))
+                {
+                    repoRoot = dir.FullName;
+                    break;
+                }
+            }
+            Need(repoRoot is not null, "Repo root with LegacyOffice fixtures not found.");
+            var hostCandidates = new[]
+            {
+                Path.Combine(repoRoot!, "inference", "WinSight.InferenceHost", "bin", "Release", "net11.0-windows10.0.26100.0", "win-x64", "WinSight.InferenceHost.exe"),
+                Path.Combine(repoRoot!, ".dev", "native-migration", "release", "app", "WinSight.InferenceHost.exe"),
+            };
+            var hostExe = hostCandidates.FirstOrDefault(File.Exists);
+            Need(hostExe is not null, "Built Release WinSight.InferenceHost.exe was not found.");
+
+            var workspace = Path.Combine(folder, "host-work");
+            Directory.CreateDirectory(workspace);
+            await using var client = new WinSight.Infrastructure.Media.NativeMediaProcessClient(new()
+            {
+                HostExecutable = hostExe!,
+                WorkspaceRoot = workspace,
+                RequestTimeout = TimeSpan.FromSeconds(15),
+                TerminationTimeout = TimeSpan.FromSeconds(5),
+            });
+            var extractor = new ContentExtractor(client);
+
+            var legacyFixtures = Path.Combine(repoRoot!, "desktop", "tests", "Fixtures", "LegacyOffice");
+            var dotCopy = Path.Combine(folder, "template.dot");
+            File.Copy(Path.Combine(legacyFixtures, "sample.doc"), dotCopy);
+            var dotExtracted = await extractor.ExtractAsync(dotCopy, false);
+            Need(dotExtracted.State == "done" && dotExtracted.Segments.Any(s => s.Excerpt!.Contains("legacy-doc-marker-7391", StringComparison.Ordinal)),
+                $"End-to-end .dot failed: {dotExtracted.State}/{dotExtracted.Detail}");
+
+            var ppsCopy = Path.Combine(folder, "deck.pps");
+            File.Copy(Path.Combine(legacyFixtures, "sample.ppt"), ppsCopy);
+            var ppsExtracted = await extractor.ExtractAsync(ppsCopy, false);
+            Need(ppsExtracted.State == "done" && ppsExtracted.Segments.Any(s => s.Excerpt!.Contains("legacy-ppt-marker-8842", StringComparison.Ordinal)),
+                $"End-to-end .pps failed: {ppsExtracted.State}/{ppsExtracted.Detail}");
+
+            var ole2AsDocx = Path.Combine(folder, "disguised.docx");
+            File.Copy(Path.Combine(legacyFixtures, "sample.doc"), ole2AsDocx);
+            var ole2DocxExtracted = await extractor.ExtractAsync(ole2AsDocx, false);
+            Need(ole2DocxExtracted.State == "done" && ole2DocxExtracted.Segments.Any(s => s.Excerpt!.Contains("legacy-doc-marker-7391", StringComparison.Ordinal)),
+                $"End-to-end OLE2 .docx failed: {ole2DocxExtracted.State}/{ole2DocxExtracted.Detail}");
+
+            // Encode a valid baseline JPEG via WinRT BitmapEncoder and inject APP1 EXIF Orientation=0 and 99.
+            using var encodedStream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+            var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Windows.Graphics.Imaging.BitmapEncoder.JpegEncoderId, encodedStream);
+            var pixels = new byte[16 * 16 * 4];
+            for (int p = 0; p < pixels.Length; p += 4) { pixels[p] = 200; pixels[p + 1] = 120; pixels[p + 2] = 60; pixels[p + 3] = 255; }
+            encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, 16, 16, 96, 96, pixels);
+            await encoder.FlushAsync();
+            encodedStream.Seek(0);
+            var baseJpeg = new byte[encodedStream.Size];
+            using (var dr = new Windows.Storage.Streams.DataReader(encodedStream))
+            {
+                await dr.LoadAsync((uint)baseJpeg.Length);
+                dr.ReadBytes(baseJpeg);
+            }
+            Need(baseJpeg.Length > 4 && baseJpeg[0] == 0xFF && baseJpeg[1] == 0xD8, "Synthetic JPEG missing SOI marker.");
+
+            foreach (ushort orientationVal in new ushort[] { 0, 99 })
+            {
+                byte[] app1 =
+                [
+                    0xFF, 0xE1, 0x00, 0x22,
+                    (byte)'E', (byte)'x', (byte)'i', (byte)'f', 0x00, 0x00,
+                    (byte)'I', (byte)'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+                    0x01, 0x00,
+                    0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, (byte)(orientationVal & 0xFF), (byte)(orientationVal >> 8), 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00
+                ];
+                var jpgPath = Path.Combine(folder, $"exif-orient-{orientationVal}.jpg");
+                using (var fs = File.Create(jpgPath))
+                {
+                    fs.Write(baseJpeg, 0, 2);
+                    fs.Write(app1, 0, app1.Length);
+                    fs.Write(baseJpeg, 2, baseJpeg.Length - 2);
+                }
+                var outDir = Path.Combine(folder, $"raster-out-{orientationVal}");
+                var reqPath = Path.Combine(folder, $"raster-req-{orientationVal}.json");
+                await File.WriteAllTextAsync(reqPath, JsonSerializer.Serialize(new
+                {
+                    protocol = 1,
+                    inputPath = jpgPath,
+                    outputDirectory = outDir,
+                    maxEdge = 256,
+                }));
+                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(hostExe!)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    ArgumentList = { "render-raster-preview", reqPath },
+                })!;
+                var stdout = await proc.StandardOutput.ReadToEndAsync();
+                var stderr = await proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                Need(proc.ExitCode == 0 && File.Exists(Path.Combine(outDir, "page.png")),
+                    $"MediaWic render-raster-preview failed on EXIF orientation={orientationVal}: exit={proc.ExitCode}, stdout={stdout}, stderr={stderr}");
+            }
+        });
         await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(new { passed, failed, results,
             scope = "Actual Office/PdfPig extraction and SQLite keyword/field recall; no OCR, model, GUI or Office process." }, new JsonSerializerOptions { WriteIndented = true }));
         Console.WriteLine($"Review cases {passed} passed, {failed} failed");

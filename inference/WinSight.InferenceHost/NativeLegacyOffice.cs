@@ -31,7 +31,7 @@ internal static partial class NativeMediaCommand
             throw new JsonException("Legacy Office request requires inputPath and kind=legacy-office.");
         var sourcePath = ValidateLocalPath(sourceValue.GetString()!, GetDriveType);
         var extension = Path.GetExtension(sourcePath).TrimStart('.').ToLowerInvariant();
-        if (extension is not ("doc" or "dot" or "xls" or "xlt" or "ppt" or "pot" or "pps"))
+        if (extension is not ("doc" or "dot" or "docx" or "xls" or "xlt" or "xlsx" or "ppt" or "pot" or "pps" or "pptx"))
             throw new ArgumentException("Unsupported legacy Office extension.");
         using var source = OpenPinnedFile(sourcePath, MaxInputBytes);
         var data = new byte[checked((int)source.Length)];

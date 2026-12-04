@@ -35,6 +35,7 @@ public sealed class ContentExtractor : IContentExtractor
         var stream = file.Stream!;
         var limit = code ? FilePolicy.Extension(path) == "ipynb" ? 20L << 20 : 1L << 20 : MaxBytes;
         if (stream.Length > limit) return new([], "skipped", $"File exceeds extraction byte limit ({limit}).");
+        if (stream.Length == 0) return new([], "skipped", "Empty file.");
         if (kind is "audio" or "video")
             return new([], "skipped", "Unsupported: native audio windows/video frame extraction is not implemented; no whole-file or filename-only semantic fallback.");
         if (kind is "image" or "screenshot")
@@ -160,17 +161,31 @@ public sealed class ContentExtractor : IContentExtractor
     {
         using var pdf = PdfDocument.Open(stream);
         var segments = new List<IndexSegment>();
+        var pageLimit = Math.Min(pdf.NumberOfPages, MaxSegments);
         var partial = pdf.NumberOfPages > MaxSegments;
         var textLimited = partial;
         var chars = 0;
         var noText = 0;
+        var failedPages = 0;
+        Exception? firstPageError = null;
         var rasterPages = new List<int>();
-        for (var i = 1; i <= Math.Min(pdf.NumberOfPages, MaxSegments); i++)
+        for (var i = 1; i <= pageLimit; i++)
         {
             token.ThrowIfCancellationRequested();
-            var page = pdf.GetPage(i);
-            if (page.NumberOfImages > 0) rasterPages.Add(i);
-            var text = string.Join(" ", page.GetWords().Select(w => w.Text)).Trim();
+            string text;
+            try
+            {
+                var page = pdf.GetPage(i);
+                if (page.NumberOfImages > 0) rasterPages.Add(i);
+                text = string.Join(" ", page.GetWords().Select(w => w.Text)).Trim();
+            }
+            catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
+            {
+                firstPageError ??= error;
+                failedPages++;
+                partial = true;
+                continue;
+            }
             // PDF rendering/OCR are not available through PdfPig; scans must not look successfully indexed.
             if (text.Length < 200) { noText++; partial = true; }
             if (text.Length == 0) continue;
@@ -180,9 +195,15 @@ public sealed class ContentExtractor : IContentExtractor
             chars += text.Length;
             if (chars >= MaxCharacters) { textLimited |= i < pdf.NumberOfPages; partial |= textLimited; break; }
         }
+        if (pageLimit > 0 && failedPages == pageLimit && segments.Count == 0 && firstPageError is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstPageError).Throw();
+        var detail = partial
+            ? $"Text-only PDF: {noText} short/scan pages need rendering/OCR; limits {MaxSegments} pages/{MaxCharacters} characters. Text order/layout may differ from PDFium."
+              + (failedPages > 0 ? $" ({failedPages} unreadable pages skipped.)" : "")
+            : null;
         return new(segments, partial ? "partial" : segments.Count == 0 ? "skipped" : "done",
-            partial ? $"Text-only PDF: {noText} short/scan pages need rendering/OCR; limits {MaxSegments} pages/{MaxCharacters} characters. Text order/layout may differ from PDFium." : null,
-            JsonSerializer.Serialize(new { title = string.IsNullOrWhiteSpace(pdf.Information.Title) ? Path.GetFileNameWithoutExtension(path) : pdf.Information.Title, pages = pdf.NumberOfPages, short_pages = noText, text_limits_reached = textLimited, raster_pages = rasterPages }));
+            detail,
+            JsonSerializer.Serialize(new { title = string.IsNullOrWhiteSpace(pdf.Information.Title) ? Path.GetFileNameWithoutExtension(path) : pdf.Information.Title, pages = pdf.NumberOfPages, short_pages = noText, failed_pages = failedPages, text_limits_reached = textLimited, raster_pages = rasterPages }));
     }
 
     private static async Task<ExtractionResult> ReadNotebookAsync(Stream stream, string path, CancellationToken token)

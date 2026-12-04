@@ -17,27 +17,36 @@ internal static class LegacyOffice
     internal const int MaxTextCharacters = 4_000_000;
     internal const long MaxInputBytes = 32L << 20;
 
+    internal static string CanonicalFormat(string extension) =>
+        extension.TrimStart('.').ToLowerInvariant() switch
+        {
+            "doc" or "dot" or "docx" => "doc",
+            "xls" or "xlt" or "xlsx" => "xls",
+            "ppt" or "pot" or "pps" or "pptx" => "ppt",
+            var other => other,
+        };
+
     internal static LegacyOfficeResult Extract(byte[] data, string extension, CancellationToken token = default)
     {
-        extension = extension.TrimStart('.').ToLowerInvariant();
+        var canonical = CanonicalFormat(extension);
         try
         {
             var container = CompoundFile.Open(data);
-            return extension switch
+            return canonical switch
             {
-                "doc" or "dot" => WordBinary.Read(container, token),
-                "xls" or "xlt" => ExcelBinary.Read(container, token),
-                "ppt" or "pot" or "pps" => PowerPointBinary.Read(container, token),
-                _ => new LegacyOfficeResult("skipped", $"Unsupported legacy Office extension .{extension}.", extension, ""),
+                "doc" => WordBinary.Read(container, token),
+                "xls" => ExcelBinary.Read(container, token),
+                "ppt" => PowerPointBinary.Read(container, token),
+                _ => new LegacyOfficeResult("skipped", $"Unsupported legacy Office extension .{canonical}.", canonical, ""),
             };
         }
         catch (LegacyOfficeException skip)
         {
-            return new LegacyOfficeResult("skipped", skip.Message, extension, "");
+            return new LegacyOfficeResult("skipped", skip.Message, canonical, "");
         }
         catch (Exception error) when (error is InvalidDataException or ArgumentException or IndexOutOfRangeException or OverflowException or EndOfStreamException)
         {
-            return new LegacyOfficeResult("skipped", "Not a readable legacy Office file: " + error.Message, extension, "");
+            return new LegacyOfficeResult("skipped", "Not a readable legacy Office file: " + error.Message, canonical, "");
         }
     }
 

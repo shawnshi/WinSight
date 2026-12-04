@@ -29,8 +29,15 @@ internal static class NativeLegacyOfficeTextProtocol
             var detail = detailElement.ValueKind == JsonValueKind.Null ? null : detailElement.GetString();
             var format = root.GetProperty("format").GetString();
             var text = root.GetProperty("text").GetString();
+            var expectedFormat = extension.TrimStart('.').ToLowerInvariant() switch
+            {
+                "doc" or "dot" or "docx" => "doc",
+                "xls" or "xlt" or "xlsx" => "xls",
+                "ppt" or "pot" or "pps" or "pptx" => "ppt",
+                var other => other,
+            };
             if (state is not ("done" or "partial" or "skipped") || text is null || format is null || text.Length > MaxTextCharacters
-                || detail is { Length: > 4096 } || !string.Equals(format, extension.TrimStart('.'), StringComparison.OrdinalIgnoreCase)
+                || detail is { Length: > 4096 } || !string.Equals(format, expectedFormat, StringComparison.OrdinalIgnoreCase)
                 || (state == "skipped" && text.Length != 0) || (state != "skipped" && string.IsNullOrWhiteSpace(text))
                 || (state != "done" && string.IsNullOrWhiteSpace(detail)))
                 throw new InvalidDataException("Legacy Office reply violates its completion contract.");

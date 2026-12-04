@@ -40,18 +40,28 @@ internal static class OfficeDocumentExtractor
             var output = new Collector(token);
             int? sourceUnits = null;
             var settings = new OpenSettings { MaxCharactersInPart = 64L << 20 };
-            switch (extension)
+            try
             {
-                case "docx":
-                    using (var doc = WordprocessingDocument.Open(packageStream, false, settings)) ReadWord(doc, options, output);
-                    break;
-                case "pptx":
-                    using (var doc = PresentationDocument.Open(packageStream, false, settings)) sourceUnits = ReadSlides(doc, output);
-                    break;
-                case "xlsx":
-                    using (var doc = SpreadsheetDocument.Open(packageStream, false, settings)) ReadSheets(doc, output);
-                    break;
-                default: throw new ArgumentException("Unsupported Office package.", nameof(extension));
+                switch (extension)
+                {
+                    case "docx":
+                        using (var doc = WordprocessingDocument.Open(packageStream, false, settings)) ReadWord(doc, options, output);
+                        break;
+                    case "pptx":
+                        using (var doc = PresentationDocument.Open(packageStream, false, settings)) sourceUnits = ReadSlides(doc, output);
+                        break;
+                    case "xlsx":
+                        using (var doc = SpreadsheetDocument.Open(packageStream, false, settings)) ReadSheets(doc, output);
+                        break;
+                    default: throw new ArgumentException("Unsupported Office package.", nameof(extension));
+                }
+            }
+            catch (Exception error) when (error is OpenXmlPackageException or InvalidOperationException or FormatException)
+            {
+                output.Reset();
+                packageStream.Position = 0;
+                if (!ReadZipFallback(packageStream, extension, options, output, out sourceUnits, token))
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
             }
             if (output.Secret) return new([], "skipped", "Content holds a private key or NUL characters.");
             return new(output.Segments, output.Partial ? "partial" : output.Segments.Count == 0 ? "skipped" : "done",
@@ -91,7 +101,7 @@ internal static class OfficeDocumentExtractor
                 {
                     declaredMedia = checked(declaredMedia + entry.Length);
                     if (declaredMedia > MaxMediaExpandedBytes)
-                        throw new InvalidDataException("Office package has ambiguous entries or exceeds 64 MiB expanded.");
+                        throw new InvalidDataException("Office package media exceeds 256 MiB expanded.");
                 }
                 else
                 {
@@ -99,7 +109,7 @@ internal static class OfficeDocumentExtractor
                 }
                 if (declaredExpanded > MaxPackageBytes || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                     || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
-                    throw new InvalidDataException("Office package has ambiguous entries or exceeds 64 MiB expanded.");
+                    throw new InvalidDataException("Office package has ambiguous entries or exceeds 128 MiB expanded.");
                 if (entry.FullName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Macro-bearing packages are not supported.");
 
@@ -177,7 +187,7 @@ internal static class OfficeDocumentExtractor
 
             void ParseXmlEntry(ZipArchiveEntry entry, bool collectTargets)
             {
-                if (entry.Length > MaxXmlPartBytes) throw new InvalidDataException("Office XML part exceeds 8 MiB.");
+                if (entry.Length > MaxXmlPartBytes) throw new InvalidDataException("Office XML part exceeds 64 MiB.");
                 using var bounded = new BoundedReadStream(entry.Open(), MaxXmlPartBytes, packageBudget);
                 using var scrubbed = new XmlControlScrubStream(bounded);
                 using var reader = XmlReader.Create(scrubbed, new XmlReaderSettings
@@ -338,6 +348,25 @@ internal static class OfficeDocumentExtractor
         protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
     }
 
+    private static string SanitizeXml(string rawXml)
+    {
+        if (rawXml.Contains('\0')) throw new XmlException("XML contains NUL characters.");
+        string sanitized = InvalidXmlControlOrCharRef.Replace(rawXml, " ").TrimStart();
+        if (sanitized.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase))
+        {
+            int piEnd = sanitized.IndexOf("?>", StringComparison.Ordinal);
+            if (piEnd >= 0) sanitized = sanitized[(piEnd + 2)..].TrimStart();
+        }
+        return sanitized;
+    }
+
+    private static string ReadSanitizedZipXml(ZipArchiveEntry entry)
+    {
+        using var stream = entry.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return SanitizeXml(reader.ReadToEnd());
+    }
+
     private static TRoot? LoadRootLenient<TRoot>(OpenXmlPart part, Func<TRoot?> directAccessor, Func<string, TRoot> fromOuterXml)
         where TRoot : OpenXmlPartRootElement
     {
@@ -349,15 +378,231 @@ internal static class OfficeDocumentExtractor
         {
             using var rawStream = part.GetStream(FileMode.Open, FileAccess.Read);
             using var reader = new StreamReader(rawStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            string rawXml = reader.ReadToEnd();
-            if (rawXml.Contains('\0')) throw;
-            string sanitized = InvalidXmlControlOrCharRef.Replace(rawXml, " ").TrimStart();
-            if (sanitized.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase))
+            return fromOuterXml(SanitizeXml(reader.ReadToEnd()));
+        }
+    }
+
+    private static bool ReadZipFallback(Stream stream, string extension, DocumentExtractionOptions options,
+        Collector output, out int? sourceUnits, CancellationToken token)
+    {
+        sourceUnits = null;
+        using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+        var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            if (!entry.FullName.EndsWith('/'))
+                entries.TryAdd(entry.FullName, entry);
+        }
+
+        switch (extension)
+        {
+            case "docx":
             {
-                int piEnd = sanitized.IndexOf("?>", StringComparison.Ordinal);
-                if (piEnd >= 0) sanitized = sanitized[(piEnd + 2)..].TrimStart();
+                if (!entries.TryGetValue("word/document.xml", out var docEntry))
+                    return false;
+                W.Document docRoot;
+                try { docRoot = new W.Document(ReadSanitizedZipXml(docEntry)); }
+                catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException) { return false; }
+                var body = docRoot.Body;
+                if (body is null) return false;
+                WordPart(body, "body", output);
+                if (options.IncludeWordHeadersFooters)
+                {
+                    foreach (var entry in entries.Values
+                        .Where(e => e.FullName.StartsWith("word/", StringComparison.OrdinalIgnoreCase)
+                            && (Path.GetFileName(e.FullName).StartsWith("header", StringComparison.OrdinalIgnoreCase)
+                                || Path.GetFileName(e.FullName).StartsWith("footer", StringComparison.OrdinalIgnoreCase))
+                            && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        output.Check();
+                        try
+                        {
+                            var fileName = Path.GetFileName(entry.FullName);
+                            if (fileName.StartsWith("header", StringComparison.OrdinalIgnoreCase))
+                                WordPart(new W.Header(ReadSanitizedZipXml(entry)), "/" + entry.FullName, output);
+                            else
+                                WordPart(new W.Footer(ReadSanitizedZipXml(entry)), "/" + entry.FullName, output);
+                        }
+                        catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                        {
+                            output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                        }
+                    }
+                }
+                if (options.IncludeWordComments && entries.TryGetValue("word/comments.xml", out var commentsEntry))
+                {
+                    try
+                    {
+                        var comments = new W.Comments(ReadSanitizedZipXml(commentsEntry));
+                        foreach (var comment in comments.Elements<W.Comment>())
+                            WordPart(comment, "comment:" + (comment.Id?.Value ?? "0"), output);
+                    }
+                    catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                    {
+                        output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                    }
+                }
+                output.Omit("Office package had missing or invalid optional parts; extracted directly from archive.");
+                return true;
             }
-            return fromOuterXml(sanitized);
+            case "pptx":
+            {
+                static int SlideSortKey(string fullName)
+                {
+                    var match = Regex.Match(Path.GetFileName(fullName), @"^slide(\d+)\.xml$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout);
+                    return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int num) ? num : int.MaxValue;
+                }
+                var slideEntries = entries.Values
+                    .Where(e => e.FullName.StartsWith("ppt/slides/", StringComparison.OrdinalIgnoreCase)
+                        && !e.FullName.StartsWith("ppt/slides/_rels/", StringComparison.OrdinalIgnoreCase)
+                        && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(e => SlideSortKey(e.FullName))
+                    .ThenBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (slideEntries.Count == 0) return false;
+                int parsedSlides = 0;
+                for (int i = 0; i < slideEntries.Count; i++)
+                {
+                    output.Check();
+                    if (output.Full) break;
+                    int number = i + 1;
+                    var slideEntry = slideEntries[i];
+                    try
+                    {
+                        var slideRoot = new P.Slide(ReadSanitizedZipXml(slideEntry));
+                        ReadSlideRoot(slideRoot, number, output);
+                        parsedSlides++;
+                    }
+                    catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                    {
+                        output.Omit("PPTX referenced a missing or corrupt slide part; remaining slides indexed.");
+                        continue;
+                    }
+                    var notesPath = $"ppt/notesSlides/notesSlide{number}.xml";
+                    if (entries.TryGetValue(notesPath, out var notesEntry))
+                    {
+                        try { ReadNotesRoot(new P.NotesSlide(ReadSanitizedZipXml(notesEntry)), number, output); }
+                        catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                        {
+                            output.Omit("PPTX contained an unreadable notes slide part; slide body indexed.");
+                        }
+                    }
+                }
+                if (parsedSlides == 0) return false;
+                sourceUnits = slideEntries.Count;
+                output.Omit("Office package had missing or invalid optional parts; extracted directly from archive.");
+                return true;
+            }
+            case "xlsx":
+            {
+                string[] strings = [];
+                if (entries.TryGetValue("xl/sharedStrings.xml", out var sstEntry))
+                {
+                    try
+                    {
+                        var sst = new S.SharedStringTable(ReadSanitizedZipXml(sstEntry));
+                        strings = sst.Elements<S.SharedStringItem>().Select(s => s.InnerText).ToArray();
+                        if (strings.Length > 200000) throw new InvalidDataException("XLSX shared string count exceeds limit.");
+                    }
+                    catch (InvalidDataException) { throw; }
+                    catch (Exception ex) when (ex is XmlException or InvalidOperationException)
+                    {
+                        output.Omit("XLSX shared string table was unreadable; cell text may be incomplete.");
+                    }
+                }
+                S.Stylesheet? stylesheet = null;
+                if (entries.TryGetValue("xl/styles.xml", out var stylesEntry))
+                {
+                    try { stylesheet = new S.Stylesheet(ReadSanitizedZipXml(stylesEntry)); }
+                    catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException) { }
+                }
+
+                bool date1904 = false;
+                var sheetTargets = new List<(string Name, ZipArchiveEntry? Entry)>();
+                if (entries.TryGetValue("xl/workbook.xml", out var wbEntry))
+                {
+                    try
+                    {
+                        var workbook = new S.Workbook(ReadSanitizedZipXml(wbEntry));
+                        date1904 = workbook.WorkbookProperties?.Date1904?.Value == true;
+                        var relTargets = new Dictionary<string, string>(StringComparer.Ordinal);
+                        if (entries.TryGetValue("xl/_rels/workbook.xml.rels", out var wbRelsEntry))
+                        {
+                            using var relStream = wbRelsEntry.Open();
+                            using var xr = XmlReader.Create(relStream, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+                            while (xr.Read())
+                            {
+                                if (xr.NodeType == XmlNodeType.Element && xr.LocalName == "Relationship"
+                                    && xr.GetAttribute("Id") is { Length: > 0 } rid
+                                    && xr.GetAttribute("Target") is { Length: > 0 } target)
+                                {
+                                    var resolved = target.StartsWith('/') ? target.TrimStart('/') : "xl/" + target.TrimStart('/');
+                                    relTargets[rid] = resolved;
+                                }
+                            }
+                        }
+                        foreach (var sheet in workbook.Sheets?.Elements<S.Sheet>() ?? [])
+                        {
+                            if (sheet.State?.Value == S.SheetStateValues.Hidden || sheet.State?.Value == S.SheetStateValues.VeryHidden)
+                            { output.Omit("Hidden worksheets were not indexed."); continue; }
+                            var sheetName = sheet.Name?.Value ?? "Sheet";
+                            if (sheet.Id?.Value is { } rid && relTargets.TryGetValue(rid, out var targetPath) && entries.TryGetValue(targetPath, out var sheetEntry))
+                                sheetTargets.Add((sheetName, sheetEntry));
+                            else
+                                sheetTargets.Add((sheetName, null));
+                        }
+                    }
+                    catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                    {
+                        sheetTargets.Clear();
+                    }
+                }
+                if (sheetTargets.Count == 0)
+                {
+                    static int SheetSortKey(string fullName)
+                    {
+                        var match = Regex.Match(Path.GetFileName(fullName), @"^sheet(\d+)\.xml$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout);
+                        return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int num) ? num : int.MaxValue;
+                    }
+                    foreach (var entry in entries.Values
+                        .Where(e => e.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
+                            && !e.FullName.StartsWith("xl/worksheets/_rels/", StringComparison.OrdinalIgnoreCase)
+                            && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(e => SheetSortKey(e.FullName))
+                        .ThenBy(e => e.FullName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        sheetTargets.Add((Path.GetFileNameWithoutExtension(entry.FullName), entry));
+                    }
+                }
+                if (sheetTargets.Count == 0) return false;
+                int parsedSheets = 0;
+                foreach (var (sheetName, sheetEntry) in sheetTargets)
+                {
+                    output.Check();
+                    if (output.Full) break;
+                    if (sheetEntry is null)
+                    {
+                        output.Omit("XLSX referenced a missing or corrupt worksheet part; remaining sheets indexed.");
+                        continue;
+                    }
+                    try
+                    {
+                        var sheetRoot = new S.Worksheet(ReadSanitizedZipXml(sheetEntry));
+                        ReadWorksheetRoot(sheetRoot, sheetName, stylesheet, strings, date1904, output);
+                        parsedSheets++;
+                    }
+                    catch (Exception ex) when (ex is XmlException or InvalidDataException or InvalidOperationException)
+                    {
+                        output.Omit("XLSX referenced a missing or corrupt worksheet part; remaining sheets indexed.");
+                    }
+                }
+                if (parsedSheets == 0) return false;
+                output.Omit("Office package had missing or invalid optional parts; extracted directly from archive.");
+                return true;
+            }
+            default:
+                return false;
         }
     }
 
@@ -369,12 +614,56 @@ internal static class OfficeDocumentExtractor
         WordPart(body, "body", output);
         if (options.IncludeWordHeadersFooters)
         {
-            foreach (var part in main.HeaderParts.OrderBy(p => p.Uri.ToString(), StringComparer.Ordinal)) WordPart(part.Header ?? throw new InvalidDataException("Missing DOCX header."), part.Uri.ToString(), output);
-            foreach (var part in main.FooterParts.OrderBy(p => p.Uri.ToString(), StringComparer.Ordinal)) WordPart(part.Footer ?? throw new InvalidDataException("Missing DOCX footer."), part.Uri.ToString(), output);
+            try
+            {
+                foreach (var part in main.HeaderParts.OrderBy(p => p.Uri.ToString(), StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        var header = LoadRootLenient(part, () => part.Header, xml => new W.Header(xml));
+                        if (header is not null) WordPart(header, part.Uri.ToString(), output);
+                        else output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                    }
+                    catch (Exception error) when (error is OpenXmlPackageException or InvalidOperationException or XmlException or InvalidDataException)
+                    {
+                        output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                    }
+                }
+                foreach (var part in main.FooterParts.OrderBy(p => p.Uri.ToString(), StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        var footer = LoadRootLenient(part, () => part.Footer, xml => new W.Footer(xml));
+                        if (footer is not null) WordPart(footer, part.Uri.ToString(), output);
+                        else output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                    }
+                    catch (Exception error) when (error is OpenXmlPackageException or InvalidOperationException or XmlException or InvalidDataException)
+                    {
+                        output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+                    }
+                }
+            }
+            catch (Exception error) when (error is OpenXmlPackageException or InvalidOperationException or XmlException or InvalidDataException)
+            {
+                output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+            }
         }
-        if (options.IncludeWordComments && main.WordprocessingCommentsPart?.Comments is { } comments)
-            foreach (var comment in comments.Elements<W.Comment>())
-                WordPart(comment, "comment:" + (comment.Id?.Value ?? throw new InvalidDataException("DOCX comment has no id.")), output);
+        if (options.IncludeWordComments)
+        {
+            try
+            {
+                if (main.WordprocessingCommentsPart is { } commentsPart
+                    && LoadRootLenient(commentsPart, () => commentsPart.Comments, xml => new W.Comments(xml)) is { } comments)
+                {
+                    foreach (var comment in comments.Elements<W.Comment>())
+                        WordPart(comment, "comment:" + (comment.Id?.Value ?? throw new InvalidDataException("DOCX comment has no id.")), output);
+                }
+            }
+            catch (Exception error) when (error is OpenXmlPackageException or InvalidOperationException or XmlException or InvalidDataException)
+            {
+                output.Omit("DOCX contained an unreadable header, footer, or comment part; body text indexed.");
+            }
+        }
     }
 
     private static void WordPart(OpenXmlElement root, string part, Collector output)
@@ -467,81 +756,120 @@ internal static class OfficeDocumentExtractor
             output.Check();
             if (output.Full) break;
             number++;
-            if (slideId.RelationshipId?.Value is not { } id || presentation.GetPartById(id) is not SlidePart slide)
-                throw new InvalidDataException("PPTX slide relationship is invalid.");
-            var location = new SourceLocation("slide", Page: number);
-            var slideRoot = LoadRootLenient(slide, () => slide.Slide, xml => new P.Slide(xml))
-                ?? throw new InvalidDataException("PPTX slide has no XML root.");
-            var bodyBuffer = new StringBuilder();
-            void FlushSlideBody(SourceLocation loc, int slideNum)
+            if (slideId.RelationshipId?.Value is not { } id)
             {
-                if (bodyBuffer.Length > 0)
+                output.Omit("PPTX referenced a missing or corrupt slide part; remaining slides indexed.");
+                continue;
+            }
+            SlidePart slide;
+            P.Slide? slideRoot;
+            try
+            {
+                if (presentation.GetPartById(id) is not SlidePart resolvedSlide)
                 {
-                    output.Add(bodyBuffer.ToString(), new(loc), "page", slideNum);
-                    bodyBuffer.Clear();
+                    output.Omit("PPTX referenced a missing or corrupt slide part; remaining slides indexed.");
+                    continue;
+                }
+                slide = resolvedSlide;
+                slideRoot = LoadRootLenient(slide, () => slide.Slide, xml => new P.Slide(xml));
+                if (slideRoot is null)
+                {
+                    output.Omit("PPTX referenced a missing or corrupt slide part; remaining slides indexed.");
+                    continue;
                 }
             }
-            void AppendSlideBody(string chunk, SourceLocation loc, int slideNum)
+            catch (Exception error) when (error is ArgumentOutOfRangeException or InvalidOperationException or OpenXmlPackageException or XmlException or InvalidDataException)
             {
-                if (bodyBuffer.Length > 0 && bodyBuffer.Length + 1 + chunk.Length > 1200)
-                    FlushSlideBody(loc, slideNum);
-                if (bodyBuffer.Length > 0) bodyBuffer.Append('\n');
-                bodyBuffer.Append(chunk);
+                output.Omit("PPTX referenced a missing or corrupt slide part; remaining slides indexed.");
+                continue;
             }
-            foreach (var shape in slideRoot.Descendants<P.Shape>())
+            ReadSlideRoot(slideRoot, number, output);
+            try
             {
-                var text = DrawingText(shape);
-                if (string.IsNullOrWhiteSpace(text)) continue;
-                var title = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>()?.Type?.Value;
-                if (title == P.PlaceholderValues.Title || title == P.PlaceholderValues.CenteredTitle) text = "Title: " + text;
-                AppendSlideBody(text, location, number);
+                if (slide.NotesSlidePart is { } notesPart && LoadRootLenient(notesPart, () => notesPart.NotesSlide, xml => new P.NotesSlide(xml)) is { } notes)
+                    ReadNotesRoot(notes, number, output);
             }
-            FlushSlideBody(location, number);
-            foreach (var table in slideRoot.Descendants<A.Table>())
+            catch (Exception error) when (error is ArgumentOutOfRangeException or InvalidOperationException or OpenXmlPackageException or XmlException or InvalidDataException)
             {
-                var headers = table.Elements<A.TableRow>().FirstOrDefault()?.Elements<A.TableCell>().Select(DrawingText).ToArray() ?? [];
-                foreach (var row in table.Elements<A.TableRow>())
-                {
-                    var (text, fields) = RowContext(headers, row.Elements<A.TableCell>().Select(DrawingText).ToArray());
-                    if (string.IsNullOrWhiteSpace(text)) continue;
-                    if (fields.Count > 0)
-                    {
-                        FlushSlideBody(location, number);
-                        output.Add(text, new(location, "body", fields), "page", number);
-                    }
-                    else
-                    {
-                        AppendSlideBody(text, location, number);
-                    }
-                }
-            }
-            FlushSlideBody(location, number);
-            if (slide.NotesSlidePart is { } notesPart && LoadRootLenient(notesPart, () => notesPart.NotesSlide, xml => new P.NotesSlide(xml)) is { } notes)
-            {
-                var notesBuffer = new StringBuilder();
-                void FlushSlideNotes(SourceLocation loc, int slideNum)
-                {
-                    if (notesBuffer.Length > 0)
-                    {
-                        output.Add(notesBuffer.ToString(), new(loc, "notes"), "page", slideNum);
-                        notesBuffer.Clear();
-                    }
-                }
-                foreach (var shape in notes.Descendants<P.Shape>())
-                {
-                    var placeholder = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>()?.Type?.Value;
-                    if (placeholder == P.PlaceholderValues.SlideNumber || placeholder == P.PlaceholderValues.Header || placeholder == P.PlaceholderValues.Footer || placeholder == P.PlaceholderValues.DateAndTime || placeholder == P.PlaceholderValues.SlideImage) continue;
-                    var noteText = DrawingText(shape);
-                    if (string.IsNullOrWhiteSpace(noteText)) continue;
-                    if (notesBuffer.Length > 0 && notesBuffer.Length + 1 + noteText.Length > 1200)
-                        FlushSlideNotes(location, number);
-                    if (notesBuffer.Length > 0) notesBuffer.Append('\n');
-                    notesBuffer.Append(noteText);
-                }
-                FlushSlideNotes(location, number);
+                output.Omit("PPTX contained an unreadable notes slide part; slide body indexed.");
             }
         }
         return slides.Elements<P.SlideId>().Count();
+    }
+
+    private static void ReadSlideRoot(P.Slide slideRoot, int number, Collector output)
+    {
+        var location = new SourceLocation("slide", Page: number);
+        var bodyBuffer = new StringBuilder();
+        void FlushSlideBody(SourceLocation loc, int slideNum)
+        {
+            if (bodyBuffer.Length > 0)
+            {
+                output.Add(bodyBuffer.ToString(), new(loc), "page", slideNum);
+                bodyBuffer.Clear();
+            }
+        }
+        void AppendSlideBody(string chunk, SourceLocation loc, int slideNum)
+        {
+            if (bodyBuffer.Length > 0 && bodyBuffer.Length + 1 + chunk.Length > 1200)
+                FlushSlideBody(loc, slideNum);
+            if (bodyBuffer.Length > 0) bodyBuffer.Append('\n');
+            bodyBuffer.Append(chunk);
+        }
+        foreach (var shape in slideRoot.Descendants<P.Shape>())
+        {
+            var text = DrawingText(shape);
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var title = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>()?.Type?.Value;
+            if (title == P.PlaceholderValues.Title || title == P.PlaceholderValues.CenteredTitle) text = "Title: " + text;
+            AppendSlideBody(text, location, number);
+        }
+        FlushSlideBody(location, number);
+        foreach (var table in slideRoot.Descendants<A.Table>())
+        {
+            var headers = table.Elements<A.TableRow>().FirstOrDefault()?.Elements<A.TableCell>().Select(DrawingText).ToArray() ?? [];
+            foreach (var row in table.Elements<A.TableRow>())
+            {
+                var (text, fields) = RowContext(headers, row.Elements<A.TableCell>().Select(DrawingText).ToArray());
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                if (fields.Count > 0)
+                {
+                    FlushSlideBody(location, number);
+                    output.Add(text, new(location, "body", fields), "page", number);
+                }
+                else
+                {
+                    AppendSlideBody(text, location, number);
+                }
+            }
+        }
+        FlushSlideBody(location, number);
+    }
+
+    private static void ReadNotesRoot(P.NotesSlide notes, int number, Collector output)
+    {
+        var location = new SourceLocation("slide", Page: number);
+        var notesBuffer = new StringBuilder();
+        void FlushSlideNotes(SourceLocation loc, int slideNum)
+        {
+            if (notesBuffer.Length > 0)
+            {
+                output.Add(notesBuffer.ToString(), new(loc, "notes"), "page", slideNum);
+                notesBuffer.Clear();
+            }
+        }
+        foreach (var shape in notes.Descendants<P.Shape>())
+        {
+            var placeholder = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties?.GetFirstChild<P.PlaceholderShape>()?.Type?.Value;
+            if (placeholder == P.PlaceholderValues.SlideNumber || placeholder == P.PlaceholderValues.Header || placeholder == P.PlaceholderValues.Footer || placeholder == P.PlaceholderValues.DateAndTime || placeholder == P.PlaceholderValues.SlideImage) continue;
+            var noteText = DrawingText(shape);
+            if (string.IsNullOrWhiteSpace(noteText)) continue;
+            if (notesBuffer.Length > 0 && notesBuffer.Length + 1 + noteText.Length > 1200)
+                FlushSlideNotes(location, number);
+            if (notesBuffer.Length > 0) notesBuffer.Append('\n');
+            notesBuffer.Append(noteText);
+        }
+        FlushSlideNotes(location, number);
     }
 
     private static string DrawingText(OpenXmlElement node) => string.Join("\n", node.Descendants<A.Paragraph>()
@@ -556,6 +884,7 @@ internal static class OfficeDocumentExtractor
         var strings = sstRoot?.Elements<S.SharedStringItem>().Select(s => s.InnerText).ToArray() ?? [];
         if (strings.Length > 200000) throw new InvalidDataException("XLSX shared string count exceeds limit.");
         var workbook = book.Workbook ?? throw new InvalidDataException("XLSX has no workbook XML.");
+        var stylesheet = book.WorkbookStylesPart?.Stylesheet;
         bool date1904 = workbook.WorkbookProperties?.Date1904?.Value == true;
         foreach (var sheet in workbook.Sheets?.Elements<S.Sheet>() ?? [])
         {
@@ -584,105 +913,110 @@ internal static class OfficeDocumentExtractor
                 continue;
             }
             var name = sheet.Name?.Value ?? throw new InvalidDataException("XLSX sheet has no name.");
-            Dictionary<int, string> headers = [];
-            int inferredRow = 0;
             var sheetRoot = LoadRootLenient(worksheet, () => worksheet.Worksheet, xml => new S.Worksheet(xml))
                 ?? throw new InvalidDataException("XLSX worksheet has no XML root.");
-            const int CoalesceSheetChars = 800;
-            const int CoalesceSheetRows = 16;
-            const int MaxIndividualFieldedRowsPerSheet = 128;
-            var plainBuffer = new StringBuilder();
-            var plainFields = new List<SearchField>();
-            var plainFieldKeys = new HashSet<string>(StringComparer.Ordinal);
-            int plainRowFirst = 0, plainRowLast = 0, plainMinCol = int.MaxValue, plainMaxCol = 0, plainRowCount = 0;
-            int fieldedRowsEmitted = 0;
-
-            void FlushPlainRows()
-            {
-                if (plainRowCount == 0 || output.Full) { plainBuffer.Clear(); plainFields.Clear(); plainFieldKeys.Clear(); plainRowCount = 0; return; }
-                var range = $"{ColumnName(plainMinCol)}{plainRowFirst}:{ColumnName(plainMaxCol)}{plainRowLast}";
-                IReadOnlyList<SearchField>? mergedFields = plainFields.Count > 0 ? plainFields.ToArray() : null;
-                output.Add(plainBuffer.ToString(), new(new("sheet", Sheet: name, Range: range), "table", mergedFields), "cells", plainRowFirst, plainRowLast);
-                plainBuffer.Clear();
-                plainFields.Clear();
-                plainFieldKeys.Clear();
-                plainRowFirst = 0;
-                plainRowLast = 0;
-                plainMinCol = int.MaxValue;
-                plainMaxCol = 0;
-                plainRowCount = 0;
-            }
-
-            foreach (var row in sheetRoot.Descendants<S.Row>())
-            {
-                output.Check();
-                if (output.Full) break;
-                var rowIndex = checked((int)(row.RowIndex?.Value ?? (uint)(inferredRow + 1)));
-                if (rowIndex <= inferredRow) throw new InvalidDataException("XLSX rows must have unique increasing indices.");
-                inferredRow = rowIndex;
-                if (rowIndex is < 1 or > 1048576) throw new InvalidDataException("Invalid XLSX row index.");
-                if (row.Hidden?.Value == true) { output.Omit("Hidden rows were not indexed."); continue; }
-                var cells = new SortedDictionary<int, string>();
-                int column = 0;
-                var seenColumns = new HashSet<int>();
-                foreach (var cell in row.Elements<S.Cell>())
-                {
-                    if (cell.CellReference?.Value is { } reference)
-                    {
-                        var match = Regex.Match(reference, "^([A-Z]{1,3})([1-9][0-9]{0,6})$", RegexOptions.CultureInvariant, Timeout);
-                        if (!match.Success || int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) != rowIndex)
-                            throw new InvalidDataException("XLSX cell reference disagrees with its row.");
-                        column = ColumnNumber(match.Groups[1].Value);
-                    }
-                    else column++;
-                    if (column > 16384 || !seenColumns.Add(column)) throw new InvalidDataException("Invalid/duplicate XLSX column.");
-                    var value = CellText(cell, book, strings, date1904, output);
-                    if (value.Length != 0) cells.Add(column, value);
-                }
-                if (cells.Count == 0) continue;
-                if (headers.Count == 0 && cells.Values.Any(value => DocumentSearchQuery.HeaderField(value) is not null))
-                    headers = new(cells);
-                var labels = cells.Keys.Select(c => headers.GetValueOrDefault(c, ColumnName(c))).ToArray();
-                var (text, fields) = RowContext(labels, cells.Values.ToArray());
-                int firstCol = cells.Keys.First();
-                int lastCol = cells.Keys.Last();
-                bool hasStructuredFields = fields.Count > 0 || DocumentSearchQuery.FieldsFromText(text).Count > 0;
-                if (hasStructuredFields && fieldedRowsEmitted < MaxIndividualFieldedRowsPerSheet)
-                {
-                    fieldedRowsEmitted++;
-                    FlushPlainRows();
-                    var range = $"{ColumnName(firstCol)}{rowIndex}:{ColumnName(lastCol)}{rowIndex}";
-                    output.Add(text, new(new("sheet", Sheet: name, Range: range), "table", fields), "cells", rowIndex);
-                }
-                else
-                {
-                    if (plainRowCount > 0 && (plainBuffer.Length + 1 + text.Length > CoalesceSheetChars || plainRowCount >= CoalesceSheetRows))
-                        FlushPlainRows();
-                    if (output.Full) break;
-                    if (plainRowCount == 0) plainRowFirst = rowIndex;
-                    else plainBuffer.Append('\n');
-                    plainRowLast = rowIndex;
-                    plainMinCol = Math.Min(plainMinCol, firstCol);
-                    plainMaxCol = Math.Max(plainMaxCol, lastCol);
-                    plainRowCount++;
-                    plainBuffer.Append(text);
-                    if (fields.Count > 0 && plainFields.Count < 64)
-                    {
-                        foreach (var f in fields)
-                        {
-                            if (plainFields.Count >= 64) break;
-                            if (plainFieldKeys.Add($"{f.Name}\0{f.Value}"))
-                                plainFields.Add(f);
-                        }
-                    }
-                }
-            }
-            FlushPlainRows();
-            if (headers.Count == 0) output.Omit("Worksheet header context could not be established; columns use original cell letters.");
+            ReadWorksheetRoot(sheetRoot, name, stylesheet, strings, date1904, output);
         }
     }
 
-    private static string CellText(S.Cell cell, WorkbookPart book, string[] strings, bool date1904, Collector output)
+    private static void ReadWorksheetRoot(S.Worksheet sheetRoot, string name, S.Stylesheet? stylesheet, string[] strings, bool date1904, Collector output)
+    {
+        Dictionary<int, string> headers = [];
+        int inferredRow = 0;
+        const int CoalesceSheetChars = 800;
+        const int CoalesceSheetRows = 16;
+        const int MaxIndividualFieldedRowsPerSheet = 128;
+        var plainBuffer = new StringBuilder();
+        var plainFields = new List<SearchField>();
+        var plainFieldKeys = new HashSet<string>(StringComparer.Ordinal);
+        int plainRowFirst = 0, plainRowLast = 0, plainMinCol = int.MaxValue, plainMaxCol = 0, plainRowCount = 0;
+        int fieldedRowsEmitted = 0;
+
+        void FlushPlainRows()
+        {
+            if (plainRowCount == 0 || output.Full) { plainBuffer.Clear(); plainFields.Clear(); plainFieldKeys.Clear(); plainRowCount = 0; return; }
+            var range = $"{ColumnName(plainMinCol)}{plainRowFirst}:{ColumnName(plainMaxCol)}{plainRowLast}";
+            IReadOnlyList<SearchField>? mergedFields = plainFields.Count > 0 ? plainFields.ToArray() : null;
+            output.Add(plainBuffer.ToString(), new(new("sheet", Sheet: name, Range: range), "table", mergedFields), "cells", plainRowFirst, plainRowLast);
+            plainBuffer.Clear();
+            plainFields.Clear();
+            plainFieldKeys.Clear();
+            plainRowFirst = 0;
+            plainRowLast = 0;
+            plainMinCol = int.MaxValue;
+            plainMaxCol = 0;
+            plainRowCount = 0;
+        }
+
+        foreach (var row in sheetRoot.Descendants<S.Row>())
+        {
+            output.Check();
+            if (output.Full) break;
+            var rowIndex = checked((int)(row.RowIndex?.Value ?? (uint)(inferredRow + 1)));
+            if (rowIndex <= inferredRow) throw new InvalidDataException("XLSX rows must have unique increasing indices.");
+            inferredRow = rowIndex;
+            if (rowIndex is < 1 or > 1048576) throw new InvalidDataException("Invalid XLSX row index.");
+            if (row.Hidden?.Value == true) { output.Omit("Hidden rows were not indexed."); continue; }
+            var cells = new SortedDictionary<int, string>();
+            int column = 0;
+            var seenColumns = new HashSet<int>();
+            foreach (var cell in row.Elements<S.Cell>())
+            {
+                if (cell.CellReference?.Value is { } reference)
+                {
+                    var match = Regex.Match(reference, "^([A-Z]{1,3})([1-9][0-9]{0,6})$", RegexOptions.CultureInvariant, Timeout);
+                    if (!match.Success || int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) != rowIndex)
+                        throw new InvalidDataException("XLSX cell reference disagrees with its row.");
+                    column = ColumnNumber(match.Groups[1].Value);
+                }
+                else column++;
+                if (column > 16384 || !seenColumns.Add(column)) throw new InvalidDataException("Invalid/duplicate XLSX column.");
+                var value = CellText(cell, stylesheet, strings, date1904, output);
+                if (value.Length != 0) cells.Add(column, value);
+            }
+            if (cells.Count == 0) continue;
+            if (headers.Count == 0 && cells.Values.Any(value => DocumentSearchQuery.HeaderField(value) is not null))
+                headers = new(cells);
+            var labels = cells.Keys.Select(c => headers.GetValueOrDefault(c, ColumnName(c))).ToArray();
+            var (text, fields) = RowContext(labels, cells.Values.ToArray());
+            int firstCol = cells.Keys.First();
+            int lastCol = cells.Keys.Last();
+            bool hasStructuredFields = fields.Count > 0 || DocumentSearchQuery.FieldsFromText(text).Count > 0;
+            if (hasStructuredFields && fieldedRowsEmitted < MaxIndividualFieldedRowsPerSheet)
+            {
+                fieldedRowsEmitted++;
+                FlushPlainRows();
+                var range = $"{ColumnName(firstCol)}{rowIndex}:{ColumnName(lastCol)}{rowIndex}";
+                output.Add(text, new(new("sheet", Sheet: name, Range: range), "table", fields), "cells", rowIndex);
+            }
+            else
+            {
+                if (plainRowCount > 0 && (plainBuffer.Length + 1 + text.Length > CoalesceSheetChars || plainRowCount >= CoalesceSheetRows))
+                    FlushPlainRows();
+                if (output.Full) break;
+                if (plainRowCount == 0) plainRowFirst = rowIndex;
+                else plainBuffer.Append('\n');
+                plainRowLast = rowIndex;
+                plainMinCol = Math.Min(plainMinCol, firstCol);
+                plainMaxCol = Math.Max(plainMaxCol, lastCol);
+                plainRowCount++;
+                plainBuffer.Append(text);
+                if (fields.Count > 0 && plainFields.Count < 64)
+                {
+                    foreach (var f in fields)
+                    {
+                        if (plainFields.Count >= 64) break;
+                        if (plainFieldKeys.Add($"{f.Name}\0{f.Value}"))
+                            plainFields.Add(f);
+                    }
+                }
+            }
+        }
+        FlushPlainRows();
+        if (headers.Count == 0) output.Omit("Worksheet header context could not be established; columns use original cell letters.");
+    }
+
+    private static string CellText(S.Cell cell, S.Stylesheet? stylesheet, string[] strings, bool date1904, Collector output)
     {
         var raw = cell.CellValue?.Text ?? "";
         if (cell.CellFormula is not null && cell.CellValue is null)
@@ -702,9 +1036,9 @@ internal static class OfficeDocumentExtractor
         if (cell.DataType?.Value is { } type && type != S.CellValues.Number) return raw;
         if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) || !double.IsFinite(number)) return raw;
         var style = cell.StyleIndex?.Value ?? 0;
-        var format = book.WorkbookStylesPart?.Stylesheet?.CellFormats?.Elements<S.CellFormat>().ElementAtOrDefault(checked((int)style));
+        var format = stylesheet?.CellFormats?.Elements<S.CellFormat>().ElementAtOrDefault(checked((int)style));
         uint formatId = format?.NumberFormatId?.Value ?? 0;
-        var custom = book.WorkbookStylesPart?.Stylesheet?.NumberingFormats?.Elements<S.NumberingFormat>()
+        var custom = stylesheet?.NumberingFormats?.Elements<S.NumberingFormat>()
             .FirstOrDefault(f => f.NumberFormatId?.Value == formatId)?.FormatCode?.Value ?? "";
         if (Regex.IsMatch(custom, "^0{2,20}$", RegexOptions.CultureInvariant, Timeout) && number >= 0 && number == Math.Truncate(number))
             return number.ToString(custom, CultureInfo.InvariantCulture);
@@ -759,6 +1093,13 @@ internal static class OfficeDocumentExtractor
         private int characters;
         internal void Check() => token.ThrowIfCancellationRequested();
         internal void Omit(string reason) => Problems.Add(reason);
+        internal void Reset()
+        {
+            Segments.Clear();
+            Problems.Clear();
+            Secret = false;
+            characters = 0;
+        }
         internal void Add(string text, SourceAnchor source, string kind, int location, int? locationEnd = null)
         {
             Check();

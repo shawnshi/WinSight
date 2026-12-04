@@ -1697,6 +1697,198 @@ await Test("PERF-08 MRL-256 .vecbin v3 compression, 256d SIMD parity, live-delta
     }
 });
 
+await Test("PERF-10 .vecbin v1/v2 streaming upgrade to v3 byte parity, missing embedding_info backfill, and external lock resilience", async () =>
+{
+    var rng = new Random(20261206);
+    float[] MakeVec(int seedBias = -1)
+    {
+        var v = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++)
+        {
+            float x = seedBias >= 0 ? MathF.Sin((seedBias + 1) * (i + 1) * 0.017f) : (float)(rng.NextDouble() * 2 - 1);
+            v[i] = x;
+            sq += (double)x * x;
+        }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+
+    var dbPath = Db("perf10_vecbin_upgrade");
+    var vbPath = dbPath + ".vecbin";
+    var gemmaInfo = new EmbeddingInfo(
+        "perf10-gemma-prof",
+        768,
+        "windows-ml-ort-1.27.1",
+        "onnx-community/embeddinggemma-2-ONNX",
+        "daa72c51243991dfcaf9f9137d2c573d8f7790c0",
+        "device-auto-with-real-model-gates",
+        "unverified-source-integration",
+        ["text"]);
+
+    byte[] v2Backup;
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", gemmaInfo.ProfileId);
+        await repo.SetMetaAsync("vector_encoding", "int8");
+        await repo.SetMetaAsync("embedding_info", JsonSerializer.Serialize(gemmaInfo, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+
+        var batch = Enumerable.Range(0, 40).Select(i =>
+            new IndexedFile(0, $@"C:\Upgrade\doc_{i:D3}.txt", "doc", 64, 500 + i, "done", null, null,
+                [
+                    new IndexSegment("chunk", "text", 1, null, $"upgrade unit A {i}", MakeVec(i * 2)),
+                    new IndexSegment("cells", "text", 2, null, $"upgrade unit B {i}", MakeVec(i * 2 + 1))
+                ])).ToArray();
+        await repo.UpsertFilesBatchAsync(batch);
+
+        // 1. Canonical v3 reference rebuilt directly from SQLite
+        Check(await repo.RefreshVecBinAsync(), "Failed to build canonical v3 reference.");
+        byte[] refV3Bytes = await File.ReadAllBytesAsync(vbPath);
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var refHdr) && refHdr.Version == 3 && refHdr.StoredDimension == 256,
+            "Reference .vecbin is not v3 256d.");
+
+        // 2. Build v2 (768d) via WINSIGHT_VECBIN_MRL=768 override, verify v2 -> v3 byte-for-byte parity
+        Environment.SetEnvironmentVariable("WINSIGHT_VECBIN_MRL", "768");
+        try
+        {
+            Check(await repo.RefreshVecBinAsync(), "Failed to build v2 768d baseline.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WINSIGHT_VECBIN_MRL", null);
+        }
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var v2Hdr) && v2Hdr.Version == 2 && v2Hdr.StoredDimension == 768,
+            "Expected v2 768d header before upgrade.");
+        v2Backup = await File.ReadAllBytesAsync(vbPath);
+
+        Check(await repo.TryUpgradeVecBinToV3Async(), "v2 -> v3 upgrade returned false.");
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var upgV2Hdr) && upgV2Hdr.Version == 3 && upgV2Hdr.StoredDimension == 256,
+            "Upgraded v2 file does not carry v3 256d header.");
+        byte[] upgV2Bytes = await File.ReadAllBytesAsync(vbPath);
+        Check(upgV2Bytes.Length < v2Backup.Length * 0.5 && upgV2Bytes.AsSpan().SequenceEqual(refV3Bytes),
+            "v2 -> v3 transcoded bytes did not match canonical SQLite-rebuilt v3 byte-for-byte.");
+
+        // 3. Construct true historical v1 (without 20-byte v2/v3 header extension or binary section) and verify v1 -> v3 byte parity
+        static void WriteHistoricalV1FromV2(byte[] v2Bytes, string outV1Path)
+        {
+            using var ms = new MemoryStream(v2Bytes, writable: false);
+            using var br = new BinaryReader(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+            uint magic = br.ReadUInt32();
+            _ = br.ReadInt32(); // v2
+            int dim = br.ReadInt32(); // 768
+            int count = br.ReadInt32();
+            int chCount = br.ReadInt32();
+            long metaOff = br.ReadInt64();
+            long vecOff = br.ReadInt64();
+            int profLen = br.ReadInt32();
+            byte[] profBytes = br.ReadBytes(profLen);
+            int fpLen = br.ReadInt32();
+            byte[] fpBytes = br.ReadBytes(fpLen);
+            var chs = new List<byte[]>(chCount);
+            for (int c = 0; c < chCount; c++)
+            {
+                int cl = br.ReadInt32();
+                chs.Add(br.ReadBytes(cl));
+            }
+            long v1HdrEnd = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + profLen + 4 + fpLen + chs.Sum(b => 4L + b.Length);
+            long v1MetaOff = (v1HdrEnd + 63L) & ~63L;
+            long v1VecOff = (v1MetaOff + (long)count * 32 + 63L) & ~63L;
+            long v1Total = v1VecOff + (long)count * dim;
+            using var outFs = new FileStream(outV1Path, FileMode.Create, FileAccess.Write, FileShare.None);
+            outFs.SetLength(v1Total);
+            using var bw = new BinaryWriter(outFs, System.Text.Encoding.UTF8, leaveOpen: true);
+            bw.Write(magic);
+            bw.Write(1);
+            bw.Write(dim);
+            bw.Write(count);
+            bw.Write(chCount);
+            bw.Write(v1MetaOff);
+            bw.Write(v1VecOff);
+            bw.Write(profLen);
+            bw.Write(profBytes);
+            bw.Write(fpLen);
+            bw.Write(fpBytes);
+            foreach (var cb in chs) { bw.Write(cb.Length); bw.Write(cb); }
+            outFs.Position = v1MetaOff;
+            outFs.Write(v2Bytes, (int)metaOff, count * 32);
+            outFs.Position = v1VecOff;
+            outFs.Write(v2Bytes, (int)vecOff, count * dim);
+            outFs.Flush();
+        }
+        WriteHistoricalV1FromV2(v2Backup, vbPath);
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var v1Hdr) && v1Hdr.Version == 1 && v1Hdr.StoredDimension == 768,
+            "Failed to stage historical v1 .vecbin.");
+        Check(await repo.TryUpgradeVecBinToV3Async(), "v1 -> v3 upgrade returned false.");
+        byte[] upgV1Bytes = await File.ReadAllBytesAsync(vbPath);
+        Check(upgV1Bytes.AsSpan().SequenceEqual(refV3Bytes),
+            "v1 -> v3 transcoded bytes did not match canonical SQLite-rebuilt v3 byte-for-byte.");
+
+        // 4. Verify external read/mmap lock fails gracefully without losing v2 or leaking .tmp files, and recovers after unlock
+        await File.WriteAllBytesAsync(vbPath, v2Backup);
+        var headerList = await repo.ReadFileHeadersAsync();
+        var headerDict = headerList.ToDictionary(h => h.Id);
+        Check(CompactVectorIndex.TryLoadVecBin(vbPath, headerDict, v2Hdr.Fingerprint, v2Hdr.ProfileId, out var externalLockIdx) && externalLockIdx is not null,
+            "Failed to open external mmap hold on v2.");
+        try
+        {
+            Check(!await repo.TryUpgradeVecBinToV3Async(), "Upgrade must return false gracefully when an external mmap handle holds the file.");
+            Check(!Directory.EnumerateFiles(Path.GetDirectoryName(vbPath)!, Path.GetFileName(vbPath) + ".tmp.*").Any(),
+                "Failed upgrade leaked temporary .tmp file.");
+            Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var stillV2) && stillV2.Version == 2,
+                "External lock failure corrupted existing v2 .vecbin.");
+        }
+        finally
+        {
+            externalLockIdx!.ReleaseMmap();
+        }
+        Check(await repo.TryUpgradeVecBinToV3Async(), "Upgrade did not succeed after external mmap handle was released.");
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var afterUnlockHdr) && afterUnlockHdr.Version == 3,
+            "Header did not transition to v3 after unlock.");
+
+        // Verify semantic search still retrieves the planted vector after v3 upgrade
+        var searchResult = await new SearchService(repo, new FakeEmbedding { Profile = gemmaInfo.ProfileId, Vector = MakeVec(10) })
+            .SearchAsync(new SearchRequest("upgrade unit query", Mode: SearchMode.Semantic, Limit: 5));
+        Check(searchResult.Hits.Any(h => h.Path.EndsWith("doc_005.txt", StringComparison.Ordinal)),
+            "SearchService semantic search failed on upgraded v3 .vecbin.");
+    }
+
+    // Reopen repository cleanly so SearchService's cached v3 mmap handle is released before raw file restore
+    await using (var repo2 = new SqliteIndexRepository(dbPath))
+    {
+        await repo2.InitializeAsync();
+        // 5. Missing embedding_info guard + BackfillEmbeddingInfoIfMissingAsync preserving vec_epoch
+        await File.WriteAllBytesAsync(vbPath, v2Backup);
+        string epochBeforeBackfill;
+        using (var rawDb = Open(dbPath))
+        {
+            Sql(rawDb, "DELETE FROM meta WHERE key='embedding_info';");
+            epochBeforeBackfill = (Scalar(rawDb, "SELECT value FROM meta WHERE key='vec_epoch'") as string) ?? "0";
+        }
+        Check(!await repo2.TryUpgradeVecBinToV3Async(), "Upgrade must not run when embedding_info is absent.");
+        Check(await repo2.BackfillEmbeddingInfoIfMissingAsync(gemmaInfo), "BackfillEmbeddingInfoIfMissingAsync should populate missing metadata.");
+        string epochAfterBackfill;
+        using (var rawDb = Open(dbPath))
+        {
+            epochAfterBackfill = (Scalar(rawDb, "SELECT value FROM meta WHERE key='vec_epoch'") as string) ?? "0";
+        }
+        Check(epochAfterBackfill == epochBeforeBackfill, "BackfillEmbeddingInfoIfMissingAsync must preserve vec_epoch via VectorEffect.None.");
+        Check(await repo2.TryUpgradeVecBinToV3Async(), "Upgrade did not run after embedding_info backfill.");
+
+        // 6. Non-MRL model guard: never transcode non-EmbeddingGemma-2 index
+        await File.WriteAllBytesAsync(vbPath, v2Backup);
+        var otherInfo = gemmaInfo with { Model = "custom/non-mrl-model" };
+        await repo2.SetMetaAsync("embedding_info", JsonSerializer.Serialize(otherInfo, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        using (var rawDb = Open(dbPath))
+        {
+            // Keep vec_epoch aligned with v2Backup after SetMetaAsync bumped vec_epoch
+            Sql(rawDb, $"INSERT OR REPLACE INTO meta(key,value) VALUES('vec_epoch','{epochBeforeBackfill}');");
+        }
+        Check(!await repo2.TryUpgradeVecBinToV3Async(), "Non-MRL model must stay 768d v2.");
+    }
+});
+
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

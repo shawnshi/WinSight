@@ -4160,6 +4160,170 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }, cancellationToken);
     }
 
+    internal bool TryInspectVecBin(out CompactVectorIndex.VecBinHeaderInfo info)
+    {
+        info = default;
+        if (string.IsNullOrEmpty(DatabasePath)) return false;
+        return CompactVectorIndex.TryInspectVecBinHeader(DatabasePath + ".vecbin", out info);
+    }
+
+    internal Task<bool> BackfillEmbeddingInfoIfMissingAsync(EmbeddingInfo info, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        if (info.Dimension != VectorContract.Dimension || string.IsNullOrWhiteSpace(info.ProfileId))
+            throw new InvalidDataException("Invalid embedding info.");
+        if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
+            return Task.FromResult(false);
+
+        return RunAsync(() =>
+        {
+            InitializeCore(cancellationToken);
+            if (!writable || connection is null) return false;
+            bool backfilled = false;
+            Write(cancellationToken, (db, tx) =>
+            {
+                string? existingInfo = Scalar(db, tx, "SELECT value FROM meta WHERE key='embedding_info'") as string;
+                if (!string.IsNullOrWhiteSpace(existingInfo)) return Array.Empty<string?>();
+                string? profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+                if (string.IsNullOrWhiteSpace(profile)) return Array.Empty<string?>();
+                if (!string.Equals(profile, info.ProfileId, StringComparison.Ordinal)
+                    && !FilePolicy.IsCompatibleProfile(info.ProfileId, profile))
+                {
+                    return Array.Empty<string?>();
+                }
+                string serialized = JsonSerializer.Serialize(info, MetadataJson);
+                Execute(db, tx, "INSERT INTO meta(key,value) VALUES('embedding_info',$value) ON CONFLICT(key) DO NOTHING", ("$value", serialized));
+                backfilled = true;
+                // Keep VectorEffect.None so vec_epoch and existing .vecbin fingerprints remain valid until swapped.
+                return Array.Empty<string?>();
+            }, VectorEffect.None, invalidatesLexical: false);
+            return backfilled;
+        }, cancellationToken);
+    }
+
+    public async Task<bool> TryUpgradeVecBinToV3Async(CancellationToken cancellationToken = default)
+    {
+        if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
+            return false;
+
+        string vecBinPath = DatabasePath + ".vecbin";
+        string? profile = null;
+        string? vecFingerprint = null;
+        int storedDim = 0;
+        long seqAtStart = 0;
+
+        bool eligible = await RunReadAsync(() =>
+        {
+            if (!writable || connection is null) return false;
+            return ReadOnReader(cancellationToken, (db, tx) =>
+            {
+                profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+                if (string.IsNullOrWhiteSpace(profile)) return false;
+                storedDim = ResolveVecBinStoredDimension(db, tx);
+                if (storedDim != CompactVectorIndex.MrlDimension) return false;
+                vecFingerprint = ReadVecFingerprint(db, tx);
+                lock (vectorCacheSync)
+                {
+                    if (inflightVectorWrites != 0) return false;
+                    seqAtStart = vectorWriteSeq;
+                }
+                return true;
+            });
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (!eligible || string.IsNullOrWhiteSpace(profile) || string.IsNullOrWhiteSpace(vecFingerprint))
+            return false;
+        if (!CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out var header) || header.Version >= 3)
+            return false;
+        if (!string.Equals(header.ProfileId, profile, StringComparison.Ordinal)
+            || !string.Equals(header.Fingerprint, vecFingerprint, StringComparison.Ordinal))
+            return false;
+
+        if (header.Count >= CompactVectorIndex.IvfVectorThreshold)
+            return await RefreshVecBinAsync(cancellationToken).ConfigureAwait(false);
+
+        string? tmpPath = null;
+        try
+        {
+            bool staged = await Task.Run(
+                () => CompactVectorIndex.TryStageVecBinUpgradeToV3(vecBinPath, vecFingerprint, profile, out tmpPath, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            if (!staged || tmpPath is not { Length: > 0 } stagedPath)
+                return false;
+
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                bool readAcquired = false;
+                bool auxAcquired = false;
+                try
+                {
+                    await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    readAcquired = true;
+                    await auxReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    auxAcquired = true;
+
+                    if (disposed || !writable || connection is null) return false;
+                    bool stillValid;
+                    using (var tx = connection.BeginTransaction(deferred: true))
+                    {
+                        stillValid = ReadVecFingerprint(connection, tx) == vecFingerprint
+                            && ResolveVecBinStoredDimension(connection, tx) == CompactVectorIndex.MrlDimension;
+                        tx.Commit();
+                    }
+                    if (!stillValid) return false;
+
+                    CompactVectorIndex? evicted = null;
+                    lock (vectorCacheSync)
+                    {
+                        if (inflightVectorWrites != 0 || vectorWriteSeq != seqAtStart)
+                            return false;
+                        if (vectorCache is { } cur)
+                        {
+                            evicted = cur.Index;
+                            vectorCache = null;
+                        }
+                    }
+                    evicted?.ReleaseMmap();
+
+                    int[] retryDelaysMs = [50, 100, 200];
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            File.Move(stagedPath, vecBinPath, overwrite: true);
+                            tmpPath = null;
+                            return true;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            if (attempt >= retryDelaysMs.Length)
+                                return false;
+                        }
+                        await Task.Delay(retryDelaysMs[attempt], cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    if (auxAcquired) auxReadGate.Release();
+                    if (readAcquired) readGate.Release();
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tmpPath) && File.Exists(tmpPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         await gate.WaitAsync().ConfigureAwait(false);

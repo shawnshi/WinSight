@@ -364,6 +364,24 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
     Check("PPT: notes master placeholder text is not indexed", !legacyPpt.Text.Contains("Click to edit Master"));
     Check("PPT: masters and the outline copy do not duplicate slide text", legacyPpt.Text.Split("legacy-ppt-marker-8842").Length == 2);
     Check("A file with the wrong extension is reported, not mis-parsed", LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.doc")), "xls").State == "skipped");
+    Check("DOC template (.dot) maps to canonical doc format",
+        LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.doc")), "dot") is { State: "done", Format: "doc" } dotDoc && dotDoc.Text.Contains("legacy-doc-marker-7391"));
+    Check("Corrupted .dot keeps canonical doc format on skipped",
+        LegacyOffice.Extract(Encoding.ASCII.GetBytes("bad"), "dot") is { State: "skipped", Format: "doc" });
+    Check("PPT show (.pps) maps to canonical ppt format",
+        LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.ppt")), "pps") is { State: "done", Format: "ppt" } ppsPpt && ppsPpt.Text.Contains("legacy-ppt-marker-8842"));
+    Check("OLE2 payloads with OOXML extensions route to canonical legacy format",
+        LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.doc")), "docx") is { State: "done", Format: "doc" }
+        && LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.xls")), "xlsx") is { State: "done", Format: "xls" }
+        && LegacyOffice.Extract(File.ReadAllBytes(Path.Combine(fixtures, "sample.ppt")), "pptx") is { State: "done", Format: "ppt" });
+    Check("Protocol accepts canonical formats for .dot/.pps and OLE2 OOXML extensions",
+        WinSight.Infrastructure.Media.NativeLegacyOfficeTextProtocol.Parse("{\"protocol\":1,\"state\":\"done\",\"detail\":null,\"format\":\"doc\",\"text\":\"ok\"}", "dot").Format == "doc"
+        && WinSight.Infrastructure.Media.NativeLegacyOfficeTextProtocol.Parse("{\"protocol\":1,\"state\":\"done\",\"detail\":null,\"format\":\"ppt\",\"text\":\"ok\"}", "pps").Format == "ppt"
+        && WinSight.Infrastructure.Media.NativeLegacyOfficeTextProtocol.Parse("{\"protocol\":1,\"state\":\"done\",\"detail\":null,\"format\":\"doc\",\"text\":\"ok\"}", "docx").Format == "doc");
+    bool rejectedMismatch = false;
+    try { WinSight.Infrastructure.Media.NativeLegacyOfficeTextProtocol.Parse("{\"protocol\":1,\"state\":\"done\",\"detail\":null,\"format\":\"xls\",\"text\":\"ok\"}", "dot"); }
+    catch (InvalidDataException) { rejectedMismatch = true; }
+    Check("Protocol still rejects cross-family legacy format mismatch", rejectedMismatch);
     Check("Non-OLE bytes are skipped with a reason", LegacyOffice.Extract(Encoding.ASCII.GetBytes("plain text, not an OLE file"), "doc") is { State: "skipped", Detail: not null });
 
     // Hostile input: every truncation and a deterministic mutation sweep must finish quickly and report, never crash or hang.

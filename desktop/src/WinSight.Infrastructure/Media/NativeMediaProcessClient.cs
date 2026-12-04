@@ -78,7 +78,7 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         var extension = Path.GetExtension(sourcePath).TrimStart('.').ToLowerInvariant();
         return ExecuteAsync(NativeMediaOperation.ExtractLegacyText, () =>
         {
-            if (extension is not ("doc" or "dot" or "xls" or "xlt" or "ppt" or "pot" or "pps"))
+            if (extension is not ("doc" or "dot" or "docx" or "xls" or "xlt" or "xlsx" or "ppt" or "pot" or "pps" or "pptx"))
                 throw new ArgumentException("Unsupported legacy Office extension.", nameof(sourcePath));
         }, () =>
         {

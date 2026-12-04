@@ -390,6 +390,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         maintenanceLoop = Task.Run(async () =>
         {
             var nextIdleBackfillRetryUtc = DateTimeOffset.MinValue;
+            var nextVecBinUpgradeRetryUtc = DateTimeOffset.MinValue;
             try
             {
                 using var timer = new PeriodicTimer(maintenancePoll);
@@ -422,6 +423,20 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException) { }
+
+                    if (DateTimeOffset.UtcNow >= nextVecBinUpgradeRetryUtc)
+                    {
+                        try
+                        {
+                            _ = await TryUpgradeLegacyVecBinsIdleAsync(lifetimeStop.Token).ConfigureAwait(false);
+                            nextVecBinUpgradeRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            nextVecBinUpgradeRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                            AppLog.Warn("Idle .vecbin v3 upgrade tick failed; backing off 5 minutes.", ex);
+                        }
+                    }
 
                     if (DateTimeOffset.UtcNow >= nextIdleBackfillRetryUtc)
                     {
@@ -468,6 +483,73 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 AppLog.Error("maintenance loop stopped", error);
             }
         });
+    }
+
+    internal async Task<int> TryUpgradeLegacyVecBinsIdleAsync(CancellationToken cancellationToken = default)
+    {
+        if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+            || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            return 0;
+
+        var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+        EmbeddingInfo? resolvedHostInfo = null;
+        bool triedHostInfo = false;
+        int upgraded = 0;
+
+        foreach (var repo in repos)
+        {
+            if (repo is not SqliteIndexRepository sqliteRepo) continue;
+            if (!sqliteRepo.TryInspectVecBin(out var hdr) || hdr.Version is not (1 or 2)) continue;
+
+            var dbProfile = await sqliteRepo.GetMetaAsync("profile_id", cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(dbProfile)) continue;
+            var dbEmbInfo = await sqliteRepo.GetMetaAsync("embedding_info", cancellationToken).ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(dbEmbInfo))
+            {
+                if (!triedHostInfo)
+                {
+                    triedHostInfo = true;
+                    try
+                    {
+                        IEmbeddingService? service = null;
+                        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            if (!disposed && stopping == 0)
+                                service = GetEmbeddings();
+                        }
+                        finally { lifecycle.Release(); }
+
+                        if (service is IHostEmbeddingService hostEmb && hostEmb.TryGetVerifiedIdentity(out var cached))
+                            resolvedHostInfo = cached;
+                        else if (service is IHostEmbeddingService hostStart)
+                            resolvedHostInfo = await hostStart.GetOrStartInfoAsync(interactive: false, cancellationToken).ConfigureAwait(false);
+                        else if (service is not null)
+                            resolvedHostInfo = await service.GetInfoAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        AppLog.Warn("Failed to resolve embedding_info during idle .vecbin v3 upgrade check.", ex);
+                    }
+                }
+
+                if (resolvedHostInfo is { } hostInfo
+                    && string.Equals(hostInfo.Model, "onnx-community/embeddinggemma-2-ONNX", StringComparison.Ordinal)
+                    && (string.Equals(hostInfo.ProfileId, dbProfile, StringComparison.Ordinal)
+                        || FilePolicy.IsCompatibleProfile(hostInfo.ProfileId, dbProfile)))
+                {
+                    _ = await sqliteRepo.BackfillEmbeddingInfoIfMissingAsync(hostInfo, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            if (await sqliteRepo.TryUpgradeVecBinToV3Async(cancellationToken).ConfigureAwait(false))
+            {
+                upgraded++;
+                AppLog.Info($"Upgraded legacy .vecbin v{hdr.Version} to v3 MRL-256 ({hdr.Count} vectors): {sqliteRepo.DatabasePath}.vecbin");
+            }
+        }
+        return upgraded;
     }
 
     internal async Task<int> RunIdleBackfillTickAsync(int maxSegments = 128, CancellationToken cancellationToken = default)
@@ -567,10 +649,16 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     if (string.IsNullOrWhiteSpace(currentProfile))
                     {
                         await repo.SetMetaAsync("profile_id", info.ProfileId, runToken).ConfigureAwait(false);
+                        if (repo is SqliteIndexRepository srNew)
+                            _ = await srNew.BackfillEmbeddingInfoIfMissingAsync(info, runToken).ConfigureAwait(false);
                     }
                     else if (!FilePolicy.IsCompatibleProfile(currentProfile, info.ProfileId))
                     {
                         throw new InvalidOperationException($"Active embedding profile '{info.ProfileId}' is incompatible with index profile '{currentProfile}'. Rebuild the index before backfilling vectors.");
+                    }
+                    else if (repo is SqliteIndexRepository srExisting)
+                    {
+                        _ = await srExisting.BackfillEmbeddingInfoIfMissingAsync(info, runToken).ConfigureAwait(false);
                     }
                 }
 

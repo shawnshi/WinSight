@@ -25,6 +25,14 @@ internal readonly record struct VectorMeta(
 /// </summary>
 internal sealed unsafe class CompactVectorIndex
 {
+    internal readonly record struct VecBinHeaderInfo(
+        int Version,
+        int StoredDimension,
+        int Count,
+        string ProfileId,
+        string Fingerprint,
+        long FileBytes);
+
     internal const int Dimension = 768;
     internal const int MrlDimension = 256;
     internal const int ChunkCapacity = 64;
@@ -626,6 +634,33 @@ internal sealed unsafe class CompactVectorIndex
         return (vectorChunks[deltaIdx], metaChunks[deltaIdx], len);
     }
 
+    private static void QuantizeMrl256Prefix(ReadOnlySpan<sbyte> fullSpan, float origScale, Span<sbyte> dst256, out float subScale)
+    {
+        double prefixSq = 0;
+        int maxAbsSbyte = 0;
+        for (int d = 0; d < MrlDimension; d++)
+        {
+            sbyte sVal = fullSpan[d];
+            prefixSq += (double)sVal * sVal;
+            int absVal = Math.Abs((int)sVal);
+            if (absVal > maxAbsSbyte) maxAbsSbyte = absVal;
+        }
+        if (origScale == 0f || prefixSq == 0 || maxAbsSbyte == 0)
+        {
+            dst256.Clear();
+            subScale = 0f;
+            return;
+        }
+        // L2-normalize the 256d prefix, then re-quantize to Int8 for maximum precision.
+        double sign = origScale < 0f ? -1.0 : 1.0;
+        double invL2 = sign / Math.Sqrt(prefixSq);
+        double unitMaxAbs = maxAbsSbyte * Math.Abs(invL2);
+        subScale = (float)(unitMaxAbs / 127.0);
+        double invSub = 127.0 / unitMaxAbs * invL2;
+        for (int d = 0; d < MrlDimension; d++)
+            dst256[d] = (sbyte)Math.Clamp((int)Math.Round(fullSpan[d] * invSub), -127, 127);
+    }
+
     internal static bool TrySaveVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId, int storedDim = Dimension)
     {
         if (index.HasMmapBacking || index.Tombstones > 0 || index.Count == 0 || (storedDim != Dimension && storedDim != MrlDimension)) return false;
@@ -678,35 +713,8 @@ internal sealed unsafe class CompactVectorIndex
                     PackBinarySbytes(fullSpan, binaryMatrix.AsSpan((baseIdx + i) * BinaryWords, BinaryWords));
                     if (mrlPacked is not null && mrlScales is not null)
                     {
-                        float origScale = metas[i].Scale;
-                        double prefixSq = 0;
-                        int maxAbsSbyte = 0;
-                        for (int d = 0; d < MrlDimension; d++)
-                        {
-                            sbyte sVal = fullSpan[d];
-                            prefixSq += (double)sVal * sVal;
-                            int absVal = Math.Abs((int)sVal);
-                            if (absVal > maxAbsSbyte) maxAbsSbyte = absVal;
-                        }
                         int gIdx = baseIdx + i;
-                        var dst = mrlPacked.AsSpan(gIdx * MrlDimension, MrlDimension);
-                        if (origScale == 0f || prefixSq == 0 || maxAbsSbyte == 0)
-                        {
-                            dst.Clear();
-                            mrlScales[gIdx] = 0f;
-                        }
-                        else
-                        {
-                            // L2-normalize the 256d prefix, then re-quantize to Int8 for maximum precision.
-                            double sign = origScale < 0f ? -1.0 : 1.0;
-                            double invL2 = sign / Math.Sqrt(prefixSq);
-                            double unitMaxAbs = maxAbsSbyte * Math.Abs(invL2);
-                            float subScale = (float)(unitMaxAbs / 127.0);
-                            double invSub = 127.0 / unitMaxAbs * invL2;
-                            for (int d = 0; d < MrlDimension; d++)
-                                dst[d] = (sbyte)Math.Clamp((int)Math.Round(fullSpan[d] * invSub), -127, 127);
-                            mrlScales[gIdx] = subScale;
-                        }
+                        QuantizeMrl256Prefix(fullSpan, metas[i].Scale, mrlPacked.AsSpan(gIdx * MrlDimension, MrlDimension), out mrlScales[gIdx]);
                     }
                 }
             }
@@ -1028,6 +1036,267 @@ internal sealed unsafe class CompactVectorIndex
         double tot = Vector.Sum(s);
         for (; i < len; i++) tot += (double)a[i] * b[i];
         return tot;
+    }
+
+    internal static bool TryInspectVecBinHeader(string path, out VecBinHeaderInfo info)
+    {
+        info = default;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            long fileLen = fs.Length;
+            if (fileLen < 64) return false;
+            using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
+            if (br.ReadUInt32() != VecBinMagic) return false;
+            int version = br.ReadInt32();
+            int storedDim = br.ReadInt32();
+            bool validHeader = (version == VecBinVersionLegacy && storedDim == Dimension)
+                || (version == VecBinVersion && storedDim == Dimension)
+                || (version == VecBinVersionMrl && storedDim == MrlDimension);
+            if (!validHeader) return false;
+            int count = br.ReadInt32();
+            int chCount = br.ReadInt32();
+            long metaOffset = br.ReadInt64();
+            long vectorsOffset = br.ReadInt64();
+            if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
+                return false;
+            long minVecOff = metaOffset + (long)count * PackedMetaStride;
+            long expectedSize = vectorsOffset + (long)count * storedDim;
+            if (vectorsOffset < minVecOff || fileLen < expectedSize)
+                return false;
+
+            int profLen = br.ReadInt32();
+            if (profLen is <= 0 or > 1024) return false;
+            string profileId = Encoding.UTF8.GetString(br.ReadBytes(profLen));
+
+            int fpLen = br.ReadInt32();
+            if (fpLen is <= 0 or > 1024) return false;
+            string fingerprint = Encoding.UTF8.GetString(br.ReadBytes(fpLen));
+
+            info = new VecBinHeaderInfo(version, storedDim, count, profileId, fingerprint, fileLen);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryStageVecBinUpgradeToV3(
+        string path,
+        string expectedFingerprint,
+        string expectedProfileId,
+        out string? tempOutputPath,
+        CancellationToken ct = default)
+    {
+        tempOutputPath = null;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            int srcVersion, count;
+            long srcMetaOffset, srcVectorsOffset, srcBinaryOffset = 0;
+            byte[] profBytes, fpBytes;
+            byte[][] chBytes;
+
+            using var srcFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536);
+            long fileLen = srcFs.Length;
+            if (fileLen < 64) return false;
+
+            using (var br = new BinaryReader(srcFs, Encoding.UTF8, leaveOpen: true))
+            {
+                if (br.ReadUInt32() != VecBinMagic) return false;
+                srcVersion = br.ReadInt32();
+                int srcStoredDim = br.ReadInt32();
+                if (srcVersion is not (VecBinVersionLegacy or VecBinVersion) || srcStoredDim != Dimension)
+                    return false;
+                count = br.ReadInt32();
+                int chCount = br.ReadInt32();
+                srcMetaOffset = br.ReadInt64();
+                srcVectorsOffset = br.ReadInt64();
+                if (count <= 0 || count >= IvfVectorThreshold || chCount is < 0 or > 255
+                    || srcMetaOffset < 40 || (srcMetaOffset & 63) != 0 || (srcVectorsOffset & 63) != 0)
+                    return false;
+                long minVecOff = srcMetaOffset + (long)count * PackedMetaStride;
+                if (srcVectorsOffset < minVecOff || fileLen < srcVectorsOffset + (long)count * Dimension)
+                    return false;
+
+                int profLen = br.ReadInt32();
+                if (profLen is <= 0 or > 1024) return false;
+                profBytes = br.ReadBytes(profLen);
+                if (profBytes.Length != profLen || !string.Equals(Encoding.UTF8.GetString(profBytes), expectedProfileId, StringComparison.Ordinal))
+                    return false;
+
+                int fpLen = br.ReadInt32();
+                if (fpLen is <= 0 or > 1024) return false;
+                fpBytes = br.ReadBytes(fpLen);
+                if (fpBytes.Length != fpLen || !string.Equals(Encoding.UTF8.GetString(fpBytes), expectedFingerprint, StringComparison.Ordinal))
+                    return false;
+
+                chBytes = new byte[chCount][];
+                for (int i = 0; i < chCount; i++)
+                {
+                    int len = br.ReadInt32();
+                    if (len is < 0 or > 1024) return false;
+                    var cb = br.ReadBytes(len);
+                    if (cb.Length != len) return false;
+                    chBytes[i] = cb;
+                }
+
+                if (srcVersion == VecBinVersion)
+                {
+                    srcBinaryOffset = br.ReadInt64();
+                    _ = br.ReadInt64(); // ivfOffset
+                    _ = br.ReadInt32(); // ivfClusterCount
+                    long minSrcBinOff = (srcVectorsOffset + (long)count * Dimension + 63L) & ~63L;
+                    if (srcBinaryOffset < minSrcBinOff || (srcBinaryOffset & 63) != 0 || fileLen < srcBinaryOffset + (long)count * BinaryByteCount)
+                        return false;
+                }
+                if (srcFs.Position > srcMetaOffset) return false;
+            }
+
+            long channelsBytes = chBytes.Sum(b => 4L + b.Length);
+            long dstHeaderSize = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + profBytes.Length + 4 + fpBytes.Length + 20;
+            long dstMetaOffset = (dstHeaderSize + channelsBytes + 63L) & ~63L;
+            long dstMetaBytes = (long)count * PackedMetaStride;
+            long dstVectorsOffset = (dstMetaOffset + dstMetaBytes + 63L) & ~63L;
+            long dstBinaryOffset = (dstVectorsOffset + (long)count * MrlDimension + 63L) & ~63L;
+            long dstBinaryBytes = (long)count * BinaryByteCount;
+            long totalFileSize = dstBinaryOffset + dstBinaryBytes;
+
+            const int Batch = 4096;
+            byte[] srcMetaBuf = new byte[Batch * PackedMetaStride];
+            byte[] srcVecBuf = new byte[Batch * Dimension];
+            byte[] dstMetaBuf = new byte[Batch * PackedMetaStride];
+            byte[] dstVecBuf = new byte[Batch * MrlDimension];
+            ulong[]? dstBinWords = srcVersion == VecBinVersionLegacy ? new ulong[Batch * BinaryWords] : null;
+            byte[] zeroPad = new byte[64];
+
+            using (var destFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+            {
+                destFs.SetLength(totalFileSize);
+                using (var bw = new BinaryWriter(destFs, Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write(VecBinMagic);
+                    bw.Write(VecBinVersionMrl);
+                    bw.Write(MrlDimension);
+                    bw.Write(count);
+                    bw.Write(chBytes.Length);
+                    bw.Write(dstMetaOffset);
+                    bw.Write(dstVectorsOffset);
+                    bw.Write(profBytes.Length);
+                    bw.Write(profBytes);
+                    bw.Write(fpBytes.Length);
+                    bw.Write(fpBytes);
+                    foreach (var cb in chBytes)
+                    {
+                        bw.Write(cb.Length);
+                        bw.Write(cb);
+                    }
+                    bw.Write(dstBinaryOffset);
+                    bw.Write(0L); // ivfOffset
+                    bw.Write(0);  // ivfClusterCount
+                    while (destFs.Position < dstMetaOffset) bw.Write((byte)0);
+                }
+
+                for (int offset = 0; offset < count; offset += Batch)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int n = Math.Min(Batch, count - offset);
+
+                    srcFs.Position = srcMetaOffset + (long)offset * PackedMetaStride;
+                    srcFs.ReadExactly(srcMetaBuf, 0, n * PackedMetaStride);
+                    srcFs.Position = srcVectorsOffset + (long)offset * Dimension;
+                    srcFs.ReadExactly(srcVecBuf, 0, n * Dimension);
+
+                    Buffer.BlockCopy(srcMetaBuf, 0, dstMetaBuf, 0, n * PackedMetaStride);
+                    var srcVecSbytes = MemoryMarshal.Cast<byte, sbyte>(srcVecBuf.AsSpan(0, n * Dimension));
+                    var dstVecSbytes = MemoryMarshal.Cast<byte, sbyte>(dstVecBuf.AsSpan(0, n * MrlDimension));
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        var metaSlice = dstMetaBuf.AsSpan(i * PackedMetaStride, PackedMetaStride);
+                        float origScale = BinaryPrimitives.ReadSingleLittleEndian(metaSlice[24..28]);
+                        var fullSpan = srcVecSbytes.Slice(i * Dimension, Dimension);
+                        QuantizeMrl256Prefix(fullSpan, origScale, dstVecSbytes.Slice(i * MrlDimension, MrlDimension), out float subScale);
+                        BinaryPrimitives.WriteSingleLittleEndian(metaSlice[24..28], subScale);
+                        if (dstBinWords is not null)
+                            PackBinarySbytes(fullSpan, dstBinWords.AsSpan(i * BinaryWords, BinaryWords));
+                    }
+
+                    destFs.Position = dstMetaOffset + (long)offset * PackedMetaStride;
+                    destFs.Write(dstMetaBuf, 0, n * PackedMetaStride);
+
+                    destFs.Position = dstVectorsOffset + (long)offset * MrlDimension;
+                    destFs.Write(dstVecBuf, 0, n * MrlDimension);
+
+                    if (dstBinWords is not null)
+                    {
+                        destFs.Position = dstBinaryOffset + (long)offset * BinaryByteCount;
+                        destFs.Write(MemoryMarshal.AsBytes(dstBinWords.AsSpan(0, n * BinaryWords)));
+                    }
+                }
+
+                // Zero alignment gaps explicitly so the output matches TrySaveVecBin regardless of filesystem zeroing.
+                int metaPad = (int)(dstVectorsOffset - (dstMetaOffset + dstMetaBytes));
+                if (metaPad > 0)
+                {
+                    destFs.Position = dstMetaOffset + dstMetaBytes;
+                    destFs.Write(zeroPad, 0, metaPad);
+                }
+                int vecPad = (int)(dstBinaryOffset - (dstVectorsOffset + (long)count * MrlDimension));
+                if (vecPad > 0)
+                {
+                    destFs.Position = dstVectorsOffset + (long)count * MrlDimension;
+                    destFs.Write(zeroPad, 0, vecPad);
+                }
+
+                if (srcVersion == VecBinVersion)
+                {
+                    const int CopyChunkBytes = 1024 * 1024;
+                    var copyBuf = ArrayPool<byte>.Shared.Rent(CopyChunkBytes);
+                    try
+                    {
+                        srcFs.Position = srcBinaryOffset;
+                        destFs.Position = dstBinaryOffset;
+                        long remaining = dstBinaryBytes;
+                        while (remaining > 0)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            int toCopy = (int)Math.Min(CopyChunkBytes, remaining);
+                            srcFs.ReadExactly(copyBuf, 0, toCopy);
+                            destFs.Write(copyBuf, 0, toCopy);
+                            remaining -= toCopy;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(copyBuf);
+                    }
+                }
+
+                destFs.Flush();
+            }
+
+            if (new FileInfo(tmp).Length != totalFileSize)
+            {
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
+            tempOutputPath = tmp;
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or EndOfStreamException or InvalidDataException)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            return false;
+        }
     }
 
     internal static bool TryLoadVecBin(string path, Dictionary<long, IndexedFile> files, string expectedFingerprint, string expectedProfileId, out CompactVectorIndex? index)

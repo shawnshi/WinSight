@@ -62,9 +62,9 @@ internal static class MediaWic
                     hr = metadata.GetMetadataByName(query, ref value);
                     if (hr == unchecked((int)0x88982f40) || hr == unchecked((int)0x88982f41)) continue;
                     Marshal.ThrowExceptionForHR(hr);
-                    if (value.Type != 18 || value.UInt16 < 1 || value.UInt16 > 8)
-                        throw new InvalidDataException("Invalid EXIF orientation.");
-                    return value.UInt16;
+                    if (value.Type == 18 && value.UInt16 is >= 1 and <= 8)
+                        return value.UInt16;
+                    continue;
                 }
                 finally { PropVariantClear(ref value); }
             }

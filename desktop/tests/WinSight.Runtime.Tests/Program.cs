@@ -703,6 +703,45 @@ try
         await indexing.IndexAsync(new IndexRequest([docsDir], DeferComplexParse: false));
         Check(extractor.Calls == 2, $"Expected 2nd pass to short-circuit with stripped headers, got Calls={extractor.Calls}.");
     });
+
+    await Test("IDLE-VECBIN-V3-UPGRADE-WITH-EMBEDDING-INFO-BACKFILL", async () =>
+    {
+        var caseDir = Path.Combine(root, "idle-vecbin-v3");
+        Directory.CreateDirectory(caseDir);
+        var dbPath = Path.Combine(caseDir, "index", "index.sqlite");
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+        var gemmaProfile = "idle-upgrade-gemma-prof";
+        await using (var seed = new SqliteIndexRepository(dbPath))
+        {
+            await seed.InitializeAsync();
+            await seed.SetMetaAsync("profile_id", gemmaProfile);
+            await seed.SetMetaAsync("vector_encoding", "int8");
+            var v = new float[768];
+            v[0] = 1f;
+            for (int i = 0; i < 4; i++)
+            {
+                await seed.UpsertFileAsync(new IndexedFile(0, Path.Combine(caseDir, $"legacy_{i}.txt"), "doc", 32, 100 + i, "done", null, null,
+                    [new IndexSegment("chunk", "text", 1, null, $"legacy text segment {i}", v)]));
+            }
+            // Seed v2 (768d) without embedding_info, simulating pre-Phase2 on-disk storage
+            Check(await seed.RefreshVecBinAsync(), "Seed v2 .vecbin failed.");
+        }
+        var vbPath = dbPath + ".vecbin";
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var beforeHdr) && beforeHdr.Version == 2,
+            "Expected seeded v2 .vecbin before idle upgrade.");
+
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(caseDir, EnableBackgroundIndexing: false));
+        typeof(DesktopBackend).GetField("embeddings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(backend, new Phase1FakeEmbeddings(gemmaProfile, "onnx-community/embeddinggemma-2-ONNX"));
+
+        int upgraded = await backend.TryUpgradeLegacyVecBinsIdleAsync();
+        Check(upgraded == 1, $"Expected TryUpgradeLegacyVecBinsIdleAsync to upgrade 1 repository, got {upgraded}.");
+        Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var afterHdr) && afterHdr.Version == 3 && afterHdr.StoredDimension == 256,
+            "Idle upgrade did not convert legacy v2 .vecbin to v3 MRL-256.");
+
+        int secondRun = await backend.TryUpgradeLegacyVecBinsIdleAsync();
+        Check(secondRun == 0, $"Expected idempotent second pass upgraded=0, got {secondRun}.");
+    });
 }
 finally
 {
@@ -866,10 +905,10 @@ static async Task<int> RunFakePreviewWorkerAsync(string[] workerArgs)
     }
 }
 
-internal sealed class Phase1FakeEmbeddings(string profileId) : IEmbeddingService
+internal sealed class Phase1FakeEmbeddings(string profileId, string modelName = "fake-model") : IEmbeddingService
 {
     public Task<EmbeddingInfo> GetInfoAsync(CancellationToken cancellationToken = default) =>
-        Task.FromResult(new EmbeddingInfo(profileId, 768, "test", "fake-model", "rev1", "cpu", "ok", ["text"]));
+        Task.FromResult(new EmbeddingInfo(profileId, 768, "test", modelName, "rev1", "cpu", "validated", ["text"]));
     public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<EmbeddingResult>>(inputs.Select(_ =>
         {
