@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -28,6 +29,8 @@ internal sealed class EmbeddingEngine : IDisposable
     private readonly bool hasIntelQ32Graph;
     private readonly bool hasRyzenD256Graph;
     private readonly string ryzenDynamicTextGraph;
+    private readonly object tokenizerLock = new();
+    private int bulkGpuActive;
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
@@ -98,18 +101,98 @@ internal sealed class EmbeddingEngine : IDisposable
     {
     }
 
+    internal void BeginBulkWork(int itemCount = 1)
+    {
+        Interlocked.Increment(ref bulkGpuActive);
+        if (itemCount >= 8 && models.IsRyzenAI && providers.IsRyzenFp16DynamicTextActive)
+        {
+            string cpuGraph = providers.HasGraphSlot("model_text_d256.onnx") ? "model_text_d256.onnx" : "model_text_s256.onnx";
+            providers.BeginWarmCpuSlot(cpuGraph);
+        }
+    }
+    internal void EndBulkWork() => Interlocked.Decrement(ref bulkGpuActive);
+
     internal float[] EmbedText(string input)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
         if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
             throw new ArgumentException("Text exceeds 64 KiB UTF8");
-        var ids = tokenizer.Encode(input);
+        long[] ids;
+        lock (tokenizerLock) ids = tokenizer.Encode(input);
         if (ids.Length is <= 0 or > MaxTokens)
             throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
         if (HasMediaPlaceholderToken(ids))
             throw new ArgumentException("Media placeholder tokens are not valid text-only input");
 
+        return EmbedTokenizedText(ids);
+    }
+
+    internal float[] EmbedTextInteractiveFastLane(string input)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
+        if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
+            throw new ArgumentException("Text exceeds 64 KiB UTF8");
+        long[] ids;
+        lock (tokenizerLock) ids = tokenizer.Encode(input);
+        if (ids.Length is <= 0 or > MaxTokens)
+            throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
+        if (HasMediaPlaceholderToken(ids))
+            throw new ArgumentException("Media placeholder tokens are not valid text-only input");
+
+        if (Volatile.Read(ref bulkGpuActive) == 0 || !models.IsRyzenAI)
+            return EmbedTokenizedText(ids);
+
+        // Dual-lane fast path: while GPU/NPU bulk batch holds DirectML/VitisAI, run the short interactive query concurrently on the pre-warmed independent CPU graph slot.
+        bool useDynamicCpu = providers.HasGraphSlot("model_text_d256.onnx");
+        string cpuGraph = useDynamicCpu ? "model_text_d256.onnx" : "model_text_s256.onnx";
+        if (!providers.IsCpuSlotReady(cpuGraph))
+        {
+            providers.BeginWarmCpuSlot(cpuGraph);
+            return EmbedTokenizedText(ids);
+        }
+        var windows = TextWindowing.ExtractWindows(ids);
+        if (windows.Count == 1)
+        {
+            var w = windows[0];
+            int seqLen = useDynamicCpu ? BucketSeqLen(w.ValidCount) : TextWindowing.WindowSeqLen;
+            var bIds = new long[seqLen];
+            var bMask = new long[seqLen];
+            Array.Copy(w.Ids, 0, bIds, 0, w.ValidCount);
+            Array.Fill(bMask, 1L, 0, w.ValidCount);
+            var inputs = new[]
+            {
+                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds, new[] { 1, seqLen })),
+                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask, new[] { 1, seqLen }))
+            };
+            var res = providers.RunOnCpuDirect(cpuGraph, inputs, "sentence_embedding", expectedRows: 1);
+            return NormalizeInPlace(res.Values);
+        }
+
+        var accum = new float[Dimension];
+        foreach (var w in windows)
+        {
+            int seqLen = useDynamicCpu ? BucketSeqLen(w.ValidCount) : TextWindowing.WindowSeqLen;
+            var bIds = new long[seqLen];
+            var bMask = new long[seqLen];
+            Array.Copy(w.Ids, 0, bIds, 0, w.ValidCount);
+            Array.Fill(bMask, 1L, 0, w.ValidCount);
+            var inputs = new[]
+            {
+                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds, new[] { 1, seqLen })),
+                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask, new[] { 1, seqLen }))
+            };
+            var res = providers.RunOnCpuDirect(cpuGraph, inputs, "sentence_embedding", expectedRows: 1);
+            var vec = NormalizeInPlace(res.Values);
+            float weight = w.Weight;
+            for (int c = 0; c < Dimension; c++) accum[c] += vec[c] * weight;
+        }
+        return NormalizeInPlace(accum);
+    }
+
+    private float[] EmbedTokenizedText(long[] ids)
+    {
         if (models.IsRyzenAI)
         {
             if (providers.IsRyzenNpuTextActive)
@@ -165,7 +248,7 @@ internal sealed class EmbeddingEngine : IDisposable
         return NormalizeInPlace(accum);
     }
 
-    internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, byte[] outputBytes)
+    internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, Span<byte> outputBytes)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         int count = rawInputs.Length;
@@ -197,7 +280,7 @@ internal sealed class EmbeddingEngine : IDisposable
             long[][] batchEncoded;
             try
             {
-                batchEncoded = tokenizer.EncodeBatch(pendingTexts);
+                lock (tokenizerLock) batchEncoded = tokenizer.EncodeBatch(pendingTexts);
             }
             catch (InvalidDataException)
             {
@@ -207,7 +290,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 {
                     try
                     {
-                        batchEncoded[p] = tokenizer.Encode(pendingTexts[p]);
+                        lock (tokenizerLock) batchEncoded[p] = tokenizer.Encode(pendingTexts[p]);
                     }
                     catch (ArgumentException ex)
                     {
@@ -259,18 +342,17 @@ internal sealed class EmbeddingEngine : IDisposable
                 if (gpuIndices.Count > 0 && (!npuCoProcess || npuIndices.Count > 0))
                 {
                     var npuFallbackIndices = new List<int>();
+                    float[][]? npuResults = npuIndices.Count == 0 ? null : new float[npuIndices.Count][];
                     Task npuTask = npuIndices.Count == 0
                         ? Task.CompletedTask
                         : Task.Run(() =>
                         {
-                            foreach (int idx in npuIndices)
+                            for (int pos = 0; pos < npuIndices.Count; pos++)
                             {
+                                int idx = npuIndices[pos];
                                 try
                                 {
-                                    var vec = EmbedTextStaticWindow(tokenized[idx]!, "model_text_s256_npu_a16w8.onnx", graph32: null);
-                                    for (int col = 0; col < Dimension; col++)
-                                        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
-                                            outputBytes.AsSpan((idx * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+                                    npuResults![pos] = EmbedTextStaticWindow(tokenized[idx]!, "model_text_s256_npu_a16w8.onnx", graph32: null);
                                 }
                                 catch (Exception ex) when (npuCoProcess && ex is OnnxRuntimeException or InvalidDataException or IOException)
                                 {
@@ -321,12 +403,20 @@ internal sealed class EmbeddingEngine : IDisposable
                     {
                         if (errors[idx] is not null || gpuAccums[idx] is null) continue;
                         var vec = NormalizeInPlace(gpuAccums[idx]);
-                        for (int col = 0; col < Dimension; col++)
-                            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
-                                outputBytes.AsSpan((idx * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+                        WriteVectorLittleEndian(outputBytes.Slice(idx * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
                     }
 
                     npuTask.GetAwaiter().GetResult();
+                    if (npuResults is not null)
+                    {
+                        for (int pos = 0; pos < npuIndices.Count; pos++)
+                        {
+                            var vec = npuResults[pos];
+                            if (vec is null) continue;
+                            int idx = npuIndices[pos];
+                            WriteVectorLittleEndian(outputBytes.Slice(idx * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
+                        }
+                    }
                     if (npuFallbackIndices.Count > 0)
                     {
                         foreach (int idx in npuFallbackIndices)
@@ -334,9 +424,7 @@ internal sealed class EmbeddingEngine : IDisposable
                             try
                             {
                                 var vec = EmbedTextBucketedDynamic(tokenized[idx]!);
-                                for (int col = 0; col < Dimension; col++)
-                                    System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
-                                        outputBytes.AsSpan((idx * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+                                WriteVectorLittleEndian(outputBytes.Slice(idx * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
                             }
                             catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
                                 or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
@@ -358,9 +446,7 @@ internal sealed class EmbeddingEngine : IDisposable
                     try
                     {
                         var vec = EmbedTextStaticWindow(tokenized[i]!, "model_text_s256_npu_a16w8.onnx", graph32: null);
-                        for (int col = 0; col < Dimension; col++)
-                            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
-                                outputBytes.AsSpan((i * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+                        WriteVectorLittleEndian(outputBytes.Slice(i * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
                     }
                     catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
                         or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
@@ -410,10 +496,19 @@ internal sealed class EmbeddingEngine : IDisposable
         {
             if (errors[i] is not null || accums[i] is null) continue;
             var vec = NormalizeInPlace(accums[i]);
-            for (int col = 0; col < Dimension; col++)
-                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
-                    outputBytes.AsSpan((i * Dimension + col) * sizeof(float), sizeof(float)), vec[col]);
+            WriteVectorLittleEndian(outputBytes.Slice(i * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
         }
+    }
+
+    internal static void WriteVectorLittleEndian(Span<byte> dest, float[] vector)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            MemoryMarshal.AsBytes(vector.AsSpan()).CopyTo(dest);
+            return;
+        }
+        for (int col = 0; col < vector.Length; col++)
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(dest.Slice(col * sizeof(float), sizeof(float)), vector[col]);
     }
 
     private void RunDynamicWindowBatch(
@@ -799,7 +894,9 @@ internal sealed class EmbeddingEngine : IDisposable
         var prompt = (kind == "audio" ? "<|audio>" : "<|image>")
             + string.Concat(Enumerable.Repeat(marker, rows.Length / 512))
             + (kind == "audio" ? "<audio|>" : "<image|>");
-        return Embed(tokenizer.Encode(prompt), rows, kind);
+        long[] markerIds;
+        lock (tokenizerLock) markerIds = tokenizer.Encode(prompt);
+        return Embed(markerIds, rows, kind);
     }
 
     private float[] Embed(long[] ids, float[] rows, string kind)

@@ -713,6 +713,104 @@ await Test("P1-B separable SIMD MediaBicubic is bit-exact against 2D scalar refe
     }
     return Task.CompletedTask;
 });
+await Test("PERF-07 interactive query LRU cache hit, reset invalidation, and 256-entry eviction", async () =>
+{
+    var directory = Scenario("lru-cache");
+    await using var client = NewClient(directory, fake);
+    var prompt = "task: search result | query: interactive cache test query";
+    var first = await client.EmbedInteractiveAsync([new("text", prompt)]);
+    var second = await client.EmbedInteractiveAsync([new("text", prompt)]);
+    Check(first.Count == 1 && second.Count == 1 && first[0].Vector is not null && second[0].Vector is not null, "Cached vector missing.");
+    Check(first[0].Vector!.AsSpan().SequenceEqual(second[0].Vector), "Cache returned differing vector.");
+    first[0].Vector![0] = -999f; // Mutating caller array must not corrupt cache
+    var third = await client.EmbedInteractiveAsync([new("text", prompt)]);
+    Check(Math.Abs(third[0].Vector![0] + 999f) > 1f, "Mutating returned vector corrupted cache entry.");
+    int textCalls = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    Check(textCalls == 1, $"Expected 1 IPC text call for repeated interactive query, saw {textCalls}.");
+
+    // Issue 256 more distinct queries so total = 257 -> original 'prompt' must be evicted (>256 cap)
+    for (int i = 0; i < 256; i++)
+        _ = await client.EmbedInteractiveAsync([new("text", $"task: search result | query: filler_{i}")]);
+    // Recent filler_255 should still be cached (no new IPC call)
+    int beforeRecent = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    _ = await client.EmbedInteractiveAsync([new("text", "task: search result | query: filler_255")]);
+    int afterRecent = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    Check(afterRecent == beforeRecent, "Most recent interactive query should remain in LRU cache.");
+    // Evicted 'prompt' must miss cache and trigger 1 IPC call
+    _ = await client.EmbedInteractiveAsync([new("text", prompt)]);
+    int afterEvicted = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    Check(afterEvicted == beforeRecent + 1, "Oldest entry beyond 256 cap was not evicted.");
+
+    // Crash the child process to trigger EOF -> host Reset() -> LRU cache invalidation
+    using (var child = Process.GetProcessById(Pids(directory).Single()))
+    {
+        child.Kill();
+        child.WaitForExit();
+    }
+    await Throws<IOException>(() => client.EmbedInteractiveAsync([new("text", "task: search result | query: trigger_reset")]));
+    int beforeResetReload = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    _ = await client.EmbedInteractiveAsync([new("text", prompt)]);
+    int afterResetReload = Audit(directory).Count(item => item.TryGetProperty("request", out var req) && req.GetProperty("op").GetString() == "text");
+    Check(Pids(directory).Length == 2 && afterResetReload == beforeResetReload + 1, "Host Reset failed to restart and clear interactive query LRU cache.");
+});
+await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurrent interactive query", async () =>
+{
+    var hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Release/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    var modelDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/RyzenAI"));
+    var manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/model-manifest.json"));
+    if (!File.Exists(hostExe) || !Directory.Exists(modelDir) || !File.Exists(manifestPath))
+    {
+        Console.WriteLine("SKIP PERF-09 live hardware check (InferenceHost or RyzenAI models absent).");
+        return;
+    }
+
+    await using var client = new InferenceHostClient(hostExe, modelDir, manifestPath, "auto",
+        TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(120));
+    var info = await client.GetInfoAsync();
+    Check(info.Dimension == 768, "Unexpected host dimension.");
+
+    // Warmup GPU bulk path + trigger background CPU fast-lane warmup without blocking interactive latency
+    var bulkInputs = Enumerable.Range(0, 64)
+        .Select(i => new EmbeddingInput("text", $"title: doc_{i}.md | text: 医疗数智化架构设计与多模态向量检索性能压测样本 {i}。"))
+        .ToArray();
+    for (int w = 0; w < 4; w++)
+    {
+        var warmupBulk = await client.EmbedAsync(bulkInputs, CancellationToken.None, CancellationToken.None, 64);
+        Check(warmupBulk.Count == 64 && warmupBulk.All(r => r.Error is null && r.Vector is { Length: 768 }), "Warmup bulk failed.");
+    }
+    await Task.Delay(2500); // Wait for background CPU fast-lane warmup + dummy inference pass to settle
+
+    // Launch a 64-item bulk batch and concurrently fire a distinct interactive query routed to the warm CPU fast-lane
+    var uniquePrompt = "task: search result | query: 医疗临床知识图谱检索 Dual-Lane CPU vs FP16 DirectML parity";
+    var bulkTask = Task.Run(async () =>
+    {
+        var sw = Stopwatch.StartNew();
+        var res = await client.EmbedAsync(bulkInputs, CancellationToken.None, CancellationToken.None, 64);
+        sw.Stop();
+        return (Res: res, Ms: sw.Elapsed.TotalMilliseconds);
+    });
+    await Task.Delay(40); // Let bulk request hit DirectML GPU execution
+    var swInteractive = Stopwatch.StartNew();
+    var interactiveRes = await client.EmbedInteractiveAsync([new("text", uniquePrompt)]);
+    swInteractive.Stop();
+    var (bulkRes, bulkMs) = await bulkTask;
+
+    Check(interactiveRes.Count == 1 && interactiveRes[0].Error is null && interactiveRes[0].Vector is { Length: 768 },
+        "Concurrent interactive query failed under bulk load.");
+    Check(bulkRes.Count == 64 && bulkRes.All(r => r.Error is null && r.Vector is { Length: 768 }),
+        "SHM batch64 failed or returned invalid vectors.");
+
+    // Compute exact same prompt on DirectML FP16 GPU (idle bulkGpuActive == 0) to verify genuine CPU-vs-GPU cosine parity >= 0.995
+    var viaGpu = (await client.EmbedAsync([new("text", uniquePrompt)], CancellationToken.None, CancellationToken.None, 64))[0].Vector!;
+    var viaConcurrentCpu = interactiveRes[0].Vector!;
+    Check(!viaGpu.SequenceEqual(viaConcurrentCpu), "Concurrent interactive query matched GPU FP16 bits identically (expected CPU FP32 fast-lane execution).");
+    double dot = 0;
+    for (int d = 0; d < 768; d++) dot += (double)viaGpu[d] * viaConcurrentCpu[d];
+    Check(dot >= 0.995, $"Concurrent CPU fast-lane vs DirectML FP16 cosine drift: {dot:F7}.");
+    Check(swInteractive.Elapsed.TotalMilliseconds < bulkMs * 0.75,
+        $"Dual-lane concurrent interactive ({swInteractive.Elapsed.TotalMilliseconds:F1}ms) did not overtake batch64 ({bulkMs:F1}ms).");
+    Console.WriteLine($"INFO PERF-09 batch64={bulkMs:F1}ms, concurrentInteractive={swInteractive.Elapsed.TotalMilliseconds:F1}ms, cosineParity={dot:F7}");
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

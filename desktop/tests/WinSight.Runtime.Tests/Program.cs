@@ -882,11 +882,12 @@ internal sealed class Phase1FakeEmbeddings(string profileId) : IEmbeddingService
 
 internal sealed class Phase2CountingAnchorExtractor(IContentExtractor inner) : IContentExtractor
 {
-    internal int Calls { get; private set; }
+    private int calls;
+    internal int Calls => Volatile.Read(ref calls);
     public bool CanExtract(string path, bool code) => inner.CanExtract(path, code);
     public async Task<ExtractionResult> ExtractAsync(string path, bool code, CancellationToken cancellationToken = default)
     {
-        Calls++;
+        Interlocked.Increment(ref calls);
         var res = await inner.ExtractAsync(path, code, cancellationToken);
         var anchor = new SourceAnchor(new SourceLocation("pdf-page", Page: 1), "body", [new SearchField("project", "PRJ-1")]);
         var stamped = res.Segments.Select(s => s with { Source = anchor }).ToArray();

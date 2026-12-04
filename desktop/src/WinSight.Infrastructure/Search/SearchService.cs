@@ -1,5 +1,8 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text;
 using WinSight.Core;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Storage;
@@ -47,6 +50,16 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
         bool needHeaderInfo = plan.Filters.Any(f => f.Name is "folder1" or "folder2" or "folder3") || (plan.Text.Length == 0 && plan.HasFilters);
         bool needsSourceAnchors = !folderOnly && plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
+        string? queryPrompt = wantSemantic ? (code ? "task: code retrieval | query: " : "task: search result | query: ") + plan.Text : null;
+        Task<IReadOnlyList<EmbeddingResult>>? earlyEmbedTask = null;
+        if (wantSemantic && queryPrompt is not null && repository is SqliteIndexRepository sqliteCheck
+            && embeddings is IHostEmbeddingService hostEmb && hostEmb.TryGetVerifiedIdentity(out var preInfo)
+            && sqliteCheck.HasWarmVectorsForProfile(preInfo.ProfileId))
+        {
+            earlyEmbedTask = embeddings.EmbedInteractiveAsync([new("text", queryPrompt)], cancellationToken);
+        }
+        try
+        {
         using CompactSearchSnapshot? compactSnapshot = repository is SqliteIndexRepository sqlite
             ? await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, folderOnly ? null : request.Kind, request.Root, wantSemantic,
                 !folderOnly && request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
@@ -88,54 +101,63 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         {
             var terms = plan.Text.Length == 0 ? [] : SearchText.Terms(plan.Text);
             var normPlanTextFolder = string.IsNullOrWhiteSpace(plan.Text) ? "" : SearchText.Normalize(plan.Text);
-            var dirs = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            foreach (var f in files.Values)
+            List<(string Dir, int Tier, int Length, double Mtime)> matchedDirs;
+            if (compactSnapshot?.PathIndex is { } lazyPathIdx)
             {
-                var dir = Path.GetDirectoryName(f.Path);
-                while (!string.IsNullOrEmpty(dir))
+                bool fullScope = request.Root is null && authorize is null && files.Count == lazyPathIdx.Value.FileCount;
+                matchedDirs = lazyPathIdx.Value.QueryFolders(files, fullScope, terms, normPlanTextFolder, plan, request.Root, authorize, cancellationToken);
+            }
+            else
+            {
+                var dirs = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                foreach (var f in files.Values)
                 {
-                    if (request.Root is not null)
+                    var dir = Path.GetDirectoryName(f.Path);
+                    while (!string.IsNullOrEmpty(dir))
                     {
-                        var normRoot = request.Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                        if (!dir.Equals(normRoot, StringComparison.OrdinalIgnoreCase) &&
-                            !dir.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
-                            !dir.StartsWith(normRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                            break;
+                        if (request.Root is not null)
+                        {
+                            var normRoot = request.Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                            if (!dir.Equals(normRoot, StringComparison.OrdinalIgnoreCase) &&
+                                !dir.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                                !dir.StartsWith(normRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                                break;
+                        }
+                        if (authorize is not null && !authorize(dir)) break;
+                        if (!dirs.TryGetValue(dir, out var cur) || f.ModifiedTime > cur)
+                            dirs[dir] = f.ModifiedTime;
+                        var parent = Path.GetDirectoryName(dir);
+                        if (string.IsNullOrEmpty(parent) || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
+                        dir = parent;
                     }
-                    if (authorize is not null && !authorize(dir)) break;
-                    if (!dirs.TryGetValue(dir, out var cur) || f.ModifiedTime > cur)
-                        dirs[dir] = f.ModifiedTime;
-                    var parent = Path.GetDirectoryName(dir);
-                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
-                    dir = parent;
                 }
-            }
-            var matchedDirs = new List<(string Dir, int Tier, int Length, double Mtime)>();
-            foreach (var (dir, mtime) in dirs)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var probeFile = dir + Path.DirectorySeparatorChar + "_";
-                if (!plan.FolderLiteralsMatch(probeFile)) continue;
-                if (terms.Length > 0)
+                matchedDirs = new List<(string Dir, int Tier, int Length, double Mtime)>();
+                foreach (var (dir, mtime) in dirs)
                 {
-                    var normDir = SearchText.Normalize(dir);
-                    if (!terms.All(t => normDir.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var probeFile = dir + Path.DirectorySeparatorChar + "_";
+                    if (!plan.FolderLiteralsMatch(probeFile)) continue;
+                    if (terms.Length > 0)
+                    {
+                        var normDir = SearchText.Normalize(dir);
+                        if (!terms.All(t => normDir.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
+                    }
+                    var leaf = Path.GetFileName(dir);
+                    var normLeaf = string.IsNullOrEmpty(leaf) ? "" : SearchText.Normalize(leaf);
+                    int tier = normPlanTextFolder.Length == 0 ? 3
+                        : normLeaf.Equals(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 0
+                        : normLeaf.StartsWith(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 1
+                        : normLeaf.Contains(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+                    matchedDirs.Add((dir, tier, dir.Length, mtime));
                 }
-                var leaf = Path.GetFileName(dir);
-                var normLeaf = string.IsNullOrEmpty(leaf) ? "" : SearchText.Normalize(leaf);
-                int tier = normPlanTextFolder.Length == 0 ? 3
-                    : normLeaf.Equals(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 0
-                    : normLeaf.StartsWith(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 1
-                    : normLeaf.Contains(normPlanTextFolder, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
-                matchedDirs.Add((dir, tier, dir.Length, mtime));
+                matchedDirs.Sort(static (a, b) =>
+                {
+                    int cmp = a.Tier.CompareTo(b.Tier);
+                    if (cmp != 0) return cmp;
+                    cmp = a.Length.CompareTo(b.Length);
+                    return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Dir, b.Dir);
+                });
             }
-            matchedDirs.Sort(static (a, b) =>
-            {
-                int cmp = a.Tier.CompareTo(b.Tier);
-                if (cmp != 0) return cmp;
-                cmp = a.Length.CompareTo(b.Length);
-                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Dir, b.Dir);
-            });
             var folderHits = matchedDirs.Take(request.Limit).Select((d, idx) =>
                 new SearchHit(-1L - idx, d.Dir, "folder", d.Tier switch { 0 => 0.98, 1 => 0.92, 2 => 0.85, _ => 0.72 } - idx * 0.001,
                     "keyword", null, null, null, "folder", null, ["folder"], null, d.Mtime)).ToArray();
@@ -155,7 +177,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     ? HasVectorsInScope(compactSnapshot.Vectors, files)
                     : files.Values.Any(f => f.Segments.Any(s => s.Vector is not null));
                 if (!hasVectors) throw new InvalidOperationException("Index has no semantic vectors.");
-                var encoded = await embeddings.EmbedInteractiveAsync([new("text", (code ? "task: code retrieval | query: " : "task: search result | query: ") + plan.Text)], cancellationToken).ConfigureAwait(false);
+                var embedAwait = earlyEmbedTask;
+                earlyEmbedTask = null;
+                var encoded = embedAwait is not null
+                    ? await embedAwait.ConfigureAwait(false)
+                    : await embeddings.EmbedInteractiveAsync([new("text", queryPrompt!)], cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (encoded.Count != 1 || encoded[0].Vector is null || encoded[0].Error is not null)
                     throw new InvalidDataException(encoded.Count == 1 ? "Query embedding failed: " + (encoded[0].Error ?? "missing vector") : "Query embedding result count is invalid.");
@@ -181,10 +207,13 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         double folderWeight = isSentence ? 0.5 : 0.7;
         double minCoverage = isSentence ? 0.34 : 0.5;
         var normPlanText = string.IsNullOrWhiteSpace(plan.Text) ? "" : SearchText.Normalize(plan.Text);
+        bool queryIsAscii = Ascii.IsValid(plan.Text);
         int ProximityBonus(WordEvidence w)
         {
             if (lexicalCount < 2 || string.IsNullOrEmpty(w.Segment.Excerpt)) return 0;
-            var norm = SearchText.Normalize(w.Segment.Excerpt);
+            var norm = (queryIsAscii && Ascii.IsValid(w.Segment.Excerpt))
+                ? w.Segment.Excerpt
+                : SearchText.Normalize(w.Segment.Excerpt);
             if (normPlanText.Length > 0 && norm.Contains(normPlanText, StringComparison.OrdinalIgnoreCase)) return 2;
             int minIdx = int.MaxValue, maxIdx = -1;
             foreach (var tok in lexicalTokens)
@@ -285,72 +314,80 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             else
             {
                 var terms = SearchText.Terms(plan.Text);
-                bool ContainsTerms(string value)
-                {
-                    if (terms.Length == 0 || string.IsNullOrEmpty(value)) return false;
-                    var norm = SearchText.Normalize(value);
-                    return terms.All(t => norm.Contains(t, StringComparison.OrdinalIgnoreCase))
-                        || (normPlanText.Length > 0 && norm.Contains(normPlanText, StringComparison.OrdinalIgnoreCase));
-                }
-                int FilenameRankTier(string stemNorm)
-                {
-                    if (normPlanText.Length == 0) return 3;
-                    if (stemNorm.Equals(normPlanText, StringComparison.OrdinalIgnoreCase)) return 0;
-                    if (stemNorm.StartsWith(normPlanText, StringComparison.OrdinalIgnoreCase)) return 1;
-                    if (stemNorm.Contains(normPlanText, StringComparison.OrdinalIgnoreCase)) return 2;
-                    return 3;
-                }
                 var filenameMatches = new List<(IndexedFile File, string Name, int Tier, int Length)>();
                 var folderMatches = new List<(IndexedFile File, int Tier, int DirLength)>();
-                var folderMatchCache = new Dictionary<string, (bool Matched, int Tier, int DirLength)>(StringComparer.OrdinalIgnoreCase);
-                foreach (var file in files.Values)
+                if (compactSnapshot?.PathIndex is { } lazyPathIdx)
                 {
-                    var fileName = Path.GetFileName(file.Path);
-                    var normFileName = string.IsNullOrEmpty(fileName) ? "" : SearchText.Normalize(fileName);
-                    bool nameHit = ContainsTerms(fileName)
-                        || (terms.Length > 1 && terms.Any(t => normFileName.Contains(t, StringComparison.OrdinalIgnoreCase)) && ContainsTerms(file.Path));
-                    nameHit = nameHit && plan.PathLiteralsMatch(file.Path);
-                    var dir = Path.GetDirectoryName(file.Path) ?? "";
-                    if (!folderMatchCache.TryGetValue(dir, out var dirState))
-                    {
-                        bool dirMatched = ContainsTerms(dir) && plan.FolderLiteralsMatch(file.Path);
-                        int dirTier = 3;
-                        if (dirMatched && normPlanText.Length > 0)
-                        {
-                            var leaf = Path.GetFileName(dir);
-                            var normLeaf = string.IsNullOrEmpty(leaf) ? "" : SearchText.Normalize(leaf);
-                            var normDir = SearchText.Normalize(dir);
-                            dirTier = normLeaf.Equals(normPlanText, StringComparison.OrdinalIgnoreCase) ? 0
-                                : normLeaf.Contains(normPlanText, StringComparison.OrdinalIgnoreCase) ? 1
-                                : normDir.Contains(normPlanText, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
-                        }
-                        dirState = (dirMatched, dirTier, dir.Length);
-                        folderMatchCache[dir] = dirState;
-                    }
-                    if (!nameHit && !dirState.Matched) continue;
-                    if (!plan.Matches(file.Path, file.Info, null)) continue;
-                    if (nameHit)
-                    {
-                        var normStem = SearchText.Normalize(Path.GetFileNameWithoutExtension(fileName));
-                        filenameMatches.Add((file, fileName, FilenameRankTier(normStem), normStem.Length));
-                    }
-                    if (dirState.Matched)
-                        folderMatches.Add((file, dirState.Tier, dirState.DirLength));
+                    bool fullScope = (request.Kind is null || folderOnly) && request.Root is null && authorize is null && files.Count == lazyPathIdx.Value.FileCount;
+                    lazyPathIdx.Value.QueryFilenamesAndFolders(files, fullScope, terms, normPlanText, plan, filenameMatches, folderMatches, cancellationToken);
                 }
-                filenameMatches.Sort(static (a, b) =>
+                else
                 {
-                    int cmp = a.Tier.CompareTo(b.Tier);
-                    if (cmp != 0) return cmp;
-                    cmp = a.Length.CompareTo(b.Length);
-                    return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
-                });
-                folderMatches.Sort(static (a, b) =>
-                {
-                    int cmp = a.Tier.CompareTo(b.Tier);
-                    if (cmp != 0) return cmp;
-                    cmp = a.DirLength.CompareTo(b.DirLength);
-                    return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
-                });
+                    bool ContainsTerms(string value)
+                    {
+                        if (terms.Length == 0 || string.IsNullOrEmpty(value)) return false;
+                        var norm = SearchText.Normalize(value);
+                        return terms.All(t => norm.Contains(t, StringComparison.OrdinalIgnoreCase))
+                            || (normPlanText.Length > 0 && norm.Contains(normPlanText, StringComparison.OrdinalIgnoreCase));
+                    }
+                    int FilenameRankTier(string stemNorm)
+                    {
+                        if (normPlanText.Length == 0) return 3;
+                        if (stemNorm.Equals(normPlanText, StringComparison.OrdinalIgnoreCase)) return 0;
+                        if (stemNorm.StartsWith(normPlanText, StringComparison.OrdinalIgnoreCase)) return 1;
+                        if (stemNorm.Contains(normPlanText, StringComparison.OrdinalIgnoreCase)) return 2;
+                        return 3;
+                    }
+                    var folderMatchCache = new Dictionary<string, (bool Matched, int Tier, int DirLength)>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var file in files.Values)
+                    {
+                        var fileName = Path.GetFileName(file.Path);
+                        var normFileName = string.IsNullOrEmpty(fileName) ? "" : SearchText.Normalize(fileName);
+                        bool nameHit = ContainsTerms(fileName)
+                            || (terms.Length > 1 && terms.Any(t => normFileName.Contains(t, StringComparison.OrdinalIgnoreCase)) && ContainsTerms(file.Path));
+                        nameHit = nameHit && plan.PathLiteralsMatch(file.Path);
+                        var dir = Path.GetDirectoryName(file.Path) ?? "";
+                        if (!folderMatchCache.TryGetValue(dir, out var dirState))
+                        {
+                            bool dirMatched = ContainsTerms(dir) && plan.FolderLiteralsMatch(file.Path);
+                            int dirTier = 3;
+                            if (dirMatched && normPlanText.Length > 0)
+                            {
+                                var leaf = Path.GetFileName(dir);
+                                var normLeaf = string.IsNullOrEmpty(leaf) ? "" : SearchText.Normalize(leaf);
+                                var normDir = SearchText.Normalize(dir);
+                                dirTier = normLeaf.Equals(normPlanText, StringComparison.OrdinalIgnoreCase) ? 0
+                                    : normLeaf.Contains(normPlanText, StringComparison.OrdinalIgnoreCase) ? 1
+                                    : normDir.Contains(normPlanText, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+                            }
+                            dirState = (dirMatched, dirTier, dir.Length);
+                            folderMatchCache[dir] = dirState;
+                        }
+                        if (!nameHit && !dirState.Matched) continue;
+                        if (!plan.Matches(file.Path, file.Info, null)) continue;
+                        if (nameHit)
+                        {
+                            var normStem = SearchText.Normalize(Path.GetFileNameWithoutExtension(fileName));
+                            filenameMatches.Add((file, fileName, FilenameRankTier(normStem), normStem.Length));
+                        }
+                        if (dirState.Matched)
+                            folderMatches.Add((file, dirState.Tier, dirState.DirLength));
+                    }
+                    filenameMatches.Sort(static (a, b) =>
+                    {
+                        int cmp = a.Tier.CompareTo(b.Tier);
+                        if (cmp != 0) return cmp;
+                        cmp = a.Length.CompareTo(b.Length);
+                        return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
+                    });
+                    folderMatches.Sort(static (a, b) =>
+                    {
+                        int cmp = a.Tier.CompareTo(b.Tier);
+                        if (cmp != 0) return cmp;
+                        cmp = a.DirLength.CompareTo(b.DirLength);
+                        return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
+                    });
+                }
                 Channel("filename", filenameWeight, filenameMatches.Select(m => new Candidate(m.File, new("name", "none", null, null, m.Name))));
                 Channel("folder", folderWeight, folderMatches.Select(m => new Candidate(m.File, new("name", "none", null, null, null))));
             }
@@ -446,6 +483,13 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         return new(hits, clock.Elapsed, queryVector is not null,
             degraded ? (notice is null ? "Chinese segmentation is unavailable; lexical results use the original text index only." : notice + " Chinese segmentation is unavailable; lexical results use the original text index only.") : notice,
             degraded);
+        }
+        finally
+        {
+            if (earlyEmbedTask is not null)
+                _ = earlyEmbedTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     private sealed record Candidate(IndexedFile File, IndexSegment Segment);
@@ -541,7 +585,8 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         out double center,
         out double deviation,
         out double threshold,
-        out bool small)
+        out bool small,
+        int? overridePopSize = null)
     {
         var fileMax = new Dictionary<long, double>();
         int total = 0;
@@ -552,7 +597,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 fileMax[fid] = cosine;
         }
         bool usePerFile = fileMax.Count >= MinCalibratedUnits;
-        int popSize = usePerFile ? fileMax.Count : unitCount;
+        int popSize = overridePopSize ?? (usePerFile ? fileMax.Count : unitCount);
         small = popSize < MinCalibratedUnits;
         if (small || total == 0)
         {
@@ -561,32 +606,97 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             threshold = double.PositiveInfinity;
             return;
         }
-        double[] values = usePerFile ? [.. fileMax.Values] : [.. items.Select(x => x.Cosine)];
-        Array.Sort(values);
-        center = MedianSorted(values);
-        var absDevs = new double[values.Length];
-        for (int i = 0; i < values.Length; i++)
-            absDevs[i] = Math.Abs(values[i] - center);
-        Array.Sort(absDevs);
-        double robustDev = 1.4826 * MedianSorted(absDevs);
-        if (robustDev > 1e-6)
+        int valCount = usePerFile ? fileMax.Count : total;
+        double[] valuesBuf = ArrayPool<double>.Shared.Rent(valCount);
+        double[] absBuf = ArrayPool<double>.Shared.Rent(valCount);
+        try
         {
-            deviation = robustDev;
+            int idx = 0;
+            if (usePerFile)
+            {
+                foreach (var v in fileMax.Values) valuesBuf[idx++] = v;
+            }
+            else
+            {
+                foreach (var (_, c) in items) valuesBuf[idx++] = c;
+            }
+            var values = valuesBuf.AsSpan(0, valCount);
+            center = MedianInPlace(values);
+            var absDevs = absBuf.AsSpan(0, valCount);
+            for (int i = 0; i < valCount; i++)
+                absDevs[i] = Math.Abs(values[i] - center);
+            double robustDev = 1.4826 * MedianInPlace(absDevs);
+            if (robustDev > 1e-6)
+            {
+                deviation = robustDev;
+            }
+            else
+            {
+                double variance = 0;
+                for (int i = 0; i < valCount; i++)
+                {
+                    double diff = values[i] - center;
+                    variance += diff * diff;
+                }
+                deviation = Math.Sqrt(variance / valCount);
+            }
+            threshold = SignificanceThreshold(popSize);
         }
-        else
+        finally
         {
-            double variance = 0;
-            foreach (var c in values) variance += (c - center) * (c - center);
-            deviation = Math.Sqrt(variance / values.Length);
+            ArrayPool<double>.Shared.Return(valuesBuf);
+            ArrayPool<double>.Shared.Return(absBuf);
         }
-        threshold = SignificanceThreshold(popSize);
     }
 
-    private static double MedianSorted(double[] sorted)
+    internal static double MedianInPlace(Span<double> span)
     {
-        int n = sorted.Length;
+        int n = span.Length;
         if (n == 0) return 0;
-        return (n & 1) == 1 ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+        if (n == 1) return span[0];
+        int mid = n / 2;
+        NthElement(span, mid);
+        double right = span[mid];
+        if ((n & 1) == 1) return right;
+        double left = span[0];
+        for (int i = 1; i < mid; i++)
+        {
+            if (span[i] > left) left = span[i];
+        }
+        return 0.5 * (left + right);
+    }
+
+    private static void NthElement(Span<double> span, int target)
+    {
+        int lo = 0, hi = span.Length - 1;
+        int depthLimit = 2 * BitOperations.Log2((uint)span.Length + 1);
+        while (hi - lo > 16)
+        {
+            if (depthLimit-- == 0)
+            {
+                span.Slice(lo, hi - lo + 1).Sort();
+                return;
+            }
+            int mid = lo + ((hi - lo) >> 1);
+            if (span[mid] < span[lo]) (span[lo], span[mid]) = (span[mid], span[lo]);
+            if (span[hi] < span[lo]) (span[lo], span[hi]) = (span[hi], span[lo]);
+            if (span[hi] < span[mid]) (span[mid], span[hi]) = (span[hi], span[mid]);
+            double pivot = span[mid];
+            (span[mid], span[hi - 1]) = (span[hi - 1], span[mid]);
+            int i = lo, j = hi - 1;
+            while (true)
+            {
+                while (span[++i] < pivot) { }
+                while (span[--j] > pivot) { }
+                if (i >= j) break;
+                (span[i], span[j]) = (span[j], span[i]);
+            }
+            (span[i], span[hi - 1]) = (span[hi - 1], span[i]);
+            if (i == target) return;
+            if (i < target) lo = i + 1;
+            else hi = i - 1;
+        }
+        span.Slice(lo, hi - lo + 1).Sort();
     }
 
     private static void EvaluateCalibratedScore(
@@ -673,10 +783,49 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         float queryScale,
         HashSet<long>? allowedSegmentIds,
         Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> target,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool skipScopeCheck = false,
+        ReadOnlySpan<short> qMrlSpan = default,
+        float queryScaleMrl = 0f)
     {
+        bool useMrlMmap = index.MmapVectorDimension == CompactVectorIndex.MrlDimension && qMrlSpan.Length == CompactVectorIndex.MrlDimension;
         long lastFileId = long.MinValue;
         bool lastFileInScope = false;
+
+        bool hasRun = false;
+        long runFileId = 0;
+        ulong runUnitHash = 0;
+        byte runChannelId = 0;
+        long runBestSegId = 0;
+        double runBestCosine = double.NegativeInfinity;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void Record(long fileId, ulong unitHash, byte channelId, long segId, double cosine)
+        {
+            if (hasRun && fileId == runFileId && unitHash == runUnitHash && channelId == runChannelId)
+            {
+                if (cosine > runBestCosine || (cosine == runBestCosine && segId < runBestSegId))
+                {
+                    runBestCosine = cosine;
+                    runBestSegId = segId;
+                }
+                return;
+            }
+            if (hasRun)
+            {
+                var prevKey = (runFileId, runUnitHash, runChannelId);
+                ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, prevKey, out bool exists);
+                if (!exists || runBestCosine > slot.Cosine || (runBestCosine == slot.Cosine && runBestSegId < slot.SegmentId))
+                    slot = (runBestSegId, runBestCosine);
+            }
+            hasRun = true;
+            runFileId = fileId;
+            runUnitHash = unitHash;
+            runChannelId = channelId;
+            runBestSegId = segId;
+            runBestCosine = cosine;
+        }
+
         for (int c = startChunk; c < endChunk; c++)
         {
             if (index.IsMmapChunk(c, out int startIdx, out int mmapLen))
@@ -687,18 +836,20 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     int globalIdx = startIdx + i;
                     var m = index.GetMeta(globalIdx);
                     if (m.FileId < 0) continue;
-                    if (m.FileId != lastFileId)
+                    if (!skipScopeCheck)
                     {
-                        lastFileId = m.FileId;
-                        lastFileInScope = files.ContainsKey(m.FileId);
+                        if (m.FileId != lastFileId)
+                        {
+                            lastFileId = m.FileId;
+                            lastFileInScope = files.ContainsKey(m.FileId);
+                        }
+                        if (!lastFileInScope) continue;
                     }
-                    if (!lastFileInScope) continue;
                     if (allowedSegmentIds is not null && !allowedSegmentIds.Contains(m.SegmentId)) continue;
-                    double cosine = CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(globalIdx), m.Scale, qSpan, queryScale);
-                    var key = (m.FileId, m.UnitHash, m.ChannelId);
-                    ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
-                    if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
-                        slot = (m.SegmentId, cosine);
+                    double cosine = useMrlMmap
+                        ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(globalIdx), m.Scale, qMrlSpan, queryScaleMrl)
+                        : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(globalIdx), m.Scale, qSpan, queryScale);
+                    Record(m.FileId, m.UnitHash, m.ChannelId, m.SegmentId, cosine);
                 }
             }
             else
@@ -709,32 +860,55 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
                     ref readonly var m = ref metas[i];
                     if (m.FileId < 0) continue;
-                    if (m.FileId != lastFileId)
+                    if (!skipScopeCheck)
                     {
-                        lastFileId = m.FileId;
-                        lastFileInScope = files.ContainsKey(m.FileId);
+                        if (m.FileId != lastFileId)
+                        {
+                            lastFileId = m.FileId;
+                            lastFileInScope = files.ContainsKey(m.FileId);
+                        }
+                        if (!lastFileInScope) continue;
                     }
-                    if (!lastFileInScope) continue;
                     if (allowedSegmentIds is not null && !allowedSegmentIds.Contains(m.SegmentId)) continue;
                     double cosine = CompactVectorIndex.DotInt8PreQuantized(vecs.AsSpan(i * CompactVectorIndex.Dimension, CompactVectorIndex.Dimension), m.Scale, qSpan, queryScale);
-                    var key = (m.FileId, m.UnitHash, m.ChannelId);
-                    ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
-                    if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
-                        slot = (m.SegmentId, cosine);
+                    Record(m.FileId, m.UnitHash, m.ChannelId, m.SegmentId, cosine);
                 }
             }
         }
+        if (hasRun)
+        {
+            var lastKey = (runFileId, runUnitHash, runChannelId);
+            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, lastKey, out bool exists);
+            if (!exists || runBestCosine > slot.Cosine || (runBestCosine == slot.Cosine && runBestSegId < slot.SegmentId))
+                slot = (runBestSegId, runBestCosine);
+        }
     }
 
-    internal static List<CompactChannelGroup> SemanticCompact(CompactVectorIndex index, IReadOnlyDictionary<long, IndexedFile> files, float[] query, int channelLimit, CancellationToken ct, HashSet<long>? allowedSegmentIds = null, bool allowParallel = true)
+    internal static List<CompactChannelGroup> SemanticCompact(CompactVectorIndex index, IReadOnlyDictionary<long, IndexedFile> files, float[] query, int channelLimit, CancellationToken ct, HashSet<long>? allowedSegmentIds = null, bool allowParallel = true, bool allowAnn = true)
     {
         using var mmapPin = index.PinMmap();
+        bool skipScopeCheck = files.Count == index.Files.Count;
+
+        if (allowAnn && index.Count >= CompactVectorIndex.AnnVectorThreshold && index.HasBinaryBacking
+            && allowedSegmentIds is null && files.Count >= index.Files.Count / 4)
+        {
+            return SemanticCompactAnn(index, files, query, channelLimit, skipScopeCheck, ct);
+        }
+
+        bool useMrlMmap = index.MmapVectorDimension == CompactVectorIndex.MrlDimension;
         Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> best;
-        if (allowParallel && index.ChunkCount >= 256)
+        if (allowParallel && index.ChunkCount >= 64)
         {
             var qArray = new short[CompactVectorIndex.Dimension];
             CompactVectorIndex.QuantizeQuery(query, qArray, out float queryScale);
-            int workerCount = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, index.ChunkCount / 16));
+            short[]? qMrlArray = null;
+            float queryScaleMrl = 0f;
+            if (useMrlMmap)
+            {
+                qMrlArray = new short[CompactVectorIndex.MrlDimension];
+                CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrlArray, out queryScaleMrl);
+            }
+            int workerCount = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, index.ChunkCount / 8));
             var partials = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>[workerCount];
             int chunksPerWorker = (index.ChunkCount + workerCount - 1) / workerCount;
             Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, workerIdx =>
@@ -743,7 +917,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 int endChunk = Math.Min(index.ChunkCount, startChunk + chunksPerWorker);
                 if (startChunk >= endChunk) return;
                 var localBest = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Max(64, files.Count / workerCount));
-                ScanCompactChunks(index, startChunk, endChunk, files, qArray, queryScale, allowedSegmentIds, localBest, ct);
+                ScanCompactChunks(index, startChunk, endChunk, files, qArray, queryScale, allowedSegmentIds, localBest, ct, skipScopeCheck, qMrlArray, queryScaleMrl);
                 partials[workerIdx] = localBest;
             });
             best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Min(index.Count, Math.Max(64, files.Count * 8)));
@@ -762,8 +936,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         {
             Span<short> qInt16 = stackalloc short[CompactVectorIndex.Dimension];
             CompactVectorIndex.QuantizeQuery(query, qInt16, out float queryScale);
+            Span<short> qMrlInt16 = useMrlMmap ? stackalloc short[CompactVectorIndex.MrlDimension] : default;
+            float queryScaleMrl = 0f;
+            if (useMrlMmap)
+                CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrlInt16, out queryScaleMrl);
             best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Min(index.Count, Math.Max(64, files.Count * 8)));
-            ScanCompactChunks(index, 0, index.ChunkCount, files, qInt16, queryScale, allowedSegmentIds, best, ct);
+            ScanCompactChunks(index, 0, index.ChunkCount, files, qInt16, queryScale, allowedSegmentIds, best, ct, skipScopeCheck, qMrlInt16, queryScaleMrl);
         }
 
         var byChannel = new Dictionary<byte, List<(long SegmentId, long FileId, double Cosine)>>();
@@ -799,6 +977,257 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             groups.Add(new CompactChannelGroup(channelName, small, winners));
         }
         return groups;
+    }
+
+    private static unsafe List<CompactChannelGroup> SemanticCompactAnn(
+        CompactVectorIndex index,
+        IReadOnlyDictionary<long, IndexedFile> files,
+        float[] query,
+        int channelLimit,
+        bool skipScopeCheck,
+        CancellationToken ct)
+    {
+        var store = index.MmapStore!;
+        int mmapCount = index.MmapCount;
+        bool useMrlMmap = store.StoredDimension == CompactVectorIndex.MrlDimension;
+        var qInt16 = new short[CompactVectorIndex.Dimension];
+        CompactVectorIndex.QuantizeQuery(query, qInt16, out float queryScale);
+        short[]? qMrlInt16 = null;
+        float queryScaleMrl = 0f;
+        if (useMrlMmap)
+        {
+            qMrlInt16 = new short[CompactVectorIndex.MrlDimension];
+            CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrlInt16, out queryScaleMrl);
+        }
+        var qBin = new ulong[CompactVectorIndex.BinaryWords];
+        CompactVectorIndex.PackBinaryQuery(query, qBin);
+
+        int topM = Math.Clamp(channelLimit * 32, 4096, 8192);
+        int workerCount = Math.Clamp(Environment.ProcessorCount, 2, 16);
+        var workerHeaps = new (int Dist, int GlobalIdx)[workerCount][];
+        var workerCounts = new int[workerCount];
+
+        if (store.HasIvf)
+        {
+            int k = store.IvfClusterCount;
+            int nProbe = Math.Clamp(k / 4, 32, 128);
+            var centroidScores = new (double Score, int Cluster)[k];
+            for (int c = 0; c < k; c++)
+                centroidScores[c] = (VectorMath.Dot(store.GetIvfCentroidSpan(c), query), c);
+            Array.Sort(centroidScores, static (a, b) => b.Score.CompareTo(a.Score));
+
+            var probed = new int[nProbe];
+            for (int i = 0; i < nProbe; i++) probed[i] = centroidScores[i].Cluster;
+
+            int perWorkerClusters = (nProbe + workerCount - 1) / workerCount;
+            Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
+            {
+                int cStart = w * perWorkerClusters;
+                int cEnd = Math.Min(nProbe, cStart + perWorkerClusters);
+                if (cStart >= cEnd) return;
+                var heap = new (int Dist, int GlobalIdx)[topM];
+                int hCount = 0;
+                fixed (ulong* pQueryBin = qBin)
+                {
+                    for (int ci = cStart; ci < cEnd; ci++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int cl = probed[ci];
+                        int posStart = store.GetIvfClusterStart(cl);
+                        int posEnd = store.GetIvfClusterEnd(cl);
+                        for (int pos = posStart; pos < posEnd; pos++)
+                        {
+                            int d = CompactVectorIndex.HammingDistance(pQueryBin, store.GetIvfBinaryPtr(pos));
+                            if (hCount < topM)
+                            {
+                                HeapPushMax(heap, ref hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                            }
+                            else if (d < heap[0].Dist)
+                            {
+                                HeapReplaceMax(heap, hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                            }
+                        }
+                    }
+                }
+                workerHeaps[w] = heap;
+                workerCounts[w] = hCount;
+            });
+        }
+        else
+        {
+            int perWorker = (mmapCount + workerCount - 1) / workerCount;
+            Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
+            {
+                int start = w * perWorker;
+                int end = Math.Min(mmapCount, start + perWorker);
+                if (start >= end) return;
+                var heap = new (int Dist, int GlobalIdx)[topM];
+                int hCount = 0;
+                fixed (ulong* pQueryBin = qBin)
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        int d = CompactVectorIndex.HammingDistance(pQueryBin, store.GetBinaryPtr(i));
+                        if (hCount < topM)
+                        {
+                            HeapPushMax(heap, ref hCount, d, i);
+                        }
+                        else if (d < heap[0].Dist)
+                        {
+                            HeapReplaceMax(heap, hCount, d, i);
+                        }
+                    }
+                }
+                workerHeaps[w] = heap;
+                workerCounts[w] = hCount;
+            });
+        }
+
+        // Merge worker heaps down to global topM candidates
+        int totalMerged = 0;
+        for (int w = 0; w < workerCount; w++) totalMerged += workerCounts[w];
+        var globalHeap = new (int Dist, int GlobalIdx)[Math.Min(topM, Math.Max(1, totalMerged))];
+        int globalCount = 0;
+        for (int w = 0; w < workerCount; w++)
+        {
+            var wh = workerHeaps[w];
+            int wc = workerCounts[w];
+            if (wh is null) continue;
+            for (int i = 0; i < wc; i++)
+            {
+                var item = wh[i];
+                if (globalCount < globalHeap.Length)
+                    HeapPushMax(globalHeap, ref globalCount, item.Dist, item.GlobalIdx);
+                else if (item.Dist < globalHeap[0].Dist)
+                    HeapReplaceMax(globalHeap, globalCount, item.Dist, item.GlobalIdx);
+            }
+        }
+
+        // Exact Int8 rescoring of global Top-M candidates
+        var best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(globalCount + 128);
+        var seenGlobals = new HashSet<int>(globalCount);
+        for (int i = 0; i < globalCount; i++)
+        {
+            int gIdx = globalHeap[i].GlobalIdx;
+            if (!seenGlobals.Add(gIdx)) continue;
+            if (index.IsMmapTombstoned(gIdx)) continue;
+            var m = index.GetMeta(gIdx);
+            if (m.FileId < 0) continue;
+            if (!skipScopeCheck && !files.ContainsKey(m.FileId)) continue;
+            double cosine = useMrlMmap
+                ? CompactVectorIndex.DotInt8PreQuantized256(store.GetVectorSpan(gIdx), m.Scale, qMrlInt16, queryScaleMrl)
+                : CompactVectorIndex.DotInt8PreQuantized(store.GetVectorSpan(gIdx), m.Scale, qInt16, queryScale);
+            var key = (m.FileId, m.UnitHash, m.ChannelId);
+            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(best, key, out bool exists);
+            if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && m.SegmentId < slot.SegmentId))
+                slot = (m.SegmentId, cosine);
+        }
+
+        // Always include live delta chunks so freshly updated files are never skipped
+        if (index.ChunkCount > index.MmapChunkCount)
+        {
+            ScanCompactChunks(index, index.MmapChunkCount, index.ChunkCount, files, qInt16, queryScale, null, best, ct, skipScopeCheck);
+        }
+
+        // Stage 1B: Unbiased strided background sample for statistical calibration
+        const int targetSample = 2048;
+        int sampleStep = Math.Max(1, index.Count / targetSample);
+        var sampleByChannel = new Dictionary<byte, List<(long FileId, double Cosine)>>();
+        var totalSampleFiles = new HashSet<long>();
+        for (int idx = 0; idx < index.Count; idx += sampleStep)
+        {
+            if (idx < mmapCount && index.IsMmapTombstoned(idx)) continue;
+            var m = index.GetMeta(idx);
+            if (m.FileId < 0) continue;
+            if (!skipScopeCheck && !files.ContainsKey(m.FileId)) continue;
+            totalSampleFiles.Add(m.FileId);
+            double cosine = (idx < mmapCount && useMrlMmap)
+                ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(idx), m.Scale, qMrlInt16, queryScaleMrl)
+                : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(idx), m.Scale, qInt16, queryScale);
+            if (!sampleByChannel.TryGetValue(m.ChannelId, out var sList))
+                sampleByChannel[m.ChannelId] = sList = [];
+            sList.Add((m.FileId, cosine));
+        }
+
+        var byChannel = new Dictionary<byte, List<(long SegmentId, long FileId, double Cosine)>>();
+        foreach (var kv in best)
+        {
+            if (!byChannel.TryGetValue(kv.Key.ChannelId, out var list))
+                byChannel[kv.Key.ChannelId] = list = [];
+            list.Add((kv.Value.SegmentId, kv.Key.FileId, kv.Value.Cosine));
+        }
+
+        var groups = new List<CompactChannelGroup>(byChannel.Count);
+        foreach (var kv in byChannel)
+        {
+            var list = kv.Value;
+            double center, deviation, threshold;
+            bool small;
+            if (sampleByChannel.TryGetValue(kv.Key, out var sList) && sList.Count >= MinCalibratedUnits)
+            {
+                int sampleUniqueFiles = sList.Select(x => x.FileId).Distinct().Count();
+                int estPop = sampleByChannel.Count == 1
+                    ? files.Count
+                    : Math.Max(sampleUniqueFiles, (int)Math.Round(files.Count * (sampleUniqueFiles / (double)Math.Max(1, totalSampleFiles.Count))));
+                CalibrateCosineStats(sList, sList.Count, out center, out deviation, out threshold, out small, overridePopSize: estPop);
+            }
+            else
+            {
+                CalibrateCosineStats(list.Select(item => (item.FileId, item.Cosine)), list.Count, out center, out deviation, out threshold, out small);
+            }
+
+            var winners = new List<CompactWinner>();
+            foreach (var item in list)
+            {
+                EvaluateCalibratedScore(item.Cosine, center, deviation, threshold, small, out double rank, out bool accepted);
+                if (accepted) winners.Add(new CompactWinner(item.SegmentId, item.FileId, rank));
+            }
+            if (winners.Count == 0) continue;
+            winners.Sort((a, b) =>
+            {
+                int cmp = b.Rank.CompareTo(a.Rank);
+                if (cmp != 0) return cmp;
+                cmp = a.FileId.CompareTo(b.FileId);
+                return cmp != 0 ? cmp : a.SegmentId.CompareTo(b.SegmentId);
+            });
+            if (winners.Count > channelLimit) winners.RemoveRange(channelLimit, winners.Count - channelLimit);
+            string channelName = kv.Key < index.Channels.Count ? index.Channels[kv.Key] : "text";
+            groups.Add(new CompactChannelGroup(channelName, small, winners));
+        }
+        return groups;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void HeapPushMax((int Dist, int GlobalIdx)[] heap, ref int count, int dist, int globalIdx)
+    {
+        int i = count++;
+        while (i > 0)
+        {
+            int p = (i - 1) >> 1;
+            if (heap[p].Dist >= dist) break;
+            heap[i] = heap[p];
+            i = p;
+        }
+        heap[i] = (dist, globalIdx);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void HeapReplaceMax((int Dist, int GlobalIdx)[] heap, int count, int dist, int globalIdx)
+    {
+        int i = 0;
+        int half = count >> 1;
+        while (i < half)
+        {
+            int child = (i << 1) + 1;
+            int right = child + 1;
+            if (right < count && heap[right].Dist > heap[child].Dist)
+                child = right;
+            if (dist >= heap[child].Dist) break;
+            heap[i] = heap[child];
+            i = child;
+        }
+        heap[i] = (dist, globalIdx);
     }
 }
 

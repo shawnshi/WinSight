@@ -151,6 +151,12 @@ public interface IIndexRepository : IAsyncDisposable
         foreach (var file in files)
             await UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
     }
+    async Task UpsertFilesBatchAsync(IReadOnlyList<IndexedFile> files, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        foreach (var file in files)
+            await UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
+    }
     Task AckTaskWithDeleteAsync(string filePath, string taskPath, CancellationToken cancellationToken = default) => DeleteFileAsync(filePath, cancellationToken);
     Task<int> TrimTasksAsync(int maxTasks = 50000, CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
@@ -198,6 +204,9 @@ public interface IHostEmbeddingService : IEmbeddingService
 {
     bool TryGetVerifiedIdentity(out EmbeddingInfo info);
     Task<EmbeddingInfo> GetOrStartInfoAsync(bool interactive, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs,
+        CancellationToken cancellationToken, CancellationToken preemptToken, int maxTextBatch = 32) =>
+        EmbedAsync(inputs, cancellationToken);
 }
 public sealed record ExtractionResult(IReadOnlyList<IndexSegment> Segments, string State,
     string? Detail = null, string? Info = null);

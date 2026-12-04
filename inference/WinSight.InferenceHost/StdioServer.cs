@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -12,6 +14,78 @@ internal static class StdioServer
 {
     private const int MaxLineBytes = 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly object EmitLock = new();
+
+    private sealed class ShmRing : IDisposable
+    {
+        private readonly MemoryMappedFile mmf;
+        private readonly MemoryMappedViewAccessor accessor;
+        private readonly object writeSync = new();
+        private bool disposed;
+
+        internal int SlotCount { get; }
+        internal int SlotBytes { get; }
+
+        private ShmRing(MemoryMappedFile mmf, MemoryMappedViewAccessor accessor, int slotCount, int slotBytes)
+        {
+            this.mmf = mmf;
+            this.accessor = accessor;
+            SlotCount = slotCount;
+            SlotBytes = slotBytes;
+        }
+
+        internal static ShmRing Open(string name, int slotCount, int slotBytes)
+        {
+            if (string.IsNullOrWhiteSpace(name)
+                || !name.StartsWith("Local\\WinSight_VecShm_", StringComparison.Ordinal)
+                || name.Contains("..", StringComparison.Ordinal)
+                || name.IndexOf('\0') >= 0)
+            {
+                throw new ArgumentException("Invalid shared memory ring name.");
+            }
+            if (slotCount is < 1 or > 4) throw new ArgumentException("slots must be in 1..4.");
+            if (slotBytes is < 65536 or > 4 * 1024 * 1024) throw new ArgumentException("slot_bytes must be in 64 KiB..4 MiB.");
+            long totalBytes = (long)slotCount * slotBytes;
+            MemoryMappedFile? mmf = null;
+            MemoryMappedViewAccessor? accessor = null;
+            try
+            {
+                mmf = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite, HandleInheritability.None);
+                accessor = mmf.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.ReadWrite);
+                var created = new ShmRing(mmf, accessor, slotCount, slotBytes);
+                mmf = null;
+                accessor = null;
+                return created;
+            }
+            finally
+            {
+                accessor?.Dispose();
+                mmf?.Dispose();
+            }
+        }
+
+        internal void WriteSlot(int slot, byte[] buffer, int byteCount)
+        {
+            if (slot < 0 || slot >= SlotCount) throw new ArgumentException($"Invalid shm_slot {slot}.");
+            if (byteCount < 0 || byteCount > SlotBytes) throw new ArgumentException($"SHM payload {byteCount} exceeds slot size {SlotBytes}.");
+            lock (writeSync)
+            {
+                if (disposed) throw new ObjectDisposedException(nameof(ShmRing));
+                accessor.WriteArray((long)slot * SlotBytes, buffer, 0, byteCount);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (writeSync)
+            {
+                if (disposed) return;
+                disposed = true;
+                accessor.Dispose();
+                mmf.Dispose();
+            }
+        }
+    }
 
     internal static int Run(string modelRoot, string manifestPath, bool textOnly, string device = "auto")
     {
@@ -24,27 +98,91 @@ internal static class StdioServer
             Emit(new { ready = false, protocol = 1, error = error.Message });
             return 1;
         }
-        using (engine)
-        using (var input = Console.OpenStandardInput())
-        using (var lineBuffer = new MemoryStream(4096))
+        ShmRing? shm = null;
+        var bulkChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+
+        Task bulkWorker = Task.Run(async () =>
         {
+            await foreach (var work in bulkChannel.Reader.ReadAllAsync())
+            {
+                try
+                {
+                    var req = work.Doc.RootElement;
+                    if (work.Op == "trim")
+                    {
+                        int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10));
+                        Emit(new { id = work.Id, ok = true, evicted });
+                    }
+                    else
+                    {
+                        int bulkCount = req.TryGetProperty("inputs", out var bulkIn) && bulkIn.ValueKind == JsonValueKind.Array
+                            ? bulkIn.GetArrayLength()
+                            : 1;
+                        engine.BeginBulkWork(bulkCount);
+                        try
+                        {
+                            EmbedBatch(engine, req, work.Id, work.Op, shm, fastInteractiveLane: false);
+                        }
+                        finally
+                        {
+                            engine.EndBulkWork();
+                        }
+                    }
+                }
+                catch (Exception error) when (error is JsonException or ArgumentException)
+                {
+                    Emit(new { id = work.Id, ok = false, error = error.Message });
+                }
+                finally
+                {
+                    work.Doc.Dispose();
+                }
+            }
+        });
+
+        Task interactiveWorker = Task.Run(async () =>
+        {
+            await foreach (var work in interactiveChannel.Reader.ReadAllAsync())
+            {
+                try
+                {
+                    EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", shm, fastInteractiveLane: true);
+                }
+                catch (Exception error) when (error is JsonException or ArgumentException)
+                {
+                    Emit(new { id = work.Id, ok = false, error = error.Message });
+                }
+                finally
+                {
+                    work.Doc.Dispose();
+                }
+            }
+        });
+
+        try
+        {
+            using var input = Console.OpenStandardInput();
+            using var lineBuffer = new MemoryStream(4096);
             var readChunk = new byte[65536];
             int chunkPos = 0, chunkAvail = 0;
             var loadSeconds = clock.Elapsed.TotalSeconds;
             var capabilities = new { text = true, image = !textOnly, audio = !textOnly };
-            Emit(new { ready = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1 });
+            Emit(new { ready = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1, shm_v1 = true, dual_lane_v1 = true });
             while (true)
             {
                 var (hasLine, oversized) = ReadLine(input, readChunk, ref chunkPos, ref chunkAvail, lineBuffer);
-                if (!hasLine) return 0;
+                if (!hasLine) break;
                 object? id = null;
+                JsonDocument? document = null;
+                var dispatched = false;
                 try
                 {
                     if (oversized) throw new ArgumentException("JSONL line exceeds 1 MiB");
                     var lineBytes = lineBuffer.GetBuffer();
                     var lineLength = (int)lineBuffer.Length;
                     _ = StrictUtf8.GetCharCount(lineBytes, 0, lineLength);
-                    using var document = JsonDocument.Parse(lineBytes.AsMemory(0, lineLength), new JsonDocumentOptions { MaxDepth = 16 });
+                    document = JsonDocument.Parse(lineBytes.AsMemory(0, lineLength), new JsonDocumentOptions { MaxDepth = 16 });
                     var request = document.RootElement;
                     if (request.ValueKind != JsonValueKind.Object) throw new ArgumentException("Request must be a JSON object");
                     if (request.EnumerateObject().Select(property => property.Name).Distinct(StringComparer.Ordinal).Count() != request.EnumerateObject().Count())
@@ -57,27 +195,74 @@ internal static class StdioServer
                     }
                     if (!request.TryGetProperty("op", out var operation) || operation.ValueKind != JsonValueKind.String)
                         throw new ArgumentException("Missing string op");
-                    switch (operation.GetString())
+                    var opStr = operation.GetString();
+                    switch (opStr)
                     {
-                        case "quit": Emit(new { id, ok = true }); return 0;
-                        case "info": Emit(new { id, ok = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1 }); break;
-                        case "trim":
-                            int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10));
-                            Emit(new { id, ok = true, evicted });
+                        case "quit":
+                            bulkChannel.Writer.TryComplete();
+                            interactiveChannel.Writer.TryComplete();
+                            Task.WhenAll(bulkWorker, interactiveWorker).GetAwaiter().GetResult();
+                            Emit(new { id, ok = true });
+                            return 0;
+                        case "info":
+                            Emit(new { id, ok = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1, shm_v1 = true, dual_lane_v1 = true });
                             break;
-                        case "text": EmbedBatch(engine, request, id, "text"); break;
+                        case "shm_attach":
+                            if (!request.TryGetProperty("name", out var shmNameEl) || shmNameEl.ValueKind != JsonValueKind.String)
+                                throw new ArgumentException("Missing string shm name");
+                            if (!request.TryGetProperty("slots", out var slotsEl) || slotsEl.ValueKind != JsonValueKind.Number || !slotsEl.TryGetInt32(out int slotCount))
+                                throw new ArgumentException("Missing integer slots");
+                            if (!request.TryGetProperty("slot_bytes", out var slotBytesEl) || slotBytesEl.ValueKind != JsonValueKind.Number || !slotBytesEl.TryGetInt32(out int slotBytes))
+                                throw new ArgumentException("Missing integer slot_bytes");
+                            var nextShm = ShmRing.Open(shmNameEl.GetString()!, slotCount, slotBytes);
+                            var prevShm = Interlocked.Exchange(ref shm, nextShm);
+                            prevShm?.Dispose();
+                            Emit(new { id, ok = true, shm_v1 = true });
+                            break;
+                        case "trim":
+                            bulkChannel.Writer.TryWrite((document, id, "trim"));
+                            dispatched = true;
+                            break;
+                        case "text":
+                            bool isInteractiveFast = request.TryGetProperty("priority", out var priEl)
+                                && priEl.ValueKind == JsonValueKind.String
+                                && string.Equals(priEl.GetString(), "interactive", StringComparison.Ordinal)
+                                && request.TryGetProperty("inputs", out var txtInputs)
+                                && txtInputs.ValueKind == JsonValueKind.Array
+                                && txtInputs.GetArrayLength() == 1;
+                            if (isInteractiveFast)
+                                interactiveChannel.Writer.TryWrite((document, id));
+                            else
+                                bulkChannel.Writer.TryWrite((document, id, "text"));
+                            dispatched = true;
+                            break;
                         case "image" or "audio":
                             if (textOnly) throw new ArgumentException("Media operations are disabled in text-only mode");
-                            EmbedBatch(engine, request, id, operation.GetString()!);
+                            bulkChannel.Writer.TryWrite((document, id, opStr));
+                            dispatched = true;
                             break;
-                        default: throw new ArgumentException("Unknown operation");
+                        default:
+                            throw new ArgumentException("Unknown operation");
                     }
                 }
-                catch (Exception error) when (error is JsonException or ArgumentException)
+                catch (Exception error) when (error is JsonException or ArgumentException or IOException or UnauthorizedAccessException)
                 {
                     Emit(new { id, ok = false, error = error.Message });
                 }
+                finally
+                {
+                    if (!dispatched) document?.Dispose();
+                }
             }
+            return 0;
+        }
+        finally
+        {
+            bulkChannel.Writer.TryComplete();
+            interactiveChannel.Writer.TryComplete();
+            try { Task.WhenAll(bulkWorker, interactiveWorker).GetAwaiter().GetResult(); } catch { }
+            shm?.Dispose();
+            engine.Dispose();
         }
     }
 
@@ -101,7 +286,7 @@ internal static class StdioServer
         sessions_loaded = new { text = engine.TextLoaded, vision = engine.VisionLoaded, audio = engine.AudioLoaded }
     };
 
-    private static void EmbedBatch(EmbeddingEngine engine, JsonElement request, object? id, string operation)
+    private static void EmbedBatch(EmbeddingEngine engine, JsonElement request, object? id, string operation, ShmRing? shm, bool fastInteractiveLane)
     {
         var budget = 280;
         if (request.TryGetProperty("budget", out var requestedBudget)
@@ -111,65 +296,122 @@ internal static class StdioServer
         if (!request.TryGetProperty("inputs", out var inputs) || inputs.ValueKind != JsonValueKind.Array || inputs.GetArrayLength() < 1 || inputs.GetArrayLength() > maxInputs)
             throw new ArgumentException($"inputs must be an array with 1..{maxInputs} items");
         var count = inputs.GetArrayLength();
+        int? requestedShmSlot = null;
+        if (request.TryGetProperty("shm_slot", out var shmSlotEl))
+        {
+            if (shmSlotEl.ValueKind != JsonValueKind.Number || !shmSlotEl.TryGetInt32(out int slotIdx))
+                throw new ArgumentException("shm_slot must be an integer");
+            if (shm is null || slotIdx < 0 || slotIdx >= shm.SlotCount)
+                throw new ArgumentException("shm_slot requested before shm_attach or out of range");
+            requestedShmSlot = slotIdx;
+        }
         var epoch = engine.ProviderEpoch;
         var errors = new string?[count];
-        var bytes = new byte[count * EmbeddingEngine.Dimension * sizeof(float)];
-        if (operation == "image" && count > 1 && engine.IsModernPlatform)
+        var byteCount = count * EmbeddingEngine.Dimension * sizeof(float);
+        bool useShm = requestedShmSlot.HasValue && shm is not null && byteCount <= shm.SlotBytes;
+        var bytes = useShm ? ArrayPool<byte>.Shared.Rent(byteCount) : new byte[byteCount];
+        try
         {
-            EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
-        }
-        else if (operation == "text" && count > 1 && engine.SupportsBatchedText)
-        {
-            var rawInputs = new string?[count];
-            int idx = 0;
-            foreach (var item in inputs.EnumerateArray())
+            if (useShm) bytes.AsSpan(0, byteCount).Clear();
+            if (operation == "image" && count > 1 && engine.IsModernPlatform)
             {
-                if (item.ValueKind == JsonValueKind.String)
-                    rawInputs[idx] = item.GetString()!;
-                else
-                    errors[idx] = "ArgumentException: Input must be a string";
-                idx++;
+                EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
             }
-            try
+            else if (operation == "text" && count > 1 && engine.SupportsBatchedText)
             {
-                engine.EmbedTextBatch(rawInputs, errors, bytes);
-            }
-            catch (Exception error) when (IsItemEmbeddingException(error))
-            {
-                Console.Error.WriteLine($"Batched text embedding failed: {error.GetType().Name}: {error.Message}");
-                for (int i = 0; i < count; i++)
+                var rawInputs = new string?[count];
+                int idx = 0;
+                foreach (var item in inputs.EnumerateArray())
                 {
-                    if (errors[i] is null)
-                        errors[i] = $"{error.GetType().Name}: {error.Message}";
+                    if (item.ValueKind == JsonValueKind.String)
+                        rawInputs[idx] = item.GetString()!;
+                    else
+                        errors[idx] = "ArgumentException: Input must be a string";
+                    idx++;
                 }
-            }
-        }
-        else
-        {
-            var index = 0;
-            foreach (var item in inputs.EnumerateArray())
-            {
                 try
                 {
-                    if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("Input must be a string");
-                    var vector = EmbedItem(engine, operation, item.GetString()!, budget);
-                    for (var column = 0; column < vector.Length; column++)
-                        BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((index * EmbeddingEngine.Dimension + column) * sizeof(float), sizeof(float)), vector[column]);
+                    engine.EmbedTextBatch(rawInputs, errors, bytes.AsSpan(0, byteCount));
                 }
-                // WINML-STATIC-001: unsupported media formats are item errors, not host-fatal failures.
                 catch (Exception error) when (IsItemEmbeddingException(error))
                 {
-                    errors[index] = $"{error.GetType().Name}: {error.Message}";
-                    Console.Error.WriteLine($"Item {index} failed: {error.GetType().Name}");
+                    Console.Error.WriteLine($"Batched text embedding failed: {error.GetType().Name}: {error.Message}");
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (errors[i] is null)
+                            errors[i] = $"{error.GetType().Name}: {error.Message}";
+                    }
                 }
-                index++;
+            }
+            else
+            {
+                var index = 0;
+                foreach (var item in inputs.EnumerateArray())
+                {
+                    try
+                    {
+                        if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("Input must be a string");
+                        var vector = fastInteractiveLane && operation == "text"
+                            ? engine.EmbedTextInteractiveFastLane(item.GetString()!)
+                            : EmbedItem(engine, operation, item.GetString()!, budget);
+                        WriteVectorLittleEndian(bytes.AsSpan(index * EmbeddingEngine.Dimension * sizeof(float), EmbeddingEngine.Dimension * sizeof(float)), vector);
+                    }
+                    // WINML-STATIC-001: unsupported media formats are item errors, not host-fatal failures.
+                    catch (Exception error) when (IsItemEmbeddingException(error))
+                    {
+                        errors[index] = $"{error.GetType().Name}: {error.Message}";
+                        Console.Error.WriteLine($"Item {index} failed: {error.GetType().Name}");
+                    }
+                    index++;
+                }
+            }
+            // Failed or partial batches are never calibration evidence, even if their route stayed unchanged.
+            var succeeded = errors.All(error => error is null);
+            var performanceProfile = succeeded ? engine.PerformanceForBatch(epoch) : null;
+            if (useShm)
+            {
+                shm!.WriteSlot(requestedShmSlot!.Value, bytes, byteCount);
+                Emit(new
+                {
+                    id,
+                    ok = succeeded,
+                    dim = EmbeddingEngine.Dimension,
+                    count,
+                    shm_slot = requestedShmSlot.Value,
+                    shm_bytes = byteCount,
+                    errors,
+                    performance_profile_id = performanceProfile
+                });
+            }
+            else
+            {
+                Emit(new
+                {
+                    id,
+                    ok = succeeded,
+                    dim = EmbeddingEngine.Dimension,
+                    count,
+                    vectors = Convert.ToBase64String(bytes, 0, byteCount),
+                    errors,
+                    performance_profile_id = performanceProfile
+                });
             }
         }
-        // Failed or partial batches are never calibration evidence, even if their route stayed unchanged.
-        var succeeded = errors.All(error => error is null);
-        var performanceProfile = succeeded ? engine.PerformanceForBatch(epoch) : null;
-        Emit(new { id, ok = succeeded, dim = EmbeddingEngine.Dimension, count,
-            vectors = Convert.ToBase64String(bytes), errors, performance_profile_id = performanceProfile });
+        finally
+        {
+            if (useShm) ArrayPool<byte>.Shared.Return(bytes);
+        }
+    }
+
+    private static void WriteVectorLittleEndian(Span<byte> dest, float[] vector)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            MemoryMarshal.AsBytes(vector.AsSpan()).CopyTo(dest);
+            return;
+        }
+        for (var column = 0; column < vector.Length; column++)
+            BinaryPrimitives.WriteSingleLittleEndian(dest.Slice(column * sizeof(float), sizeof(float)), vector[column]);
     }
 
     private static bool IsItemEmbeddingException(Exception error) =>
@@ -295,8 +537,7 @@ internal static class StdioServer
                     try
                     {
                         var vector = engine.EmbedFeatures(entry.Features!, "image");
-                        for (var column = 0; column < vector.Length; column++)
-                            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan((entry.Index * EmbeddingEngine.Dimension + column) * sizeof(float), sizeof(float)), vector[column]);
+                        WriteVectorLittleEndian(bytes.AsSpan(entry.Index * EmbeddingEngine.Dimension * sizeof(float), EmbeddingEngine.Dimension * sizeof(float)), vector);
                     }
                     catch (Exception error) when (IsItemEmbeddingException(error))
                     {
@@ -381,7 +622,11 @@ internal static class StdioServer
 
     private static void Emit(object value)
     {
-        Console.WriteLine(JsonSerializer.Serialize(value));
-        Console.Out.Flush();
+        var line = JsonSerializer.Serialize(value);
+        lock (EmitLock)
+        {
+            Console.WriteLine(line);
+            Console.Out.Flush();
+        }
     }
 }

@@ -1329,6 +1329,374 @@ await Test("CompactStorageAsync physically truncates NTFS SQLite file even with 
         "Concurrent readOnly repository must still read remaining file after VACUUM.");
 });
 
+await Test("PERF-01 PathSearchIndex exact parity across folder, CJK, multi-term, root, and authorize", async () =>
+{
+    var dbPath = Db("perf01_path_index");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var docs = new (string Path, string Kind, double Mtime)[]
+    {
+        (@"C:\Corp\Finance\2025\Q4_Budget_Summary.xlsx", "doc", 100.0),
+        (@"C:\Corp\Finance\2025\财务月报_2025_11.pdf", "pdf", 200.0),
+        (@"C:\Corp\Engineering\Runtime\BudgetScheduler.cs", "code", 300.0),
+        (@"C:\Corp\Restricted\SecretBudget\TopSecret_Budget.txt", "doc", 400.0),
+        (@"D:\Archive\财务总账\Annual_Summary.docx", "doc", 500.0),
+    };
+    foreach (var (path, kind, mtime) in docs)
+    {
+        await repo.UpsertFileAsync(new IndexedFile(0, path, kind, 128, mtime, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "placeholder text without target filename words")]));
+    }
+    var search = new SearchService(repo);
+    var scopedSearch = new SearchService(repo, null, p => !p.Contains("Restricted", StringComparison.OrdinalIgnoreCase));
+
+    // Filename multi-term English & CJK & root scoping
+    var enHits = (await search.SearchAsync(new("Budget Summary", 20, SearchMode.Keyword))).Hits;
+    Check(enHits.Any(h => h.Path.EndsWith("Q4_Budget_Summary.xlsx", StringComparison.Ordinal)),
+        "Multi-term filename hit missing.");
+    var zhHits = (await search.SearchAsync(new("财务月报", 20, SearchMode.Keyword))).Hits;
+    Check(zhHits.Select(h => h.Path).SequenceEqual([@"C:\Corp\Finance\2025\财务月报_2025_11.pdf"]),
+        "CJK filename search parity mismatch.");
+    var rootHits = (await search.SearchAsync(new("Summary", 20, SearchMode.Keyword, Root: @"D:\Archive"))).Hits;
+    Check(rootHits.Select(h => h.Path).SequenceEqual([@"D:\Archive\财务总账\Annual_Summary.docx"]),
+        "Root filter parity mismatch on PathSearchIndex.");
+    var authHits = (await scopedSearch.SearchAsync(new("Budget", 20, SearchMode.Keyword))).Hits;
+    Check(!authHits.Any(h => h.Path.Contains("Restricted", StringComparison.Ordinal)),
+        "Authorize callback failed to filter PathSearchIndex filename hits.");
+
+    // Folder mode exact parity
+    var folderAll = (await search.SearchAsync(new("Finance", 20, SearchMode.Keyword, Kind: "folder"))).Hits;
+    Check(folderAll.Select(h => h.Path).SequenceEqual([@"C:\Corp\Finance", @"C:\Corp\Finance\2025"]),
+        "Folder query parity mismatch.");
+    var folderZh = (await search.SearchAsync(new("财务总账", 20, SearchMode.Keyword, Kind: "folder"))).Hits;
+    Check(folderZh.Select(h => h.Path).SequenceEqual([@"D:\Archive\财务总账"]),
+        "CJK folder query parity mismatch.");
+    var folderAuth = (await scopedSearch.SearchAsync(new("SecretBudget", 20, SearchMode.Keyword, Kind: "folder"))).Hits;
+    Check(folderAuth.Count == 0, "Authorize callback leaked restricted folder.");
+});
+
+await Test("PERF-02 CompactVectorIndex O(k) MarkFileRemoved / MarkFilesRemoved and CoW isolation", () =>
+{
+    static (sbyte[] Q, float Scale) Quant(float[] src)
+    {
+        float maxAbs = src.Max(x => MathF.Abs(x));
+        float scale = maxAbs == 0f ? 0f : maxAbs / 127f;
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        if (scale > 0f)
+            for (int i = 0; i < q.Length; i++) q[i] = (sbyte)Math.Clamp((int)MathF.Round(src[i] / scale), -127, 127);
+        return (q, scale);
+    }
+    var files = new Dictionary<long, IndexedFile>();
+    for (long id = 1; id <= 4; id++)
+        files[id] = new IndexedFile(id, $@"C:\Cow\file_{id}.txt", "doc", 64, id, "done", null, null, []);
+    var original = new CompactVectorIndex(files);
+    byte ch = original.InternChannel("text");
+    var baseVec = new float[CompactVectorIndex.Dimension];
+    baseVec[0] = 1f;
+    var (qb, qs) = Quant(baseVec);
+    for (long fid = 1; fid <= 4; fid++)
+        for (int s = 0; s < 5; s++)
+            original.Add(fid * 100 + s, fid, (ulong)(fid * 10 + s), ch, qb, qs);
+
+    Check(original.Count == 20 && original.Tombstones == 0, "Initial vector count unexpected.");
+    var clone = original.CloneForMutation();
+    clone.MarkFileRemoved(@"C:\Cow\file_2.txt");
+    clone.MarkFilesRemoved([@"C:\Cow\file_3.txt", @"C:\Cow\file_4.txt"]);
+    Check(original.Tombstones == 0 && original.Files.Count == 4, "Clone mutation leaked to original CoW snapshot.");
+    Check(clone.Tombstones == 15 && clone.Files.Count == 1 && clone.Files.ContainsKey(1),
+        $"Expected 15 tombstones and 1 remaining file, got tombstones={clone.Tombstones}, files={clone.Files.Count}.");
+    return Task.CompletedTask;
+});
+
+await Test("PERF-03 SIMD DotInt8PreQuantized & DotInt8PreQuantized4x match scalar reference", () =>
+{
+    var rng = new Random(20261204);
+    float[] UnitVec()
+    {
+        var v = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++) { float x = (float)(rng.NextDouble() * 2 - 1); v[i] = x; sq += x * x; }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+    (sbyte[] Q, float Scale) Quant(float[] src)
+    {
+        float maxAbs = src.Max(x => MathF.Abs(x));
+        float scale = maxAbs / 127f;
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        for (int i = 0; i < q.Length; i++) q[i] = (sbyte)Math.Clamp((int)MathF.Round(src[i] / scale), -127, 127);
+        return (q, scale);
+    }
+    double ScalarDot(sbyte[] v, float vs, short[] q, float qs)
+    {
+        long acc = 0;
+        for (int i = 0; i < CompactVectorIndex.Dimension; i++) acc += (long)v[i] * q[i];
+        return acc * ((double)vs * qs);
+    }
+    var query = UnitVec();
+    var qInt16 = new short[CompactVectorIndex.Dimension];
+    CompactVectorIndex.QuantizeQuery(query, qInt16, out float qScale);
+    var (v0, s0) = Quant(UnitVec());
+    var (v1, s1) = Quant(UnitVec());
+    var (v2, s2) = Quant(UnitVec());
+    var (v3, s3) = Quant(UnitVec());
+    double dSingle = CompactVectorIndex.DotInt8PreQuantized(v0, s0, qInt16, qScale);
+    Check(Math.Abs(dSingle - ScalarDot(v0, s0, qInt16, qScale)) < 1e-6, "DotInt8PreQuantized mismatch vs scalar.");
+    CompactVectorIndex.DotInt8PreQuantized4x(v0, s0, v1, s1, v2, s2, v3, s3, qInt16, qScale, out var d0, out var d1, out var d2, out var d3);
+    Check(Math.Abs(d0 - ScalarDot(v0, s0, qInt16, qScale)) < 1e-6 &&
+          Math.Abs(d1 - ScalarDot(v1, s1, qInt16, qScale)) < 1e-6 &&
+          Math.Abs(d2 - ScalarDot(v2, s2, qInt16, qScale)) < 1e-6 &&
+          Math.Abs(d3 - ScalarDot(v3, s3, qInt16, qScale)) < 1e-6, "DotInt8PreQuantized4x mismatch vs scalar.");
+    return Task.CompletedTask;
+});
+
+await Test("PERF-04 Quickselect MedianInPlace matches sorted median on odd/even/duplicate inputs", () =>
+{
+    var rng = new Random(99);
+    foreach (int n in new[] { 1, 2, 5, 6, 17, 100, 101 })
+    {
+        var raw = Enumerable.Range(0, n).Select(_ => Math.Round(rng.NextDouble() * 50 - 25, 3)).ToArray();
+        var sorted = (double[])raw.Clone();
+        Array.Sort(sorted);
+        double expected = (n & 1) == 1 ? sorted[n >> 1] : 0.5 * (sorted[(n >> 1) - 1] + sorted[n >> 1]);
+        double actual = SearchService.MedianInPlace((double[])raw.Clone());
+        Check(Math.Abs(actual - expected) < 1e-12, $"MedianInPlace mismatch for n={n}: expected={expected}, got={actual}.");
+    }
+    var dups = Enumerable.Repeat(0.42, 32).ToArray();
+    Check(Math.Abs(SearchService.MedianInPlace(dups) - 0.42) < 1e-12, "MedianInPlace failed on all-equal array.");
+    return Task.CompletedTask;
+});
+
+await Test("PERF-05 .vecbin v2 round-trip, v1 backward compat, and SemanticCompactAnn >= 98% recall@10", () =>
+{
+    const int Total = 36_000;
+    const int Clusters = 128;
+    var rng = new Random(20261204);
+    float[] Unit(float[] raw)
+    {
+        double sq = 0;
+        for (int i = 0; i < raw.Length; i++) sq += (double)raw[i] * raw[i];
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        var res = new float[raw.Length];
+        for (int i = 0; i < raw.Length; i++) res[i] = raw[i] * inv;
+        return res;
+    }
+    var centers = new float[Clusters][];
+    for (int c = 0; c < Clusters; c++)
+    {
+        var r = new float[CompactVectorIndex.Dimension];
+        for (int d = 0; d < r.Length; d++) r[d] = (float)(rng.NextDouble() * 2 - 1);
+        centers[c] = Unit(r);
+    }
+    var files = new Dictionary<long, IndexedFile>(Total);
+    var memIdx = new CompactVectorIndex(files);
+    byte ch = memIdx.InternChannel("text");
+    var qTmp = new sbyte[CompactVectorIndex.Dimension];
+    for (int i = 1; i <= Total; i++)
+    {
+        files[i] = new IndexedFile(i, $@"C:\Ann\doc_{i:D5}.txt", "doc", 100, i, "done", null, null, []);
+        var cVec = centers[(i - 1) % Clusters];
+        float noise = ((i - 1) / Clusters) < 12 ? 0.08f : 0.45f;
+        var noisy = new float[CompactVectorIndex.Dimension];
+        for (int d = 0; d < noisy.Length; d++) noisy[d] = cVec[d] + (float)((rng.NextDouble() * 2 - 1) * noise);
+        var u = Unit(noisy);
+        float maxAbs = u.Max(MathF.Abs);
+        float scale = maxAbs / 127f;
+        for (int d = 0; d < qTmp.Length; d++) qTmp[d] = (sbyte)Math.Clamp((int)MathF.Round(u[d] / scale), -127, 127);
+        memIdx.Add(i, i, (ulong)i, ch, qTmp, scale);
+    }
+    var v2Path = Path.Combine(root, "ann_v2.vecbin");
+    Check(CompactVectorIndex.TrySaveVecBin(v2Path, memIdx, "fp-v2", "prof-v2"), "TrySaveVecBin v2 failed.");
+    Check(CompactVectorIndex.TryLoadVecBin(v2Path, files, "fp-v2", "prof-v2", out var loadedV2) && loadedV2 is not null && loadedV2.HasBinaryBacking,
+        "TryLoadVecBin v2 must expose binary backing.");
+    double recallSum = 0;
+    for (int q = 0; q < 10; q++)
+    {
+        var qVec = new float[CompactVectorIndex.Dimension];
+        for (int d = 0; d < qVec.Length; d++) qVec[d] = centers[q][d] + (float)((rng.NextDouble() * 2 - 1) * 0.05);
+        qVec = Unit(qVec);
+        var exactTop10 = SearchService.SemanticCompact(loadedV2!, files, qVec, 100, CancellationToken.None, allowAnn: false)[0].Winners.Take(10).Select(w => w.FileId).ToHashSet();
+        var annTop10 = SearchService.SemanticCompact(loadedV2!, files, qVec, 100, CancellationToken.None, allowAnn: true)[0].Winners.Take(10).Select(w => w.FileId).ToArray();
+        recallSum += annTop10.Count(exactTop10.Contains) / 10.0;
+    }
+    loadedV2!.ReleaseMmap();
+    Check(recallSum / 10.0 >= 0.98, $"Expected SemanticCompactAnn Top-10 recall >= 0.98, got {recallSum / 10.0:F4}.");
+
+    // Verify v1 backward-compatible load without binary section
+    var v1Path = Path.Combine(root, "ann_v1.vecbin");
+    File.Copy(v2Path, v1Path, overwrite: true);
+    using (var fs = new FileStream(v1Path, FileMode.Open, FileAccess.ReadWrite))
+    {
+        fs.Position = 4;
+        fs.Write(BitConverter.GetBytes(1), 0, 4); // patch header version from 2 -> 1
+    }
+    Check(CompactVectorIndex.TryLoadVecBin(v1Path, files, "fp-v2", "prof-v2", out var loadedV1) && loadedV1 is not null && !loadedV1.HasBinaryBacking,
+        "TryLoadVecBin must maintain v1 backward compatibility with HasBinaryBacking=false.");
+    var v1Res = SearchService.SemanticCompact(loadedV1!, files, centers[0], 20, CancellationToken.None, allowAnn: true);
+    loadedV1!.ReleaseMmap();
+    Check(v1Res.Count == 1 && v1Res[0].Winners.Count > 0, "v1 fallback search returned no results.");
+    return Task.CompletedTask;
+});
+
+await Test("PERF-06 UpsertFilesBatchAsync atomicity and RETURNING id parity", async () =>
+{
+    var dbPath = Db("perf06_batch_upsert");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = Enumerable.Range(0, 25).Select(i =>
+        new IndexedFile(0, $@"C:\Batch\item_{i:D2}.txt", "doc", 64 + i, 1000 + i, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, $"unique_token_batch_{i} shared_batch_word")])).ToArray();
+    await repo.UpsertFilesBatchAsync(batch);
+    var all = await repo.ReadFilesAsync();
+    Check(all.Count == 25 && all.Select(f => f.Id).Distinct().Count() == 25 && all.All(f => f.Id > 0),
+        "UpsertFilesBatchAsync must insert all 25 rows with distinct positive RETURNING ids.");
+    Check((await repo.KeywordSearchAsync("unique_token_batch_17", 10)).Count == 1,
+        "UpsertFilesBatchAsync must commit FTS rows atomically.");
+
+    // Force genuine mid-transaction SQLite failure on the 2nd item via a BEFORE INSERT trigger and verify full rollback
+    using (var rawDb = Open(dbPath))
+    {
+        Sql(rawDb, "CREATE TRIGGER abort_rollback_row BEFORE INSERT ON files WHEN NEW.path LIKE '%rollback_trigger%' BEGIN SELECT RAISE(ABORT, 'synthetic mid-tx abort'); END;");
+    }
+    var failingBatch = new[]
+    {
+        new IndexedFile(0, @"C:\Batch\new_uncommitted.txt", "doc", 10, 2000, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "zxqrollbackmarker")]),
+        new IndexedFile(0, @"C:\Batch\rollback_trigger.txt", "doc", 10, 2000, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "brokenrowmarker")])
+    };
+    bool threw = false;
+    try { await repo.UpsertFilesBatchAsync(failingBatch); }
+    catch (SqliteException) { threw = true; }
+    using (var rawDb = Open(dbPath))
+    {
+        Sql(rawDb, "DROP TRIGGER IF EXISTS abort_rollback_row;");
+    }
+    Check(threw, "Mid-transaction aborted batch must throw SqliteException.");
+    Check((await repo.ReadFilesAsync()).Count == 25 && (await repo.KeywordSearchAsync("zxqrollbackmarker", 10)).Count == 0,
+        "Failed UpsertFilesBatchAsync left partial files/FTS rows behind.");
+});
+
+await Test("PERF-08 MRL-256 .vecbin v3 compression, 256d SIMD parity, live-delta mix, and model auto-selection", async () =>
+{
+    var rng = new Random(20261205);
+    float[] MakeUnit()
+    {
+        var v = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++) { float x = (float)(rng.NextDouble() * 2 - 1); v[i] = x; sq += x * x; }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+    (sbyte[] Q, float Scale) Quant768(float[] src)
+    {
+        float maxAbs = src.Max(MathF.Abs);
+        float scale = maxAbs / 127f;
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        for (int i = 0; i < q.Length; i++) q[i] = (sbyte)Math.Clamp((int)MathF.Round(src[i] / scale), -127, 127);
+        return (q, scale);
+    }
+
+    // 1. Verify DotInt8PreQuantized256 & DotInt8PreQuantized256_4x scalar parity
+    var query = MakeUnit();
+    var qMrl = new short[CompactVectorIndex.MrlDimension];
+    CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrl, out float qMrlScale);
+    var v256 = new sbyte[4][];
+    var s256 = new float[4];
+    for (int k = 0; k < 4; k++)
+    {
+        v256[k] = new sbyte[CompactVectorIndex.MrlDimension];
+        for (int d = 0; d < CompactVectorIndex.MrlDimension; d++) v256[k][d] = (sbyte)rng.Next(-127, 128);
+        s256[k] = 0.01f * (k + 1);
+    }
+    double Ref256(sbyte[] v, float vs)
+    {
+        long acc = 0;
+        for (int d = 0; d < CompactVectorIndex.MrlDimension; d++) acc += (long)v[d] * qMrl[d];
+        return acc * ((double)vs * qMrlScale);
+    }
+    Check(Math.Abs(CompactVectorIndex.DotInt8PreQuantized256(v256[0], s256[0], qMrl, qMrlScale) - Ref256(v256[0], s256[0])) < 1e-6,
+        "DotInt8PreQuantized256 scalar mismatch.");
+    CompactVectorIndex.DotInt8PreQuantized256_4x(v256[0], s256[0], v256[1], s256[1], v256[2], s256[2], v256[3], s256[3],
+        qMrl, qMrlScale, out var d0, out var d1, out var d2, out var d3);
+    Check(Math.Abs(d0 - Ref256(v256[0], s256[0])) < 1e-6 && Math.Abs(d1 - Ref256(v256[1], s256[1])) < 1e-6 &&
+          Math.Abs(d2 - Ref256(v256[2], s256[2])) < 1e-6 && Math.Abs(d3 - Ref256(v256[3], s256[3])) < 1e-6,
+        "DotInt8PreQuantized256_4x scalar mismatch.");
+
+    // 2. Compare .vecbin v2 (768d) vs v3 (256d MRL + 768b binary) sizes & verify mixed delta chunk search
+    const int Count = 256;
+    var files = new Dictionary<long, IndexedFile>(Count);
+    var idx = new CompactVectorIndex(files);
+    byte ch = idx.InternChannel("body");
+    for (int i = 1; i <= Count; i++)
+    {
+        files[i] = new IndexedFile(i, $@"C:\Mrl\doc_{i:D3}.txt", "doc", 64, i, "done", null, null, []);
+        var raw = MakeUnit();
+        if (i == 10) Array.Copy(query, raw, raw.Length); // exact planted hit in mmap
+        var (qb, qs) = Quant768(raw);
+        idx.Add(i, i, (ulong)i, ch, qb, qs);
+    }
+    var pV2 = Path.Combine(root, "mrl_cmp_v2.vecbin");
+    var pV3 = Path.Combine(root, "mrl_cmp_v3.vecbin");
+    Check(CompactVectorIndex.TrySaveVecBin(pV2, idx, "fp-mrl", "prof-mrl", CompactVectorIndex.Dimension), "Save v2 failed.");
+    Check(CompactVectorIndex.TrySaveVecBin(pV3, idx, "fp-mrl", "prof-mrl", CompactVectorIndex.MrlDimension), "Save v3 failed.");
+    long lenV2 = new FileInfo(pV2).Length;
+    long lenV3 = new FileInfo(pV3).Length;
+    Check(lenV3 < lenV2 * 0.5, $"Expected v3 MRL-256 to be <50% size of v2, got v3={lenV3} vs v2={lenV2}.");
+    Check(CompactVectorIndex.TryLoadVecBin(pV3, files, "fp-mrl", "prof-mrl", out var loadedV3) && loadedV3 is not null
+        && loadedV3.MmapVectorDimension == CompactVectorIndex.MrlDimension && loadedV3.HasBinaryBacking,
+        "TryLoadVecBin v3 did not expose StoredDimension=256 and BinaryBacking.");
+
+    // Mutate CoW clone with a live 768d delta entry alongside v3 mmap 256d vectors
+    var clone = loadedV3!.CloneForMutation();
+    long liveId = 999;
+    var liveFiles = new Dictionary<long, IndexedFile>(files) { [liveId] = new IndexedFile(liveId, @"C:\Mrl\live_delta.txt", "doc", 64, 999, "done", null, null, []) };
+    var (lqb, lqs) = Quant768(query);
+    clone.Add(999, liveId, 999, ch, lqb, lqs);
+    var hits = SearchService.SemanticCompact(clone, liveFiles, query, 20, CancellationToken.None, allowAnn: false);
+    clone.ReleaseMmap();
+    loadedV3.ReleaseMmap();
+    Check(hits.Count == 1 && hits[0].Winners.Any(w => w.FileId == 10) && hits[0].Winners.Any(w => w.FileId == liveId),
+        "SemanticCompact over v3 mmap + live 768d delta missed expected matches.");
+
+    // 3. Verify SqliteIndexRepository auto-selects v3 (256d) ONLY when embedding_info declares EmbeddingGemma-2
+    var dbAuto = Db("perf08_mrl_auto");
+    await using (var repo = new SqliteIndexRepository(dbAuto))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", "gemma-mrl-prof");
+        await repo.SetMetaAsync("vector_encoding", "int8");
+        var embInfo = new EmbeddingInfo(
+            "gemma-mrl-prof",
+            768,
+            "windows-ml-ort-1.27.1",
+            "onnx-community/embeddinggemma-2-ONNX",
+            "daa72c51243991dfcaf9f9137d2c573d8f7790c0",
+            "device-auto-with-real-model-gates",
+            "unverified-source-integration",
+            ["text"]);
+        await repo.SetMetaAsync("embedding_info", JsonSerializer.Serialize(embInfo, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var fvec = MakeUnit();
+        for (int i = 0; i < 6; i++)
+        {
+            var v = (i == 0 ? fvec : MakeUnit());
+            await repo.UpsertFileAsync(new IndexedFile(0, $@"C:\AutoMrl\f_{i}.txt", "doc", 32, 100 + i, "done", null, null,
+                [new IndexSegment("chunk", "text", 1, null, $"mrl auto selection doc {i}", v)]));
+        }
+        await repo.RefreshVecBinAsync();
+        var vbPath = dbAuto + ".vecbin";
+        Check(File.Exists(vbPath), "RefreshVecBinAsync did not create .vecbin.");
+        using var fs = File.OpenRead(vbPath);
+        using var br = new BinaryReader(fs);
+        _ = br.ReadUInt32(); // magic
+        int ver = br.ReadInt32();
+        int dim = br.ReadInt32();
+        Check(ver == 3 && dim == 256, $"Expected auto MRL-256 v3 for EmbeddingGemma-2, got ver={ver}, dim={dim}.");
+    }
+});
+
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

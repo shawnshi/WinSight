@@ -34,6 +34,7 @@ internal static partial class SearchText
     internal static string Normalize(string text)
     {
         if (string.IsNullOrEmpty(text)) return text;
+        if (Ascii.IsValid(text)) return text;
         if (text.Length <= 256 && NormalizedShortCache.TryGetValue(text, out var cached))
             return cached;
         var original = text;

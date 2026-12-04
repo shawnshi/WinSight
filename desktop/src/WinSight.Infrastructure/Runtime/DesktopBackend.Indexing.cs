@@ -216,7 +216,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     while (true)
                     {
                         token.ThrowIfCancellationRequested();
-                        var processed = await queue.ProcessReadyTasksAsync(400, token, batchSize: 32);
+                        var processed = await queue.ProcessReadyTasksAsync(400, token, batchSize: 64);
                         if (processed != 0)
                         {
                             backgroundError = null;

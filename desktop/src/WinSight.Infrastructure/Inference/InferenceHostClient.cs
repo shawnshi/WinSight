@@ -1,23 +1,37 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using WinSight.Core;
 
 namespace WinSight.Infrastructure.Inference;
 
-/// <summary>Owns one lazy, serialized JSONL host. Callers supply task prompts verbatim.</summary>
+/// <summary>Owns one lazy, dual-lane JSONL/SHM inference host. Callers supply task prompts verbatim.</summary>
 public sealed class InferenceHostClient : IHostEmbeddingService
 {
     internal const int MaxLineBytes = 1024 * 1024;
     private const int MaxPending = 32;
+    private const int MaxQueryCacheEntries = 256;
     private const int MaxInteractiveYieldMilliseconds = 2000;
     private const int YieldPollMilliseconds = 5;
+    internal const int ShmSlotCount = 2;
+    internal const int ShmSlotBytes = 1024 * 1024; // 1 MiB/slot -> up to 341 vectors of 768 floats per zero-copy batch
+    private const int ShmBulkSlot = 0;
+    private const int ShmInteractiveSlot = 1;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly SearchValues<char> Base64NoPadChars = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
     private readonly string executable, modelDirectory, manifestPath;
     private readonly string accelerator;
     private readonly TimeSpan startupTimeout, requestTimeout;
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly SemaphoreSlim interactiveGate = new(1, 1);
+    private readonly object queryCacheLock = new();
+    private readonly Dictionary<(string ProfileId, string Prompt), LinkedListNode<(string ProfileId, string Prompt, float[] Vector)>> queryCacheMap = new();
+    private readonly LinkedList<(string ProfileId, string Prompt, float[] Vector)> queryCacheLru = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly TaskCompletionSource disposedCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile Session? session;
@@ -85,7 +99,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
 
     internal Task<EmbeddingInfo> GetInfoAsync(bool interactive, CancellationToken cancellationToken = default) => ExecuteAsync(async token =>
     {
-        using var reply = await ExchangeAsync(new { id = ++nextId, op = "info" }, nextId, token);
+        var reqId = Interlocked.Increment(ref nextId);
+        using var reply = await ExchangeAsync(new { id = reqId, op = "info" }, reqId, token);
         var info = ReadInfo(reply.RootElement);
         CheckIdentity(info);
         verifiedIdentity = info;
@@ -100,7 +115,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             await ExecuteAsync(async token =>
             {
                 if (session is null) return 0;
-                using var reply = await ExchangeAsync(new { id = ++nextId, op = "trim" }, nextId, token);
+                var reqId = Interlocked.Increment(ref nextId);
+                using var reply = await ExchangeAsync(new { id = reqId, op = "trim" }, reqId, token);
                 return 0;
             }, cancellationToken, start: false, interactive: false).ConfigureAwait(false);
         }
@@ -140,6 +156,18 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             return await ExecuteAsync<IReadOnlyList<EmbeddingResult>>(_ => Task.FromResult<IReadOnlyList<EmbeddingResult>>([]),
                 cancellationToken, start: false, interactive, preemptToken).ConfigureAwait(false);
         }
+        if (interactive && snapshot.Length == 1 && snapshot[0].Operation == "text"
+            && TryGetCachedInteractiveQuery(snapshot[0].Value, out var cachedVector))
+        {
+            return [new EmbeddingResult(cachedVector)];
+        }
+        if (interactive && snapshot.Length == 1 && snapshot[0].Operation == "text" && session is { DualLaneReady: true })
+        {
+            var fast = await RunInteractiveDualLaneAsync(snapshot[0], cancellationToken).ConfigureAwait(false);
+            if (fast.Count == 1 && fast[0].Error is null && fast[0].Vector is { } fastVec && verifiedIdentity is { } fastId)
+                CacheInteractiveQuery(fastId.ProfileId, snapshot[0].Value, fastVec);
+            return fast;
+        }
         // Each wire batch takes the host separately, so a waiting user query can slip in between two bulk batches.
         var results = new List<EmbeddingResult>(snapshot.Length);
         for (var offset = 0; offset < snapshot.Length;)
@@ -150,30 +178,110 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 var first = snapshot[from];
                 if (!identity!.Capabilities.Contains(first.Operation, StringComparer.Ordinal))
                     throw new PreWireValidationException(new NotSupportedException($"Host does not advertise {first.Operation} capability."));
-                var maxBatch = !interactive && (Volatile.Read(ref interactiveWaiting) > 0
+                var curSession = session!;
+                bool dualLane = curSession.DualLaneReady;
+                var maxBatch = !interactive && !dualLane && (Volatile.Read(ref interactiveWaiting) > 0
                     || (Interlocked.Read(ref lastInteractiveTick) is >= 0 and var tick && Environment.TickCount64 - tick < 500))
                     ? 4
                     : (first.Operation == "text" ? Math.Clamp(maxTextBatch, 1, 192) : 32);
                 var size = 1;
                 while (size < maxBatch && from + size < snapshot.Length && snapshot[from + size].Operation == first.Operation
                     && snapshot[from + size].Budget == first.Budget) size++;
-                var id = ++nextId;
+                int? shmSlot = curSession.ShmReady && (long)size * VectorContract.Dimension * sizeof(float) <= ShmSlotBytes
+                    ? ShmBulkSlot
+                    : null;
+                var id = Interlocked.Increment(ref nextId);
                 byte[] payload;
                 while (true)
                 {
-                    payload = JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget,
-                        inputs = snapshot.Skip(from).Take(size).Select(item => item.Value).ToArray() });
+                    var items = snapshot.Skip(from).Take(size).Select(item => item.Value).ToArray();
+                    payload = shmSlot.HasValue
+                        ? JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", shm_slot = shmSlot.Value, inputs = items })
+                        : JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", inputs = items });
                     if (payload.Length <= MaxLineBytes) break;
                     if (size == 1) throw new PreWireValidationException(new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(inputs)));
                     size = Math.Max(1, size / 2);
                 }
                 using var reply = await ExchangeBytesAsync(payload, id, token).ConfigureAwait(false);
-                return (ReadBatch(reply.RootElement, size), size);
+                return (ReadBatch(reply.RootElement, size, curSession, shmSlot), size);
             }, cancellationToken, start: true, interactive, preemptToken).ConfigureAwait(false);
             results.AddRange(batch);
             offset += count;
         }
+        if (interactive && snapshot.Length == 1 && snapshot[0].Operation == "text"
+            && results.Count == 1 && results[0].Error is null && results[0].Vector is { } vec
+            && verifiedIdentity is { } curIdentity)
+        {
+            CacheInteractiveQuery(curIdentity.ProfileId, snapshot[0].Value, vec);
+        }
         return results;
+    }
+
+    private async Task<IReadOnlyList<EmbeddingResult>> RunInteractiveDualLaneAsync(EmbeddingInput input, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        var curSession = session;
+        if (curSession is not { DualLaneReady: true })
+            return await EmbedCoreAsync([input], interactive: true, cancellationToken).ConfigureAwait(false);
+
+        if (!await interactiveGate.WaitAsync(requestTimeout, cancellationToken).ConfigureAwait(false))
+            throw new TimeoutException("Interactive inference queue wait timed out.");
+
+        var gateTransferred = false;
+        try
+        {
+            curSession = session;
+            if (curSession is null || !curSession.DualLaneReady)
+            {
+                interactiveGate.Release();
+                gateTransferred = true;
+                return await EmbedCoreAsync([input], interactive: true, cancellationToken).ConfigureAwait(false);
+            }
+            if (!identity!.Capabilities.Contains(input.Operation, StringComparer.Ordinal))
+                throw new NotSupportedException($"Host does not advertise {input.Operation} capability.");
+
+            int? shmSlot = curSession.ShmReady && (long)VectorContract.Dimension * sizeof(float) <= ShmSlotBytes
+                ? ShmInteractiveSlot
+                : null;
+            var id = Interlocked.Increment(ref nextId);
+            byte[] payload = shmSlot.HasValue
+                ? JsonSerializer.SerializeToUtf8Bytes(new { id, op = input.Operation, budget = input.Budget, priority = "interactive", shm_slot = shmSlot.Value, inputs = new[] { input.Value } })
+                : JsonSerializer.SerializeToUtf8Bytes(new { id, op = input.Operation, budget = input.Budget, priority = "interactive", inputs = new[] { input.Value } });
+            if (payload.Length > MaxLineBytes)
+                throw new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(input));
+
+            var replyTask = curSession.SendMultiplexedAsync(payload, id, requestTimeout, lifetime.Token);
+            JsonDocument reply;
+            try
+            {
+                reply = await replyTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !lifetime.IsCancellationRequested)
+            {
+                // Abandon wait while letting the background dual-lane exchange finish and release interactiveGate + ShmInteractiveSlot safely.
+                gateTransferred = true;
+                _ = replyTask.ContinueWith(t =>
+                {
+                    if (t.IsCompletedSuccessfully) t.Result.Dispose();
+                    interactiveGate.Release();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
+            using (reply)
+            {
+                return ReadBatch(reply.RootElement, 1, curSession, shmSlot);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or InvalidDataException)
+        {
+            Reset();
+            throw;
+        }
+        finally
+        {
+            if (!gateTransferred) interactiveGate.Release();
+        }
     }
 
     private async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken, bool start = true, bool interactive = false, CancellationToken preemptToken = default)
@@ -302,7 +410,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         deadline.CancelAfter(startupTimeout);
         try
         {
-            using var ready = await session.ReadAsync(deadline.Token);
+            using var ready = await session.ReadDirectAsync(deadline.Token);
             var root = ready.RootElement;
             Require(Number(root, "protocol") == 1, "Unsupported inference protocol.");
             if (!Flag(root, "ready")) throw new InvalidDataException("Inference host startup failed: " + Text(root, "error"));
@@ -310,6 +418,50 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             CheckIdentity(info);
             identity ??= info;
             verifiedIdentity = info;
+
+            bool hostShm = root.TryGetProperty("shm_v1", out var shmProp) && shmProp.ValueKind == JsonValueKind.True;
+            bool hostDual = root.TryGetProperty("dual_lane_v1", out var dualProp) && dualProp.ValueKind == JsonValueKind.True;
+            if (hostShm)
+            {
+                var shmName = $"Local\\WinSight_VecShm_{Environment.ProcessId}_{Guid.NewGuid():N}";
+                MemoryMappedFile? mmf = null;
+                MemoryMappedViewAccessor? view = null;
+                try
+                {
+                    long totalBytes = (long)ShmSlotCount * ShmSlotBytes;
+                    mmf = MemoryMappedFile.CreateNew(shmName, totalBytes, MemoryMappedFileAccess.ReadWrite);
+                    view = mmf.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.ReadWrite);
+                    var attachId = Interlocked.Increment(ref nextId);
+                    var attachBytes = JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        id = attachId,
+                        op = "shm_attach",
+                        name = shmName,
+                        slots = ShmSlotCount,
+                        slot_bytes = ShmSlotBytes
+                    });
+                    using var attachReply = await ExchangeDirectAsync(session, attachBytes, attachId, deadline.Token);
+                    if (Flag(attachReply.RootElement, "ok"))
+                    {
+                        session.AttachShm(mmf, view);
+                        mmf = null;
+                        view = null;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
+                {
+                    // Degrade cleanly to Base64 JSONL if shared memory creation or attach is restricted by OS policy.
+                }
+                finally
+                {
+                    view?.Dispose();
+                    mmf?.Dispose();
+                }
+            }
+            if (hostDual)
+            {
+                session.EnableDualLane();
+            }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -320,7 +472,15 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     private Task<JsonDocument> ExchangeAsync(object request, long id, CancellationToken token) =>
         ExchangeBytesAsync(JsonSerializer.SerializeToUtf8Bytes(request), id, token);
 
-    private async Task<JsonDocument> ExchangeBytesAsync(byte[] request, long id, CancellationToken token)
+    private Task<JsonDocument> ExchangeBytesAsync(byte[] request, long id, CancellationToken token)
+    {
+        var cur = session!;
+        if (cur.DualLaneReady)
+            return cur.SendMultiplexedAsync(request, id, requestTimeout, token);
+        return ExchangeDirectAsync(cur, request, id, token);
+    }
+
+    private async Task<JsonDocument> ExchangeDirectAsync(Session cur, byte[] request, long id, CancellationToken token)
     {
         Require(request.Length <= MaxLineBytes, "Request exceeds 1 MiB.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -328,10 +488,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         JsonDocument? reply = null;
         try
         {
-            await session!.Input.WriteAsync(request, deadline.Token).AsTask().WaitAsync(deadline.Token);
-            await session.Input.WriteAsync(new byte[] { 10 }, deadline.Token).AsTask().WaitAsync(deadline.Token);
-            await session.Input.FlushAsync(deadline.Token).WaitAsync(deadline.Token);
-            reply = await session.ReadAsync(deadline.Token);
+            await cur.Input.WriteAsync(request, deadline.Token).AsTask().WaitAsync(deadline.Token);
+            await cur.Input.WriteAsync(new byte[] { 10 }, deadline.Token).AsTask().WaitAsync(deadline.Token);
+            await cur.Input.FlushAsync(deadline.Token).WaitAsync(deadline.Token);
+            reply = await cur.ReadDirectAsync(deadline.Token);
             Require(Number(reply.RootElement, "id") == id, "Inference reply id mismatch.");
             _ = Flag(reply.RootElement, "ok");
             return reply;
@@ -396,7 +556,58 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             "Host embedding identity changed.");
     }
 
-    private static IReadOnlyList<EmbeddingResult> ReadBatch(JsonElement root, int count)
+    private bool TryGetCachedInteractiveQuery(string prompt, out float[]? vector)
+    {
+        if (Volatile.Read(ref disposed) == 0 && session is not null && verifiedIdentity is { } id)
+        {
+            lock (queryCacheLock)
+            {
+                if (queryCacheMap.TryGetValue((id.ProfileId, prompt), out var node))
+                {
+                    queryCacheLru.Remove(node);
+                    queryCacheLru.AddFirst(node);
+                    vector = (float[])node.Value.Vector.Clone();
+                    return true;
+                }
+            }
+        }
+        vector = null;
+        return false;
+    }
+
+    private void CacheInteractiveQuery(string profileId, string prompt, float[] vector)
+    {
+        var key = (profileId, prompt);
+        var copy = (float[])vector.Clone();
+        lock (queryCacheLock)
+        {
+            if (queryCacheMap.TryGetValue(key, out var existing))
+            {
+                queryCacheLru.Remove(existing);
+                existing.Value = (profileId, prompt, copy);
+                queryCacheLru.AddFirst(existing);
+                return;
+            }
+            var node = queryCacheLru.AddFirst((profileId, prompt, copy));
+            queryCacheMap[key] = node;
+            while (queryCacheMap.Count > MaxQueryCacheEntries && queryCacheLru.Last is { } oldest)
+            {
+                queryCacheMap.Remove((oldest.Value.ProfileId, oldest.Value.Prompt));
+                queryCacheLru.RemoveLast();
+            }
+        }
+    }
+
+    private void ClearQueryCache()
+    {
+        lock (queryCacheLock)
+        {
+            queryCacheMap.Clear();
+            queryCacheLru.Clear();
+        }
+    }
+
+    private static IReadOnlyList<EmbeddingResult> ReadBatch(JsonElement root, int count, Session? activeSession = null, int? expectedShmSlot = null)
     {
         if (root.TryGetProperty("error", out _))
         {
@@ -406,38 +617,70 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         Require(Number(root, "dim") == VectorContract.Dimension && Number(root, "count") == count, "Batch shape mismatch.");
         var errors = Field(root, "errors", JsonValueKind.Array);
         Require(errors.GetArrayLength() == count, "Batch error count mismatch.");
-        var encoded = Text(root, "vectors");
         var byteCount = count * VectorContract.Dimension * sizeof(float);
-        Require(encoded.Length == (byteCount + 2) / 3 * 4 && encoded.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/'), "Invalid base64 vector encoding.");
         byte[] bytes;
-        try { bytes = Convert.FromBase64String(encoded); }
-        catch (FormatException error) { throw new InvalidDataException("Invalid base64 vector encoding.", error); }
-        Require(bytes.Length == byteCount, "Vector byte count mismatch.");
-        var results = new List<EmbeddingResult>(count);
-        foreach (var error in errors.EnumerateArray())
+        bool rented = false;
+        if (expectedShmSlot is int expectedSlot && root.TryGetProperty("shm_slot", out _))
         {
-            Require(error.ValueKind == JsonValueKind.Null || (error.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(error.GetString())), "Invalid item error.");
-            var vector = new float[VectorContract.Dimension];
-            for (var column = 0; column < vector.Length; column++)
-            {
-                vector[column] = BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan((results.Count * vector.Length + column) * sizeof(float), sizeof(float)));
-                Require(float.IsFinite(vector[column]), "Non-finite vector payload.");
-            }
-            if (error.ValueKind == JsonValueKind.Null)
-            {
-                VectorContract.Validate(vector);
-                results.Add(new EmbeddingResult(vector));
-            }
-            else
-            {
-                Require(vector.All(value => value == 0), "Failed item must contain only the host's zero placeholder.");
-                results.Add(new EmbeddingResult(null, error.GetString()));
-            }
+            Require(!root.TryGetProperty("vectors", out _), "Response cannot combine shm_slot and vectors.");
+            Require(Number(root, "shm_slot") == expectedSlot, "Shared memory slot mismatch.");
+            Require(Number(root, "shm_bytes") == byteCount, "Shared memory byte count mismatch.");
+            Require(activeSession is { ShmReady: true }, "Shared memory response without active mapping.");
+            bytes = ArrayPool<byte>.Shared.Rent(byteCount);
+            rented = true;
+            try { activeSession!.ReadShmSlot(expectedSlot, bytes, byteCount); }
+            catch { ArrayPool<byte>.Shared.Return(bytes); throw; }
         }
-        Require(Flag(root, "ok") == results.All(result => result.Error is null), "Batch status disagrees with item errors.");
-        if (root.TryGetProperty("performance_profile_id", out var performance))
-            Require(performance.ValueKind == JsonValueKind.Null || (performance.ValueKind == JsonValueKind.String && IsHash(performance.GetString()!)), "Invalid performance profile.");
-        return results;
+        else
+        {
+            var encoded = Text(root, "vectors");
+            Require(encoded.Length == (byteCount + 2) / 3 * 4 && !encoded.AsSpan().ContainsAnyExcept(Base64NoPadChars), "Invalid base64 vector encoding.");
+            try { bytes = Convert.FromBase64String(encoded); }
+            catch (FormatException error) { throw new InvalidDataException("Invalid base64 vector encoding.", error); }
+            Require(bytes.Length == byteCount, "Vector byte count mismatch.");
+        }
+        try
+        {
+            var results = new List<EmbeddingResult>(count);
+            foreach (var error in errors.EnumerateArray())
+            {
+                Require(error.ValueKind == JsonValueKind.Null || (error.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(error.GetString())), "Invalid item error.");
+                var vector = new float[VectorContract.Dimension];
+                int vecByteOffset = results.Count * vector.Length * sizeof(float);
+                if (BitConverter.IsLittleEndian)
+                {
+                    MemoryMarshal.Cast<byte, float>(bytes.AsSpan(vecByteOffset, vector.Length * sizeof(float))).CopyTo(vector);
+                    for (var column = 0; column < vector.Length; column++)
+                        Require(float.IsFinite(vector[column]), "Non-finite vector payload.");
+                }
+                else
+                {
+                    for (var column = 0; column < vector.Length; column++)
+                    {
+                        vector[column] = BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(vecByteOffset + column * sizeof(float), sizeof(float)));
+                        Require(float.IsFinite(vector[column]), "Non-finite vector payload.");
+                    }
+                }
+                if (error.ValueKind == JsonValueKind.Null)
+                {
+                    VectorContract.Validate(vector);
+                    results.Add(new EmbeddingResult(vector));
+                }
+                else
+                {
+                    Require(vector.All(value => value == 0), "Failed item must contain only the host's zero placeholder.");
+                    results.Add(new EmbeddingResult(null, error.GetString()));
+                }
+            }
+            Require(Flag(root, "ok") == results.All(result => result.Error is null), "Batch status disagrees with item errors.");
+            if (root.TryGetProperty("performance_profile_id", out var performance))
+                Require(performance.ValueKind == JsonValueKind.Null || (performance.ValueKind == JsonValueKind.String && IsHash(performance.GetString()!)), "Invalid performance profile.");
+            return results;
+        }
+        finally
+        {
+            if (rented) ArrayPool<byte>.Shared.Return(bytes);
+        }
     }
 
     private static bool IsHash(string value) => value.Length == 64 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
@@ -473,6 +716,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     private void Reset()
     {
         verifiedIdentity = null;
+        ClearQueryCache();
         var old = session;
         session = null;
         old?.Dispose();
@@ -483,6 +727,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         if (Interlocked.Exchange(ref disposed, 1) != 0) { await disposedCompletion.Task; return; }
         lifetime.Cancel();
         await gate.WaitAsync();
+        await interactiveGate.WaitAsync();
         try
         {
             if (session is not null)
@@ -490,7 +735,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 using var quit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
                 try
                 {
-                    var id = ++nextId;
+                    var id = Interlocked.Increment(ref nextId);
                     using var reply = await ExchangeAsync(new { id, op = "quit" }, id, quit.Token);
                     Require(Flag(reply.RootElement, "ok"), "Host rejected quit.");
                     await session.Process.WaitForExitAsync(quit.Token);
@@ -504,6 +749,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         finally
         {
             Reset();
+            interactiveGate.Release();
             gate.Release();
             disposedCompletion.TrySetResult();
         }
@@ -513,12 +759,21 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     {
         internal Process Process { get; }
         internal Stream Input => Process.StandardInput.BaseStream;
+        internal bool ShmReady => shmView is not null;
+        internal bool DualLaneReady => Volatile.Read(ref dualLaneEnabled);
         private readonly Stream output;
         private readonly byte[] chunk = new byte[8192];
         private int position, available;
         private readonly Task stderr;
         private readonly WindowsChildJob? job;
         private readonly EventHandler onExit;
+        private readonly SemaphoreSlim writeGate = new(1, 1);
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonDocument>> inflight = new();
+        private readonly CancellationTokenSource readCts = new();
+        private MemoryMappedFile? shmFile;
+        private MemoryMappedViewAccessor? shmView;
+        private bool dualLaneEnabled;
+        private Task? readLoop;
 
         private Session(Process process, string accelerator)
         {
@@ -554,12 +809,127 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             }
         }
 
+        internal void AttachShm(MemoryMappedFile mmf, MemoryMappedViewAccessor view)
+        {
+            shmFile = mmf;
+            shmView = view;
+        }
+
+        internal void ReadShmSlot(int slot, byte[] destination, int byteCount)
+        {
+            var view = shmView ?? throw new InvalidOperationException("Shared memory view is not active.");
+            view.ReadArray((long)slot * ShmSlotBytes, destination, 0, byteCount);
+        }
+
+        internal void EnableDualLane()
+        {
+            if (Volatile.Read(ref dualLaneEnabled)) return;
+            Volatile.Write(ref dualLaneEnabled, true);
+            readLoop = Task.Run(ReadLoopAsync);
+        }
+
+        internal async Task<JsonDocument> SendMultiplexedAsync(byte[] request, long id, TimeSpan timeout, CancellationToken token)
+        {
+            Require(request.Length <= MaxLineBytes, "Request exceeds 1 MiB.");
+            var tcs = new TaskCompletionSource<JsonDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!inflight.TryAdd(id, tcs))
+                throw new InvalidOperationException("Duplicate inflight inference request id.");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, readCts.Token);
+            deadline.CancelAfter(timeout);
+            var writeAcquired = false;
+            try
+            {
+                await writeGate.WaitAsync(deadline.Token).ConfigureAwait(false);
+                writeAcquired = true;
+                await Input.WriteAsync(request, deadline.Token).AsTask().WaitAsync(deadline.Token).ConfigureAwait(false);
+                await Input.WriteAsync(new byte[] { 10 }, deadline.Token).AsTask().WaitAsync(deadline.Token).ConfigureAwait(false);
+                await Input.FlushAsync(deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && !readCts.IsCancellationRequested)
+            {
+                if (inflight.TryRemove(id, out _)) tcs.TrySetCanceled();
+                throw new TimeoutException("Inference request timed out.");
+            }
+            catch (Exception ex)
+            {
+                if (inflight.TryRemove(id, out _)) tcs.TrySetException(ex);
+                throw;
+            }
+            finally
+            {
+                if (writeAcquired) writeGate.Release();
+            }
+
+            try
+            {
+                var reply = await tcs.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
+                _ = Flag(reply.RootElement, "ok");
+                return reply;
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && !readCts.IsCancellationRequested)
+            {
+                if (inflight.TryRemove(id, out var removed)) removed.TrySetCanceled();
+                throw new TimeoutException("Inference request timed out.");
+            }
+            catch
+            {
+                if (inflight.TryRemove(id, out var removed))
+                {
+                    if (removed.Task.IsCompletedSuccessfully) removed.Task.Result.Dispose();
+                }
+                throw;
+            }
+        }
+
+        private async Task ReadLoopAsync()
+        {
+            try
+            {
+                while (!readCts.IsCancellationRequested)
+                {
+                    var doc = await ReadDirectAsync(readCts.Token).ConfigureAwait(false);
+                    long replyId;
+                    try
+                    {
+                        replyId = Number(doc.RootElement, "id");
+                    }
+                    catch (Exception ex)
+                    {
+                        doc.Dispose();
+                        FailAllInflight(ex);
+                        return;
+                    }
+                    if (inflight.TryRemove(replyId, out var tcs))
+                    {
+                        if (!tcs.TrySetResult(doc)) doc.Dispose();
+                    }
+                    else
+                    {
+                        doc.Dispose();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                FailAllInflight(ex);
+            }
+        }
+
+        private void FailAllInflight(Exception ex)
+        {
+            foreach (var kv in inflight)
+            {
+                if (inflight.TryRemove(kv.Key, out var tcs))
+                    tcs.TrySetException(ex);
+            }
+        }
+
         internal void SetInteractiveBoost(bool boost)
         {
             if (OperatingSystem.IsWindows()) job?.SetInteractiveBoost(boost);
         }
 
-        internal async Task<JsonDocument> ReadAsync(CancellationToken token)
+        internal async Task<JsonDocument> ReadDirectAsync(CancellationToken token)
         {
             using var line = new MemoryStream();
             while (true)
@@ -633,9 +1003,15 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         public void Dispose()
         {
             AppDomain.CurrentDomain.ProcessExit -= onExit;
+            readCts.Cancel();
             Kill();
+            FailAllInflight(new EndOfStreamException("Inference host session disposed."));
             try { Process.WaitForExit(1000); }
             catch (InvalidOperationException) { }
+            try { shmView?.Dispose(); } catch { }
+            try { shmFile?.Dispose(); } catch { }
+            shmView = null;
+            shmFile = null;
             Process.StandardInput.Dispose();
             Process.StandardOutput.Dispose();
             Process.StandardError.Dispose();

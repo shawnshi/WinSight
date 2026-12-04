@@ -14,7 +14,7 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 
 
 
-> **当前状态（2026-12）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成十一大核心升级与全链路架构安全加固：
+> **当前状态（2026-12）：v1.5.1 正式里程碑，运行在 .NET 11 预览运行时上。** 在 v1.1.0 全链路多模态检索与 Fluent 2 UI 重构的基础上，v1.2.0–v1.5.1 完成十二大核心升级与全链路架构安全加固：
 > 1. **即点即看高清预览**：主窗口与快捷搜索 HUD 共享 32 页解码位图 LRU + 128 项热预览结果缓存、邻近页后台自动预取（`PrefetchPreview`）、PDF `MemoryRandomAccessStream` 零临时文件内存渲染及 `--preview-stdio` 崩溃单次透明重连；
 > 2. **增量索引与存储紧凑治理**：`ReadFileHeadersByPathsAsync` 路径级精准查询消除小批次全表扫描、未变更文件零重解析短路、AC 电源 + 5 分钟空闲自动触发后台向量回填（`RunIdleBackfillTickAsync`）、`ix_segments_pending_vec` 覆盖部分索引加速游标回填，以及 `VACUUM` + `wal_checkpoint(TRUNCATE)` 物理回收 `.sqlite` 与 `.sqlite-wal` 磁盘空间；
 > 3. **语义向量生成全链路强化**：`RyzenAI` / `IntelOpenVINO` 静态图 `>256` token 重叠滑窗（保留 16 token 提示词头、步长 192）加权池化对齐 `1..8192` token 契约、`LegacyQ4` 动态轴符号签名保障硬件 EP 持续生效、`IHostEmbeddingService` 已验证身份缓存将热态检索 IPC 往返从 3 次降至 1 次、`WindowsChildJob.SetInteractiveBoost` 交互查询动态提升至 `Normal` 优先级、`[ThreadStatic]` 静态缓冲与 `MediaAudio.FillStaticAudioWindow` 静音尾帧掩码修复消除多模态 LOH 分配与尾部失真；
@@ -40,10 +40,15 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 >    - **DirectML 硬件与精度修复**：`SelectDirectMlDevice` 过滤 Microsoft Basic Render Driver（`0x1414` WARP），多模态融合图启用 `ORT_ENABLE_ALL` 并禁用 `ConstantFolding` 修复融合数值漂移；引入 `OrtIoBinding`、`EpPlacementPolicy.BucketBatchSize`（`1..32` 2 的幂次分桶）+ `ArrayPool` 零分配补齐、异构长窗 NPU 协处理开关（`WINSIGHT_AUTO_NPU_TEXT_COPROC=1`）及共享 `model_fp16.onnx_data` 的 `model_image_s144_fp16.onnx` / `model_audio_10s_fp16.onnx`（`auto` 模式单条文本 p50 `-46.6%`、图像批 `-24.3%`、音频 `-38.8%`、多模态工作集降低 `1.39 GiB`）；
 >    - **短音频（`<10s`）与多 Token 融合修复**：`MediaAudio.PrepareStaticAudioFusionInputs` 按 `[250, 512]` 零填充静态特征张量并注入完整 `[2, 256000, 258881 × nValid, 258883, 1]` 序列（`0.2s–10.5s` 实测 DirectML FP16 相对 CPU FP32 余弦相似度均 `>= 0.999996`）；
 >    - **OCR / 分词 / 图像预处理加速与 P2 文件锁收窄**：`WarmOcrHostClient` 与 `WinSight.OcrHost` 打通 `MemoryMappedFile`（`inspect-ocr-shm`）BGRA 零拷贝 IPC、`RecBatchNum=8` 宽分桶批识别、`ClsBatchNum=16` 与 `ORT_ENABLE_EXTENDED`（密集页 `2.02×`）；Rust 新增 `ws_tokenizer_encode_batch` 批量编码 FFI，配合位精确 `Vector<int>` SIMD 两趟双三次缩放与 3 阶段有界 `Channel` 图像流水线；P2 `ModelManifest` 按平台与设备模式收窄 `FileShare.Read` 锁定范围并清理废弃旧 BF16 `.rai` 缓存与中间产物（发布包精简 `213 MiB / 15 文件`）。
+> 12. **Phase 1–2 全栈检索、索引与跨进程推理深度性能优化（v1.5.1）**：
+>    - **路径倒排与检索零分配快路径**：`SearchText.Normalize` 新增 `Ascii.IsValid` 零分配快路径；新增不可变快照级 n-gram 倒排索引 `PathSearchIndex`（英文 3-gram + CJK unigram/bigram，20 万文件目录/文件名/未命中检索 `33x–55,550x` 加速）与 `SqliteIndexRepository` 只读头缓存 `headerCache`；`CalibrateCosineStats` 以 $O(N)$ IntroSelect `MedianInPlace` 替换双次排序；混合/语义查询支持 `earlyEmbedTask` 与快照读取并发重叠。
+>    - **MRL-256 + 1-bit Binary `.vecbin` v3 与 SIMD 内核**：保留 SQLite `schema5` 与 768 维 `VectorContract`，为 `EmbeddingGemma-2` 自动启用 `.vecbin` v3 MRL-256 L2 归一化 Int8 前缀存储 + 完整 768-bit Binary Sign Matrix（50 万向量体积 `448 MB -> 192 MB` 压缩 **57.1%**，向下兼容 v1/v2 与 768d 增量 delta），结合 `DotInt8PreQuantized`（`Avx512BW` / 4 路 `Avx2`）、`SemanticCompactAnn`（50 万向量 P50 `3.296 ms`、内存分配 `-98.1%`）与 $O(k)$ 链表式 `MarkFileRemoved`（CoW 隔离、`batch50Files` `58.8x` 加速）。
+>    - **全量索引流水线统一与 SQLite 事务批提交**：`IndexAsync` 并入并发生产-消费流水线 `ProcessPipelineBatchAsync`，引入单事务 `PreparedUpsertStatements`（`RETURNING id`）与 `UpsertFilesBatchAsync`、64-item 批提交（`EmbeddingBatchSize = 64`）与 4,096 条 SHA256 段文本去重缓存（2,000 文件 `IndexAsync` `19.46x` 加速，IPC 减少 `37x`）。
+>    - **共享内存向量环（`shm_v1`）与双通道并发推理（`dual_lane_v1`）**：`InferenceHostClient` 与 `StdioServer` 通过 `Local\WinSight_VecShm_*`（2 × 1 MiB 槽位）实现向量二进制零拷贝传输（`Batch64` 吞吐达 `100.77 seg/s`，对比 Base64 JSONL 提升 `+73.4%`）；引入 `bulkChannel` / `interactiveChannel` 双通道多路复用，配合 `ExecutionProviderManager.BeginWarmCpuSlot` 后台加载及首帧预推理预热 `model_text_d256.onnx`（空闲超时自动释放），GPU 满载 `Batch64` 期间交互查询经由 `RunOnCpuDirect` 并发绕行（`B7` P50 `280.58 ms`，余弦相似度 `0.9999993`）并叠加 256 条交互式向量 LRU 缓存。
 > 采用 Inno Setup 7 标准交付统一形态 B 安装包（Shape B），自动感知 CPU 架构（`AuthenticAMD` vs `GenuineIntel`）按需条件安装。
 
 > **预览运行时与已知限制。** 本版本构建于 .NET 11 RC（`global.json`、`desktop/global.json` 与 `inference/global.json` 锚定 `11.0.100-rc.2.26504.105` 并配置 `rollForward: latestFeature` / `allowPrerelease: true`，项目属性配置 `<RollForward>LatestPatch</RollForward>`）：在 .NET 11 正式版发布并完成升级验证之前，请按预览版使用；`docs/native-migration/status.json` 的 `releaseApproved` 仍为 `false`。
-> - **规模与内存**：向量引擎支持引用计数安全的 `.vecbin` 内存映射直读（零托管堆常驻）及增量 delta 用的 64 槽位 LOH-free 分块 Int8 标量量化紧凑池（单块 49,152 B；支持 `Avx2.MultiplyAddAdjacent` 预量化 SIMD 内积与 `vec_epoch` 写前版本隔离），`files.info` 内的结构化来源锚点拆入独立 `file_anchors` 外置表并通过按需 SQLite 主键回表水合（`HydrateSemanticHitsAsync`），配合推理宿主多模态图闲置 5 分钟自动卸载与内存压力联动回收；索引期间单文档内联嵌入上限为 8 段（兼容旧版 64/16 段 `partial` 索引回填），超长文档标为 `partial`，支持通过 `winsight-native backfill` CLI 命令、桌面端“一键后台补全向量”或 AC 空闲自动回填游标断点补齐（文本分段与回填统一 4,000 字符提示词上限）。
+> - **规模与内存**：向量引擎支持引用计数安全的 `.vecbin` 内存映射直读（零托管堆常驻，支持 v3 MRL-256 + 768-bit Binary 与 v1/v2 向下兼容）及增量 delta 用的 64 槽位 LOH-free 分块 Int8 标量量化紧凑池（单块 49,152 B；支持 `Avx512BW` / `Avx2.MultiplyAddAdjacent` 预量化 SIMD 内积与 `vec_epoch` 写前版本隔离），`files.info` 内的结构化来源锚点拆入独立 `file_anchors` 外置表并通过按需 SQLite 主键回表水合（`HydrateSemanticHitsAsync`），配合推理宿主多模态图与辅助 CPU Fast-Lane 会话闲置自动卸载及内存压力联动回收；索引期间单文档内联嵌入上限为 8 段（兼容旧版 64/16 段 `partial` 索引回填），超长文档标为 `partial`，支持通过 `winsight-native backfill` CLI 命令、桌面端“一键后台补全向量”或 AC 空闲自动回填游标断点补齐（文本分段与回填统一 4,000 字符提示词上限）。
 > - **文档格式**：`.docx/.xlsx/.pptx/.odt/.rtf/.pdf/.txt/.csv/.html` 直接抽取正文；非 UTF-8 文本会按字节结构识别 GBK/GB18030。旧版 `.doc/.xls/.ppt`（及 `.dot/.xlt/.pot/.pps`）由隔离的推理宿主进程解析：只取正文、表格单元格与幻灯片/备注文字，加密文件会被跳过并说明原因。WPS 专有格式 `.wps/.et/.dps` 暂不抽取，仅可按文件名检索。
 > - **MCP 桥**：只读且不加载嵌入模型，`mode=hybrid` 与 `keyword` 同为词法检索；`index_directory` 需要先在应用的 MCP 控制台创建维护授权。强制执行 `--pipe` 与 `--http-port` 互斥校验（混用直接退出码 `2`）、`SafeFile` 祖先重解析点（Junction/Symlink）穿透阻断、句柄级修改时间复核及环回 HTTP Chunked `1 MiB` 请求体上限（超限返回 `413`）；返回的文件内容一律视为不可信数据。
 > - **USN 追赶**：需要卷读取权限；无权限或日志不可用时回退到 FileSystemWatcher + 定期对账，实际状态见“存储与模型”页的 `USN` 字段。
@@ -71,7 +76,7 @@ WinSight 是面向 Windows 11 的本地多模态文件检索项目，用关键�
 |**文档与代码提取**|支持 DOCX/DOC 段落/表格、PPTX/PPT 幻灯片/正文/备注、XLSX/XLS 工作表/单元格上下文；另有纯文本、PDF 文本、HTML 与独立代码文件索引。`NativeDocumentPages` 默认启用 `scanOnlyVisualMode: true`，仅对扫描页或低文本 PDF 页通过持久化 `--image-stdio` 热进程与 4 页微批次视觉嵌入执行渲染和 OCR 行框标定（上限 32 页/180 秒），富文本页直接走高效文本抽取；内置持久化 `--preview-stdio` 预热预览服务、双层热缓存（32 页解码位图 LRU + 128 项预览结果缓存 + 200 文件 / 150 MB 磁盘 LRU，含仅针对 `.pdf` 的邻近页预取与崩溃单次透明重连）、`LoadPdfSafeAsync` 无句柄锁内存加载及 `NativeOfficeComGuard.AcquireInteractiveOfficeApp` 已打开 Office 只读附着预览，配合 PDF 页码越界回退第 1 页与 `HeroPreviewNotice` 诊断横幅，实现 Word/Excel/PPT/PDF 即点即看高清预览与只读来源定位。|
 |**图片与多模态**|基于 Windows Imaging Component (WIC) 硬件加速解码与位精确 `Vector<int>` SIMD 两趟双三次缩放（配合 `StdioServer` 3 阶段有界 `Channel` 图像流水线）；独立进程 `WinSight.OcrHost`（`ORT_ENABLE_EXTENDED`）通过 `MemoryMappedFile`（`inspect-ocr-shm`）BGRA 零拷贝共享内存接收图像并执行 `RecBatchNum=8` 宽分桶批识别与 `ClsBatchNum=16` 分类；提取 EXIF 白名单元数据，杜绝个人隐私泄露；推理侧使用 `[ThreadStatic]` / 复用静态缓冲与 `ArrayPool` 避免视觉/音频多模态大对象堆（LOH）分配。|
 |**音视频片段**|原生音频 16kHz PCM 采样（30 秒窗口、5 秒步进跳跃，FFT 旋转因子预计算 + `Vector<float>` 向量化 Mel 滤波）与视频关键帧采样嵌入；静态融合阶段通过 `MediaAudio.PrepareStaticAudioFusionInputs` 支持 `<10s` 短音频 `[250, 512]` 补零与完整 `<|audio|>` 多 Token 对齐；定位为片段检索，不作为离线语音全量转录服务。|
-|**混合检索与排序**|中文简繁归一化（FormKC）、多词中文分词召回优化、中英混排、精确编号与字段过滤。双路 FTS：`fts`（porter + unicode61 处理拉丁词/路径）与 `fts_seg`（基于 Rust jieba-rs 的中文分词倒排与真实 BM25 词频），并在二阶段混合检索中复用词法快照结果。热态语义检索通过 `IHostEmbeddingService` 复用已验证宿主身份（1 次 `"text"` IPC 往返）并动态提升交互优先级，融合层结合文件名、目录与语义通道按位置单元执行 RRF 融合打分。|
+|**混合检索与排序**|中文简繁归一化（FormKC）、多词中文分词召回优化、中英混排、精确编号与字段过滤；支持 `PathSearchIndex` 倒排路径/文件夹检索。双路 FTS：`fts`（porter + unicode61 处理拉丁词/路径）与 `fts_seg`（基于 Rust jieba-rs 的中文分词倒排与真实 BM25 词频），并在二阶段混合检索中复用词法快照结果与 `headerCache`。热态语义检索支持 256 条交互向量 LRU 缓存、`earlyEmbedTask` 与快照并发重叠、`shm_v1` 零拷贝传输、`dual_lane_v1` 后台批量并发绕行及动态交互优先级提升，融合层结合文件名、目录与语义通道按位置单元执行 RRF 融合打分。|
 |**增量与后台索引**|基于 SQLite 持久任务队列（`index_tasks`，Prepared 批量入队、`AckTasksWithUpsertsAsync` 批量事务提交与 `Attempts == 8` 死信封顶）与 `index.sqlite` / `code.sqlite` 双库双队列隔离；按路径精准读取文件头（`ReadFileHeadersByPathsAsync`）、未变更文件零重解析短路、并通过 `IsDeterministicFileFailure` 在定期对账中跳过未变更的确定性失败项；按同卷分组执行单趟 NTFS USN Journal 离线追赶，无权限或日志溢出时平滑降级；四类并发预算（交互查询/新文件/历史补建/复杂解析）配合持久化 `--image-stdio` 热渲染/OCR 工作进程、时间段、AC 电源与 5 分钟空闲自动向量回填调度，支持 `VACUUM` + `wal_checkpoint(TRUNCATE)` 物理回收空闲页与 WAL 体积。|
 |**命令行工具**|`configure`、`status`、`index`、`search`、`backfill`、`model-info`、`diagnostics`；支持绝对路径 `--data-dir` 隔离。|
 |**平台支持**|Windows 11 x64（最低运行版本 Windows 11 21H2 Build 22000）；模型计算以 CPU (SIMD AVX2) 和 DirectML/NPU 为主。|
@@ -90,8 +95,8 @@ WinSight/
 │   │   ├── WinSight.Core/           # 零依赖核心契约、实体模型、AppLog 滚动日志、更新检查
 │   │   └── WinSight.Infrastructure/ # 存储、检索、分词封装、提取、调度解耦分部类
 │   │       ├── Runtime/             # DesktopBackend 拆解为 Indexing/Search/Devices/Maintenance
-│   │       ├── Storage/             # SQLite WAL 双连接读写分离、FTS5、CoW 向量池与代际重建
-│   │       ├── Search/              # SearchService (AVX2 Int8 点积, 动态误报率显著性门槛)
+│   │       ├── Storage/             # SQLite WAL 双连接读写分离、FTS5、PathSearchIndex、.vecbin v3 MRL-256、CoW 向量池与代际重建
+│   │       ├── Search/              # SearchService (AVX-512BW/AVX2 Int8 点积, SemanticCompactAnn, IntroSelect 校准)
 │   │       ├── Indexing/            # USN 同卷追赶、双库增量队列、死信与任务状态机
 │   │       └── Media/               # 进程通信、音视频采样、Office 安全互斥策略
 │   └── installer/                   # 主线安装脚本 (WinSight.iss) 与历史契约归档 (legacy/)
@@ -119,8 +124,8 @@ WinSight/
 |-|-|
 |**运行时与 SDK**|**.NET 11 RC (`net11.0-windows10.0.26100.0`)**；桌面端、桥接器与推理宿主统一面向 Windows 11 RTM (`10.0.22000.0`) 及以上版本，构建开启 `RestorePackagesWithLockFile` 与 `<RollForward>LatestPatch</RollForward>`。|
 |**桌面 UI**|**Windows App SDK 2.5.1 (WinUI 3)**；原生 Mica Alt 与 DesktopAcrylic 材质合成，手写轻量 MVVM（零反射开销）。|
-|**向量嵌入模型**|**EmbeddingGemma-2 ONNX (q4 / fp16-dml / fp32-static / int8-fp32 / d256 / a16w8-npu)**；768 维单向量空间多模态对齐（`1..8192` token 契约，`RyzenAI` 采用 2 的幂次分桶动态图 `model_text_d256_fp16.onnx` / `model_text_d256.onnx` 与共享 `model_fp16.onnx_data` 权重的 `model_image_s144_fp16.onnx` / `model_audio_10s_fp16.onnx`，配合 `OrtIoBinding`、`ConstantFolding` 精确禁用及 XDNA 2 `X2` `A16W8` 文本/视觉主干图与 `vaip_cache` 只读路径暂存；静态 256 图支持重叠滑窗池化，动态轴采用符号签名持续启用硬件 EP，按平台与设备模式精确收窄 `FileShare.Read` 资产锁）。|
-|**向量检索引擎**|`.vecbin` `mmap` 内存映射直读（`MmapVectorStore`/`MmapLease` 引用计数生命周期 + `vec_epoch` 校验）配合 64 槽位 LOH-free 分块紧凑 Int8 标量量化增量向量池（`CompactVectorIndex`，Copy-on-Write 隔离 + **`Avx2` 预量化 Int8 内积加速**与 `inflightVectorWrites`/`vectorCacheSeq` 并发事务防陈旧缓存），按需回表水合仅提取 Top-K 命中上下文。|
+|**向量嵌入模型**|**EmbeddingGemma-2 ONNX (q4 / fp16-dml / fp32-static / int8-fp32 / d256 / a16w8-npu)**；768 维单向量空间多模态对齐（`1..8192` token 契约，`RyzenAI` 采用 2 的幂次分桶动态图 `model_text_d256_fp16.onnx` / `model_text_d256.onnx` 与共享 `model_fp16.onnx_data` 权重的 `model_image_s144_fp16.onnx` / `model_audio_10s_fp16.onnx`，配合 `OrtIoBinding`、`ConstantFolding` 精确禁用及 XDNA 2 `X2` `A16W8` 文本/视觉主干图与 `vaip_cache` 只读路径暂存；跨进程通信支持 `shm_v1` 2 × 1 MiB 共享内存零拷贝环与 `dual_lane_v1` 双通道多路复用（GPU 批满载时交互查询路由至后台预热的独立 CPU Fast-Lane `model_text_d256.onnx`），静态 256 图支持重叠滑窗池化，动态轴采用符号签名持续启用硬件 EP，按平台与设备模式精确收窄 `FileShare.Read` 资产锁）。|
+|**向量检索引擎**|`.vecbin` `mmap` 内存映射直读（`MmapVectorStore`/`MmapLease` 引用计数生命周期、`vec_epoch` 校验与 v3 MRL-256 + 768-bit Binary Sign Matrix 分层压缩存储，向下兼容 v1/v2）配合 64 槽位 LOH-free 分块紧凑 Int8 标量量化增量向量池（`CompactVectorIndex`，链表化 $O(k)$ 删槽、Copy-on-Write 隔离 + **`Avx512BW`/`Avx2` 预量化 Int8 内积与 `SemanticCompactAnn` 两阶段检索**、`MedianInPlace` $O(N)$ 校准及 `inflightVectorWrites`/`vectorCacheSeq` 并发事务防陈旧缓存），按需回表水合仅提取 Top-K 命中上下文。|
 |**词法与倒排检索**|**Microsoft.Data.Sqlite 10.0.13** (WAL 模式，**`ReadWrite` / `ReadOnly` 双连接及纯只读 CLI 模式隔离** + `PRAGMA busy_timeout=5000`) + **FTS5**；`file_anchors` 外置表承接结构化来源锚点（兼容历史 `_sourceAnchorsV1` 双读），`fts` 负责拉丁词/精确标识符，`fts_seg` 负责中文分词与真实 BM25 词频计算。|
 |**双原生分词库**|**Rust CDylib 原生库**：`winsight_segmenter.dll` (jieba-rs 0.11.0) + `winsight_tokenizer.dll` (HuggingFace tokenizers rev `3012770`，新增 `ws_tokenizer_encode_batch` 批量编码 FFI)。|
 |**多媒体与图像解码**|**Windows Imaging Component (WIC COM ABI)** 硬件加速解码与方向旋转，Windows.Data.Pdf 页面矢量渲染。|
@@ -156,8 +161,8 @@ WinSight/
    * 中文词由 `winsight_segmenter.dll` 分词后直接 MATCH `fts_seg`，获得真实 BM25 分值。
 3. **向量语义召回**：
 
-   * 查询生成向量后，通过 `QuantizeQuery` + `DotInt8PreQuantized`（`Avx2` 整数乘加）计算候选片段的余弦相似度；
-   * **动态误报率显著性门槛**：基于通道单元总量动态计算标准正态分位数（控制每个通道每次查询预期误报仅 ~1 条），彻底消除传统固定 $z \ge 2$ 在大语料下固定放行 2% 噪声的缺陷；样本少于 5 个时退回 $\text{cosine} \ge 0.5$ 小样本底线。
+   * 查询经交互 LRU 缓存及 `shm_v1` / `dual_lane_v1` 生成向量后，通过 `QuantizeQuery` / `QuantizeQueryPrefix` 与 `DotInt8PreQuantized` / `DotInt8PreQuantized256`（`Avx512BW` / `Avx2` 整数乘加及二值 Hamming 初筛）计算候选片段的余弦相似度；
+   * **动态误报率显著性门槛**：基于通道单元总量动态计算标准正态分位数，结合 $O(N)$ `MedianInPlace` 无偏分布校准（控制每个通道每次查询预期误报仅 ~1 条），彻底消除传统固定 $z \ge 2$ 在大语料下固定放行 2% 噪声的缺陷；样本少于 5 个时退回 $\text{cosine} \ge 0.5$ 小样本底线。
 4. **RRF 倒数排名融合**：
 
    * 关键词通道（权重 2.0）、语义通道（权重 1.0）、文件名（权重 1.5）、目录路径（权重 0.7）按来源单元做 RRF 融合打分，取 Top-K 返回结果。
@@ -171,9 +176,9 @@ WinSight/
 * **现成安装包直接安装**：
 可以直接运行仓库中已编译打包好的完整安装包：[**`releases/WinSight-1.5.1-x64-setup.exe`**](releases/WinSight-1.5.1-x64-setup.exe)（全模态完整安装包形态 B，主安装程序 `WinSight-1.5.1-x64-setup.exe` 配合 `WinSight-1.5.1-x64-setup-1.bin`、`WinSight-1.5.1-x64-setup-2.bin` 双数据卷；经剔除废弃 BF16 `.rai` 缓存/中间图并结合跨宿主共享运行时、模型去重单存 `5,649 MiB` 与固态流压缩优化后，7.31 GiB（7,486 MiB，484 文件）载荷压缩至 2.14 GiB / 2.29 GB 分发体积）。自动探测底层 CPU 芯片平台（AMD Ryzen AI vs Intel Core Ultra / OpenVINO），根据硬件环境**仅解压安装目标平台所需的最优模型与微码**，非目标平台文件完全跳过，实现真正的开箱即用且零磁盘冗余。
 * **分卷校验和**：
-  * 主程序：`fa7591127be653dcfd2150a9cf73944750994721ff192f67b0f0bc71fc9e4f3d  WinSight-1.5.1-x64-setup.exe`
-  * 数据卷 1：`8e6fc6f63841c7e41e9c11c361ac8cc4ae32fa40a7738bd16b7f46a1e13cff52  WinSight-1.5.1-x64-setup-1.bin`
-  * 数据卷 2：`35c09ea734dede5b2dcd6c76e433007d312576cbda0ec502069234135c6b580c  WinSight-1.5.1-x64-setup-2.bin`
+  * 主程序：`8669aeb0dee0a9a6a310a28c922e7e144333ae56226b36e6bef50dd4d38b142f  WinSight-1.5.1-x64-setup.exe`
+  * 数据卷 1：`8fca2a52e0546c85aeb45266981be20af9ce4124be178564c091c1facfe1697e  WinSight-1.5.1-x64-setup-1.bin`
+  * 数据卷 2：`1c22a7df499ac385126539cd51c02a509f56aaa48ca3656fa9dfbfa7c0089b17  WinSight-1.5.1-x64-setup-2.bin`
 * **标准安装路径**：双击运行安装向导，默认安装至 **`C:\Program Files\WinSight`**。
 * **安装包特性与可选任务**：
 
@@ -283,10 +288,10 @@ winsight-native diagnostics --data-dir "C:\MyData" --out "C:\MyData\diag.zip"
 项目在 GitHub Actions (`.github/workflows/ci.yml`) 的每次推送与 PR 中，自动执行源码布局安全扫描（`check-windows-source.py` + Rust `winsight-tokenizer` 测试）、全部 7 个交付可执行目标的锁定 Release 构建验证，以及下列合成桌面与无模型媒体测试运行（本地全量发布前另结合 `scripts/Test-NativeCI.ps1` 与 `WinSight.NativeMedia.Tests` 覆盖共 14 套独立测试）：
 
 1. **`WinSight.DesktopPolicy.Tests`**：验证热键语法解析、注册防冲突回滚、命令行参数解析（`--autostart`、`--data-dir`）以及设置页加速设备选项与 NPU/GPU 分工说明。
-2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、BelowNormal 优先级控制、崩溃优雅重连、取消结算、`EpPlacementPolicy` 异构批分流与 2 的幂次分桶（`BucketBatchSize`）、`TextWindowing` 滑窗与 `ExtractWindows` 分桶签名对齐、位精确 SIMD `MediaBicubic`、`MediaAudio` SIMD 等价性、`FillStaticAudioWindow` 静态掩码及 `PrepareStaticAudioFusionInputs` 短音频（`<10s`）与多 Token 静态融合对齐。
+2. **`WinSight.Inference.Tests`**：验证推理子进程生命周期、BelowNormal 优先级控制、崩溃优雅重连、取消结算、`EpPlacementPolicy` 异构批分流与 2 的幂次分桶（`BucketBatchSize`）、`TextWindowing` 滑窗与 `ExtractWindows` 分桶签名对齐、位精确 SIMD `MediaBicubic`、`MediaAudio` SIMD 等价性、`FillStaticAudioWindow` 静态掩码、`PrepareStaticAudioFusionInputs` 短音频（`<10s`）与多 Token 静态融合对齐，以及 `PERF-07` 256 条交互查询 LRU 缓存与 `PERF-09` 实机 `shm_v1` 共享内存零拷贝 + `dual_lane_v1` 并发交互超车与 CPU-vs-DirectML FP16 余弦一致性。
 3. **`WinSight.Runtime.Tests`**：验证滚动日志轮转、崩溃脱敏导出、`UpdateChecker` SSRF 阻断、硬件提供程序退避与 Job 清理、开机自启纠偏、文件锁互斥、设置持久化、`MigrateIndexAsync` 序列化互斥及 `SkipTypes` 文档/媒体排查范围隔离、清理与回填抢占。
 4. **`WinSight.Pause.Tests`**：验证索引暂停/恢复状态机、USN 日志补齐收敛、并发取消与句柄释放。
-5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与 `VACUUM` / NTFS 物理截断读锁门控、`contentless` FTS 与回填后 `.vecbin` `mmap` 刷新与 CoW/代际失效、`file_anchors` 双读与迁移、只读模式零写入与索引计数、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、`ReconcileFileHeader`、`NeedsRebuild` 空指纹识别、死信封顶（`Attempts == 8`）与 `MIN(due_utc)` 回填调度。
+5. **`WinSight.Storage.Tests`**：验证 SQLite WAL 事务原子性与 `VACUUM` / NTFS 物理截断读锁门控、`contentless` FTS 与回填后 `.vecbin` `mmap` 刷新与 CoW/代际失效、`file_anchors` 双读与迁移、只读模式零写入与索引计数、64 槽位 LOH-free CoW 向量池、AVX2 预量化 Int8 点积等价性、`ReconcileFileHeader`、`NeedsRebuild` 空指纹识别、死信封顶（`Attempts == 8`）与 `MIN(due_utc)` 回填调度，以及 `PERF-01`~`PERF-06` & `PERF-08`（`PathSearchIndex` 一致性、`O(k)` 删槽、`Avx512BW`/`Avx2` 精度、Quickselect 中位数等价、`.vecbin` v1/v2/v3 MRL-256 压缩与 `SemanticCompactAnn` 召回、`UpsertFilesBatchAsync` 事务原子性）。
 6. **`WinSight.Indexing.Tests`**：验证 Token 估算预算切块、CJK 标点自适应重叠、Unicode 代理对安全、OLE CFB/BIFF8/WordBinary 畸形边界与 Git 忽略过滤。
 7. **`WinSight.IndexingSettlement.Tests`**：验证任务队列状态机、注入故障结算与持久化。
 8. **`WinSight.DocumentSearch.Tests`**：验证 Office 结构化字段提取、Excel 无字段行合并与结构化字段按行隔离、Word 坐标定位及 `Kind: "folder"` 授权目录检索边界。

@@ -36,7 +36,10 @@ internal sealed class ExecutionProviderManager : IDisposable
     private sealed class Slot(Func<InferenceSession> create)
     {
         internal readonly object Gate = new();
-        internal readonly Lazy<InferenceSession> Cpu = new(create);
+        internal readonly Func<InferenceSession> CpuFactory = create;
+        internal Lazy<InferenceSession> Cpu = new(create);
+        internal int CpuReady;
+        internal int CpuWarmStarted;
         internal InferenceSession? Active;
         internal OrtIoBinding? IoBinding;
         internal bool IoBindingUnsupported;
@@ -62,6 +65,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     private bool ryzenNpuTextCoProcessorConfigured;
     private bool ryzenNpuVisionConfigured;
     private long epoch;
+    private int disposed;
     internal long Epoch => Interlocked.Read(ref epoch);
     internal bool IsRyzenNpuTextActive => ryzenNpuTextActive && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot) && slot.Active is not null;
     internal bool HasRyzenNpuTextCoProcessor => ryzenNpuTextCoProcessorConfigured
@@ -1298,6 +1302,69 @@ internal sealed class ExecutionProviderManager : IDisposable
         return result;
     }
 
+    internal bool HasGraphSlot(string graph) => slots.ContainsKey(graph);
+
+    internal bool IsCpuSlotReady(string graph) =>
+        slots.TryGetValue(graph, out var slot) && Volatile.Read(ref slot.CpuReady) != 0;
+
+    internal void BeginWarmCpuSlot(string graph)
+    {
+        if (!slots.TryGetValue(graph, out var slot)
+            || Volatile.Read(ref disposed) != 0
+            || stopping.IsCancellationRequested
+            || Volatile.Read(ref slot.CpuReady) != 0
+            || Interlocked.CompareExchange(ref slot.CpuWarmStarted, 1, 0) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                lock (slot.Gate)
+                {
+                    if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
+                    var cpu = slot.Cpu.Value;
+                    if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
+                    int seqLen = graph == "model_text_d256.onnx" ? 32 : 256;
+                    var ids = new long[seqLen];
+                    ids[0] = 2;
+                    ids[1] = 1;
+                    var mask = new long[seqLen];
+                    mask[0] = 1;
+                    mask[1] = 1;
+                    var dummyInputs = new[]
+                    {
+                        NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(ids, new[] { 1, seqLen })),
+                        NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(mask, new[] { 1, seqLen }))
+                    };
+                    _ = Execute(cpu, dummyInputs, "sentence_embedding");
+                    slot.LastUsedUtc = DateTime.UtcNow;
+                    Volatile.Write(ref slot.CpuReady, 1);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref slot.CpuWarmStarted, 0);
+            }
+        });
+    }
+
+    internal GraphResult RunOnCpuDirect(string graph, NamedOnnxValue[] inputs, string? output = null, int? expectedRows = null)
+    {
+        var slot = slots[graph];
+        lock (slot.Gate)
+        {
+            slot.LastUsedUtc = DateTime.UtcNow;
+            var cpu = slot.Cpu.Value;
+            Volatile.Write(ref slot.CpuReady, 1);
+            output ??= cpu.OutputMetadata.Keys.Single();
+            var result = Execute(cpu, inputs, output);
+            if (!ValidResult(graph, result, expectedRows)) throw new InvalidDataException("CPU output contract failed");
+            return result;
+        }
+    }
+
     private async Task PrepareAndValidateAsync()
     {
         try
@@ -1759,7 +1826,22 @@ internal sealed class ExecutionProviderManager : IDisposable
         var now = DateTime.UtcNow;
         foreach (var (graph, slot) in slots)
         {
-            // Keep primary text retrieval backbone hot; evict heavy multimodal graphs when idle
+            // Keep primary text retrieval backbone hot; evict auxiliary CPU fast-lane or heavy multimodal graphs when idle
+            if (graph == "model_text_d256.onnx" && models.IsRyzenAI && IsRyzenFp16DynamicTextActive)
+            {
+                lock (slot.Gate)
+                {
+                    if (Volatile.Read(ref slot.CpuReady) != 0 && (now - slot.LastUsedUtc) >= idleThreshold)
+                    {
+                        Volatile.Write(ref slot.CpuReady, 0);
+                        try { if (slot.Cpu.IsValueCreated) slot.Cpu.Value.Dispose(); } catch { }
+                        slot.Cpu = new Lazy<InferenceSession>(slot.CpuFactory);
+                        Interlocked.Exchange(ref slot.CpuWarmStarted, 0);
+                        evicted++;
+                    }
+                }
+                continue;
+            }
             if (graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx")
                 continue;
             lock (slot.Gate)
@@ -1942,6 +2024,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref disposed, 1);
         idleEvictionTimer.Dispose();
         stopping.Cancel();
         probes.CompleteAdding();
@@ -1951,6 +2034,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         {
             lock (slot.Gate)
             {
+                Volatile.Write(ref slot.CpuReady, 0);
                 DisposeIoBinding(slot);
                 slot.Active?.Dispose();
                 if (slot.Cpu.IsValueCreated) slot.Cpu.Value.Dispose();
