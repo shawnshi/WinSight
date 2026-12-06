@@ -154,7 +154,9 @@ internal sealed class PathSearchIndex
             string normDir = dirId >= 0 ? NormalizeLowerCached(dir) : "";
             string normPath = normDir.Length == 0
                 ? normFileName
-                : string.Concat(normDir, "\\", normFileName);
+                : Path.EndsInDirectorySeparator(normDir)
+                    ? string.Concat(normDir, normFileName)
+                    : string.Concat(normDir, "\\", normFileName);
             fileEntries[fIdx] = new FileEntry(f, fileName, normFileName, normStem, normPath, dirId);
             idToIdx[f.Id] = fIdx;
             fIdx++;
@@ -397,8 +399,8 @@ internal sealed class PathSearchIndex
                 // Verify at least one scoped file sits in or below this directory and compute exact max mtime.
                 double bestMtime = double.MinValue;
                 bool any = false;
-                var dirSlash = d.Dir + Path.DirectorySeparatorChar;
-                var dirAlt = d.Dir + Path.AltDirectorySeparatorChar;
+                var dirSlash = Path.EndsInDirectorySeparator(d.Dir) ? d.Dir : d.Dir + Path.DirectorySeparatorChar;
+                var dirAlt = d.Dir.EndsWith(Path.AltDirectorySeparatorChar) ? d.Dir : d.Dir + Path.AltDirectorySeparatorChar;
                 for (int i = 0; i < d.DirectFileCount; i++)
                 {
                     var fe = files[dirDirectFileIndices[d.DirectFileStart + i]];
@@ -408,16 +410,13 @@ internal sealed class PathSearchIndex
                         if (fe.File.ModifiedTime > bestMtime) bestMtime = fe.File.ModifiedTime;
                     }
                 }
-                if (!any)
+                foreach (var sf in scopedFiles.Values)
                 {
-                    foreach (var sf in scopedFiles.Values)
+                    if (sf.Path.StartsWith(dirSlash, StringComparison.OrdinalIgnoreCase)
+                        || sf.Path.StartsWith(dirAlt, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (sf.Path.StartsWith(dirSlash, StringComparison.OrdinalIgnoreCase)
-                            || sf.Path.StartsWith(dirAlt, StringComparison.OrdinalIgnoreCase))
-                        {
-                            any = true;
-                            if (sf.ModifiedTime > bestMtime) bestMtime = sf.ModifiedTime;
-                        }
+                        any = true;
+                        if (sf.ModifiedTime > bestMtime) bestMtime = sf.ModifiedTime;
                     }
                 }
                 if (!any) return false;
@@ -466,6 +465,54 @@ internal sealed class PathSearchIndex
         return matched;
     }
 
+    internal IReadOnlyDictionary<long, IndexedFile> FilterScope(
+        IReadOnlyDictionary<long, IndexedFile> authorizedFiles,
+        bool allAuthorized,
+        string? kind,
+        string? root)
+    {
+        if (kind is null && root is null)
+            return authorizedFiles;
+
+        if (root is null)
+        {
+            var kindFiltered = new Dictionary<long, IndexedFile>(Math.Min(authorizedFiles.Count, 256));
+            foreach (var f in authorizedFiles.Values)
+            {
+                if (f.Kind == kind)
+                    kindFiltered[f.Id] = f;
+            }
+            return kindFiltered;
+        }
+
+        string normRootForward = root.Replace('\\', '/').TrimEnd('/');
+        string normRootBack = normRootForward.Replace('/', '\\');
+        string slashFwd = normRootForward + "/";
+        string slashBack = normRootBack + "\\";
+
+        var result = new Dictionary<long, IndexedFile>(Math.Min(authorizedFiles.Count, 256));
+        for (int dIdx = 0; dIdx < dirs.Length; dIdx++)
+        {
+            ref readonly var d = ref dirs[dIdx];
+            if (d.DirectFileCount == 0) continue;
+            string dir = d.Dir;
+            bool dirMatch = dir.Equals(normRootBack, StringComparison.OrdinalIgnoreCase)
+                || dir.Equals(normRootForward, StringComparison.OrdinalIgnoreCase)
+                || dir.StartsWith(slashBack, StringComparison.OrdinalIgnoreCase)
+                || dir.StartsWith(slashFwd, StringComparison.OrdinalIgnoreCase);
+            if (!dirMatch) continue;
+
+            for (int j = 0; j < d.DirectFileCount; j++)
+            {
+                ref readonly var fe = ref files[dirDirectFileIndices[d.DirectFileStart + j]];
+                if (kind is not null && fe.File.Kind != kind) continue;
+                if (!allAuthorized && !authorizedFiles.ContainsKey(fe.File.Id)) continue;
+                result[fe.File.Id] = fe.File;
+            }
+        }
+        return result;
+    }
+
     internal void QueryFilenamesAndFolders(
         IReadOnlyDictionary<long, IndexedFile> scopedFiles,
         bool isFullScope,
@@ -510,11 +557,6 @@ internal sealed class PathSearchIndex
         // 1. Directory matches (deduplicated once per directory instead of per file)
         var dirMatchedMap = new Dictionary<int, (int Tier, int DirLength)>();
         int[]? dirCandidates = IntersectTerms(lowerTerms, dirPostings);
-        if (dirCandidates is null && normPlanLower.Length > 0)
-        {
-            // Also check normPlanLower if terms missed due to phrase boundary
-            dirCandidates = TryPickBestKeyForTerm(normPlanLower, dirPostings, out var pList) ? pList : null;
-        }
 
         void EvalDirMatch(int dIdx)
         {

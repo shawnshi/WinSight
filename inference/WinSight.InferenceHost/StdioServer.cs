@@ -21,6 +21,7 @@ internal static class StdioServer
         private readonly MemoryMappedFile mmf;
         private readonly MemoryMappedViewAccessor accessor;
         private readonly object writeSync = new();
+        private int refCount = 1;
         private bool disposed;
 
         internal int SlotCount { get; }
@@ -64,6 +65,27 @@ internal static class StdioServer
             }
         }
 
+        internal bool TryAddRef()
+        {
+            lock (writeSync)
+            {
+                if (disposed || refCount <= 0) return false;
+                refCount++;
+                return true;
+            }
+        }
+
+        internal void Release()
+        {
+            lock (writeSync)
+            {
+                if (refCount <= 0 || --refCount > 0) return;
+                disposed = true;
+                accessor.Dispose();
+                mmf.Dispose();
+            }
+        }
+
         internal void WriteSlot(int slot, byte[] buffer, int byteCount)
         {
             if (slot < 0 || slot >= SlotCount) throw new ArgumentException($"Invalid shm_slot {slot}.");
@@ -81,8 +103,12 @@ internal static class StdioServer
             {
                 if (disposed) return;
                 disposed = true;
-                accessor.Dispose();
-                mmf.Dispose();
+                if (refCount > 0) refCount--;
+                if (refCount == 0)
+                {
+                    accessor.Dispose();
+                    mmf.Dispose();
+                }
             }
         }
     }
@@ -122,7 +148,16 @@ internal static class StdioServer
                         engine.BeginBulkWork(bulkCount);
                         try
                         {
-                            EmbedBatch(engine, req, work.Id, work.Op, shm, fastInteractiveLane: false);
+                            var activeShm = Volatile.Read(ref shm);
+                            if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
+                            try
+                            {
+                                EmbedBatch(engine, req, work.Id, work.Op, activeShm, fastInteractiveLane: false);
+                            }
+                            finally
+                            {
+                                activeShm?.Release();
+                            }
                         }
                         finally
                         {
@@ -130,7 +165,7 @@ internal static class StdioServer
                         }
                     }
                 }
-                catch (Exception error) when (error is JsonException or ArgumentException)
+                catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                 {
                     Emit(new { id = work.Id, ok = false, error = error.Message });
                 }
@@ -147,9 +182,18 @@ internal static class StdioServer
             {
                 try
                 {
-                    EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", shm, fastInteractiveLane: true);
+                    var activeShm = Volatile.Read(ref shm);
+                    if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
+                    try
+                    {
+                        EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", activeShm, fastInteractiveLane: true);
+                    }
+                    finally
+                    {
+                        activeShm?.Release();
+                    }
                 }
-                catch (Exception error) when (error is JsonException or ArgumentException)
+                catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                 {
                     Emit(new { id = work.Id, ok = false, error = error.Message });
                 }
@@ -216,7 +260,7 @@ internal static class StdioServer
                                 throw new ArgumentException("Missing integer slot_bytes");
                             var nextShm = ShmRing.Open(shmNameEl.GetString()!, slotCount, slotBytes);
                             var prevShm = Interlocked.Exchange(ref shm, nextShm);
-                            prevShm?.Dispose();
+                            prevShm?.Release();
                             Emit(new { id, ok = true, shm_v1 = true });
                             break;
                         case "trim":
@@ -576,9 +620,7 @@ internal static class StdioServer
             return engine.EmbedFeatures(features, "image");
         }
         var audio = MediaPreprocessor.LoadAudio(input);
-        var rows = engine.EncodeAudio(audio.Features, audio.Mask, audio.FrameCount);
-        // Encoder rows are not sentence vectors; every modality passes through the shared text graph.
-        return engine.EmbedFeatures(rows, "audio");
+        return engine.EmbedAudio(audio.Features, audio.Mask, audio.FrameCount);
     }
 
     private static (bool HasLine, bool Oversized) ReadLine(Stream input, byte[] chunk, ref int pos, ref int avail, MemoryStream buffer)

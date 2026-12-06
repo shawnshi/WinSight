@@ -115,7 +115,9 @@ internal static class EpPlacementPolicy
             <= 4 => 4,
             <= 8 => 8,
             <= 16 => 16,
-            _ => 32
+            <= 32 => 32,
+            <= 64 => 64,
+            _ => count
         };
         return Math.Min(bucket, maxBatchSize);
     }

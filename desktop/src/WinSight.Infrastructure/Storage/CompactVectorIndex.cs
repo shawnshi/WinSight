@@ -46,6 +46,13 @@ internal sealed unsafe class CompactVectorIndex
     private const int VecBinVersionLegacy = 1;
     private const int PackedMetaStride = 32;
 
+    internal readonly record struct DeltaVectorRecord(long SegmentId, long FileId, ulong UnitHash, float Scale, string Channel, sbyte[] Quantized);
+    private const uint DeltaMagic = 0x44565357; // "WSVD"
+    private const int DeltaVersion = 1;
+    private const int DeltaHeaderBytes = 24;
+    private const uint DeltaBatchMagic = 0x54425357; // "WSBT"
+    private const int MaxDeltaPayloadBytes = 64 << 20;
+
     internal sealed class MmapVectorStore : IDisposable
     {
         private readonly object sync = new();
@@ -95,7 +102,7 @@ internal sealed unsafe class CompactVectorIndex
         }
 
         internal static MmapVectorStore Open(string path, int vectorCount, int storedDimension, long metaOffset, long vectorsOffset,
-            long binaryOffset = 0, long ivfOffset = 0, int ivfClusterCount = 0)
+            long binaryOffset = 0, long ivfOffset = 0, int ivfClusterCount = 0, long requiredFileBytes = 0)
         {
             var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             MemoryMappedFile? mmf = null;
@@ -106,6 +113,8 @@ internal sealed unsafe class CompactVectorIndex
             {
                 mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
                 accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                if (requiredFileBytes > 0 && accessor.Capacity < requiredFileBytes)
+                    throw new InvalidDataException("Mapped .vecbin file is smaller than required header bounds.");
                 accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
                 acquired = true;
                 return new MmapVectorStore(mmf, accessor, ptr, vectorCount, storedDimension, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount);
@@ -446,6 +455,14 @@ internal sealed unsafe class CompactVectorIndex
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetFirstSlotForFile(long fileId) =>
+        fileSlotHead is { } h && h.TryGetValue(fileId, out int head) ? head : -1;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int GetNextSlot(int globalIndex) =>
+        slotNextChunks![globalIndex / ChunkCapacity][globalIndex % ChunkCapacity];
+
     internal void UpdateAnchorMeta(int globalIndex, ulong unitHash, byte channelId)
     {
         if (globalIndex < mmapCount)
@@ -545,10 +562,14 @@ internal sealed unsafe class CompactVectorIndex
         fileIdByPath[header.Path] = header.Id;
     }
 
-    internal bool NeedsCompaction => tombstones > 4096 && tombstones * 4 > count;
+    internal bool CanCompactInMemory => mmapStore is null || mmapStore.StoredDimension == Dimension;
+    internal bool NeedsCompaction => tombstones > 4096 && tombstones * 4 > count && CanCompactInMemory;
+    internal bool NeedsFullRebuild => tombstones > 4096 && tombstones * 4 > count && !CanCompactInMemory;
 
     internal CompactVectorIndex Compact()
     {
+        if (!CanCompactInMemory)
+            throw new InvalidOperationException("Cannot compact MRL-256 mmap vectors into 768-d delta chunks; rebuild from SQLite.");
         var fresh = new CompactVectorIndex(new Dictionary<long, IndexedFile>(files));
         foreach (var ch in channels) fresh.InternChannel(ch);
         if (mmapStore is not null)
@@ -674,159 +695,168 @@ internal sealed unsafe class CompactVectorIndex
             // v2/v3 header adds binaryOffset (8) + ivfOffset (8) + ivfClusterCount (4) = 20 bytes after channels.
             long headerSize = 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + profBytes.Length + 4 + fpBytes.Length + 20;
             long channelsBytes = chBytes.Sum(b => 4L + b.Length);
-            long metaOffset = (headerSize + channelsBytes + 63L) & ~63L;
-            long metaBytes = (long)index.Count * PackedMetaStride;
-            long vectorsOffset = (metaOffset + metaBytes + 63L) & ~63L;
-            long binaryOffset = (vectorsOffset + (long)index.Count * storedDim + 63L) & ~63L;
-            long binaryBytes = (long)index.Count * BinaryByteCount;
-
-            int ivfClusterCount = index.Count >= IvfVectorThreshold
-                ? Math.Clamp((int)Math.Sqrt(index.Count), 128, 1024)
-                : 0;
-            long ivfOffset = ivfClusterCount > 0 ? ((binaryOffset + binaryBytes + 63L) & ~63L) : 0L;
-
-            long totalFileSize;
-            if (ivfClusterCount > 0)
+            checked
             {
-                long ivfOffsetsOffset = (ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L;
-                long ivfSlotsOffset = (ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L;
-                long ivfClusterBinOffset = (ivfSlotsOffset + (long)index.Count * sizeof(int) + 63L) & ~63L;
-                totalFileSize = ivfClusterBinOffset + binaryBytes;
-            }
-            else
-            {
-                totalFileSize = binaryOffset + binaryBytes;
-            }
+                long metaOffset = (headerSize + channelsBytes + 63L) & ~63L;
+                long metaBytes = (long)index.Count * PackedMetaStride;
+                long vectorsOffset = (metaOffset + metaBytes + 63L) & ~63L;
+                long binaryOffset = (vectorsOffset + (long)index.Count * storedDim + 63L) & ~63L;
+                long binaryBytes = (long)index.Count * BinaryByteCount;
 
-            // Build binary matrix once from the full 768d vectors so Stage-1 Hamming keeps full dimensionality.
-            var binaryMatrix = new ulong[(long)index.Count * BinaryWords];
-            sbyte[]? mrlPacked = storedDim == MrlDimension ? new sbyte[(long)index.Count * MrlDimension] : null;
-            float[]? mrlScales = storedDim == MrlDimension ? new float[index.Count] : null;
+                int ivfClusterCount = index.Count >= IvfVectorThreshold
+                    ? Math.Clamp((int)Math.Sqrt(index.Count), 128, 1024)
+                    : 0;
+                long ivfOffset = ivfClusterCount > 0 ? ((binaryOffset + binaryBytes + 63L) & ~63L) : 0L;
 
-            for (int c = 0; c < index.vectorChunks.Count; c++)
-            {
-                var (vecs, metas, len) = index.GetDeltaChunk(c);
-                int baseIdx = c * ChunkCapacity;
-                for (int i = 0; i < len; i++)
+                long totalFileSize;
+                if (ivfClusterCount > 0)
                 {
-                    var fullSpan = vecs.AsSpan(i * Dimension, Dimension);
-                    PackBinarySbytes(fullSpan, binaryMatrix.AsSpan((baseIdx + i) * BinaryWords, BinaryWords));
-                    if (mrlPacked is not null && mrlScales is not null)
-                    {
-                        int gIdx = baseIdx + i;
-                        QuantizeMrl256Prefix(fullSpan, metas[i].Scale, mrlPacked.AsSpan(gIdx * MrlDimension, MrlDimension), out mrlScales[gIdx]);
-                    }
-                }
-            }
-
-            float[]? centroids = null;
-            int[]? clusterOffsets = null;
-            int[]? clusterSlots = null;
-            if (ivfClusterCount > 0)
-            {
-                BuildCoarseIvf(index, binaryMatrix, ivfClusterCount, storedDim, mrlPacked, mrlScales, out centroids, out clusterOffsets, out clusterSlots);
-            }
-
-            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
-            using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
-            {
-                bw.Write(VecBinMagic);
-                bw.Write(version);
-                bw.Write(storedDim);
-                bw.Write(index.Count);
-                bw.Write(chBytes.Length);
-                bw.Write(metaOffset);
-                bw.Write(vectorsOffset);
-                bw.Write(profBytes.Length);
-                bw.Write(profBytes);
-                bw.Write(fpBytes.Length);
-                bw.Write(fpBytes);
-                foreach (var cb in chBytes)
-                {
-                    bw.Write(cb.Length);
-                    bw.Write(cb);
-                }
-                bw.Write(binaryOffset);
-                bw.Write(ivfOffset);
-                bw.Write(ivfClusterCount);
-                while (fs.Position < metaOffset) bw.Write((byte)0);
-
-                Span<byte> metaBuf = stackalloc byte[PackedMetaStride];
-                for (int c = 0; c < index.metaChunks.Count; c++)
-                {
-                    var (_, metas, len) = index.GetDeltaChunk(c);
-                    int baseIdx = c * ChunkCapacity;
-                    for (int i = 0; i < len; i++)
-                    {
-                        ref readonly var m = ref metas[i];
-                        float scaleToWrite = mrlScales is not null ? mrlScales[baseIdx + i] : m.Scale;
-                        metaBuf.Clear();
-                        BinaryPrimitives.WriteInt64LittleEndian(metaBuf, m.SegmentId);
-                        BinaryPrimitives.WriteInt64LittleEndian(metaBuf[8..], m.FileId);
-                        BinaryPrimitives.WriteUInt64LittleEndian(metaBuf[16..], m.UnitHash);
-                        BinaryPrimitives.WriteSingleLittleEndian(metaBuf[24..], scaleToWrite);
-                        metaBuf[28] = m.ChannelId;
-                        fs.Write(metaBuf);
-                    }
-                }
-                while (fs.Position < vectorsOffset) bw.Write((byte)0);
-
-                if (mrlPacked is not null)
-                {
-                    fs.Write(MemoryMarshal.AsBytes(mrlPacked.AsSpan()));
+                    long ivfOffsetsOffset = (ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L;
+                    long ivfSlotsOffset = (ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L;
+                    long ivfClusterBinOffset = (ivfSlotsOffset + (long)index.Count * sizeof(int) + 63L) & ~63L;
+                    totalFileSize = ivfClusterBinOffset + binaryBytes;
                 }
                 else
                 {
-                    for (int c = 0; c < index.vectorChunks.Count; c++)
-                    {
-                        var (vecs, _, len) = index.GetDeltaChunk(c);
-                        fs.Write(MemoryMarshal.AsBytes(vecs.AsSpan(0, len * Dimension)));
-                    }
+                    totalFileSize = binaryOffset + binaryBytes;
                 }
-                while (fs.Position < binaryOffset) bw.Write((byte)0);
 
-                fs.Write(MemoryMarshal.AsBytes(binaryMatrix.AsSpan()));
+                if ((long)index.Count * BinaryWords > Array.MaxLength)
+                    return false;
+                if (storedDim == MrlDimension && (long)index.Count * MrlDimension > Array.MaxLength)
+                    return false;
 
-                if (ivfClusterCount > 0 && centroids is not null && clusterOffsets is not null && clusterSlots is not null)
+                // Build binary matrix once from the full 768d vectors so Stage-1 Hamming keeps full dimensionality.
+                var binaryMatrix = new ulong[(long)index.Count * BinaryWords];
+                sbyte[]? mrlPacked = storedDim == MrlDimension ? new sbyte[(long)index.Count * MrlDimension] : null;
+                float[]? mrlScales = storedDim == MrlDimension ? new float[index.Count] : null;
+
+                for (int c = 0; c < index.vectorChunks.Count; c++)
                 {
-                    while (fs.Position < ivfOffset) bw.Write((byte)0);
-                    fs.Write(MemoryMarshal.AsBytes(centroids.AsSpan()));
-
-                    long ivfOffsetsOffset = (ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L;
-                    while (fs.Position < ivfOffsetsOffset) bw.Write((byte)0);
-                    fs.Write(MemoryMarshal.AsBytes(clusterOffsets.AsSpan()));
-
-                    long ivfSlotsOffset = (ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L;
-                    while (fs.Position < ivfSlotsOffset) bw.Write((byte)0);
-                    fs.Write(MemoryMarshal.AsBytes(clusterSlots.AsSpan()));
-
-                    long ivfClusterBinOffset = (ivfSlotsOffset + (long)index.Count * sizeof(int) + 63L) & ~63L;
-                    while (fs.Position < ivfClusterBinOffset) bw.Write((byte)0);
-                    var packedBinBuf = new byte[Math.Min(index.Count, 4096) * BinaryByteCount];
-                    int bufCursor = 0;
-                    for (int i = 0; i < clusterSlots.Length; i++)
+                    var (vecs, metas, len) = index.GetDeltaChunk(c);
+                    int baseIdx = c * ChunkCapacity;
+                    for (int i = 0; i < len; i++)
                     {
-                        int slot = clusterSlots[i];
-                        MemoryMarshal.AsBytes(binaryMatrix.AsSpan(slot * BinaryWords, BinaryWords))
-                            .CopyTo(packedBinBuf.AsSpan(bufCursor * BinaryByteCount, BinaryByteCount));
-                        bufCursor++;
-                        if (bufCursor == 4096 || i == clusterSlots.Length - 1)
+                        var fullSpan = vecs.AsSpan(i * Dimension, Dimension);
+                        PackBinarySbytes(fullSpan, binaryMatrix.AsSpan((baseIdx + i) * BinaryWords, BinaryWords));
+                        if (mrlPacked is not null && mrlScales is not null)
                         {
-                            fs.Write(packedBinBuf, 0, bufCursor * BinaryByteCount);
-                            bufCursor = 0;
+                            int gIdx = baseIdx + i;
+                            QuantizeMrl256Prefix(fullSpan, metas[i].Scale, mrlPacked.AsSpan(gIdx * MrlDimension, MrlDimension), out mrlScales[gIdx]);
                         }
                     }
                 }
-                fs.Flush();
-            }
 
-            if (new FileInfo(tmp).Length != totalFileSize)
-            {
-                try { File.Delete(tmp); } catch { }
-                return false;
+                float[]? centroids = null;
+                int[]? clusterOffsets = null;
+                int[]? clusterSlots = null;
+                if (ivfClusterCount > 0)
+                {
+                    BuildCoarseIvf(index, binaryMatrix, ivfClusterCount, storedDim, mrlPacked, mrlScales, out centroids, out clusterOffsets, out clusterSlots);
+                }
+
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+                using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write(VecBinMagic);
+                    bw.Write(version);
+                    bw.Write(storedDim);
+                    bw.Write(index.Count);
+                    bw.Write(chBytes.Length);
+                    bw.Write(metaOffset);
+                    bw.Write(vectorsOffset);
+                    bw.Write(profBytes.Length);
+                    bw.Write(profBytes);
+                    bw.Write(fpBytes.Length);
+                    bw.Write(fpBytes);
+                    foreach (var cb in chBytes)
+                    {
+                        bw.Write(cb.Length);
+                        bw.Write(cb);
+                    }
+                    bw.Write(binaryOffset);
+                    bw.Write(ivfOffset);
+                    bw.Write(ivfClusterCount);
+                    while (fs.Position < metaOffset) bw.Write((byte)0);
+
+                    Span<byte> metaBuf = stackalloc byte[PackedMetaStride];
+                    for (int c = 0; c < index.metaChunks.Count; c++)
+                    {
+                        var (_, metas, len) = index.GetDeltaChunk(c);
+                        int baseIdx = c * ChunkCapacity;
+                        for (int i = 0; i < len; i++)
+                        {
+                            ref readonly var m = ref metas[i];
+                            float scaleToWrite = mrlScales is not null ? mrlScales[baseIdx + i] : m.Scale;
+                            metaBuf.Clear();
+                            BinaryPrimitives.WriteInt64LittleEndian(metaBuf, m.SegmentId);
+                            BinaryPrimitives.WriteInt64LittleEndian(metaBuf[8..], m.FileId);
+                            BinaryPrimitives.WriteUInt64LittleEndian(metaBuf[16..], m.UnitHash);
+                            BinaryPrimitives.WriteSingleLittleEndian(metaBuf[24..], scaleToWrite);
+                            metaBuf[28] = m.ChannelId;
+                            fs.Write(metaBuf);
+                        }
+                    }
+                    while (fs.Position < vectorsOffset) bw.Write((byte)0);
+
+                    if (mrlPacked is not null)
+                    {
+                        fs.Write(MemoryMarshal.AsBytes(mrlPacked.AsSpan()));
+                    }
+                    else
+                    {
+                        for (int c = 0; c < index.vectorChunks.Count; c++)
+                        {
+                            var (vecs, _, len) = index.GetDeltaChunk(c);
+                            fs.Write(MemoryMarshal.AsBytes(vecs.AsSpan(0, len * Dimension)));
+                        }
+                    }
+                    while (fs.Position < binaryOffset) bw.Write((byte)0);
+
+                    fs.Write(MemoryMarshal.AsBytes(binaryMatrix.AsSpan()));
+
+                    if (ivfClusterCount > 0 && centroids is not null && clusterOffsets is not null && clusterSlots is not null)
+                    {
+                        while (fs.Position < ivfOffset) bw.Write((byte)0);
+                        fs.Write(MemoryMarshal.AsBytes(centroids.AsSpan()));
+
+                        long ivfOffsetsOffset = (ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L;
+                        while (fs.Position < ivfOffsetsOffset) bw.Write((byte)0);
+                        fs.Write(MemoryMarshal.AsBytes(clusterOffsets.AsSpan()));
+
+                        long ivfSlotsOffset = (ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L;
+                        while (fs.Position < ivfSlotsOffset) bw.Write((byte)0);
+                        fs.Write(MemoryMarshal.AsBytes(clusterSlots.AsSpan()));
+
+                        long ivfClusterBinOffset = (ivfSlotsOffset + (long)index.Count * sizeof(int) + 63L) & ~63L;
+                        while (fs.Position < ivfClusterBinOffset) bw.Write((byte)0);
+                        var packedBinBuf = new byte[Math.Min(index.Count, 4096) * BinaryByteCount];
+                        int bufCursor = 0;
+                        for (int i = 0; i < clusterSlots.Length; i++)
+                        {
+                            int slot = clusterSlots[i];
+                            MemoryMarshal.AsBytes(binaryMatrix.AsSpan(slot * BinaryWords, BinaryWords))
+                                .CopyTo(packedBinBuf.AsSpan(bufCursor * BinaryByteCount, BinaryByteCount));
+                            bufCursor++;
+                            if (bufCursor == 4096 || i == clusterSlots.Length - 1)
+                            {
+                                fs.Write(packedBinBuf, 0, bufCursor * BinaryByteCount);
+                                bufCursor = 0;
+                            }
+                        }
+                    }
+                    fs.Flush();
+                }
+
+                if (new FileInfo(tmp).Length != totalFileSize)
+                {
+                    try { File.Delete(tmp); } catch { }
+                    return false;
+                }
+                File.Move(tmp, path, overwrite: true);
+                try { if (File.Exists(path + ".delta")) File.Delete(path + ".delta"); } catch { }
+                return true;
             }
-            File.Move(tmp, path, overwrite: true);
-            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
@@ -1061,8 +1091,8 @@ internal sealed unsafe class CompactVectorIndex
             long vectorsOffset = br.ReadInt64();
             if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
                 return false;
-            long minVecOff = metaOffset + (long)count * PackedMetaStride;
-            long expectedSize = vectorsOffset + (long)count * storedDim;
+            long minVecOff = checked(metaOffset + (long)count * PackedMetaStride);
+            long expectedSize = checked(vectorsOffset + (long)count * storedDim);
             if (vectorsOffset < minVecOff || fileLen < expectedSize)
                 return false;
 
@@ -1077,7 +1107,7 @@ internal sealed unsafe class CompactVectorIndex
             info = new VecBinHeaderInfo(version, storedDim, count, profileId, fingerprint, fileLen);
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException or OverflowException)
         {
             return false;
         }
@@ -1311,6 +1341,7 @@ internal sealed unsafe class CompactVectorIndex
             long metaOffset, vectorsOffset;
             long binaryOffset = 0, ivfOffset = 0;
             int ivfClusterCount = 0;
+            long requiredFileBytes;
             var channels = new List<string>();
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
@@ -1331,10 +1362,11 @@ internal sealed unsafe class CompactVectorIndex
                 vectorsOffset = br.ReadInt64();
                 if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
                     return false;
-                long minVecOff = metaOffset + (long)count * PackedMetaStride;
-                long expectedSize = vectorsOffset + (long)count * storedDim;
+                long minVecOff = checked(metaOffset + (long)count * PackedMetaStride);
+                long expectedSize = checked(vectorsOffset + (long)count * storedDim);
                 if (vectorsOffset < minVecOff || fileLen < expectedSize)
                     return false;
+                requiredFileBytes = expectedSize;
 
                 int profLen = br.ReadInt32();
                 if (profLen is <= 0 or > 1024) return false;
@@ -1359,24 +1391,57 @@ internal sealed unsafe class CompactVectorIndex
                     binaryOffset = br.ReadInt64();
                     ivfOffset = br.ReadInt64();
                     ivfClusterCount = br.ReadInt32();
-                    long minBinOff = (vectorsOffset + (long)count * storedDim + 63L) & ~63L;
-                    if (binaryOffset < minBinOff || (binaryOffset & 63) != 0 || fileLen < binaryOffset + (long)count * BinaryByteCount)
+                    long minBinOff = checked((vectorsOffset + (long)count * storedDim + 63L) & ~63L);
+                    long binEnd = checked(binaryOffset + (long)count * BinaryByteCount);
+                    if (binaryOffset < minBinOff || (binaryOffset & 63) != 0 || fileLen < binEnd)
+                        return false;
+                    requiredFileBytes = Math.Max(requiredFileBytes, binEnd);
+                    if (ivfClusterCount < 0 || ivfClusterCount > count)
                         return false;
                     if (ivfClusterCount > 0)
                     {
-                        if (ivfOffset < binaryOffset + (long)count * BinaryByteCount || (ivfOffset & 63) != 0)
+                        if (ivfOffset < binEnd || (ivfOffset & 63) != 0)
                             return false;
-                        long ivfOffsetsOffset = (ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L;
-                        long ivfSlotsOffset = (ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L;
-                        long ivfClusterBinOffset = (ivfSlotsOffset + (long)count * sizeof(int) + 63L) & ~63L;
-                        if (fileLen < ivfClusterBinOffset + (long)count * BinaryByteCount)
+                        long ivfOffsetsOffset = checked((ivfOffset + (long)ivfClusterCount * storedDim * sizeof(float) + 63L) & ~63L);
+                        long ivfSlotsOffset = checked((ivfOffsetsOffset + (long)(ivfClusterCount + 1) * sizeof(int) + 63L) & ~63L);
+                        long ivfClusterBinOffset = checked((ivfSlotsOffset + (long)count * sizeof(int) + 63L) & ~63L);
+                        long ivfEnd = checked(ivfClusterBinOffset + (long)count * BinaryByteCount);
+                        if (fileLen < ivfEnd)
                             return false;
+                        requiredFileBytes = Math.Max(requiredFileBytes, ivfEnd);
                     }
                 }
                 if (fs.Position > metaOffset) return false;
             }
 
-            store = MmapVectorStore.Open(path, count, storedDim, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount);
+            store = MmapVectorStore.Open(path, count, storedDim, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount, requiredFileBytes);
+            if (store.HasIvf)
+            {
+                if (store.GetIvfClusterStart(0) != 0 || store.GetIvfClusterEnd(ivfClusterCount - 1) != count)
+                {
+                    store.Release();
+                    return false;
+                }
+                for (int c = 0; c < ivfClusterCount; c++)
+                {
+                    int s = store.GetIvfClusterStart(c);
+                    int e = store.GetIvfClusterEnd(c);
+                    if (s < 0 || s > e || e > count)
+                    {
+                        store.Release();
+                        return false;
+                    }
+                }
+                for (int pos = 0; pos < count; pos++)
+                {
+                    int g = store.GetIvfSlotGlobalIndex(pos);
+                    if ((uint)g >= (uint)count)
+                    {
+                        store.Release();
+                        return false;
+                    }
+                }
+            }
             var fileIdByPath = new Dictionary<string, long>(files.Count, StringComparer.Ordinal);
             foreach (var kv in files) fileIdByPath[kv.Value.Path] = kv.Key;
             var channelIds = new Dictionary<string, byte>(channels.Count, StringComparer.Ordinal);
@@ -1386,9 +1451,352 @@ internal sealed unsafe class CompactVectorIndex
             store = null;
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException or OverflowException)
         {
             store?.Release();
+            return false;
+        }
+    }
+
+    private static ulong ComputeDeltaBaseHash(string profileId, string baseFingerprint)
+    {
+        ulong hash = 14695981039346656037UL;
+        static void Mix(ref ulong h, ReadOnlySpan<byte> bytes)
+        {
+            foreach (byte b in bytes)
+            {
+                h ^= b;
+                h *= 1099511628211UL;
+            }
+        }
+        byte[] pBytes = Encoding.UTF8.GetBytes(profileId);
+        byte[] fBytes = Encoding.UTF8.GetBytes(baseFingerprint);
+        Mix(ref hash, pBytes);
+        Mix(ref hash, [(byte)'|']);
+        Mix(ref hash, fBytes);
+        return hash;
+    }
+
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
+
+    private static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            uint c = i;
+            for (int b = 0; b < 8; b++)
+                c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        return table;
+    }
+
+    private static uint ComputeCrc32(ReadOnlySpan<byte> data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in data)
+            crc = Crc32Table[(crc ^ b) & 0xFFu] ^ (crc >> 8);
+        return ~crc;
+    }
+
+    private sealed record DeltaBatch(string TargetFingerprint, long[] DeletedFileIds, List<DeltaVectorRecord> Records);
+
+    private static bool TryReadDeltaFile(
+        string deltaPath,
+        string profileId,
+        string baseFingerprint,
+        out long validEndOffset,
+        out string? tailFingerprint,
+        out int totalOps,
+        List<DeltaBatch>? collectBatches = null)
+    {
+        validEndOffset = DeltaHeaderBytes;
+        tailFingerprint = baseFingerprint;
+        totalOps = 0;
+        if (!File.Exists(deltaPath)) return true;
+
+        try
+        {
+            using var fs = new FileStream(deltaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long len = fs.Length;
+            if (len < DeltaHeaderBytes) return false;
+
+            Span<byte> hdr = stackalloc byte[DeltaHeaderBytes];
+            if (!TryReadExactly(fs, hdr)) return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(hdr) != DeltaMagic) return false;
+            if (BinaryPrimitives.ReadInt32LittleEndian(hdr[4..]) != DeltaVersion) return false;
+            if (BinaryPrimitives.ReadInt32LittleEndian(hdr[8..]) != Dimension) return false;
+            ulong expectedHash = ComputeDeltaBaseHash(profileId, baseFingerprint);
+            if (BinaryPrimitives.ReadUInt64LittleEndian(hdr[16..]) != expectedHash) return false;
+
+            Span<byte> frameHdr = stackalloc byte[12];
+            while (fs.Position + 12 <= len)
+            {
+                long frameStart = fs.Position;
+                if (!TryReadExactly(fs, frameHdr)) break;
+                if (BinaryPrimitives.ReadUInt32LittleEndian(frameHdr) != DeltaBatchMagic) break;
+                int payloadLen = BinaryPrimitives.ReadInt32LittleEndian(frameHdr[4..]);
+                uint expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(frameHdr[8..]);
+                if (payloadLen <= 0 || payloadLen > MaxDeltaPayloadBytes || frameStart + 12L + payloadLen > len)
+                    break;
+
+                byte[] payload = ArrayPool<byte>.Shared.Rent(payloadLen);
+                try
+                {
+                    if (!TryReadExactly(fs, payload.AsSpan(0, payloadLen))) break;
+                    if (ComputeCrc32(payload.AsSpan(0, payloadLen)) != expectedCrc) break;
+                    if (!TryDecodeDeltaPayload(payload.AsSpan(0, payloadLen), collectBatches is not null, out var decoded, out string? targetFp, out int ops))
+                        break;
+                    tailFingerprint = targetFp;
+                    totalOps += ops;
+                    validEndOffset = frameStart + 12L + payloadLen;
+                    if (collectBatches is not null && decoded is not null)
+                        collectBatches.Add(decoded);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(payload);
+                }
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadExactly(Stream stream, Span<byte> buffer)
+    {
+        int readTotal = 0;
+        while (readTotal < buffer.Length)
+        {
+            int n = stream.Read(buffer[readTotal..]);
+            if (n <= 0) return false;
+            readTotal += n;
+        }
+        return true;
+    }
+
+    private static bool TryDecodeDeltaPayload(
+        ReadOnlySpan<byte> payload,
+        bool materializeRecords,
+        out DeltaBatch? batch,
+        out string? targetFingerprint,
+        out int opCount)
+    {
+        batch = null;
+        targetFingerprint = null;
+        opCount = 0;
+        int pos = 0;
+        if (pos + 4 > payload.Length) return false;
+        int fpLen = BinaryPrimitives.ReadInt32LittleEndian(payload[pos..]); pos += 4;
+        if (fpLen <= 0 || fpLen > 4096 || pos + fpLen > payload.Length) return false;
+        targetFingerprint = Encoding.UTF8.GetString(payload.Slice(pos, fpLen)); pos += fpLen;
+
+        if (pos + 4 > payload.Length) return false;
+        int delCount = BinaryPrimitives.ReadInt32LittleEndian(payload[pos..]); pos += 4;
+        if (delCount < 0 || (long)delCount * 8L > payload.Length - pos) return false;
+        long[] deletedIds = materializeRecords && delCount > 0 ? new long[delCount] : Array.Empty<long>();
+        for (int i = 0; i < delCount; i++)
+        {
+            long fid = BinaryPrimitives.ReadInt64LittleEndian(payload[pos..]); pos += 8;
+            if (materializeRecords) deletedIds[i] = fid;
+        }
+
+        if (pos + 4 > payload.Length) return false;
+        int upsertCount = BinaryPrimitives.ReadInt32LittleEndian(payload[pos..]); pos += 4;
+        if (upsertCount < 0) return false;
+        var records = materializeRecords ? new List<DeltaVectorRecord>(upsertCount) : null;
+        for (int i = 0; i < upsertCount; i++)
+        {
+            if (pos + 28 > payload.Length) return false;
+            long segId = BinaryPrimitives.ReadInt64LittleEndian(payload[pos..]); pos += 8;
+            long fid = BinaryPrimitives.ReadInt64LittleEndian(payload[pos..]); pos += 8;
+            ulong unitHash = BinaryPrimitives.ReadUInt64LittleEndian(payload[pos..]); pos += 8;
+            float scale = BinaryPrimitives.ReadSingleLittleEndian(payload[pos..]); pos += 4;
+            int chLen = BinaryPrimitives.ReadInt32LittleEndian(payload[pos..]); pos += 4;
+            if (chLen is < 0 or > 1024 || pos + chLen + Dimension > payload.Length) return false;
+            string channel = chLen == 0 ? "text" : Encoding.UTF8.GetString(payload.Slice(pos, chLen));
+            pos += chLen;
+            if (materializeRecords)
+            {
+                var q = new sbyte[Dimension];
+                MemoryMarshal.Cast<byte, sbyte>(payload.Slice(pos, Dimension)).CopyTo(q);
+                records!.Add(new DeltaVectorRecord(segId, fid, unitHash, scale, channel, q));
+            }
+            pos += Dimension;
+        }
+        if (pos != payload.Length) return false;
+        opCount = delCount + upsertCount;
+        if (materializeRecords)
+            batch = new DeltaBatch(targetFingerprint, deletedIds, records!);
+        return true;
+    }
+
+    internal static bool TryInspectVecBinChain(
+        string vecBinPath,
+        string expectedProfileId,
+        out string baseFingerprint,
+        out string tailFingerprint,
+        out int deltaOps)
+    {
+        baseFingerprint = string.Empty;
+        tailFingerprint = string.Empty;
+        deltaOps = 0;
+        if (!TryInspectVecBinHeader(vecBinPath, out var baseHdr)) return false;
+        if (!string.Equals(baseHdr.ProfileId, expectedProfileId, StringComparison.Ordinal)) return false;
+        baseFingerprint = baseHdr.Fingerprint;
+        string deltaPath = vecBinPath + ".delta";
+        if (!File.Exists(deltaPath))
+        {
+            tailFingerprint = baseFingerprint;
+            return true;
+        }
+        if (!TryReadDeltaFile(deltaPath, expectedProfileId, baseFingerprint, out _, out var tailFp, out deltaOps) || tailFp is null)
+            return false;
+        tailFingerprint = tailFp;
+        return true;
+    }
+
+    internal static bool TryAppendVecBinDelta(
+        string vecBinPath,
+        string profileId,
+        string expectedPrevFingerprint,
+        string targetFingerprint,
+        IReadOnlyList<long> deletedFileIds,
+        IReadOnlyList<DeltaVectorRecord> upserts)
+    {
+        if (!TryInspectVecBinHeader(vecBinPath, out var baseHdr)) return false;
+        if (!string.Equals(baseHdr.ProfileId, profileId, StringComparison.Ordinal)) return false;
+        if (string.IsNullOrEmpty(targetFingerprint)) return false;
+
+        string deltaPath = vecBinPath + ".delta";
+        byte[] payload;
+        using (var ms = new MemoryStream(Math.Max(128, upserts.Count * (Dimension + 40))))
+        using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+        {
+            byte[] fpBytes = Encoding.UTF8.GetBytes(targetFingerprint);
+            bw.Write(fpBytes.Length);
+            bw.Write(fpBytes);
+            bw.Write(deletedFileIds.Count);
+            for (int i = 0; i < deletedFileIds.Count; i++) bw.Write(deletedFileIds[i]);
+            bw.Write(upserts.Count);
+            for (int i = 0; i < upserts.Count; i++)
+            {
+                var r = upserts[i];
+                if (r.Quantized.Length != Dimension) return false;
+                bw.Write(r.SegmentId);
+                bw.Write(r.FileId);
+                bw.Write(r.UnitHash);
+                bw.Write(r.Scale);
+                byte[] chBytes = Encoding.UTF8.GetBytes(r.Channel ?? "text");
+                bw.Write(chBytes.Length);
+                bw.Write(chBytes);
+                bw.Write(MemoryMarshal.AsBytes(r.Quantized.AsSpan()));
+            }
+            bw.Flush();
+            payload = ms.ToArray();
+        }
+        if (payload.Length == 0 || payload.Length > MaxDeltaPayloadBytes) return false;
+        uint crc = ComputeCrc32(payload);
+
+        try
+        {
+            using var fs = new FileStream(deltaPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+            long appendPos;
+            if (fs.Length == 0)
+            {
+                if (!string.Equals(baseHdr.Fingerprint, expectedPrevFingerprint, StringComparison.Ordinal))
+                    return false;
+                Span<byte> hdr = stackalloc byte[DeltaHeaderBytes];
+                hdr.Clear();
+                BinaryPrimitives.WriteUInt32LittleEndian(hdr, DeltaMagic);
+                BinaryPrimitives.WriteInt32LittleEndian(hdr[4..], DeltaVersion);
+                BinaryPrimitives.WriteInt32LittleEndian(hdr[8..], Dimension);
+                BinaryPrimitives.WriteUInt64LittleEndian(hdr[16..], ComputeDeltaBaseHash(profileId, baseHdr.Fingerprint));
+                fs.Write(hdr);
+                appendPos = DeltaHeaderBytes;
+            }
+            else
+            {
+                if (!TryReadDeltaFile(deltaPath, profileId, baseHdr.Fingerprint, out long validEnd, out string? tailFp, out _)
+                    || !string.Equals(tailFp, expectedPrevFingerprint, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                if (fs.Length != validEnd)
+                    fs.SetLength(validEnd);
+                fs.Position = validEnd;
+                appendPos = validEnd;
+            }
+
+            Span<byte> frameHdr = stackalloc byte[12];
+            BinaryPrimitives.WriteUInt32LittleEndian(frameHdr, DeltaBatchMagic);
+            BinaryPrimitives.WriteInt32LittleEndian(frameHdr[4..], payload.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(frameHdr[8..], crc);
+            fs.Position = appendPos;
+            fs.Write(frameHdr);
+            fs.Write(payload);
+            fs.Flush(flushToDisk: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryLoadVecBinWithDelta(
+        string path,
+        Dictionary<long, IndexedFile> files,
+        string expectedFingerprint,
+        string expectedProfileId,
+        out CompactVectorIndex? index,
+        out int deltaOpsReplayed)
+    {
+        index = null;
+        deltaOpsReplayed = 0;
+        if (TryLoadVecBin(path, files, expectedFingerprint, expectedProfileId, out var exact))
+        {
+            index = exact;
+            return true;
+        }
+
+        string deltaPath = path + ".delta";
+        if (!File.Exists(deltaPath)) return false;
+        if (!TryInspectVecBinHeader(path, out var baseHdr)) return false;
+        if (!string.Equals(baseHdr.ProfileId, expectedProfileId, StringComparison.Ordinal)) return false;
+
+        var batches = new List<DeltaBatch>();
+        if (!TryReadDeltaFile(deltaPath, expectedProfileId, baseHdr.Fingerprint, out _, out var tailFp, out int totalOps, batches))
+            return false;
+        if (batches.Count == 0 || !string.Equals(tailFp, expectedFingerprint, StringComparison.Ordinal))
+            return false;
+
+        if (!TryLoadVecBin(path, files, baseHdr.Fingerprint, expectedProfileId, out var baseIdx) || baseIdx is null)
+            return false;
+
+        try
+        {
+            foreach (var batch in batches)
+            {
+                foreach (var delFid in batch.DeletedFileIds)
+                    baseIdx.MarkFileRemoved(delFid);
+                foreach (var rec in batch.Records)
+                {
+                    byte chId = baseIdx.InternChannel(rec.Channel);
+                    baseIdx.Add(rec.SegmentId, rec.FileId, rec.UnitHash, chId, rec.Quantized, rec.Scale);
+                }
+            }
+            deltaOpsReplayed = totalOps;
+            index = baseIdx;
+            return true;
+        }
+        catch
+        {
+            baseIdx.ReleaseMmap();
             return false;
         }
     }
@@ -1411,6 +1819,23 @@ internal sealed unsafe class CompactVectorIndex
         }
         else if (blob.Length == VectorContract.Int8ByteCount)
         {
+            float rawScale = BinaryPrimitives.ReadSingleLittleEndian(blob.AsSpan(0, 4));
+            if (!float.IsFinite(rawScale) || rawScale <= 0f)
+                throw new InvalidDataException("Invalid vector quantization scale.");
+            var srcSbytes = MemoryMarshal.Cast<byte, sbyte>(blob.AsSpan(4, Dimension));
+            long qSqSum = 0;
+            for (int i = 0; i < Dimension; i++)
+            {
+                int q = srcSbytes[i];
+                qSqSum += q * q;
+            }
+            double normSq = qSqSum * ((double)rawScale * rawScale);
+            if (normSq is >= 0.90 and <= 1.10)
+            {
+                srcSbytes.CopyTo(dest);
+                scale = rawScale;
+                return;
+            }
             var decoded = VectorContract.DequantizeInt8(blob);
             decoded.CopyTo(scratch);
         }
@@ -1723,6 +2148,31 @@ internal sealed unsafe class CompactVectorIndex
             d1 = Vector512.Sum(a1) * ((double)s1Scale * queryScale);
             d2 = Vector512.Sum(a2) * ((double)s2Scale * queryScale);
             d3 = Vector512.Sum(a3) * ((double)s3Scale * queryScale);
+            return;
+        }
+        if (Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            ref sbyte r0 = ref MemoryMarshal.GetReference(v0);
+            ref sbyte r1 = ref MemoryMarshal.GetReference(v1);
+            ref sbyte r2 = ref MemoryMarshal.GetReference(v2);
+            ref sbyte r3 = ref MemoryMarshal.GetReference(v3);
+            ref short rq = ref MemoryMarshal.GetReference(qInt16);
+            var a0 = Vector256<int>.Zero;
+            var a1 = Vector256<int>.Zero;
+            var a2 = Vector256<int>.Zero;
+            var a3 = Vector256<int>.Zero;
+            for (nuint i = 0; i < dim; i += 16)
+            {
+                var q = Vector256.LoadUnsafe(ref rq, i);
+                a0 = Avx2.Add(a0, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref r0, i)), q));
+                a1 = Avx2.Add(a1, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref r1, i)), q));
+                a2 = Avx2.Add(a2, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref r2, i)), q));
+                a3 = Avx2.Add(a3, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.LoadUnsafe(ref r3, i)), q));
+            }
+            d0 = Vector256.Sum(a0) * ((double)s0Scale * queryScale);
+            d1 = Vector256.Sum(a1) * ((double)s1Scale * queryScale);
+            d2 = Vector256.Sum(a2) * ((double)s2Scale * queryScale);
+            d3 = Vector256.Sum(a3) * ((double)s3Scale * queryScale);
             return;
         }
         d0 = DotInt8PreQuantizedN(v0, s0Scale, qInt16, queryScale, dim);

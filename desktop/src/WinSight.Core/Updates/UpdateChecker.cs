@@ -25,29 +25,60 @@ public static class UpdateChecker
         {
             using var owned = handler is null ? CreateSafeHandler() : null;
             using var client = new HttpClient(handler ?? owned!, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(15) };
-            using var request = new HttpRequestMessage(HttpMethod.Get, feedUrl);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-            if (response.RequestMessage?.RequestUri is { Scheme: not "https" }) return Fail("The update feed redirected to a non-https address; refused.");
-            if (response.StatusCode != HttpStatusCode.OK) return Fail($"The update feed answered {(int)response.StatusCode}.");
-            if (response.Content.Headers.ContentLength is > MaxFeedBytes) return Fail("The update feed is larger than 64 KiB; refused.");
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            using var buffer = new MemoryStream();
-            var chunk = new byte[8192];
-            int read;
-            while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+            var currentUri = new Uri(feedUrl, UriKind.Absolute);
+            HttpResponseMessage? response = null;
+            try
             {
-                buffer.Write(chunk, 0, read);
-                if (buffer.Length > MaxFeedBytes) return Fail("The update feed is larger than 64 KiB; refused.");
+                const int maxRedirects = 3;
+                for (int hop = 0; hop <= maxRedirects; hop++)
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                    response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                    int code = (int)response.StatusCode;
+                    if (code is 301 or 302 or 303 or 307 or 308)
+                    {
+                        var location = response.Headers.Location;
+                        response.Dispose();
+                        response = null;
+                        if (location is null) return Fail("The update feed returned a redirect without a Location header; refused.");
+                        var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                        if (!IsHttpsUrl(nextUri.OriginalString) || !IsSafeDownloadUri(nextUri))
+                            return Fail("The update feed redirected to a non-https or unsafe address; refused.");
+                        if (hop == maxRedirects)
+                            return Fail("The update feed exceeded the maximum number of redirects; refused.");
+                        currentUri = nextUri;
+                        continue;
+                    }
+                    break;
+                }
+                if (response is null) return Fail("The update feed did not return a response.");
+                if (response.RequestMessage?.RequestUri is { Scheme: not "https" }) return Fail("The update feed redirected to a non-https address; refused.");
+                if (response.StatusCode != HttpStatusCode.OK) return Fail($"The update feed answered {(int)response.StatusCode}.");
+                if (response.Content.Headers.ContentLength is > MaxFeedBytes) return Fail("The update feed is larger than 64 KiB; refused.");
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                using var buffer = new MemoryStream();
+                var chunk = new byte[8192];
+                int read;
+                while ((read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                    if (buffer.Length > MaxFeedBytes) return Fail("The update feed is larger than 64 KiB; refused.");
+                }
+                using var document = JsonDocument.Parse(buffer.ToArray());
+                var root = document.RootElement;
+                var latestText = root.TryGetProperty("version", out var versionElement) ? versionElement.GetString() : null;
+                var url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
+                if (!SemanticVersion.TryParse(latestText, out var latest)) return Fail("The update feed has no valid version.");
+                if (url is not null && (!IsHttpsUrl(url) || !Uri.TryCreate(url, UriKind.Absolute, out var downloadUri) || !IsSafeDownloadUri(downloadUri)))
+                    return Fail("The update feed points to a non-https or unsafe download; refused.");
+                var available = SemanticVersion.Compare(latest, current) > 0;
+                return new(true, available, currentVersion, latestText, url,
+                    available ? $"Version {latestText} is available (installed {currentVersion})." : $"WinSight {currentVersion} is up to date.");
             }
-            using var document = JsonDocument.Parse(buffer.ToArray());
-            var root = document.RootElement;
-            var latestText = root.TryGetProperty("version", out var versionElement) ? versionElement.GetString() : null;
-            var url = root.TryGetProperty("url", out var urlElement) ? urlElement.GetString() : null;
-            if (!SemanticVersion.TryParse(latestText, out var latest)) return Fail("The update feed has no valid version.");
-            if (url is not null && !IsHttpsUrl(url)) return Fail("The update feed points to a non-https download; refused.");
-            var available = SemanticVersion.Compare(latest, current) > 0;
-            return new(true, available, currentVersion, latestText, url,
-                available ? $"Version {latestText} is available (installed {currentVersion})." : $"WinSight {currentVersion} is up to date.");
+            finally
+            {
+                response?.Dispose();
+            }
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or IOException)
         {
@@ -56,12 +87,24 @@ public static class UpdateChecker
         }
     }
 
-    public static bool IsHttpsUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && !string.IsNullOrEmpty(uri.Host);
+    public static bool IsHttpsUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps
+        && !string.IsNullOrEmpty(uri.Host)
+        && string.IsNullOrEmpty(uri.UserInfo);
+
+    private static bool IsSafeDownloadUri(Uri uri)
+    {
+        if (uri.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+        if (IPAddress.TryParse(uri.DnsSafeHost, out var ip) && IsBlockedAddress(ip))
+            return false;
+        return true;
+    }
 
     internal static SocketsHttpHandler CreateSafeHandler() => new()
     {
-        AllowAutoRedirect = true,
-        MaxAutomaticRedirections = 3,
+        AllowAutoRedirect = false,
         UseProxy = false,
         Proxy = null,
         ConnectCallback = async (context, cancellationToken) =>

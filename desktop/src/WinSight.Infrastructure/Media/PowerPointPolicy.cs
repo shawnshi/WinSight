@@ -44,24 +44,41 @@ internal static class PowerPointPolicy
     internal static void VerifyPublisher(string path)
     {
         // Cache-only WinTrust: no online revocation request or runtime dependency download.
+        using var pin = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         var info = new TrustFile { Size = (uint)Marshal.SizeOf<TrustFile>(), Path = path };
         var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<TrustFile>());
         var action = new Guid("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
         var data = new TrustData { Size = (uint)Marshal.SizeOf<TrustData>(), UI = 2, Union = 1, File = ptr, Action = 1, Flags = 0x1010 };
+        bool marshaled = false;
         try
         {
             Marshal.StructureToPtr(info,ptr,false);
+            marshaled = true;
             if (WinVerifyTrust(new IntPtr(-1),ref action,ref data) != 0) throw new IOException("PowerPoint executable signature validation failed.");
 #pragma warning disable SYSLIB0057
             using var signer = new X509Certificate2(X509Certificate.CreateFromSignedFile(path));
 #pragma warning restore SYSLIB0057
-            if (!signer.Subject.Split(',').Any(part => part.Trim().Equals("O=Microsoft Corporation",StringComparison.Ordinal)))
+            bool orgMatched = false;
+            foreach (var rdn in signer.SubjectName.EnumerateRelativeDistinguishedNames())
+            {
+                if (string.Equals(rdn.GetSingleElementType().Value, "2.5.4.10", StringComparison.Ordinal)
+                    && string.Equals(rdn.GetSingleElementValue(), "Microsoft Corporation", StringComparison.Ordinal))
+                {
+                    orgMatched = true;
+                    break;
+                }
+            }
+            if (!orgMatched)
                 throw new IOException("PowerPoint executable is not signed by Microsoft Corporation.");
         }
         finally
         {
-            data.Action = 2; WinVerifyTrust(new IntPtr(-1),ref action,ref data);
-            Marshal.DestroyStructure<TrustFile>(ptr); Marshal.FreeHGlobal(ptr);
+            if (marshaled)
+            {
+                data.Action = 2; WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+                Marshal.DestroyStructure<TrustFile>(ptr);
+            }
+            Marshal.FreeHGlobal(ptr);
         }
     }
     internal static void ValidatePackage(Stream source, CancellationToken token) => ValidateOfficePackage(source,"ppt/presentation.xml",token, strictContent: true);

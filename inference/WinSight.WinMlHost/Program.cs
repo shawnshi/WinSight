@@ -86,7 +86,8 @@ internal static class Program
             }
             if (modelRoot is null || manifestPath is null)
                 throw new ArgumentException("Usage: --stdio --models DIR --manifest FILE [--device auto|npu|gpu|cpu] | environment");
-            if (device is not ("auto" or "npu" or "gpu" or "dml" or "cpu"))
+            if (string.Equals(device, "dml", StringComparison.OrdinalIgnoreCase)) device = "gpu";
+            if (device is not ("auto" or "npu" or "gpu" or "cpu"))
                 throw new ArgumentException("device must be auto, npu, gpu or cpu");
             return StdioServer.Run(modelRoot, manifestPath, false, device);
         }

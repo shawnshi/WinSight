@@ -42,16 +42,24 @@ internal sealed class SafeFile : IDisposable
                 // Attribute-only no-follow open rejects cloud placeholders before requesting content access.
                 using var metadata = OpenHandle(path, false, directory: false, isAncestor: false);
                 Validate(metadata, path, false);
+                var (metaId, metaLinks) = ReadIdentityAndLinks(metadata);
+                if (metaLinks > 1)
+                    throw new IOException("Hardlinked files are not read.");
                 var handle = OpenHandle(path, true, directory: false, isAncestor: false);
                 try
                 {
                     Validate(handle, path, false);
-                    lease.Identity = ReadIdentity(handle);
+                    var (openId, openLinks) = ReadIdentityAndLinks(handle);
+                    if (!string.Equals(metaId, openId, StringComparison.Ordinal))
+                        throw new IOException("Open file identity changed during safety check.");
+                    if (openLinks > 1)
+                        throw new IOException("Hardlinked files are not read.");
+                    lease.Identity = openId;
                     lease.Stream = new FileStream(handle, FileAccess.Read, 65536, false);
                 }
                 catch { handle.Dispose(); throw; }
             }
-            if (directory) lease.Identity = ReadIdentity(lease.directories[^1]);
+            if (directory) lease.Identity = ReadIdentityAndLinks(lease.directories[^1]).Id;
             return lease;
         }
         catch { lease.Dispose(); throw; }
@@ -98,11 +106,11 @@ internal sealed class SafeFile : IDisposable
             throw new IOException("Open file resolves outside its checked path.");
     }
 
-    private static string ReadIdentity(SafeFileHandle handle)
+    private static (string Id, uint Links) ReadIdentityAndLinks(SafeFileHandle handle)
     {
         if (!GetFileInformationByHandle(handle, out var info))
             throw new IOException("Cannot identify open file/root.", new Win32Exception(Marshal.GetLastWin32Error()));
-        return $"{info.VolumeSerial:X8}:{info.FileIndexHigh:X8}:{info.FileIndexLow:X8}";
+        return ($"{info.VolumeSerial:X8}:{info.FileIndexHigh:X8}:{info.FileIndexLow:X8}", info.Links);
     }
 
     public void Dispose()

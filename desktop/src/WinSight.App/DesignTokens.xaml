@@ -1,0 +1,249 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ResourceDictionary.ThemeDictionaries>
+        <!-- Dark (Default) Theme Tokens -->
+        <ResourceDictionary x:Key="Default">
+            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#5CF2A900"/>
+            <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FF1E2025"/>
+            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#9E1B1D23"/>
+            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#B220232A"/>
+
+            <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Dark) -->
+            <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="#FFFCA5A5"/>
+            <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="#33EF4444"/>
+            <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="#FF93C5FD"/>
+            <SolidColorBrush x:Key="WsBadgeWordBgBrush" Color="#333B82F6"/>
+            <SolidColorBrush x:Key="WsBadgeExcelFgBrush" Color="#FF86EFAC"/>
+            <SolidColorBrush x:Key="WsBadgeExcelBgBrush" Color="#3322C55E"/>
+            <SolidColorBrush x:Key="WsBadgePptFgBrush" Color="#FFFDBA74"/>
+            <SolidColorBrush x:Key="WsBadgePptBgBrush" Color="#33F97316"/>
+            <SolidColorBrush x:Key="WsBadgeCodeFgBrush" Color="#FFC4B5FD"/>
+            <SolidColorBrush x:Key="WsBadgeCodeBgBrush" Color="#338B5CF6"/>
+            <SolidColorBrush x:Key="WsBadgeImageFgBrush" Color="#FF67E8F9"/>
+            <SolidColorBrush x:Key="WsBadgeImageBgBrush" Color="#3306B6D4"/>
+            <SolidColorBrush x:Key="WsBadgeMediaFgBrush" Color="#FFFCD34D"/>
+            <SolidColorBrush x:Key="WsBadgeMediaBgBrush" Color="#33F59E0B"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralFgBrush" Color="#FFCBD5E1"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralBgBrush" Color="#2994A3B8"/>
+
+            <!-- Status Dot Brushes -->
+            <SolidColorBrush x:Key="WsStatusRunningBrush" Color="#FF4ADE80"/>
+            <SolidColorBrush x:Key="WsStatusPausedBrush" Color="#FFFBBF24"/>
+            <SolidColorBrush x:Key="WsStatusWarningBrush" Color="#FFF59E0B"/>
+            <SolidColorBrush x:Key="WsStatusErrorBrush" Color="#FFF87171"/>
+            <SolidColorBrush x:Key="WsStatusIdleBrush" Color="#FF94A3B8"/>
+        </ResourceDictionary>
+
+        <!-- Light Theme Tokens (Fluent 2 Paper & Ink) -->
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#52EAB308"/>
+            <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FFFCFCFD"/>
+            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#B2FFFFFF"/>
+            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#CCFFFFFF"/>
+
+            <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Light) -->
+            <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="#FFB91C1C"/>
+            <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="#18DC2626"/>
+            <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="#FF1D4ED8"/>
+            <SolidColorBrush x:Key="WsBadgeWordBgBrush" Color="#182563EB"/>
+            <SolidColorBrush x:Key="WsBadgeExcelFgBrush" Color="#FF15803D"/>
+            <SolidColorBrush x:Key="WsBadgeExcelBgBrush" Color="#1816A34A"/>
+            <SolidColorBrush x:Key="WsBadgePptFgBrush" Color="#FFC2410C"/>
+            <SolidColorBrush x:Key="WsBadgePptBgBrush" Color="#18EA580C"/>
+            <SolidColorBrush x:Key="WsBadgeCodeFgBrush" Color="#FF6D28D9"/>
+            <SolidColorBrush x:Key="WsBadgeCodeBgBrush" Color="#187C3AED"/>
+            <SolidColorBrush x:Key="WsBadgeImageFgBrush" Color="#FF0E7490"/>
+            <SolidColorBrush x:Key="WsBadgeImageBgBrush" Color="#180891B2"/>
+            <SolidColorBrush x:Key="WsBadgeMediaFgBrush" Color="#FFB45309"/>
+            <SolidColorBrush x:Key="WsBadgeMediaBgBrush" Color="#18D97706"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralFgBrush" Color="#FF475569"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralBgBrush" Color="#14475569"/>
+
+            <!-- Status Dot Brushes -->
+            <SolidColorBrush x:Key="WsStatusRunningBrush" Color="#FF16A34A"/>
+            <SolidColorBrush x:Key="WsStatusPausedBrush" Color="#FFD97706"/>
+            <SolidColorBrush x:Key="WsStatusWarningBrush" Color="#FFD97706"/>
+            <SolidColorBrush x:Key="WsStatusErrorBrush" Color="#FFDC2626"/>
+            <SolidColorBrush x:Key="WsStatusIdleBrush" Color="#FF64748B"/>
+        </ResourceDictionary>
+
+        <!-- High Contrast Theme Tokens -->
+        <ResourceDictionary x:Key="HighContrast">
+            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+
+            <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeWordBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeExcelFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeExcelBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgePptFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgePptBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeCodeFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeCodeBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeImageFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeImageBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeMediaFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeMediaBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeNeutralBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+
+            <SolidColorBrush x:Key="WsStatusRunningBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="WsStatusPausedBrush" Color="{ThemeResource SystemColorGrayTextColor}"/>
+            <SolidColorBrush x:Key="WsStatusWarningBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="WsStatusErrorBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="WsStatusIdleBrush" Color="{ThemeResource SystemColorGrayTextColor}"/>
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- Layout & Geometry Scale -->
+    <x:Double x:Key="WsPageMaxWidth">920</x:Double>
+    <CornerRadius x:Key="WsCardCornerRadius">10</CornerRadius>
+    <CornerRadius x:Key="WsSubCardCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="WsControlCornerRadius">6</CornerRadius>
+    <CornerRadius x:Key="WsPillCornerRadius">14</CornerRadius>
+
+    <!-- Shared Surface Styles -->
+    <Style x:Key="WsCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="Padding" Value="20"/>
+    </Style>
+
+    <Style x:Key="WsSubCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="Padding" Value="14,12"/>
+    </Style>
+
+    <Style x:Key="WsPillBadgeStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Padding" Value="10,4"/>
+    </Style>
+
+    <!-- Keyboard Shortcut Keycap Badge -->
+    <Style x:Key="WsKeyCapBorder" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="4"/>
+        <Setter Property="Padding" Value="6,1"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="WsKeyCapText" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="FontSize" Value="11"/>
+    </Style>
+
+    <!-- Typography Helpers -->
+    <Style x:Key="WsKpiValueTextStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="22"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
+    </Style>
+
+    <Style x:Key="WsMonoPathTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Cascadia Code, Consolas, Segoe UI Variable"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+
+    <Style x:Key="WsSectionLabelStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+    </Style>
+
+    <!-- Native Visual-State Filter Pill (zero imperative background overrides, theme-safe hover/checked) -->
+    <Style x:Key="WsFilterPillStyle" TargetType="ToggleButton">
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Padding" Value="12,5"/>
+        <Setter Property="MinHeight" Value="28"/>
+        <Setter Property="MinWidth" Value="0"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="Normal"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ControlAltFillColorSecondaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+        <Setter Property="UseSystemFocusVisuals" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="PillRoot"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Padding="{TemplateBinding Padding}">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal"/>
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Background" Value="{ThemeResource ControlFillColorSecondaryBrush}"/>
+                                        <Setter Target="PillRoot.BorderBrush" Value="{ThemeResource ControlStrokeColorSecondaryBrush}"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Background" Value="{ThemeResource ControlFillColorTertiaryBrush}"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Opacity" Value="0.5"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Checked">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Background" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
+                                        <Setter Target="PillRoot.BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
+                                        <Setter Target="PillContent.Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+                                        <Setter Target="PillContent.FontWeight" Value="SemiBold"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="CheckedPointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Background" Value="{ThemeResource AccentFillColorSecondaryBrush}"/>
+                                        <Setter Target="PillRoot.BorderBrush" Value="{ThemeResource AccentFillColorSecondaryBrush}"/>
+                                        <Setter Target="PillContent.Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+                                        <Setter Target="PillContent.FontWeight" Value="SemiBold"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="CheckedPressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="PillRoot.Background" Value="{ThemeResource AccentFillColorTertiaryBrush}"/>
+                                        <Setter Target="PillRoot.BorderBrush" Value="{ThemeResource AccentFillColorTertiaryBrush}"/>
+                                        <Setter Target="PillContent.Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+                                        <Setter Target="PillContent.FontWeight" Value="SemiBold"/>
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <ContentPresenter x:Name="PillContent"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          ContentTransitions="{TemplateBinding ContentTransitions}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

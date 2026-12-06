@@ -1,18 +1,19 @@
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
+using Windows.UI;
 using WinSight.App.Services;
 using WinSight.Core;
 
 namespace WinSight.App.ViewModels;
 
-public sealed class MainWindowViewModel : INotifyPropertyChanged
+public sealed class MainWindowViewModel : ObservableObject
 {
     private readonly IDesktopBackend backend;
     public string PreviewNotice { get; }
     private AppSettings settings;
     private EngineStatus? status;
+    private FrameworkElement? themeAnchor;
     private bool isIndexingActive;
     private string statusMessage = "就绪";
     private CancellationTokenSource? activeIndexCts;
@@ -23,11 +24,24 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     private long statusReadVersion;
     private long settingsReadVersion;
 
+    public void SetThemeAnchor(FrameworkElement anchor)
+    {
+        themeAnchor = anchor;
+        RefreshThemeBrushes();
+    }
+
+    public void RefreshThemeBrushes() => OnPropertyChanged(nameof(StatusDotBrush));
+
     public IndexingControlState? IndexingState => statusKnown ? status?.IndexingState : null;
     public bool IsPauseControlBusy => isPauseControlBusy;
     public bool CanToggleIndexingPause => !isPauseControlBusy && !lifetime.IsCancellationRequested;
     public bool CanIndexNow => IndexingState == IndexingControlState.Running
         && !IsIndexingActive && CanToggleIndexingPause;
+
+    public bool HasConfiguredRoots => settings.Folders.Count > 0 || settings.CodeFolders.Count > 0;
+    public bool ShowOnboardingCta => !HasConfiguredRoots;
+    public bool HasFailedFiles => FailedCount > 0;
+
     public string IndexingStateText => IndexingState switch
     {
         IndexingControlState.Running => UiText.IndexingAllowed,
@@ -48,17 +62,28 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     {
         get
         {
-            var key = IndexingState switch
+            if (IndexingState == IndexingControlState.Running && (IsIndexingActive || PendingCount > 0))
             {
-                IndexingControlState.Running => "SystemFillColorSuccessBrush",
-                IndexingControlState.Pausing => "SystemFillColorCautionBrush",
-                IndexingControlState.Paused => "TextFillColorTertiaryBrush",
-                _ => "SystemFillColorCriticalBrush"
+                return ResolveThemedBrush("AccentFillColorDefaultBrush", Color.FromArgb(255, 0, 120, 212));
+            }
+            var (key, fallback) = IndexingState switch
+            {
+                IndexingControlState.Running => ("WsStatusRunningBrush", Color.FromArgb(255, 22, 163, 74)),
+                IndexingControlState.Pausing => ("WsStatusPausedBrush", Color.FromArgb(255, 217, 119, 6)),
+                IndexingControlState.Paused => ("WsStatusIdleBrush", Color.FromArgb(255, 148, 163, 184)),
+                _ => ("WsStatusErrorBrush", Color.FromArgb(255, 220, 38, 38))
             };
-            if (Application.Current?.Resources.TryGetValue(key, out var res) == true && res is Brush b)
-                return b;
-            return new SolidColorBrush(Microsoft.UI.Colors.LimeGreen);
+            return ResolveThemedBrush(key, fallback);
         }
+    }
+
+    private Brush ResolveThemedBrush(string key, Color fallbackColor)
+    {
+        if (themeAnchor is not null && themeAnchor.Resources.TryGetValue(key, out var localRes) && localRes is Brush lb)
+            return lb;
+        if (Application.Current?.Resources.TryGetValue(key, out var res) == true && res is Brush b)
+            return b;
+        return new SolidColorBrush(fallbackColor);
     }
 
     private void NotifyIndexingControl()
@@ -99,7 +124,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            error = $"Indexing control failed: {ex.Message}";
+            error = $"索引控制失败：{ex.Message}";
         }
         finally
         {
@@ -142,14 +167,13 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             if (status is null || status.Files == 0) return "暂无已索引文件";
             if (status.Pending > 0 || status.Failed > 0 || status.Partial > 0)
             {
-                var parts = new List<string>();
-                parts.Add($"{status.Done} 完成");
+                var parts = new List<string> { $"{status.Done} 完成" };
                 if (status.Partial > 0) parts.Add($"{status.Partial} 部分");
                 if (status.Pending > 0) parts.Add($"{status.Pending} 待处理");
                 if (status.Failed > 0) parts.Add($"{status.Failed} 失败");
-                return $"已入库: {string.Join(", ", parts)} / 共 {status.Files}";
+                return $"已入库：{string.Join("，", parts)} / 共 {status.Files}";
             }
-            return $"已入库: {status.Done} / {status.Files}";
+            return $"已入库：{status.Done} / {status.Files}";
         }
     }
 
@@ -158,7 +182,11 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         get => isIndexingActive;
         private set
         {
-            if (SetProperty(ref isIndexingActive, value)) OnPropertyChanged(nameof(CanIndexNow));
+            if (SetProperty(ref isIndexingActive, value))
+            {
+                OnPropertyChanged(nameof(CanIndexNow));
+                OnPropertyChanged(nameof(StatusDotBrush));
+            }
         }
     }
 
@@ -171,8 +199,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     public MainWindowViewModel(IDesktopBackend backend, AppSettings? initialSettings = null, string? dataDirectory = null)
     {
         PreviewNotice = dataDirectory is null
-            ? "Local preview; see Storage & Models for the active index path. Legacy indexes are not migrated."
-            : $"Local preview. Data: {dataDirectory}. Legacy indexes are not migrated.";
+            ? "本地运行模式；请在“存储与模型”查看当前生效的索引库位置。"
+            : $"本地独立数据目录：{dataDirectory}";
         this.backend = backend;
         this.settings = initialSettings ?? new AppSettings();
     }
@@ -186,6 +214,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             if (version != settingsReadVersion || lifetime.IsCancellationRequested) return;
             settings = latest;
             OnPropertyChanged(nameof(Settings));
+            OnPropertyChanged(nameof(HasConfiguredRoots));
+            OnPropertyChanged(nameof(ShowOnboardingCta));
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -194,7 +224,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         catch (Exception ex)
         {
             if (version == settingsReadVersion && !lifetime.IsCancellationRequested)
-                StatusMessage = $"Failed to load settings: {ex.Message}";
+                StatusMessage = $"读取设置失败：{ex.Message}";
             return;
         }
 
@@ -205,16 +235,19 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     {
         var error = await ReadStatusAsync();
         if (lifetime.IsCancellationRequested || isPauseControlBusy) return;
+        // Preserve per-file Chinese progress text while manual indexing is actively streaming updates.
+        if (isIndexingActive && error is null) return;
+
         StatusMessage = error ?? (IndexingState != IndexingControlState.Running
             ? IndexingStateText
             : FilesCount == 0
-                ? (settings.Folders.Count == 0 && settings.CodeFolders.Count == 0
-                    ? "尚未配置索引文件夹，请先添加一个文件夹。"
-                    : "尚未建立索引。请点击“立即索引”处理已配置的文件夹。")
+                ? (!HasConfiguredRoots
+                    ? "尚未配置索引目录，请先添加需要检索的文件夹。"
+                    : "已配置目录，点击右侧“立即索引”开始建库。")
                     + (string.IsNullOrWhiteSpace(status?.Detail) ? string.Empty : " " + status.Detail)
                 : status?.Detail ?? (PendingCount > 0
-                ? $"Indexing in progress: {DoneCount} / {FilesCount} files completed..."
-                : $"Index up to date: {DoneCount} files indexed."));
+                    ? $"正在后台建立索引：{DoneCount} / {FilesCount} 个文件已完成…"
+                    : $"索引已就绪：共 {DoneCount} 个文件可供检索。"));
     }
 
     private async Task<string?> ReadStatusAsync()
@@ -231,8 +264,10 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(PendingCount));
             OnPropertyChanged(nameof(PartialCount));
             OnPropertyChanged(nameof(FailedCount));
+            OnPropertyChanged(nameof(HasFailedFiles));
             OnPropertyChanged(nameof(IndexPath));
             OnPropertyChanged(nameof(StatusDetail));
+            OnPropertyChanged(nameof(StatsSummary));
 
             NotifyIndexingControl();
             return null;
@@ -242,7 +277,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             if (version != statusReadVersion || lifetime.IsCancellationRequested) return null;
             statusKnown = false;
             NotifyIndexingControl();
-            return $"Status error: {ex.Message}";
+            return $"状态读取异常：{ex.Message}";
         }
     }
 
@@ -251,7 +286,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         if (!CanIndexNow || cancellationToken.IsCancellationRequested) return;
 
         IsIndexingActive = true;
-        StatusMessage = "正在读取最新的索引设置…";
+        StatusMessage = "正在读取最新索引配置…";
 
         activeIndexCts?.Dispose();
         activeIndexCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
@@ -259,12 +294,13 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
 
         try
         {
-            // NM-UI-04: Reload latest committed settings directly from backend
             settings = await backend.LoadSettingsAsync(ct);
             OnPropertyChanged(nameof(Settings));
-            if (settings.Folders.Count == 0 && settings.CodeFolders.Count == 0)
+            OnPropertyChanged(nameof(HasConfiguredRoots));
+            OnPropertyChanged(nameof(ShowOnboardingCta));
+            if (!HasConfiguredRoots)
             {
-                StatusMessage = "尚未配置索引文件夹，请先添加一个文件夹。";
+                StatusMessage = "尚未配置索引目录，请先添加文件夹后再建立索引。";
                 return;
             }
 
@@ -281,24 +317,22 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                         "skipped" => "已跳过",
                         "partial" => "部分完成",
                         "unchanged" => "未改动",
-                        "finished" => "索引扫描结束",
+                        "finished" => "扫描结束",
                         _ => p.Phase
                     };
-                    var fileName = !string.IsNullOrEmpty(p.Path) ? System.IO.Path.GetFileName(p.Path) : null;
-                    StatusMessage = $"{phaseText}: 已处理 {p.Completed} 个{(p.Failed > 0 ? $", {p.Failed} 失败" : "")}{(fileName is not null ? $" — {fileName}" : "")}";
+                    var fileName = !string.IsNullOrEmpty(p.Path) ? Path.GetFileName(p.Path) : null;
+                    StatusMessage = $"{phaseText}：已处理 {p.Completed} 个{(p.Failed > 0 ? $"（{p.Failed} 失败）" : "")}{(fileName is not null ? $" · {fileName}" : "")}";
                     if (lastRefresh.ElapsedMilliseconds >= 1500)
                     {
                         lastRefresh.Restart();
-                        _ = RefreshStatusAsync();
+                        _ = ReadStatusAsync();
                     }
                 }
             });
 
-            // NM-UI-05: Handle document folders and code folders separately.
-            // Never pass Code=true on doc roots!
             if (settings.Folders.Count > 0)
             {
-                StatusMessage = "正在索引文档，建议保持 PowerPoint 处于空闲状态…";
+                StatusMessage = "正在扫描文档与媒体目录…";
                 var docRequest = new IndexRequest(
                     Roots: settings.Folders,
                     Excluded: settings.Skipped,
@@ -312,7 +346,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
 
             if (settings.CodeFolders.Count > 0)
             {
-                StatusMessage = "正在索引代码目录…";
+                StatusMessage = "正在扫描代码仓库目录…";
                 var codeRequest = new IndexRequest(
                     Roots: settings.CodeFolders,
                     Excluded: settings.CodeSkipped,
@@ -322,6 +356,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                 await backend.IndexAsync(codeRequest, progress, ct);
             }
 
+            IsIndexingActive = false;
             await RefreshStatusAsync();
             if (!lifetime.IsCancellationRequested && !isPauseControlBusy && IndexingState == IndexingControlState.Running)
             {
@@ -329,16 +364,15 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                 {
                     if (status.Pending > 0 || status.Failed > 0)
                     {
-                        var parts = new List<string>();
-                        parts.Add($"{status.Done} 完成");
+                        var parts = new List<string> { $"{status.Done} 完成" };
                         if (status.Partial > 0) parts.Add($"{status.Partial} 部分");
                         if (status.Pending > 0) parts.Add($"{status.Pending} 待处理");
                         if (status.Failed > 0) parts.Add($"{status.Failed} 失败");
-                        StatusMessage = $"索引未完成：{string.Join("，", parts)} / 共 {status.Files}。";
+                        StatusMessage = $"索引尚未全部完成：{string.Join("，", parts)} / 共 {status.Files}。";
                     }
                     else
                     {
-                        StatusMessage = $"索引完成：共 {status.Files} 个文件全部入库。";
+                        StatusMessage = $"索引完成：共 {status.Files} 个文件全部就绪。";
                     }
                 }
                 else
@@ -349,33 +383,21 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
+            IsIndexingActive = false;
             await RefreshStatusAsync();
             if (!lifetime.IsCancellationRequested && !isPauseControlBusy && IndexingState == IndexingControlState.Running)
                 StatusMessage = "索引已取消。";
         }
         catch (Exception ex)
         {
+            IsIndexingActive = false;
             await RefreshStatusAsync();
             if (!lifetime.IsCancellationRequested && !isPauseControlBusy)
-                StatusMessage = $"Indexing failed: {ex.Message}";
+                StatusMessage = $"索引失败：{ex.Message}";
         }
         finally
         {
             IsIndexingActive = false;
         }
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
-    {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
-
-    private bool SetProperty<T>(ref T storage, T value, [CallerMemberName] string? propertyName = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(storage, value)) return false;
-        storage = value;
-        OnPropertyChanged(propertyName);
-        return true;
     }
 }

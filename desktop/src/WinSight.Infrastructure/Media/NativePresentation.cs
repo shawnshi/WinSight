@@ -6,6 +6,7 @@ public sealed record NativePresentationRequest(string SourcePath, int MaxSlides 
 {
     internal void Validate()
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(SourcePath);
         if(MaxSlides is <1 or >32 || MaxEdge is <256 or >1600)throw new ArgumentOutOfRangeException(nameof(MaxSlides));
         if(!Path.GetExtension(SourcePath).Equals(".pptx",StringComparison.OrdinalIgnoreCase))throw new ArgumentException("Only PPTX whole-slide rendering is supported.");
     }
@@ -14,6 +15,7 @@ public sealed record NativePresentationPageRequest(string SourcePath,int PageNum
 {
     internal void Validate()
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(SourcePath);
         if (MaxEdge is < 256 or > 1600) throw new ArgumentOutOfRangeException(nameof(MaxEdge));
         if (PageNumber is < 1 or > 5000) throw new ArgumentOutOfRangeException(nameof(PageNumber));
         var ext = Path.GetExtension(SourcePath);

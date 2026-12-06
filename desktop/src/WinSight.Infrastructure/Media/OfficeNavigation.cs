@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using WinSight.Core;
@@ -7,6 +8,8 @@ public sealed record NativeOfficeNavigationRequest(string SourcePath,string Sour
 {
     internal void Validate()
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(SourcePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(SourceSha256);
         if(SourceSha256.Length!=64||!SourceSha256.All(Uri.IsHexDigit))throw new ArgumentException("Office navigation requires a current source fingerprint.");
         if(SupportsLocation(SourcePath,Location))return;
         throw new NotSupportedException("Precise open requires a supported Word body paragraph, Excel sheet range or PowerPoint slide.");
@@ -20,12 +23,12 @@ public sealed record NativeOfficeNavigationRequest(string SourcePath,string Sour
     }
     internal static bool ValidRange(string range)
     {
-        if(!Regex.IsMatch(range,@"^[A-Z]{1,3}[1-9][0-9]{0,6}(:[A-Z]{1,3}[1-9][0-9]{0,6})?$",RegexOptions.CultureInvariant))return false;
+        if(!Regex.IsMatch(range,@"^[A-Z]{1,3}[1-9][0-9]{0,6}(:[A-Z]{1,3}[1-9][0-9]{0,6})?\z",RegexOptions.CultureInvariant))return false;
         int row0=0,col0=0;
         foreach(var cell in range.Split(':'))
         {
             int col=0,n=0;while(n<cell.Length&&char.IsAsciiLetterUpper(cell[n]))col=checked(col*26+cell[n++]-'A'+1);
-            if(!int.TryParse(cell.AsSpan(n),out var row)||col>16384||row>1048576||row<row0||col<col0)return false;row0=row;col0=col;
+            if(!int.TryParse(cell.AsSpan(n),NumberStyles.None,CultureInfo.InvariantCulture,out var row)||col>16384||row>1048576||row<row0||col<col0)return false;row0=row;col0=col;
         }
         return true;
     }

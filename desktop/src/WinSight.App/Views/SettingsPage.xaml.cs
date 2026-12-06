@@ -36,9 +36,7 @@ public sealed partial class SettingsPage : Page
 
         InitializeComponent();
         if (navigateToMcp is null && GoMcpConsoleButton is not null)
-        {
             GoMcpConsoleButton.Visibility = Visibility.Collapsed;
-        }
 
         if (hotkeyService != null)
         {
@@ -120,7 +118,7 @@ public sealed partial class SettingsPage : Page
     private void OnRecordHotkeyUnchecked(object sender, RoutedEventArgs e)
     {
         isRecordingHotkey = false;
-        RecordHotkeyButton.Content = "按下组合键录制";
+        RecordHotkeyButton.Content = "录制快捷键";
     }
 
     private async void OnHotkeyBoxPreviewKeyDown(object sender, KeyRoutedEventArgs e)
@@ -133,9 +131,7 @@ public sealed partial class SettingsPage : Page
             or VirtualKey.Shift or VirtualKey.LeftShift or VirtualKey.RightShift
             or VirtualKey.Menu or VirtualKey.LeftMenu or VirtualKey.RightMenu
             or VirtualKey.LeftWindows or VirtualKey.RightWindows)
-        {
             return;
-        }
 
         if (key == VirtualKey.Escape)
         {
@@ -255,18 +251,18 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    private async void OnSaveSettingsClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnSaveSettingsClick");
+    private async void OnUpdateFeedLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (isSyncingControls) return;
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnUpdateFeedLostFocus");
+    }
+
+    private async void OnUpdateFeedKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter || isSyncingControls) return;
+        e.Handled = true;
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.SaveAsync(), "SettingsPage.OnUpdateFeedKeyDown");
+    }
+
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
-    private async void OnProbeNpuClick(object sender, RoutedEventArgs e) { try { await ViewModel.ProbeNpuAsync(); } catch (Exception ex) { AppLog.Error("OnProbeNpuClick failed", ex); } }
-    private async void OnRefreshModelsClick(object sender, RoutedEventArgs e) { try { await ViewModel.RefreshModelsAsync(); } catch (Exception ex) { AppLog.Error("OnRefreshModelsClick failed", ex); } }
-    private async void OnRefreshRebuildClick(object sender, RoutedEventArgs e) { try { await ViewModel.RefreshRebuildStateAsync(); } catch (Exception ex) { AppLog.Error("OnRefreshRebuildClick failed", ex); } }
-    private async void OnStartRebuildClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(() => ViewModel.StartRebuildAsync(), "SettingsPage.OnStartRebuildClick");
-    private async void OnInspectMigrationClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(() => ViewModel.InspectMigrationAsync(), "SettingsPage.OnInspectMigrationClick");
-    private async void OnMigrateIndexClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(() => ViewModel.MigrateIndexAsync(), "SettingsPage.OnMigrateIndexClick");
-    private async void OnMeasureVectorsClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(() => ViewModel.RefreshVectorScaleAsync(), "SettingsPage.OnMeasureVectorsClick");
 }

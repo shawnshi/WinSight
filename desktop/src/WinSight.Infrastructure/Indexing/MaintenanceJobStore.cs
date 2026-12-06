@@ -24,6 +24,8 @@ public sealed class MaintenanceJobStore
     public string Claimed => Path.Combine(jobsRoot, "claimed");
     public string Completed => Path.Combine(jobsRoot, "completed");
 
+    private const int MaxPendingInboxJobs = 256;
+
     /// <summary>Records a request. The bridge calls this only after the caller proved it holds the grant.</summary>
     public async Task<MaintenanceJobRequest> SubmitAsync(string root, string grantId, CancellationToken cancellationToken = default)
     {
@@ -33,6 +35,8 @@ public sealed class MaintenanceJobStore
         RestrictToCurrentUser(jobsRoot, isDirectory: true);
         Directory.CreateDirectory(Inbox);
         RestrictToCurrentUser(Inbox, isDirectory: true);
+        if (Directory.GetFiles(Inbox, "*.json").Length >= MaxPendingInboxJobs)
+            throw new InvalidOperationException("Maintenance inbox queue limit reached.");
         var id = Guid.NewGuid().ToString("N");
         var request = new MaintenanceJobRequest(id, Path.GetFullPath(root), grantId, DateTime.UtcNow.ToString("o"), "pending");
         var target = Path.Combine(Inbox, id + ".json");
@@ -128,14 +132,36 @@ public sealed class MaintenanceJobStore
             RestrictToCurrentUser(claimed, isDirectory: false);
             try
             {
-                return JsonSerializer.Deserialize<MaintenanceJobRequest>(File.ReadAllText(claimed));
+                var parsed = JsonSerializer.Deserialize<MaintenanceJobRequest>(File.ReadAllText(claimed));
+                if (parsed is not null) return parsed;
             }
             catch (JsonException)
             {
-                return null;
             }
+            // Quarantine malformed claimed job into completed/ so it cannot permanently block draining or index migration.
+            try
+            {
+                Directory.CreateDirectory(Completed);
+                RestrictToCurrentUser(Completed, isDirectory: true);
+                var quarantine = Path.Combine(Completed, Path.GetFileNameWithoutExtension(claimed) + ".corrupt.json");
+                File.Move(claimed, quarantine, overwrite: true);
+                RestrictToCurrentUser(quarantine, isDirectory: false);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         return null;
+    }
+
+    public void RequeueClaimed(MaintenanceJobRequest request)
+    {
+        var source = Path.Combine(Claimed, request.Id + ".json");
+        if (!File.Exists(source)) return;
+        Directory.CreateDirectory(Inbox);
+        RestrictToCurrentUser(Inbox, isDirectory: true);
+        var dest = Path.Combine(Inbox, request.Id + ".json");
+        File.Move(source, dest, overwrite: true);
+        RestrictToCurrentUser(dest, isDirectory: false);
     }
 
     /// <summary>Records the outcome next to the claimed job so an operator can see why it did or did not run.</summary>

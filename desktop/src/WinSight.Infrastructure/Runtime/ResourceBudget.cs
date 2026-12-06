@@ -157,16 +157,25 @@ public sealed class ResourceBudgetController
 
         if (hasMemoryPressure)
         {
-            newFileExtract /= 2;
-            newFileInference /= 2;
+            if (newFileState.StartsWith("active", StringComparison.Ordinal))
+            {
+                newFileExtract /= 2;
+                newFileInference /= 2;
+            }
             newFileState += ":memory";
 
-            backfillExtract /= 2;
-            backfillInference /= 2;
+            if (backfillState.StartsWith("active", StringComparison.Ordinal))
+            {
+                backfillExtract /= 2;
+                backfillInference /= 2;
+            }
             backfillState += ":memory";
 
-            complexExtract /= 2;
-            complexInference /= 2;
+            if (complexState.StartsWith("active", StringComparison.Ordinal))
+            {
+                complexExtract /= 2;
+                complexInference /= 2;
+            }
             complexState += ":memory";
         }
 

@@ -82,21 +82,22 @@ internal sealed class NativeTokenizer : SafeHandleZeroOrMinusOneIsInvalid
 
         var offsets = ArrayPool<nuint>.Shared.Rent(itemCount);
         var lengths = ArrayPool<nuint>.Shared.Rent(itemCount);
-        int totalBytes = 0;
-        for (int i = 0; i < itemCount; i++)
-        {
-            int b = StrictUtf8.GetByteCount(texts[i]);
-            offsets[i] = (nuint)totalBytes;
-            lengths[i] = (nuint)b;
-            totalBytes = checked(totalBytes + b);
-        }
-
-        var flatUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalBytes));
+        byte[]? flatUtf8 = null;
         nint outIds = 0;
         nuint outTotalIds = 0;
         nint outCounts = 0;
         try
         {
+            int totalBytes = 0;
+            for (int i = 0; i < itemCount; i++)
+            {
+                int b = StrictUtf8.GetByteCount(texts[i]);
+                offsets[i] = (nuint)totalBytes;
+                lengths[i] = (nuint)b;
+                totalBytes = checked(totalBytes + b);
+            }
+
+            flatUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalBytes));
             int writeOffset = 0;
             for (int i = 0; i < itemCount; i++)
             {
@@ -164,7 +165,7 @@ internal sealed class NativeTokenizer : SafeHandleZeroOrMinusOneIsInvalid
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(flatUtf8);
+            if (flatUtf8 is not null) ArrayPool<byte>.Shared.Return(flatUtf8);
             ArrayPool<nuint>.Shared.Return(offsets);
             ArrayPool<nuint>.Shared.Return(lengths);
             ws_tokenizer_ids_free(outIds, outTotalIds);

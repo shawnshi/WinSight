@@ -638,8 +638,8 @@ internal sealed class WindowsPersistentStdioWorker : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         if (!Settled) throw new IOException("Cannot release an unsettled persistent media job.");
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         stopStderr.Cancel();
         try { stderrTask.Wait(TimeSpan.FromMilliseconds(200)); } catch { }
         stopStderr.Dispose();

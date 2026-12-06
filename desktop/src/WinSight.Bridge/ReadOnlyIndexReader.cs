@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -90,31 +91,38 @@ public sealed class ReadOnlyIndexReader : IDisposable
             }
 
             using var stream = new FileStream(settingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var buffer = new byte[MaxSettingsBytes + 1];
-            int total = 0;
-            while (total < buffer.Length)
+            var buffer = ArrayPool<byte>.Shared.Rent(MaxSettingsBytes + 1);
+            try
             {
-                int read = stream.Read(buffer, total, buffer.Length - total);
-                if (read == 0) break;
-                total += read;
-            }
-            if (total > MaxSettingsBytes)
-                throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration exceeds size limit.");
+                int total = 0;
+                while (total < MaxSettingsBytes + 1)
+                {
+                    int read = stream.Read(buffer, total, MaxSettingsBytes + 1 - total);
+                    if (read == 0) break;
+                    total += read;
+                }
+                if (total > MaxSettingsBytes)
+                    throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration exceeds size limit.");
 
-            var payload = buffer.AsMemory(0, total);
-            using (var doc = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 }))
-            {
-                JsonSettingsStore.RejectDuplicateProperties(doc.RootElement);
-            }
-            var loaded = JsonSerializer.Deserialize<AppSettings>(payload.Span, SettingsJson)
-                ?? throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration is null.");
-            JsonSettingsStore.Validate(loaded);
+                var payload = buffer.AsMemory(0, total);
+                using (var doc = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 }))
+                {
+                    JsonSettingsStore.RejectDuplicateProperties(doc.RootElement);
+                }
+                var loaded = JsonSerializer.Deserialize<AppSettings>(payload.Span, SettingsJson)
+                    ?? throw new McpException(McpErrors.Unauthorized, "WinSight policy configuration is null.");
+                JsonSettingsStore.Validate(loaded);
 
-            lock (policySync)
-            {
-                cachedPolicy = (writeUtc, length, loaded);
+                lock (policySync)
+                {
+                    cachedPolicy = (writeUtc, length, loaded);
+                }
+                return loaded;
             }
-            return loaded;
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
         catch (McpException) { throw; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
@@ -123,18 +131,11 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
     }
 
-    private static string Canonical(string value) =>
-        Path.GetFullPath(value).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-    private static bool Within(string target, string root) =>
-        target.Equals(root, StringComparison.OrdinalIgnoreCase)
-        || (target.Length > root.Length && target.StartsWith(root, StringComparison.OrdinalIgnoreCase) && target[root.Length] is '\\' or '/');
-
     private bool IsPathAuthorized(string path, AppSettings? settings)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         string target;
-        try { target = Canonical(path); }
+        try { target = PathAuthorization.Canonical(path); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
 
         if (FilePolicy.IsSecret(target)) return false;
@@ -142,7 +143,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
         if (settings is null)
         {
             if (requireSettingsFile) return false;
-            var dbCanon = Canonical(databasePath);
+            var dbCanon = PathAuthorization.Canonical(databasePath);
             if (target.Equals(dbCanon, StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-wal", StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-shm", StringComparison.OrdinalIgnoreCase)
@@ -153,41 +154,59 @@ public sealed class ReadOnlyIndexReader : IDisposable
             return true;
         }
 
-        if (Within(target, Canonical(indexDirectory))) return false;
-        if (dataDirectory is not null && Within(target, Canonical(dataDirectory))) return false;
-        if (settings.IndexDirectory is { Length: > 0 } configuredIndex && Within(target, Canonical(configuredIndex)))
+        if (PathAuthorization.Within(target, PathAuthorization.Canonical(indexDirectory))) return false;
+        if (dataDirectory is not null && PathAuthorization.Within(target, PathAuthorization.Canonical(dataDirectory))) return false;
+        if (settings.IndexDirectory is { Length: > 0 } configuredIndex && PathAuthorization.Within(target, PathAuthorization.Canonical(configuredIndex)))
             return false;
 
         bool isCodeIndex = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
         if (!isCodeIndex && SkipTypesPolicy.MatchesPath(target, settings.SkipTypes))
             return false;
 
-        static bool MatchesScope(string candidate, IReadOnlyList<string>? roots, IReadOnlyList<string>? skipped)
-        {
-            if (roots is null || roots.Count == 0) return false;
-            var canonSkips = skipped?.Where(s => !string.IsNullOrWhiteSpace(s)).Select(Canonical).ToArray() ?? [];
-            foreach (var rawRoot in roots)
-            {
-                if (string.IsNullOrWhiteSpace(rawRoot)) continue;
-                var root = Canonical(rawRoot);
-                if (!Within(candidate, root)) continue;
-                bool isSkipped = false;
-                foreach (var skip in canonSkips)
-                {
-                    if (Within(skip, root) && !skip.Equals(root, StringComparison.OrdinalIgnoreCase) && Within(candidate, skip))
-                    {
-                        isSkipped = true;
-                        break;
-                    }
-                }
-                if (!isSkipped) return true;
-            }
-            return false;
-        }
+        bool matchesScope = isCodeIndex
+            ? PathAuthorization.MatchesScope(target, settings.CodeFolders, settings.CodeSkipped)
+            : PathAuthorization.MatchesScope(target, settings.Folders, settings.Skipped);
+        if (!matchesScope) return false;
 
-        return isCodeIndex
-            ? MatchesScope(target, settings.CodeFolders, settings.CodeSkipped)
-            : MatchesScope(target, settings.Folders, settings.Skipped);
+        var roots = isCodeIndex ? settings.CodeFolders : settings.Folders;
+        string? matchedRoot = null;
+        foreach (var rawRoot in roots)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot)) continue;
+            string canonRoot;
+            try { canonRoot = PathAuthorization.Canonical(rawRoot); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
+            if (PathAuthorization.Within(target, canonRoot) && (matchedRoot is null || canonRoot.Length > matchedRoot.Length))
+                matchedRoot = canonRoot;
+        }
+        if (matchedRoot is null) return false;
+
+        var dir = Path.GetDirectoryName(target);
+        while (!string.IsNullOrEmpty(dir) && dir.Length > matchedRoot.Length && PathAuthorization.Within(dir, matchedRoot))
+        {
+            if (FilePolicy.SkipFolder(dir, isCodeIndex))
+                return false;
+            var parent = Path.GetDirectoryName(dir);
+            if (string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase)) break;
+            dir = parent;
+        }
+        return true;
+    }
+
+    internal void EnsureDirectoryAuthorizedForMaintenance(string normalizedRoot)
+    {
+        var settings = TryLoadSettingsSnapshot();
+        if (settings is null) return;
+        if (PathAuthorization.Within(normalizedRoot, PathAuthorization.Canonical(indexDirectory))
+            || (dataDirectory is not null && PathAuthorization.Within(normalizedRoot, PathAuthorization.Canonical(dataDirectory)))
+            || (settings.IndexDirectory is { Length: > 0 } configuredIndex && PathAuthorization.Within(normalizedRoot, PathAuthorization.Canonical(configuredIndex))))
+        {
+            throw new McpException(McpErrors.Unauthorized, "Directory is inside protected WinSight data/index storage.");
+        }
+        bool authorized = PathAuthorization.MatchesScope(normalizedRoot, settings.Folders, settings.Skipped)
+            || PathAuthorization.MatchesScope(normalizedRoot, settings.CodeFolders, settings.CodeSkipped);
+        if (!authorized)
+            throw new McpException(McpErrors.Unauthorized, "Directory is outside the authorized WinSight folders.");
     }
 
     private sealed class ConnectionScope(SqliteConnection connection, SemaphoreSlim gate) : IDisposable
@@ -490,13 +509,29 @@ public sealed class ReadOnlyIndexReader : IDisposable
             var parts = (normalizedQuery.Length != 0 ? normalizedQuery : trimmed).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             string ftsPattern = string.Join(" ", parts.Select(p => $"\"{p.Replace("\"", "\"\"")}\""));
 
-            // Two lexical sources, same rules as the application: the literal index and the segmented index.
-            // Querying only the literal one silently loses every Chinese phrase it cannot serve.
+            // Two lexical channels, supporting both Schema6 unified fts(name,body,seg) and legacy Schema5 fts+fts_seg.
+            bool hasFtsSeg;
+            using (var schemaCmd = connection.CreateCommand())
+            {
+                schemaCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fts_seg'";
+                hasFtsSeg = Convert.ToInt64(schemaCmd.ExecuteScalar()) > 0;
+            }
+
             var segmented = SegmentedPattern(trimmed);
             var segmentedAnd = SegmentedAndPattern(trimmed);
-            var sourceList = new List<(string table, string pattern)> { ("fts", ftsPattern) };
-            if (segmentedAnd.Length != 0) sourceList.Add(("fts_seg", segmentedAnd));
-            if (segmented.Length != 0) sourceList.Add(("fts_seg", segmented));
+            var sourceList = new List<(string table, string pattern)>();
+            if (hasFtsSeg)
+            {
+                sourceList.Add(("fts", ftsPattern));
+                if (segmentedAnd.Length != 0) sourceList.Add(("fts_seg", segmentedAnd));
+                if (segmented.Length != 0) sourceList.Add(("fts_seg", segmented));
+            }
+            else
+            {
+                if (ftsPattern.Length != 0) sourceList.Add(("fts", $"{{name body}} : ({ftsPattern})"));
+                if (segmentedAnd.Length != 0) sourceList.Add(("fts", $"seg : ({segmentedAnd})"));
+                if (segmented.Length != 0) sourceList.Add(("fts", $"seg : ({segmented})"));
+            }
             var sources = sourceList.ToArray();
             var ranked = new List<List<LexicalRow>>();
             int sqlScanLimit = policySettings is not null ? Math.Max(500, topK * 50) : Math.Max(50, topK * 10);
@@ -690,12 +725,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
 
         // 3. Expected version check
         string currentVersion = FormattableString.Invariant($"{dbMtime:F6}:{dbSize}");
-        if (expectedVersion != null)
+        if (expectedVersion != null && !VersionsMatch(expectedVersion, currentVersion))
         {
-            if (expectedVersion != allowedInfo!.Version && expectedVersion != currentVersion)
-            {
-                throw new McpException(McpErrors.StaleReference, $"File reference is stale. Expected version '{expectedVersion}', current '{currentVersion}'.");
-            }
+            throw new McpException(McpErrors.StaleReference, $"File reference is stale. Expected version '{expectedVersion}', current '{currentVersion}'.");
         }
 
         // 4. Validate startLine and lineCount
@@ -751,6 +783,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
             // The content must be what the index described; report (do not hide) a file that changed after indexing.
             var diskVersion = FormattableString.Invariant($"{ToUnixSeconds(File.GetLastWriteTimeUtc(stream.SafeFileHandle)):F6}:{stream.Length}");
             indexStale = !VersionsMatch(diskVersion, currentVersion);
+            if (expectedVersion != null && (indexStale || !VersionsMatch(diskVersion, expectedVersion)))
+            {
+                throw new McpException(McpErrors.StaleReference, $"File changed on disk since expected version '{expectedVersion}'.");
+            }
             if (isDocumentContainer && !indexStale && dbFileId > 0)
             {
                 return await ReadIndexedDocumentSegmentsAsync(path, dbFileId, start, count, currentVersion, indexStale, maxByteLimit, ct).ConfigureAwait(false);
@@ -782,10 +818,11 @@ public sealed class ReadOnlyIndexReader : IDisposable
                     int remaining = maxByteLimit - accumulatedBytes;
                     if (remaining > 0)
                     {
-                        var bytes = Encoding.UTF8.GetBytes(text);
-                        lines.Add(Encoding.UTF8.GetString(bytes, 0, Math.Min(remaining, bytes.Length)));
+                        lines.Add(TruncateUtf8Safe(text, remaining));
+                        linesRead++;
                     }
-                    linesRead++;
+                    accumulatedBytes = maxByteLimit;
+                    done = true;
                     return;
                 }
                 if (cut) truncated = true;
@@ -883,9 +920,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 int remaining = maxByteLimit - accumulatedBytes;
                 if (remaining > 0)
                 {
-                    var bytes = Encoding.UTF8.GetBytes(text);
-                    lines.Add(Encoding.UTF8.GetString(bytes, 0, Math.Min(remaining, bytes.Length)));
+                    lines.Add(TruncateUtf8Safe(text, remaining));
                 }
+                accumulatedBytes = maxByteLimit;
                 break;
             }
             lines.Add(text);
@@ -904,6 +941,17 @@ public sealed class ReadOnlyIndexReader : IDisposable
             IndexStale: indexStale
         );
     }, ct);
+
+    private static string TruncateUtf8Safe(string text, int maxBytes)
+    {
+        if (maxBytes <= 0) return string.Empty;
+        var bytes = Encoding.UTF8.GetBytes(text);
+        if (bytes.Length <= maxBytes) return text;
+        int cut = maxBytes;
+        while (cut > 0 && (bytes[cut] & 0xC0) == 0x80)
+            cut--;
+        return Encoding.UTF8.GetString(bytes, 0, cut);
+    }
 
     private static double ToUnixSeconds(DateTime utc) => (utc - DateTime.UnixEpoch).TotalSeconds;
 

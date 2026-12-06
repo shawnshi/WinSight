@@ -273,7 +273,7 @@ await Test("NM-BR-09 cancellation before publication has a closed checkpointed p
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = staged, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
         {
             db.Open();
-            Check(Convert.ToInt64(Scalar(db, "PRAGMA user_version")) == 5);
+            Check(Convert.ToInt64(Scalar(db, "PRAGMA user_version")) == 6);
             Check((string?)Scalar(db, "SELECT value FROM meta WHERE key='native_format'") == SqliteIndexRepository.NativeFormat);
         }
         cancellation.Cancel();
@@ -366,7 +366,7 @@ await Test("new scratch schema5, real FTS tokenizer, Half bytes and immutable pr
     var roundtrip = (await repo.GetFileAsync(file.Path))!;
     Check(roundtrip.Id == file.Id && roundtrip.Segments.Count == 2);
     using var db = Open(path);
-    Check(Convert.ToInt64(Scalar(db, "PRAGMA user_version")) == 5);
+    Check(Convert.ToInt64(Scalar(db, "PRAGMA user_version")) == 6);
     var bytes = (byte[])Scalar(db, "SELECT vec FROM segments WHERE vec IS NOT NULL")!;
     Check(bytes.Length == 1536 && BinaryPrimitives.ReadUInt16LittleEndian(bytes) == 0x3C00);
     Check(Convert.ToInt64(Scalar(db, "SELECT count(*) FROM fts WHERE fts MATCH 'run'")) == 1);
@@ -420,7 +420,7 @@ await Test("unknown, empty, older/newer, altered FTS, unknown objects never clea
             using var db = Open(path);
             Sql(db, type switch
             {
-                "older" => "PRAGMA user_version=4", "newer" => "PRAGMA user_version=6",
+                "older" => "PRAGMA user_version=4", "newer" => "PRAGMA user_version=7",
                 "tokenizer" => "DROP TABLE fts; CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED)",
                 "marker" => "INSERT INTO meta VALUES('native_format','unknown-format')",
                 "foreignkey" => "DROP TABLE segments; CREATE TABLE segments(id INTEGER PRIMARY KEY,file INTEGER NOT NULL,kind TEXT NOT NULL,modality TEXT NOT NULL,loc REAL,loc_end REAL,excerpt TEXT,vec BLOB)",
@@ -1243,7 +1243,7 @@ await Test("P1-1 contentless fts omits fts_content on new DB and CompactStorageA
     using (var sql = Open(legacyDb))
     {
         Sql(sql, "DROP TABLE fts;");
-        Sql(sql, "CREATE VIRTUAL TABLE fts USING fts5(name,body,original UNINDEXED,tokenize=\"porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'\");");
+        Sql(sql, "CREATE VIRTUAL TABLE fts USING fts5(name,body,seg,tokenize=\"porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'\");");
         Check(Convert.ToInt64(Scalar(sql, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fts_content'")) == 1,
             "Legacy fixture missing fts_content.");
     }
@@ -1888,6 +1888,8 @@ await Test("PERF-10 .vecbin v1/v2 streaming upgrade to v3 byte parity, missing e
         Check(!await repo2.TryUpgradeVecBinToV3Async(), "Non-MRL model must stay 768d v2.");
     }
 });
+
+await InvariantRegressionCases.RunAsync(root, Test);
 
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")

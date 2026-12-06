@@ -24,6 +24,7 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         cancellationToken = linked.Token;
         SearchService service;
         Stopwatch clock;
+        ReaderLease? readerLease = null;
         await lifecycle.WaitAsync(cancellationToken);
         try
         {
@@ -33,16 +34,25 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             if (request.Root is not null && !IsAuthorizedResult(request.Root, codeQuery))
                 throw new UnauthorizedAccessException("Search root is outside the authorized selection or is an application data directory.");
             if (roots.Length == 0) return new SearchResponse([], TimeSpan.Zero, false, "Choose an authorized folder before searching.");
+            readerLease = EnterReader();
             clock = System.Diagnostics.Stopwatch.StartNew();
             var stores = await GetRepositoriesAsync(cancellationToken);
             service = new SearchService(stores[codeQuery ? 1 : 0], request.Mode == SearchMode.Keyword ? null : GetEmbeddings(),
                 CreateAuthorizer(codeQuery));
         }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
+        }
         finally { lifecycle.Release(); }
-        if (request.Mode != SearchMode.Keyword)
-            background?.PreemptForInteractiveQuery();
-        var response = await service.SearchAsync(request, cancellationToken);
-        return response with { Elapsed = clock.Elapsed };
+        using (readerLease)
+        {
+            if (request.Mode != SearchMode.Keyword)
+                background?.PreemptForInteractiveQuery();
+            var response = await service.SearchAsync(request, cancellationToken);
+            return response with { Elapsed = clock.Elapsed };
+        }
     }
 
 private string IndexDirectory => settings.IndexDirectory ?? Path.Combine(dataDirectory, "index");
@@ -95,13 +105,9 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
 
     internal Func<string, bool> CreateAuthorizer(bool code)
     {
-        static string Canonical(string value) => Path.GetFullPath(value).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        static bool Within(string path, string root) =>
-            path.Equals(root, StringComparison.OrdinalIgnoreCase)
-            || (path.Length > root.Length && path.StartsWith(root, StringComparison.OrdinalIgnoreCase) && path[root.Length] is '\\' or '/');
-        var excluded = new[] { Canonical(dataDirectory), Canonical(IndexDirectory) };
-        var skips = (code ? settings.CodeSkipped : settings.Skipped).Select(Canonical).ToArray();
-        var roots = (code ? settings.CodeFolders : settings.Folders).Select(Canonical).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var excluded = new[] { PathAuthorization.Canonical(dataDirectory), PathAuthorization.Canonical(IndexDirectory) };
+        var skips = (code ? settings.CodeSkipped : settings.Skipped).Select(PathAuthorization.Canonical).ToArray();
+        var roots = (code ? settings.CodeFolders : settings.Folders).Select(PathAuthorization.Canonical).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var skipExtensions = code
             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             : SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
@@ -116,22 +122,22 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
                 return hit.Fn;
         }
         var scopes = roots
-            .Select(root => (Root: root, Skips: skips.Where(skip => Within(skip, root) && !skip.Equals(root, StringComparison.OrdinalIgnoreCase)).ToArray()))
+            .Select(root => (Root: root, Skips: skips.Where(skip => PathAuthorization.Within(skip, root) && !skip.Equals(root, StringComparison.OrdinalIgnoreCase)).ToArray()))
             .ToArray();
         Func<string, bool> fn = path =>
         {
             if (string.IsNullOrEmpty(path)) return false;
             // Mixed separators, dot segments and trailing separators are the only shapes GetFullPath would change.
             var plain = path.IndexOf('/') < 0 && !path.Contains("\\.", StringComparison.Ordinal) && !path.EndsWith('\\');
-            var target = plain && Path.IsPathFullyQualified(path) ? path : Canonical(path);
-            foreach (var blocked in excluded) if (Within(target, blocked)) return false;
+            var target = plain && Path.IsPathFullyQualified(path) ? path : PathAuthorization.Canonical(path);
+            foreach (var blocked in excluded) if (PathAuthorization.Within(target, blocked)) return false;
             if (!code && skipExtensions.Count > 0 && SkipTypesPolicy.MatchesPath(target, skipExtensions))
                 return false;
             foreach (var (root, rootSkips) in scopes)
             {
-                if (!Within(target, root)) continue;
+                if (!PathAuthorization.Within(target, root)) continue;
                 var skipped = false;
-                foreach (var skip in rootSkips) if (Within(target, skip)) { skipped = true; break; }
+                foreach (var skip in rootSkips) if (PathAuthorization.Within(target, skip)) { skipped = true; break; }
                 if (!skipped) return true;
             }
             return false;
@@ -144,27 +150,16 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
         return fn;
     }
 
-internal bool IsAuthorizedResult(string path, bool code)
+    internal bool IsAuthorizedResult(string path, bool code)
     {
         if (IsUnder(path, dataDirectory) || IsUnder(path, IndexDirectory)) return false;
+        var target = PathAuthorization.Canonical(path);
         var roots = code ? settings.CodeFolders : settings.Folders;
         var skipped = code ? settings.CodeSkipped : settings.Skipped;
-        // Skips belong to each chosen root; a separately chosen nested root overrides an ancestor's skip.
-        return roots.Any(root => IsUnder(path, root) && !skipped.Any(skip =>
-            IsUnder(skip, root) && !PathsEqual(skip, root) && IsUnder(path, skip)));
+        return PathAuthorization.MatchesScope(target, roots, skipped);
     }
 
-private static bool PathsEqual(string left, string right) =>
-        Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Equals(Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                StringComparison.OrdinalIgnoreCase);
+    private static bool PathsEqual(string left, string right) => PathAuthorization.PathsEqual(left, right);
 
-internal static bool IsUnder(string path, string root)
-    {
-        var target = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var parent = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return target.Equals(parent, StringComparison.OrdinalIgnoreCase)
-            || target.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || target.StartsWith(parent + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsUnder(string path, string root) => PathAuthorization.IsUnder(path, root);
 }

@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Runtime;
+using WinSight.Infrastructure.Storage;
 
 var json = new JsonSerializerOptions
 {
@@ -16,8 +17,8 @@ try
     if (args.Length == 0 || args[0] is "help" or "--help")
     {
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
-            + "Commands: configure, status, search, index, model-info, backfill, diagnostics\n"
-            + "All require --data-dir ABSOLUTE_PATH. configure: --root PATH [--root PATH] [--code-root PATH]\n"
+            + "Commands: configure, status, search, index, model-info, backfill, diagnostics, migrate-schema6\n"
+            + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH). configure: --root PATH [--root PATH] [--code-root PATH]\n"
             + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
             + "backfill: [--limit N] generates missing embeddings for indexed segments.\n"
@@ -44,10 +45,23 @@ try
         "status" or "model-info" => ["--data-dir"],
         "backfill" => ["--data-dir", "--limit"],
         "diagnostics" => ["--data-dir", "--out"],
+        "migrate-schema6" => ["--source", "--target"],
         _ => throw new ArgumentException($"Unknown command {command}.")
     };
     foreach (var key in options.Keys)
         if (!allowed.Contains(key)) throw new ArgumentException($"Unsupported option {key} for {command}.");
+    if (command == "migrate-schema6")
+    {
+        var sourcePath = ValidateCliPath(One("--source") ?? throw new ArgumentException("--source is required."), "--source");
+        var targetPath = ValidateCliPath(One("--target") ?? throw new ArgumentException("--target is required."), "--target");
+        var migrated = await SqliteIndexRepository.MigrateSchema5ToSchema6Async(
+            sourcePath,
+            targetPath,
+            msg => Console.Error.WriteLine(msg),
+            stop.Token);
+        Console.WriteLine(JsonSerializer.Serialize(migrated, json));
+        return 0;
+    }
     var data = One("--data-dir") ?? throw new ArgumentException("--data-dir is required; the preview never discovers private settings.");
     if (!Path.IsPathFullyQualified(data)) throw new ArgumentException("--data-dir must be absolute.");
     AppLog.Initialize(data, "cli");

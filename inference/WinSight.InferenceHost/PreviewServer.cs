@@ -35,7 +35,19 @@ internal static class PreviewServer
             try { stream?.Dispose(); } catch { }
         }
 
-        public void Dispose() => ClearCached();
+        public void Dispose()
+        {
+            Gate.Wait();
+            try
+            {
+                ClearCached();
+            }
+            finally
+            {
+                Gate.Release();
+                Gate.Dispose();
+            }
+        }
     }
 
     internal static int Run()
@@ -127,13 +139,9 @@ internal static class PreviewServer
                 {
                     Emit(new { id = hasId ? (object)idClone : null, ok = false, error = $"{ex.GetType().Name}: {ex.Message}" });
                 }
-                finally
-                {
-                    inflight.TryRemove(taskKey, out _);
-                }
             });
             inflight[taskKey] = task;
-            if (task.IsCompleted) inflight.TryRemove(taskKey, out _);
+            _ = task.ContinueWith(_ => inflight.TryRemove(taskKey, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
         try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(2)); } catch { }
@@ -158,6 +166,7 @@ internal static class PreviewServer
         var root = json.RootElement;
         int number = root.GetProperty("pageNumber").GetInt32();
         int edge = root.GetProperty("maxEdge").GetInt32();
+        if (edge is < 256 or > 2600) throw new ArgumentOutOfRangeException("maxEdge", "maxEdge must be in 256..2600.");
         var sourcePath = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
         var outputPath = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
         NativeMediaCommand.ValidateAncestors(sourcePath, includeLeaf: true);
@@ -221,6 +230,7 @@ internal static class PreviewServer
         var root = json.RootElement;
         int pageNumber = root.GetProperty("pageNumber").GetInt32();
         int edge = root.GetProperty("maxEdge").GetInt32();
+        if (edge is < 256 or > 2600) throw new ArgumentOutOfRangeException("maxEdge", "maxEdge must be in 256..2600.");
         int? paragraphNumber = root.TryGetProperty("paragraphNumber", out var paraProp) && paraProp.ValueKind == JsonValueKind.Number
             ? paraProp.GetInt32()
             : null;
@@ -261,6 +271,7 @@ internal static class PreviewServer
         var root = json.RootElement;
         int pageNumber = root.GetProperty("pageNumber").GetInt32();
         int edge = root.GetProperty("maxEdge").GetInt32();
+        if (edge is < 256 or > 2600) throw new ArgumentOutOfRangeException("maxEdge", "maxEdge must be in 256..2600.");
         string? sheetName = root.TryGetProperty("sheetName", out var sheetProp) && sheetProp.ValueKind == JsonValueKind.String
             ? sheetProp.GetString()
             : null;
@@ -741,6 +752,7 @@ internal static class PreviewServer
             var root = json.RootElement;
             int first = root.GetProperty("pageNumber").GetInt32();
             int edge = root.GetProperty("maxEdge").GetInt32();
+            if (edge is < 256 or > 2600) throw new ArgumentOutOfRangeException("maxEdge", "maxEdge must be in 256..2600.");
             var input = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("inputPath").GetString()!);
             var output = NativeMediaCommand.ValidateLocalPathPublic(root.GetProperty("outputDirectory").GetString()!);
             NativeMediaCommand.ValidateAncestors(input, includeLeaf: true);

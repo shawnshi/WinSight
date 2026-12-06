@@ -243,15 +243,25 @@ public async Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancell
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
         cancellationToken = linked.Token;
         IEmbeddingService client;
+        ReaderLease? readerLease = null;
         await lifecycle.WaitAsync(cancellationToken);
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            readerLease = EnterReader();
             client = GetEmbeddings();
+        }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
         }
         finally { lifecycle.Release(); }
         // The host call may queue behind inference work or start the child; never hold the global lifecycle lock for it.
-        return await client.GetInfoAsync(cancellationToken);
+        using (readerLease)
+        {
+            return await client.GetInfoAsync(cancellationToken);
+        }
     }
 
 /// <summary>

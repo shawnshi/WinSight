@@ -390,13 +390,16 @@ public class UsnJournalReader : IUsnJournalReader
                     return (false, results, startUsn, parseRes.ErrorReason);
                 }
 
+                if (parseRes.NextUsn < currentUsn)
+                    return (false, results, startUsn, "usn-cursor-regressed");
+
                 if (parseRes.HitMax)
                 {
                     currentUsn = parseRes.NextUsn;
                     break;
                 }
 
-                if (bytesReturned == 8 || parseRes.NextUsn <= currentUsn || parseRes.BatchCount == 0)
+                if (bytesReturned == 8 || parseRes.NextUsn == currentUsn || parseRes.BatchCount == 0)
                 {
                     currentUsn = parseRes.NextUsn;
                     break;
@@ -437,9 +440,7 @@ public class UsnJournalReader : IUsnJournalReader
         {
             uint recordLength = (uint)Marshal.ReadInt32(pOut + offset);
             if (recordLength < 8 || offset + recordLength > bytesReturned)
-            {
-                break;
-            }
+                return (false, batchCount, currentUsn, false, dirTopologyChanged, "truncated-usn-record");
 
             ushort major = (ushort)Marshal.ReadInt16(pOut + offset + 4);
             long usn;
@@ -534,7 +535,8 @@ public class UsnJournalReader : IUsnJournalReader
         bool emptyFileName = string.IsNullOrEmpty(fileName);
         if (emptyFileName && fileReferenceNumber == 0) return null;
 
-        var cacheKey = (NormalizeVolumePath(volumePath), parentFileReferenceNumber);
+        var volumeKey = GetVolumeDevicePath(volumePath) ?? NormalizeVolumePath(volumePath);
+        var cacheKey = (volumeKey, parentFileReferenceNumber);
         if (!emptyFileName && parentPathCache.TryGetValue(cacheKey, out var cachedParent))
         {
             return Path.Combine(cachedParent, fileName);

@@ -110,9 +110,9 @@ internal sealed class MediaTaskFiles
         try
         {
             // Reclassify immediately before metadata I/O, not only at client construction.
-            LocalPath(sourcePath);
-            LocalPath(hostPath);
-            LocalPath(workspacePath);
+            sourcePath = LocalPath(sourcePath);
+            hostPath = LocalPath(hostPath);
+            workspacePath = LocalPath(workspacePath);
             files.source = SafeFile.Open(sourcePath);
             if (files.source.Stream!.Length <= 0 || files.source.Stream!.Length > maxInputBytes)
                 throw new IOException($"Native media source must be nonempty and at most {maxInputBytes / (1024 * 1024)} MiB.");

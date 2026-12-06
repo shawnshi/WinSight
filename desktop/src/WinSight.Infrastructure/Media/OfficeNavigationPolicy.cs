@@ -20,7 +20,27 @@ internal static class OfficeNavigationPolicy
                 token.ThrowIfCancellationRequested();string name=entry.FullName;
                 if(!word&&(name.Equals("xl/connections.xml",StringComparison.OrdinalIgnoreCase)||name.StartsWith("xl/externalLinks/",StringComparison.OrdinalIgnoreCase)||name.StartsWith("xl/richData/",StringComparison.OrdinalIgnoreCase)))
                     throw new NotSupportedException("Precise-open candidate does not evaluate Excel external data or linked data types. Use ordinary manual open instead.");
-                if(!name.EndsWith(".xml",StringComparison.OrdinalIgnoreCase)||!name.StartsWith(word?"word/":"xl/",StringComparison.OrdinalIgnoreCase))continue;
+                if(name.EndsWith(".rels",StringComparison.OrdinalIgnoreCase))
+                {
+                    if(!word)
+                    {
+                        using var relData=new BoundedReadStream(entry.Open(),8L*1024*1024,navBudget);
+                        using var relReader=XmlReader.Create(relData,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=8L*1024*1024});
+                        while(relReader.Read())
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if(++nodes>1_000_000||relReader.Depth>128)throw new InvalidDataException("Office navigation XML structure bound exceeded.");
+                            if(relReader.NodeType==XmlNodeType.Element&&relReader.LocalName=="Relationship")
+                            {
+                                var relType=relReader.GetAttribute("Type")??string.Empty;
+                                if(relType.Contains("connections",StringComparison.OrdinalIgnoreCase)||relType.Contains("externalLink",StringComparison.OrdinalIgnoreCase)||relType.Contains("richData",StringComparison.OrdinalIgnoreCase))
+                                    throw new NotSupportedException("Precise-open candidate does not evaluate Excel external data or linked data types. Use ordinary manual open instead.");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if(!name.EndsWith(".xml",StringComparison.OrdinalIgnoreCase))continue;
                 using var data=new BoundedReadStream(entry.Open(),8L*1024*1024,navBudget);
                 using var reader=XmlReader.Create(data,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=8L*1024*1024});
                 while(reader.Read())

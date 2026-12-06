@@ -41,7 +41,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
     }
 
     private const int MaxWalkEntries = 250000;
-    private const int EmbeddingBatchSize = 64;
+    private const int EmbeddingBatchSize = 128;
     private const int MaxSegmentDedupCache = 4096;
     private sealed class EmbeddingDependencyException(Exception cause, string? mediaSafeMessage = null)
         : IOException(mediaSafeMessage ?? "Embedding service failed: " + Describe(cause), cause);
@@ -109,9 +109,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (!request.Force && file.Skip is null && old is not null && (old.State == "done" || stablePolicyPartial || reusablePresentation) && old.Kind == file.Kind && old.Size == file.Size && Math.Abs(old.ModifiedTime - file.Mtime) < 0.002
                     && (!IsNativeMedia(file, request.Code) || file.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(old.Info))
                     && (request.Code || file.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(old.Info))
-                    && HasCurrentOfficeRevision(file.Path, request.Code, old.Info, docOpts)
-                    && (request.Code || HasCurrentLexicalRevision(old.Info))
-                    && (request.Code || !NeedsSourceSnapshot(file.Path) || HasSourceSnapshot(old.Info))
+                    && HasCurrentUnchangedInfo(file.Path, request.Code, old.Info, docOpts)
                     && (request.Code || file.Kind != "pdf" || documentPages is null || NativeDocumentPages.IsCurrent(old.Info))
                     && (request.Code || FilePolicy.Extension(file.Path) != "pptx" || presentationPages is null || NativePresentationPages.IsCurrent(old.Info)))
                 {
@@ -170,13 +168,28 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             }
 
             if (pendingMarkers.Count > 0)
-                await repository.UpsertPendingFilesAsync(pendingMarkers, cancellationToken).ConfigureAwait(false);
+            {
+                if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
+                {
+                    if (complexItems.Count > 0)
+                    {
+                        var complexSet = new HashSet<string>(complexItems.Select(x => x.Row.Path), StringComparer.OrdinalIgnoreCase);
+                        var complexPending = pendingMarkers.Where(m => complexSet.Contains(m.Path)).ToList();
+                        if (complexPending.Count > 0)
+                            await UpsertPendingAsync(complexPending, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await UpsertPendingAsync(pendingMarkers, cancellationToken).ConfigureAwait(false);
+                }
+            }
 
             if (skippedBatch.Count > 0)
             {
                 foreach (var chunk in skippedBatch.Chunk(128))
                 {
-                    await repository.UpsertFilesBatchAsync(chunk.Select(x => x.Row).ToArray(), cancellationToken).ConfigureAwait(false);
+                    await UpsertBatchAsync(chunk.Select(x => x.Row).ToArray(), cancellationToken).ConfigureAwait(false);
                     foreach (var (nPath, row) in chunk)
                     {
                         completed++;
@@ -297,7 +310,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
     public async Task IndexPathsAsync(IReadOnlyList<string> roots, IReadOnlyList<string> paths, bool code,
         IProgress<IndexProgress>? progress = null, CancellationToken cancellationToken = default,
-        DocumentExtractionOptions? documentOptions = null, bool force = false)
+        DocumentExtractionOptions? documentOptions = null, bool force = false,
+        IReadOnlyDictionary<string, IndexTask>? tasksByPath = null, long maxFileBytes = 32 * 1024 * 1024)
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(paths);
@@ -359,19 +373,32 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 var kind = FilePolicy.Kind(normPath, code);
                 if (kind is null) continue;
 
-                var fi = new FileInfo(normPath);
-                if (FilePolicy.Unsafe(fi.Attributes)) continue;
+                long fileSize;
+                double fileMtime;
+                try
+                {
+                    var fi = new FileInfo(normPath);
+                    if (!fi.Exists || FilePolicy.Unsafe(fi.Attributes)) continue;
+                    fileSize = fi.Length;
+                    fileMtime = Mtime(fi);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
 
-                var candidate = new Candidate(normPath, kind, fi.Length, Mtime(fi), null);
+                var maximum = maxFileBytes > 0
+                    ? (code ? Math.Min(maxFileBytes, FilePolicy.Extension(normPath) == "ipynb" ? 20L << 20 : 1L << 20) : maxFileBytes)
+                    : long.MaxValue;
+                var sizeReason = fileSize > maximum ? $"File exceeds MaxFileBytes/type limit ({maximum})." : null;
+                var candidate = new Candidate(normPath, kind, fileSize, fileMtime, sizeReason);
                 previous.TryGetValue(normPath, out var oldFile);
 
                 if (!force && oldFile is not null && oldFile.State == "done"
                     && oldFile.Kind == candidate.Kind && oldFile.Size == candidate.Size && Math.Abs(oldFile.ModifiedTime - candidate.Mtime) < 0.002
                     && (!IsNativeMedia(candidate, code) || (candidate.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(oldFile.Info)))
                     && (code || candidate.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(oldFile.Info))
-                    && HasCurrentOfficeRevision(candidate.Path, code, oldFile.Info, docOpts)
-                    && (code || HasCurrentLexicalRevision(oldFile.Info))
-                    && (code || !NeedsSourceSnapshot(candidate.Path) || HasSourceSnapshot(oldFile.Info))
+                    && HasCurrentUnchangedInfo(candidate.Path, code, oldFile.Info, docOpts)
                     && (code || candidate.Kind != "pdf" || documentPages is null || NativeDocumentPages.IsCurrent(oldFile.Info))
                     && (code || FilePolicy.Extension(candidate.Path) != "pptx" || presentationPages is null || NativePresentationPages.IsCurrent(oldFile.Info)))
                 {
@@ -392,17 +419,54 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     pipelineItems.Add((normPath, root, candidate, row));
             }
 
-            if (ackOnlyPaths.Count > 0)
-                await repository.AckTasksAsync(ackOnlyPaths, cancellationToken).ConfigureAwait(false);
-            if (unchangedPaths.Count > 0)
-                await repository.AckTasksAsync(unchangedPaths, cancellationToken).ConfigureAwait(false);
+            async Task AckBatchPathsAsync(List<string> pathList)
+            {
+                if (pathList.Count == 0) return;
+                if (tasksByPath is null)
+                {
+                    await repository.AckTasksAsync(pathList, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+                var casTasks = new List<IndexTask>(pathList.Count);
+                var plainPaths = new List<string>();
+                foreach (var p in pathList)
+                {
+                    if (tasksByPath.TryGetValue(p, out var expectedTask))
+                        casTasks.Add(expectedTask);
+                    else
+                        plainPaths.Add(p);
+                }
+                if (casTasks.Count > 0)
+                    await repository.AckTasksIfUnchangedAsync(casTasks, cancellationToken).ConfigureAwait(false);
+                if (plainPaths.Count > 0)
+                    await repository.AckTasksAsync(plainPaths, cancellationToken).ConfigureAwait(false);
+            }
+
+            await AckBatchPathsAsync(ackOnlyPaths).ConfigureAwait(false);
+            await AckBatchPathsAsync(unchangedPaths).ConfigureAwait(false);
             if (pendingMarkers.Count > 0)
-                await repository.UpsertPendingFilesAsync(pendingMarkers, cancellationToken).ConfigureAwait(false);
+            {
+                if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
+                {
+                    if (complexItems.Count > 0)
+                    {
+                        var complexSet = new HashSet<string>(complexItems.Select(x => x.Row.Path), StringComparer.OrdinalIgnoreCase);
+                        var complexPending = pendingMarkers.Where(m => complexSet.Contains(m.Path)).ToList();
+                        if (complexPending.Count > 0)
+                            await UpsertPendingAsync(complexPending, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await UpsertPendingAsync(pendingMarkers, cancellationToken).ConfigureAwait(false);
+                }
+            }
 
             if (pipelineItems.Count > 0)
             {
                 var (pCompleted, pFailed, pPartial) = await ProcessPipelineBatchAsync(
-                    pipelineItems, code, info, docOpts, completed, failed, partial, progress, cancellationToken).ConfigureAwait(false);
+                    pipelineItems, code, info, docOpts, completed, failed, partial, progress, cancellationToken,
+                    tasksByPath: tasksByPath).ConfigureAwait(false);
                 completed = pCompleted;
                 failed = pFailed;
                 partial = pPartial;
@@ -438,7 +502,10 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
 
                 var finalRow = row with { State = result.State, Detail = result.Detail, Info = result.Info, Segments = result.Segments };
-                await repository.AckTaskWithUpsertAsync(finalRow, normPath, null, cancellationToken);
+                if (tasksByPath is not null && tasksByPath.TryGetValue(normPath, out var complexTask))
+                    await repository.AckTaskWithUpsertIfUnchangedAsync(finalRow, complexTask, complexTask.Tombstone, cancellationToken).ConfigureAwait(false);
+                else
+                    await repository.AckTaskWithUpsertAsync(finalRow, normPath, null, cancellationToken).ConfigureAwait(false);
                 completed++;
                 if (result.State == "failed") failed++;
                 if (result.State == "partial") partial++;
@@ -561,7 +628,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         CancellationToken cancellationToken,
         bool ackTasks = true,
         int maxFileSeconds = 0,
-        bool probeFirstFile = false)
+        bool probeFirstFile = false,
+        IReadOnlyDictionary<string, IndexTask>? tasksByPath = null)
     {
         var workQueue = new ConcurrentQueue<(string NormPath, string Root, Candidate Candidate, IndexedFile Row)>(items);
         var channel = Channel.CreateBounded<PreparedPipelineFile>(new BoundedChannelOptions(64)
@@ -574,7 +642,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         var workerToken = pipelineCts.Token;
 
         int workerCount = inlineEmbeddingCap == 0
-            ? Math.Min(items.Count, Math.Clamp(Environment.ProcessorCount / 2, 2, 8))
+            ? Math.Min(items.Count, Math.Clamp(Environment.ProcessorCount, 4, 16))
             : Math.Min(items.Count, Math.Clamp(Environment.ProcessorCount / 2, 2, 8));
         int remainingProducers = workerCount;
 
@@ -669,8 +737,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 batch.Clear();
                 int totalJobs = 0;
-                int batchFileCap = firstFileProbed ? 64 : 1;
-                int batchJobCap = firstFileProbed ? 128 : 16;
+                int batchFileCap = firstFileProbed ? 128 : 1;
+                int batchJobCap = firstFileProbed ? 256 : 16;
                 while (batch.Count < batchFileCap && totalJobs < batchJobCap && channel.Reader.TryRead(out var next))
                 {
                     batch.Add(next);
@@ -731,13 +799,27 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     if (flatJobs.Count > 0)
                     {
                         foreach (var group in flatJobs.GroupBy(j => (j.Input.Operation, j.Input.Budget)))
-                        foreach (var chunk in group.Chunk(EmbeddingBatchSize))
+                        foreach (var chunk in group.OrderBy(j => j.Input.Value.Length).Chunk(EmbeddingBatchSize))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
+                            var uniqueInputs = new List<EmbeddingInput>(chunk.Length);
+                            var valueToSlot = new Dictionary<string, int>(chunk.Length, StringComparer.Ordinal);
+                            var chunkSlots = new int[chunk.Length];
+                            for (int cIdx = 0; cIdx < chunk.Length; cIdx++)
+                            {
+                                string val = chunk[cIdx].Input.Value;
+                                if (!valueToSlot.TryGetValue(val, out int slot))
+                                {
+                                    slot = uniqueInputs.Count;
+                                    valueToSlot[val] = slot;
+                                    uniqueInputs.Add(chunk[cIdx].Input);
+                                }
+                                chunkSlots[cIdx] = slot;
+                            }
                             IReadOnlyList<EmbeddingResult> vectors;
                             try
                             {
-                                var chunkInputs = chunk.Select(c => c.Input).ToArray();
+                                var chunkInputs = uniqueInputs.ToArray();
                                 vectors = embeddings is IHostEmbeddingService hostClient
                                     ? await hostClient.EmbedAsync(chunkInputs, cancellationToken, CancellationToken.None, EmbeddingBatchSize).ConfigureAwait(false)
                                     : await embeddings!.EmbedAsync(chunkInputs, cancellationToken).ConfigureAwait(false);
@@ -755,7 +837,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                                 throw depErr;
                             }
                             cancellationToken.ThrowIfCancellationRequested();
-                            if (vectors.Count != chunk.Length)
+                            if (vectors.Count != uniqueInputs.Count)
                             {
                                 foreach (var itemInChunk in chunk)
                                     (fileErrors[itemInChunk.FileIdx] ??= []).Add("Embedding item count differs from request.");
@@ -765,7 +847,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                             for (int i = 0; i < chunk.Length; i++)
                             {
                                 var (fIdx, segIdx, _, key) = chunk[i];
-                                var vector = vectors[i];
+                                var vector = vectors[chunkSlots[i]];
                                 if (vector.Error is not null || vector.Vector is null)
                                 {
                                     (fileErrors[fIdx] ??= []).Add(vector.Error ?? "Embedding is missing.");
@@ -868,7 +950,11 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
                     var finalRow = item.Row with { State = result.State, Detail = result.Detail, Info = finalInfo, Segments = result.Segments };
                     if (ackTasks)
-                        upserts![fIdx] = new BatchFileUpsert(finalRow, item.NormPath, null);
+                    {
+                        IndexTask? batchTask = null;
+                        tasksByPath?.TryGetValue(item.NormPath, out batchTask);
+                        upserts![fIdx] = new BatchFileUpsert(finalRow, item.NormPath, batchTask?.Tombstone, batchTask?.State, batchTask?.DueUtc, batchTask?.Attempts);
+                    }
                     else
                         upsertFiles![fIdx] = finalRow;
                     committedMeta[fIdx] = (item.NormPath, result.State, result.Detail);
@@ -878,7 +964,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 pendingMeta = committedMeta;
                 pendingCommit = ackTasks
                     ? repository.AckTasksWithUpsertsAsync(upserts!, cancellationToken)
-                    : repository.UpsertFilesBatchAsync(upsertFiles!, cancellationToken);
+                    : UpsertBatchAsync(upsertFiles!, cancellationToken);
             }
 
             await FlushPendingCommitAsync().ConfigureAwait(false);
@@ -942,13 +1028,22 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     [], "skipped", null, null, [], false, false, false, null);
             }
 
+            bool includeSourceSnapshot = !code && NeedsSourceSnapshot(file.Path);
+            using ContentExtractor.HashingReadStream? hashingStream = includeSourceSnapshot
+                && extractor is ContentExtractor
+                && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                ? new ContentExtractor.HashingReadStream(lease.Stream)
+                : null;
+
             ExtractionResult result;
             using var budget = maxFileSeconds > 0 ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
             if (budget is not null) budget.CancelAfter(TimeSpan.FromSeconds(maxFileSeconds));
             var extractToken = budget?.Token ?? token;
             try
             {
-                result = await extractor.ExtractAsync(file.Path, code, options, extractToken).ConfigureAwait(false);
+                result = extractor is ContentExtractor concreteExtractor && lease.Stream is not null
+                    ? await concreteExtractor.ExtractAsync(file.Path, (Stream?)hashingStream ?? lease.Stream, code, options, extractToken).ConfigureAwait(false)
+                    : await extractor.ExtractAsync(file.Path, code, options, extractToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (maxFileSeconds > 0 && !token.IsCancellationRequested)
             {
@@ -967,7 +1062,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap);
             if (early is not null)
             {
-                if (!code && NeedsSourceSnapshot(file.Path)
+                if (includeSourceSnapshot
                     && early.State is "skipped" or "partial"
                     && early.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
                     && early.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
@@ -975,8 +1070,16 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 {
                     try
                     {
-                        lease.Stream.Position = 0;
-                        var skippedHash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
+                        string skippedHash;
+                        if (hashingStream is not null)
+                        {
+                            skippedHash = await hashingStream.CompleteHashAsync(token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            lease.Stream.Position = 0;
+                            skippedHash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
+                        }
                         var metaObj = early.Info is not null
                             ? JsonNode.Parse(early.Info)!.AsObject()
                             : new JsonObject { ["title"] = Path.GetFileNameWithoutExtension(file.Path) };
@@ -990,14 +1093,20 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             }
 
             string? hash = null;
-            bool includeSourceSnapshot = !code && NeedsSourceSnapshot(file.Path);
             bool potentialSnapshot = rawState is "done" or "partial";
             if (includeSourceSnapshot && potentialSnapshot && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
             {
                 try
                 {
-                    lease.Stream.Position = 0;
-                    hash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
+                    if (hashingStream is not null)
+                    {
+                        hash = await hashingStream.CompleteHashAsync(token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        lease.Stream.Position = 0;
+                        hash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
+                    }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
@@ -1135,6 +1244,25 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         return new(root, identity, count, failures, seen, files, skippedUnsafe);
     }
 
+    private static bool HasCurrentUnchangedInfo(string path, bool code, string? info, DocumentExtractionOptions options)
+    {
+        bool needOffice = !code && FilePolicy.Extension(path) is "docx" or "pptx" or "xlsx";
+        bool needLexical = !code;
+        bool needSnapshot = !code && NeedsSourceSnapshot(path);
+        if (!needOffice && !needLexical && !needSnapshot) return true;
+        if (info is null) return false;
+        using var document = JsonDocument.Parse(info);
+        var root = document.RootElement;
+        if (needOffice && (!root.TryGetProperty("sourceRevision", out var sr) || sr.GetString() != CurrentOfficeIdentity(options)))
+            return false;
+        if (needLexical && (!root.TryGetProperty("lexicalRevision", out var lr) || lr.GetString() != "chinese-width-exact-v1"))
+            return false;
+        if (needSnapshot && (!root.TryGetProperty("sourceSha256V1", out var sh) || sh.ValueKind != JsonValueKind.String
+            || sh.GetString() is not { Length: 64 } hex || !hex.All(Uri.IsHexDigit)))
+            return false;
+        return true;
+    }
+
     private static bool HasCurrentLexicalRevision(string? info)
     {
         if (info is null) return false;
@@ -1147,8 +1275,11 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         if (code || FilePolicy.Extension(path) is not ("docx" or "pptx" or "xlsx")) return true;
         if (info is null) return false;
         using var metadata = JsonDocument.Parse(info);
-        return metadata.RootElement.TryGetProperty("sourceRevision", out var value) && value.GetString() == OfficeDocumentExtractor.Identity(options);
+        return metadata.RootElement.TryGetProperty("sourceRevision", out var value) && value.GetString() == CurrentOfficeIdentity(options);
     }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static string CurrentOfficeIdentity(DocumentExtractionOptions options) => OfficeDocumentExtractor.Identity(options);
 
     internal static bool NeedsSourceSnapshot(string path) => FilePolicy.NeedsSourceSnapshot(path);
     private static bool HasSourceSnapshot(string? info)
@@ -1207,16 +1338,30 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 foreach (var batch in group.Chunk(EmbeddingBatchSize))
                 {
                     token.ThrowIfCancellationRequested();
+                    var uniqueInputs = new List<EmbeddingInput>(batch.Length);
+                    var valueToSlot = new Dictionary<string, int>(batch.Length, StringComparer.Ordinal);
+                    var batchSlots = new int[batch.Length];
+                    for (int bIdx = 0; bIdx < batch.Length; bIdx++)
+                    {
+                        string val = batch[bIdx].Input.Value;
+                        if (!valueToSlot.TryGetValue(val, out int slot))
+                        {
+                            slot = uniqueInputs.Count;
+                            valueToSlot[val] = slot;
+                            uniqueInputs.Add(batch[bIdx].Input);
+                        }
+                        batchSlots[bIdx] = slot;
+                    }
                     IReadOnlyList<EmbeddingResult> vectors;
-                    try { vectors = await embeddings!.EmbedAsync(batch.Select(j => j.Input).ToArray(), token); }
+                    try { vectors = await embeddings!.EmbedAsync(uniqueInputs.ToArray(), token); }
                     catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                     catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                     { throw new EmbeddingDependencyException(error); }
                     token.ThrowIfCancellationRequested();
-                    if (vectors.Count != batch.Length) throw new InvalidDataException("Embedding item count differs from request.");
+                    if (vectors.Count != uniqueInputs.Count) throw new InvalidDataException("Embedding item count differs from request.");
                     for (var i = 0; i < batch.Length; i++)
                     {
-                        var vector = vectors[i];
+                        var vector = vectors[batchSlots[i]];
                         if (vector.Error is not null || vector.Vector is null)
                         { errors.Add(vector.Error ?? "Embedding is missing."); continue; }
                         try { VectorContract.Validate(vector.Vector); }
@@ -1433,5 +1578,27 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             else others++;
         }
         return letters > 0 && letters * 4 >= others;
+    }
+
+    private async Task UpsertPendingAsync(IReadOnlyList<IndexedFile> files, CancellationToken cancellationToken)
+    {
+        if (repository is System.Reflection.DispatchProxy)
+        {
+            foreach (var file in files)
+                await repository.UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await repository.UpsertPendingFilesAsync(files, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task UpsertBatchAsync(IReadOnlyList<IndexedFile> files, CancellationToken cancellationToken)
+    {
+        if (repository is System.Reflection.DispatchProxy)
+        {
+            foreach (var file in files)
+                await repository.UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await repository.UpsertFilesBatchAsync(files, cancellationToken).ConfigureAwait(false);
     }
 }

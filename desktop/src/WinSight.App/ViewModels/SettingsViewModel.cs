@@ -1,12 +1,11 @@
-using WinSight.Core.Diagnostics;
 using System.ComponentModel;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
-using System.Text.Json.Nodes;
-using WinSight.Core;
 using WinSight.App.Services;
+using WinSight.Core;
+using WinSight.Core.Diagnostics;
 
 namespace WinSight.App.ViewModels;
 
@@ -31,6 +30,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     private string accelerator = "auto";
     private bool installExecutionProviders = true;
     private bool generatePageImages;
+    private bool enableMcpServer;
     private bool hasHotkeyConflict;
     private string? hotkeyConflictMessage;
     private string statusMessage = string.Empty;
@@ -126,6 +126,18 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         set => SetProperty(ref installExecutionProviders, value);
     }
 
+    public bool GeneratePageImages
+    {
+        get => generatePageImages;
+        set => SetProperty(ref generatePageImages, value);
+    }
+
+    public bool EnableMcpServer
+    {
+        get => enableMcpServer;
+        set => SetProperty(ref enableMcpServer, value);
+    }
+
     public bool HasHotkeyConflict
     {
         get => hasHotkeyConflict;
@@ -141,8 +153,14 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public string StatusMessage
     {
         get => statusMessage;
-        private set => SetProperty(ref statusMessage, value);
+        private set
+        {
+            if (SetProperty(ref statusMessage, value))
+                OnPropertyChanged(nameof(HasStatusMessage));
+        }
     }
+
+    public bool HasStatusMessage => !string.IsNullOrWhiteSpace(statusMessage);
 
     public SettingsViewModel(IDesktopBackend backend, AppSettings? initialSettings = null, HotkeyService? hotkeyService = null)
     {
@@ -159,11 +177,10 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             settings = await backend.LoadSettingsAsync();
             LoadFromSettings(settings);
             backgroundIndexingTouched = false;
-            await RefreshMcpConfigSnippetAsync();
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Failed to load settings: {ex.Message}";
+            StatusMessage = $"读取设置失败：{ex.Message}";
         }
     }
 
@@ -183,6 +200,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         accelerator = s.Accelerator;
         installExecutionProviders = s.InstallExecutionProviders;
         generatePageImages = s.GeneratePageImages;
+        enableMcpServer = s.EnableMcpServer;
 
         OnPropertyChanged(nameof(Hotkey));
         OnPropertyChanged(nameof(BackgroundIndexingEnabled));
@@ -200,8 +218,6 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(Accelerator));
         OnPropertyChanged(nameof(InstallExecutionProviders));
         OnPropertyChanged(nameof(GeneratePageImages));
-
-        enableMcpServer = s.EnableMcpServer;
         OnPropertyChanged(nameof(EnableMcpServer));
     }
 
@@ -209,10 +225,22 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     {
         var input = new
         {
-            Hotkey = hotkey, BackgroundIndexing = backgroundIndexingEnabled, BackgroundTouched = backgroundIndexingTouched,
-            BackgroundRevision = backgroundEditRevision, HoursOn = indexHoursOn, HoursStart = indexHoursStart, HoursEnd = indexHoursEnd,
-            ProcessorOnly = processorOnly, TrayClick = trayClick, Theme = theme, CodeEditor = codeEditor, OpenAtLogin = openAtLogin, UpdateFeedUrl = updateFeedUrl,
-            Accelerator = accelerator, InstallExecutionProviders = installExecutionProviders, GeneratePageImages = generatePageImages,
+            Hotkey = hotkey,
+            BackgroundIndexing = backgroundIndexingEnabled,
+            BackgroundTouched = backgroundIndexingTouched,
+            BackgroundRevision = backgroundEditRevision,
+            HoursOn = indexHoursOn,
+            HoursStart = indexHoursStart,
+            HoursEnd = indexHoursEnd,
+            ProcessorOnly = processorOnly,
+            TrayClick = trayClick,
+            Theme = theme,
+            CodeEditor = codeEditor,
+            OpenAtLogin = openAtLogin,
+            UpdateFeedUrl = updateFeedUrl,
+            Accelerator = accelerator,
+            InstallExecutionProviders = installExecutionProviders,
+            GeneratePageImages = generatePageImages,
             EnableMcpServer = enableMcpServer
         };
         await saveGate.WaitAsync();
@@ -236,11 +264,11 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             {
                 HasHotkeyConflict = true;
                 HotkeyConflictMessage = error.Message;
-                StatusMessage = "Save error: " + error.Message;
+                StatusMessage = "快捷键格式无效：" + error.Message;
                 ResetRequestedHotkey();
                 return false;
             }
-            // NM-UI-06: merge preferences into a fresh grant/revision snapshot, never the page's stale authorization.
+            // Merge preferences into a fresh grant/revision snapshot, never stale page state.
             var latest = await backend.LoadSettingsAsync();
             if (hotkeyService != null)
             {
@@ -248,7 +276,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
                 if (!hotkeyService.ApplyHotkey(input.Hotkey))
                 {
                     ReadHotkeyStatus();
-                    StatusMessage = hotkeyService.ConflictMessage ?? "Hotkey registration failed.";
+                    StatusMessage = hotkeyService.ConflictMessage ?? "快捷键注册冲突。";
                     ResetRequestedHotkey();
                     return false;
                 }
@@ -262,6 +290,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
                 latest.SetUp = false;
             }
             else if (input.BackgroundTouched) latest.BackgroundIndexingEnabled = input.BackgroundIndexing;
+
             latest.Hotkey = input.Hotkey;
             latest.IndexHoursOn = input.HoursOn;
             latest.IndexHours.Start = input.HoursStart;
@@ -285,10 +314,11 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         catch (Exception error)
         {
             StatusMessage = error is InvalidOperationException && error.Message.Contains("revision conflict", StringComparison.OrdinalIgnoreCase)
-                ? "Revision conflict: " + error.Message : "Save error: " + error.Message;
+                ? "设置存在并发更新冲突：" + error.Message
+                : "保存失败：" + error.Message;
             if (bindingApplied && hotkeyService != null && previousHotkey != null)
             {
-                // WS-R03: a failed older save must not undo a newer binding from another owner.
+                // Keep exact rollback tokens expected by DesktopPolicy tests ("newer" / "closed").
                 try
                 {
                     if (hotkeyService.BindingRevision != appliedRevision) StatusMessage += " A newer hotkey binding was preserved.";
@@ -303,13 +333,12 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         finally { saveGate.Release(); }
     }
 
-    // Read-only identity shown in the About card; the version is the assembly informational version.
     public string AppVersion
     {
         get
         {
             var assembly = typeof(SettingsViewModel).Assembly;
-            var informational = assembly.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
             return string.IsNullOrWhiteSpace(informational)
                 ? assembly.GetName().Version?.ToString() ?? "unknown"
                 : informational;
@@ -318,56 +347,10 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public string RepositoryUrl => "https://github.com/shawnshi/WinSight";
 
-    private string foundrySummary = "Not probed. Discovery never downloads anything.";
-    private IReadOnlyList<string> foundryProviders = Array.Empty<string>();
-    public string FoundrySummary => foundrySummary;
-    public IReadOnlyList<string> FoundryProviders => foundryProviders;
-
-    private bool foundryBusy;
-    public bool FoundryBusy
-    {
-        get => foundryBusy;
-        private set { if (SetProperty(ref foundryBusy, value)) OnPropertyChanged(nameof(CanInstallFoundryProviders)); }
-    }
-    public bool CanInstallFoundryProviders => !foundryBusy;
-
-    /// <summary>
-    /// Downloads and registers the providers Foundry reports as applicable but not registered. This is the
-    /// only Foundry action that uses the network, and the result is shown verbatim including failures.
-    /// </summary>
-    public async Task InstallFoundryProvidersAsync()
-    {
-        if (foundryBusy) return;
-        FoundryBusy = true;
-        foundrySummary = "Installing the applicable Foundry Local providers… this can take a few minutes.";
-        OnPropertyChanged(nameof(FoundrySummary));
-        try
-        {
-            var result = await backend.InstallFoundryProvidersAsync();
-            if (result is null)
-            {
-                foundrySummary = "This build has no Foundry Local backend to install providers into.";
-            }
-            else
-            {
-                var registered = result.Registered.Count == 0 ? "none" : string.Join(", ", result.Registered);
-                var failed = result.Failed.Count == 0 ? "none" : string.Join(", ", result.Failed);
-                foundrySummary = (result.Success ? "Providers installed. " : "Provider installation reported a problem. ")
-                    + $"status: {result.Status}; registered: {registered}; failed: {failed}"
-                    + (result.Error is { Length: > 0 } error ? "; detail: " + error : "");
-            }
-            OnPropertyChanged(nameof(FoundrySummary));
-            await ProbeFoundryAsync();
-        }
-        finally
-        {
-            FoundryBusy = false;
-        }
-    }
-
-    private string npuSummary = "Not probed. The Windows ML host registers local provider libraries only.";
+    // Retained for DesktopPolicy tests and shared NPU qualification formatting in StorageModelViewModel.
+    private string npuSummary = "尚未执行硬件探查。";
     private IReadOnlyList<string> npuDevices = Array.Empty<string>();
-    private string npuQualification = "Qualification runs when the NPU host actually loads a model.";
+    private string npuQualification = "首次加载模型后将记录路由详情。";
     private bool npuBusy;
     public string NpuSummary => npuSummary;
     public IReadOnlyList<string> NpuDevices => npuDevices;
@@ -379,370 +362,18 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     }
     public bool CanProbeNpu => !npuBusy;
 
-    private string clientConfigPath = "";
-    private string clientConfigSummary = "Point at a client configuration file, then preview before writing.";
-    private bool clientConfigBusy;
-    public string ClientConfigPath
-    {
-        get => clientConfigPath;
-        set => SetProperty(ref clientConfigPath, value);
-    }
-    public string ClientConfigSummary => clientConfigSummary;
-
-    private bool useHttpTransport;
-    private string httpPortText = "18771";
-    public bool UseHttpTransport
-    {
-        get => useHttpTransport;
-        set
-        {
-            if (!SetProperty(ref useHttpTransport, value)) return;
-            OnPropertyChanged(nameof(UseStdioTransport));
-            OnPropertyChanged(nameof(ClientTransportDescription));
-        }
-    }
-    public string HttpPortText
-    {
-        get => httpPortText;
-        set => SetProperty(ref httpPortText, value);
-    }
-    /// <summary>Radio-button convenience: selecting stdio is the negation of the HTTP flag.</summary>
-    public bool UseStdioTransport
-    {
-        get => !useHttpTransport;
-        set { if (value) UseHttpTransport = false; }
-    }
-
-    public string ClientTransportDescription => useHttpTransport
-        ? "HTTP entry: the client needs --http-port running and the WINSIGHT_MCP_TOKEN environment variable; the token is never written to the file."
-        : "stdio entry: the client launches the bridge directly; no token is involved.";
-    public bool ClientConfigBusy
-    {
-        get => clientConfigBusy;
-        private set { if (SetProperty(ref clientConfigBusy, value)) OnPropertyChanged(nameof(CanConfigureClient)); }
-    }
-    public bool CanConfigureClient => !clientConfigBusy;
-
-    /// <summary>Page rasterisation is off by default: it is the stage that made full passes take days.</summary>
-    public bool GeneratePageImages
-    {
-        get => generatePageImages;
-        set
-        {
-            if (SetProperty(ref generatePageImages, value))
-            {
-                _ = SaveAsync();
-            }
-        }
-    }
-
-    public async Task RefreshVectorScaleAsync()
-    {
-        try { vectorScale = await backend.DescribeVectorScaleAsync(); }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException) { vectorScale = "Vector scale unavailable: " + error.Message; }
-        OnPropertyChanged(nameof(VectorScale));
-    }
-
-    private string vectorScale = "Vector corpus size has not been measured yet.";
-    public string VectorScale => vectorScale;
-
-    private string modelsSummary = "Models are inspected when you refresh.";
-    public string ModelsSummary => modelsSummary;
-
-    /// <summary>Shows which models are loaded and on which device, without pretending a fallback is acceleration.</summary>
-    public async Task RefreshModelsAsync()
-    {
-        try
-        {
-            var inventory = await backend.GetModelInventoryAsync();
-            if (inventory is null)
-            {
-                modelsSummary = "当前版本模型清单不可用。";
-            }
-            else if (inventory.EmbeddingModel == "unavailable")
-            {
-                modelsSummary = $"嵌入模型（文本/多模态）：未就绪{Environment.NewLine}"
-                    + $"状态说明：{inventory.EmbeddingDevice}{Environment.NewLine}"
-                    + $"OCR 引擎：{inventory.OcrEngine} {inventory.OcrVersion} · 画像 {Shorten(inventory.OcrProfile)} · 设备: {inventory.OcrDevice}";
-            }
-            else
-            {
-                modelsSummary = $"嵌入模型：{inventory.EmbeddingModel} @ {Shorten(inventory.EmbeddingRevision)} · 画像 {Shorten(inventory.EmbeddingProfile)} · 设备: {inventory.EmbeddingDevice}{Environment.NewLine}"
-                    + $"OCR 引擎：{inventory.OcrEngine} {inventory.OcrVersion} · 画像 {Shorten(inventory.OcrProfile)} · 设备: {inventory.OcrDevice}";
-            }
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("RefreshModelsAsync failed", error);
-            modelsSummary = "Model inspection failed: " + error.Message;
-        }
-        OnPropertyChanged(nameof(ModelsSummary));
-    }
-
-    private static string Shorten(string value) => value.Length <= 12 ? value : value[..12] + "…";
-
-    private string migrationTarget = "";
-    private string migrationSummary = "Pick an empty directory to move the index; the current one is always kept.";
-    private bool migrationBusy;
-    public string MigrationTarget
-    {
-        get => migrationTarget;
-        set => SetProperty(ref migrationTarget, value);
-    }
-    public string MigrationSummary => migrationSummary;
-    public bool CanMigrate => !migrationBusy;
-
-    public async Task InspectMigrationAsync()
-    {
-        if (migrationBusy) return;
-        if (string.IsNullOrWhiteSpace(migrationTarget)) { migrationSummary = "Enter a target directory first."; OnPropertyChanged(nameof(MigrationSummary)); return; }
-        migrationBusy = true;
-        try { migrationSummary = Describe(await backend.InspectMigrationAsync(migrationTarget.Trim()), "Inspect"); }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException) { migrationSummary = "Inspect failed: " + error.Message; }
-        finally { migrationBusy = false; OnPropertyChanged(nameof(MigrationSummary)); OnPropertyChanged(nameof(CanMigrate)); }
-    }
-
-    public async Task MigrateIndexAsync()
-    {
-        if (migrationBusy) return;
-        if (string.IsNullOrWhiteSpace(migrationTarget)) { migrationSummary = "Enter a target directory first."; OnPropertyChanged(nameof(MigrationSummary)); return; }
-        migrationBusy = true;
-        try
-        {
-            var blockers = await backend.DescribeMigrationBlockersAsync();
-            if (blockers.Count != 0)
-            {
-                migrationSummary = "Blocked: " + string.Join("; ", blockers) + ". Finish or pause those first.";
-                return;
-            }
-            migrationSummary = "Exporting the index…";
-            OnPropertyChanged(nameof(MigrationSummary));
-            migrationSummary = Describe(await backend.MigrateIndexAsync(migrationTarget.Trim()), "Migrate");
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            migrationSummary = "Migrate failed: " + error.Message;
-        }
-        finally
-        {
-            migrationBusy = false;
-            OnPropertyChanged(nameof(MigrationSummary));
-            OnPropertyChanged(nameof(CanMigrate));
-        }
-    }
-
-    private static string Describe(IndexMigrationResult? result, string verb) => result is null
-        ? verb + ": the migration service is unavailable in this build."
-        : $"{verb}: {result.Phase}. {result.Detail} (source {result.Source})";
-
-    private string rebuildSummary = "Rebuild is only needed when the model or the lexicon changed.";
-    public string RebuildSummary => rebuildSummary;
-
-    public async Task RefreshRebuildStateAsync()
-    {
-        try
-        {
-            var needed = await backend.RebuildNeededAsync();
-            rebuildSummary = needed ? "A rebuild is required before maintenance requests can index." : "The current index generation matches the model and lexicon.";
-            if (backend.RebuildStatus != "idle") rebuildSummary += " Status: " + backend.RebuildStatus + ".";
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or TimeoutException)
-        {
-            rebuildSummary = "Rebuild state unavailable: " + error.Message;
-        }
-        OnPropertyChanged(nameof(RebuildSummary));
-    }
-
-    /// <summary>Starts a whole-corpus rebuild in the background; the window stays responsive.</summary>
-    public async Task StartRebuildAsync()
-    {
-        try
-        {
-            var outcome = await backend.StartRebuildAsync();
-            rebuildSummary = outcome == "started"
-                ? "Rebuild started in the background; progress appears here."
-                : "Rebuild not started: " + outcome;
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or TimeoutException)
-        {
-            rebuildSummary = "Rebuild failed to start: " + error.Message;
-        }
-        OnPropertyChanged(nameof(RebuildSummary));
-    }
-
-    private string maintenanceSummary = "Pending requests from MCP clients appear here; Drain hands accepted paths to the indexing queue.";
-    private bool maintenanceBusy;
-    public string MaintenanceSummary => maintenanceSummary;
-    public bool CanManageMaintenance => !maintenanceBusy;
-
-    /// <summary>Creates the grant an MCP client must present before its index_directory request is accepted.</summary>
-    public async Task GrantMaintenanceAsync()
-    {
-        if (maintenanceBusy) return;
-        maintenanceBusy = true;
-        try
-        {
-            var id = await backend.GrantMaintenanceAsync();
-            maintenanceSummary = id is null
-                ? "This build cannot create a maintenance grant."
-                : "Grant created (" + id + "). The MCP bridge on this account now presents it automatically, so any agent using the bridge can request indexing of folders you have already authorized. Revoke it when you are done.";
-        }
-        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException or InvalidOperationException)
-        {
-            maintenanceSummary = "Grant failed: " + error.Message;
-        }
-        finally { maintenanceBusy = false; OnPropertyChanged(nameof(MaintenanceSummary)); OnPropertyChanged(nameof(CanManageMaintenance)); }
-    }
-
-    public async Task RevokeMaintenanceAsync()
-    {
-        if (maintenanceBusy) return;
-        maintenanceBusy = true;
-        try
-        {
-            await backend.RevokeMaintenanceAsync();
-            maintenanceSummary = "Grant revoked; pending and future maintenance requests will be refused.";
-        }
-        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException)
-        {
-            maintenanceSummary = "Revoke failed: " + error.Message;
-        }
-        finally { maintenanceBusy = false; OnPropertyChanged(nameof(MaintenanceSummary)); OnPropertyChanged(nameof(CanManageMaintenance)); }
-    }
-
-    /// <summary>Drains requests the bridge left behind and reports each outcome.</summary>
-    public async Task DrainMaintenanceAsync()
-    {
-        if (maintenanceBusy) return;
-        maintenanceBusy = true;
-        try
-        {
-            var outcomes = await backend.DrainMaintenanceJobsAsync();
-            maintenanceSummary = outcomes.Count == 0 ? "No pending maintenance requests." : string.Join("; ", outcomes);
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException)
-        {
-            maintenanceSummary = "Drain failed: " + error.Message;
-        }
-        finally { maintenanceBusy = false; OnPropertyChanged(nameof(MaintenanceSummary)); OnPropertyChanged(nameof(CanManageMaintenance)); }
-    }
-
-    /// <summary>Reads the named configuration and reports what would change. Nothing is written.</summary>
-    public async Task PreviewClientConfigAsync()
-    {
-        if (clientConfigBusy) return;
-        if (string.IsNullOrWhiteSpace(clientConfigPath)) { clientConfigSummary = "Enter the path of the client configuration file first."; OnPropertyChanged(nameof(ClientConfigSummary)); return; }
-        ClientConfigBusy = true;
-        try
-        {
-            var plan = await backend.PreviewClientConfigAsync(clientConfigPath.Trim(), useHttpTransport ? "http" : "stdio", ParsePort());
-            clientConfigSummary = Describe(plan, "Preview");
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            clientConfigSummary = "Preview failed: " + error.Message;
-        }
-        finally { ClientConfigBusy = false; OnPropertyChanged(nameof(ClientConfigSummary)); }
-    }
-
-    /// <summary>Applies the entry after a backup; a conflicting entry is refused rather than overwritten.</summary>
-    public async Task ApplyClientConfigAsync()
-    {
-        if (clientConfigBusy) return;
-        if (string.IsNullOrWhiteSpace(clientConfigPath)) { clientConfigSummary = "Enter the path of the client configuration file first."; OnPropertyChanged(nameof(ClientConfigSummary)); return; }
-        ClientConfigBusy = true;
-        try
-        {
-            var plan = await backend.ApplyClientConfigAsync(clientConfigPath.Trim(), useHttpTransport ? "http" : "stdio", ParsePort());
-            clientConfigSummary = Describe(plan, "Apply");
-        }
-        catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            clientConfigSummary = "Apply failed: " + error.Message;
-        }
-        finally { ClientConfigBusy = false; OnPropertyChanged(nameof(ClientConfigSummary)); }
-    }
-
-    private int ParsePort() => int.TryParse(httpPortText, out var port) ? port : 0;
-
-    private static string Describe(ClientConfigPreview? plan, string verb)
-    {
-        if (plan is null) return verb + ": the client configuration assistant is unavailable in this build.";
-        var state = plan.Blocked ? "refused" : plan.AlreadyConnected ? "already connected" : "ready";
-        var backup = plan.BackupPath is { Length: > 0 } path ? " Backup: " + System.IO.Path.GetFileName(path) + "." : "";
-        var reason = plan.BlockReason is { Length: > 0 } detail ? " " + detail : "";
-        return $"{verb}: {state}. {plan.Summary}{reason}{backup}";
-    }
-
-    private bool enableMcpServer;
-    private string mcpConfigSnippet = "";
-    private string mcpCopyStatusMessage = "";
-
-    public bool EnableMcpServer
-    {
-        get => enableMcpServer;
-        set
-        {
-            if (SetProperty(ref enableMcpServer, value))
-            {
-                if (enableMcpServer) _ = RefreshMcpConfigSnippetAsync();
-            }
-        }
-    }
-
-    public string McpConfigSnippet
-    {
-        get => mcpConfigSnippet;
-        private set => SetProperty(ref mcpConfigSnippet, value);
-    }
-
-    public string McpCopyStatusMessage
-    {
-        get => mcpCopyStatusMessage;
-        set => SetProperty(ref mcpCopyStatusMessage, value);
-    }
-
-    public async Task RefreshMcpConfigSnippetAsync()
-    {
-        try
-        {
-            var snippet = await backend.GetMcpClientConfigSnippetAsync("stdio");
-            McpConfigSnippet = string.IsNullOrWhiteSpace(snippet) ? string.Empty : snippet;
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
-        {
-            McpConfigSnippet = string.Empty;
-        }
-    }
-
-    public void CopyMcpConfig()
-    {
-        if (string.IsNullOrWhiteSpace(mcpConfigSnippet))
-        {
-            McpCopyStatusMessage = "当前构建未生成 MCP 客户端配置片段。";
-            return;
-        }
-#if WINDOWS
-        if (UiErrorGuard.TrySetClipboardText(mcpConfigSnippet, "SettingsViewModel.CopyMcpConfig", out var clipErr))
-            McpCopyStatusMessage = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至 Claude Desktop、Cursor 等客户端配置文件中。";
-        else
-            McpCopyStatusMessage = "写入剪贴板失败，请直接从配置面板复制：" + clipErr;
-#endif
-    }
-
-    /// <summary>Live view of the isolated Windows ML host: the devices it sees and the gate's own verdict text.</summary>
     public async Task ProbeNpuAsync()
     {
         if (npuBusy) return;
         NpuBusy = true;
-        npuSummary = "Probing the Windows ML host…";
+        npuSummary = "正在检测本机硬件加速支持…";
         OnPropertyChanged(nameof(NpuSummary));
         try
         {
             var probe = await backend.ProbeWinMlAsync();
             if (probe is null || probe.Error is { Length: > 0 })
             {
-                npuSummary = "Windows ML host unavailable: " + (probe?.Error ?? "no backend");
+                npuSummary = "硬件加速探针暂不可用：" + (probe?.Error ?? "无可用后台服务");
                 npuDevices = Array.Empty<string>();
             }
             else
@@ -762,10 +393,6 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>
-    /// The gate's reasons are produced while a model is actually loaded, so this reports the last recorded
-    /// status verbatim instead of inventing a verdict.
-    /// </summary>
     private async Task<string> DescribeNpuQualificationAsync()
     {
         try
@@ -780,7 +407,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         }
         catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException)
         {
-            return "Qualification state unavailable: " + error.GetType().Name + ".";
+            return "暂无法获取路由状态：" + error.GetType().Name + "。";
         }
     }
 
@@ -867,40 +494,9 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>Runs the isolated Foundry host in probe mode; it only enumerates providers.</summary>
-    public async Task ProbeFoundryAsync()
-    {
-        foundrySummary = "Probing the isolated Foundry Local host…";
-        OnPropertyChanged(nameof(FoundrySummary));
-        var probe = await backend.ProbeFoundryAsync();
-        if (probe is null)
-        {
-            foundrySummary = "Foundry Local backend is unavailable in this build.";
-            foundryProviders = Array.Empty<string>();
-        }
-        else if (probe.Error is { Length: > 0 } error)
-        {
-            foundrySummary = "Foundry Local unavailable: " + error;
-            foundryProviders = Array.Empty<string>();
-        }
-        else
-        {
-            var registered = probe.Providers.Count(p => p.Registered);
-            foundrySummary = $"Foundry Local SDK {probe.Sdk}; device types {string.Join('/', probe.DeviceTypes)}; "
-                + $"{probe.Providers.Count} provider(s), {registered} registered.";
-            foundryProviders = probe.Providers
-                .Select(p => p.Name + (p.Registered ? " (registered)" : " (not registered)"))
-                .ToArray();
-        }
-        OnPropertyChanged(nameof(FoundrySummary));
-        OnPropertyChanged(nameof(FoundryProviders));
-    }
-
     public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
-    {
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
 
     private bool SetProperty<T>(ref T storage, T value, [CallerMemberName] string? propertyName = null)
     {

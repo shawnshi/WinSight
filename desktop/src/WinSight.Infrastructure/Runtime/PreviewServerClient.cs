@@ -1,8 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+using WinSight.Infrastructure.Inference;
 using WinSight.Infrastructure.Media;
 
 namespace WinSight.Infrastructure.Runtime;
@@ -35,7 +36,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
     private readonly object disposeLock = new();
     private WorkerSession? activeSession;
     private Task? disposeTask;
-    private IntPtr jobHandle;
+    private SafeFileHandle? jobHandle;
     private long nextId;
     private int disposed;
 
@@ -132,7 +133,15 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             }
             catch (IOException) when (attempt == 0 && !token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
             {
-                await Task.Delay(50, token).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(50, token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    CleanupOnFailure(files, remoteInflight, token.IsCancellationRequested);
+                    throw;
+                }
                 continue;
             }
             catch
@@ -370,25 +379,8 @@ internal sealed class PreviewServerClient : IAsyncDisposable
 
     private void AssignKillOnCloseJob(Process proc)
     {
-        if (jobHandle == IntPtr.Zero)
-        {
-            jobHandle = CreateJobObject(IntPtr.Zero, null);
-            if (jobHandle != IntPtr.Zero)
-            {
-                var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-                info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                int size = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
-                var ptr = Marshal.AllocHGlobal(size);
-                try
-                {
-                    Marshal.StructureToPtr(info, ptr, false);
-                    SetInformationJobObject(jobHandle, 9, ptr, (uint)size);
-                }
-                finally { Marshal.FreeHGlobal(ptr); }
-            }
-        }
-        if (jobHandle != IntPtr.Zero)
-            AssignProcessToJobObject(jobHandle, proc.Handle);
+        jobHandle ??= WindowsChildJob.TryCreateKillOnCloseJob();
+        WindowsChildJob.TryAssign(jobHandle, proc);
     }
 
     private async Task TeardownSessionAsync(WorkerSession session, string reason)
@@ -536,10 +528,10 @@ internal sealed class PreviewServerClient : IAsyncDisposable
                 }
                 await TeardownSessionAsync(session, "Preview worker disposed.").ConfigureAwait(false);
             }
-            if (jobHandle != IntPtr.Zero)
+            if (jobHandle is not null)
             {
-                CloseHandle(jobHandle);
-                jobHandle = IntPtr.Zero;
+                jobHandle.Dispose();
+                jobHandle = null;
             }
             try { disposeCts.Dispose(); } catch { }
         }
@@ -547,43 +539,5 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         {
             lifecycleGate.Release();
         }
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfoLength);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
-    {
-        public long PerProcessUserTimeLimit;
-        public long PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public UIntPtr MinimumWorkingSetSize;
-        public UIntPtr MaximumWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public UIntPtr Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IO_COUNTERS
-    {
-        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
-        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    {
-        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-        public IO_COUNTERS IoInfo;
-        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryLimit, PeakJobMemoryLimit;
     }
 }

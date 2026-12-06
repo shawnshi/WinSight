@@ -1,6 +1,10 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace WinSight.Core.Diagnostics;
 
@@ -15,8 +19,10 @@ public static class DiagnosticsBundle
 
     public static string Create(string dataDirectory, string? destination = null, IReadOnlyDictionary<string, string>? extra = null)
     {
-        if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory)) throw new ArgumentException("Data directory must be absolute.");
-        destination ??= Path.Combine(dataDirectory, "diagnostics", $"winsight-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+        if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory) || PathAuthorization.IsDeviceOrExtendedPath(dataDirectory))
+            throw new ArgumentException("Data directory must be absolute.");
+        var canonRoot = PathAuthorization.Canonical(dataDirectory);
+        destination ??= Path.Combine(canonRoot, "diagnostics", $"winsight-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
         long total = 0;
@@ -28,7 +34,12 @@ public static class DiagnosticsBundle
                 void Add(string name, string text)
                 {
                     var bytes = Encoding.UTF8.GetBytes(Redact(text));
-                    if (bytes.Length > MaxEntryBytes) bytes = bytes[^(int)MaxEntryBytes..];   // keep the newest part of an oversized log
+                    if (bytes.Length > MaxEntryBytes)
+                    {
+                        int start = bytes.Length - (int)MaxEntryBytes;
+                        while (start < bytes.Length && (bytes[start] & 0xC0) == 0x80) start++;
+                        bytes = bytes[start..];   // keep the newest part of an oversized log without splitting UTF-8 codepoints
+                    }
                     if (total + bytes.Length > MaxBundleBytes) return;
                     total += bytes.Length;
                     var entry = zip.CreateEntry(name, CompressionLevel.Optimal);
@@ -36,14 +47,17 @@ public static class DiagnosticsBundle
                     output.Write(bytes);
                 }
                 Add("README.txt", "WinSight diagnostics bundle. Contains logs, crash reports, settings and a file listing only; no document or index content. Paths are redacted.");
-                Add("environment.txt", $"collected: {DateTime.UtcNow:O}{Environment.NewLine}version: {AppLog.AppVersion()}{Environment.NewLine}os: {System.Runtime.InteropServices.RuntimeInformation.OSDescription} {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}{Environment.NewLine}runtime: {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}{Environment.NewLine}processors: {Environment.ProcessorCount}{Environment.NewLine}");
+                Add("environment.txt", $"collected: {DateTime.UtcNow:O}{Environment.NewLine}version: {AppLog.AppVersion()}{Environment.NewLine}os: {RuntimeInformation.OSDescription} {RuntimeInformation.OSArchitecture}{Environment.NewLine}runtime: {RuntimeInformation.FrameworkDescription}{Environment.NewLine}processors: {Environment.ProcessorCount}{Environment.NewLine}");
                 foreach (var name in new[] { "settings.json", "foundry-provision.json" })
-                    if (ReadShared(Path.Combine(dataDirectory, name)) is { } text) Add(name, text);
-                var logs = Path.Combine(dataDirectory, "logs");
-                if (Directory.Exists(logs))
+                {
+                    if (ReadShared(Path.Combine(canonRoot, name), canonRoot, MaxEntryBytes) is { } text)
+                        Add(name, name == "settings.json" ? ScrubSettingsJson(text) : text);
+                }
+                var logs = Path.Combine(canonRoot, "logs");
+                if (Directory.Exists(logs) && !HasReparsePoint(logs))
                     foreach (var file in new DirectoryInfo(logs).GetFiles().Where(f => f.Extension is ".log" or ".txt").OrderByDescending(f => f.LastWriteTimeUtc))
-                        if (ReadShared(file.FullName) is { } text) Add("logs/" + file.Name, text);
-                Add("data-directory.txt", Listing(dataDirectory));
+                        if (ReadShared(file.FullName, canonRoot, MaxEntryBytes) is { } text) Add("logs/" + file.Name, text);
+                Add("data-directory.txt", Listing(canonRoot));
                 if (extra is not null) foreach (var (name, text) in extra) Add(Path.GetFileName(name), text);
             }
             File.Move(temporary, destination, overwrite: true);
@@ -54,6 +68,23 @@ public static class DiagnosticsBundle
             try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             throw;
         }
+    }
+
+    private static string ScrubSettingsJson(string raw)
+    {
+        try
+        {
+            var node = JsonNode.Parse(raw);
+            if (node is JsonObject obj && obj["updateFeedUrl"] is JsonValue val && val.TryGetValue<string>(out var urlStr)
+                && Uri.TryCreate(urlStr, UriKind.Absolute, out var uri))
+            {
+                var builder = new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
+                obj["updateFeedUrl"] = builder.Uri.ToString();
+                return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            }
+        }
+        catch (JsonException) { }
+        return raw;
     }
 
     /// <summary>Replaces the profile directory, account name and machine name with neutral tokens.</summary>
@@ -67,18 +98,31 @@ public static class DiagnosticsBundle
         {
             var slash = profile.Replace('\\', '/');
             var escaped = profile.Replace("\\", "\\\\");
-            var candidates = new[]
+            var candidatesList = new List<string>
             {
                 profile,
                 slash,
                 escaped,
                 JsonEscapeNonAscii(profile),
                 JsonEscapeNonAscii(slash),
-                JsonEscapeNonAscii(escaped)
+                JsonEscapeNonAscii(escaped),
+                Uri.EscapeDataString(profile),
+                Uri.EscapeDataString(slash)
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                var shortProfile = TryGetShortPath(profile);
+                if (!string.IsNullOrEmpty(shortProfile))
+                {
+                    candidatesList.Add(shortProfile);
+                    candidatesList.Add(shortProfile.Replace('\\', '/'));
+                    candidatesList.Add(shortProfile.Replace("\\", "\\\\"));
+                }
             }
-            .Where(static s => !string.IsNullOrEmpty(s))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(static s => s.Length);
+            var candidates = candidatesList
+                .Where(static s => !string.IsNullOrEmpty(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(static s => s.Length);
 
             foreach (var form in candidates)
                 text = text.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
@@ -86,12 +130,27 @@ public static class DiagnosticsBundle
         foreach (var (value, token) in new[] { (userName, "<user>"), (machineName, "<machine>") })
         {
             if (string.IsNullOrEmpty(value)) continue;
-            bool allow = value.Length >= 3 || (value.Length >= 2 && value.Any(static c => c > 0x7F));
-            if (!allow) continue;
-            text = Regex.Replace(text, @"(?<![\p{L}\p{N}_])" + Regex.Escape(value) + @"(?![\p{L}\p{N}_])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+            var variants = new List<string> { value };
             var jsonEscaped = JsonEscapeNonAscii(value);
             if (!string.Equals(jsonEscaped, value, StringComparison.Ordinal))
-                text = Regex.Replace(text, @"(?<![\p{L}\p{N}_])" + Regex.Escape(jsonEscaped) + @"(?![\p{L}\p{N}_])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+                variants.Add(jsonEscaped);
+            var urlEscaped = Uri.EscapeDataString(value);
+            if (!string.Equals(urlEscaped, value, StringComparison.Ordinal))
+                variants.Add(urlEscaped);
+
+            foreach (var variant in variants.Distinct(StringComparer.Ordinal))
+            {
+                if (variant.Length >= 3 || (variant.Length >= 2 && variant.Any(static c => c > 0x7F)))
+                {
+                    // Redact standalone and underscore/digit-delimited occurrences (e.g., alice_dev, WORKPC01) while avoiding substring corruption inside unrelated words.
+                    text = Regex.Replace(text, @"(?<![\p{L}])" + Regex.Escape(variant) + @"(?![\p{L}])", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+                }
+                else if (variant.Length >= 2)
+                {
+                    // Short 2-char ASCII names: redact in path-segment or user-account boundary positions.
+                    text = Regex.Replace(text, @"(?<=[\\/]|Users[\\/]|home[\\/]|@)" + Regex.Escape(variant) + @"(?=[\\/\s""',;:]|$)", token, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+                }
+            }
         }
         return text;
     }
@@ -116,16 +175,113 @@ public static class DiagnosticsBundle
         return sb?.ToString() ?? value;
     }
 
-    private static string? ReadShared(string path)
+    private static bool HasReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch { return true; }
+    }
+
+    private static string? ReadShared(string path, string allowedRoot, long maxBytes)
     {
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            return reader.ReadToEnd();
+            using var stream = OpenRegularFile(path, allowedRoot);
+            if (stream is null) return null;
+            long len = stream.Length;
+            long toRead = Math.Min(len, maxBytes);
+            if (len > maxBytes) stream.Seek(len - toRead, SeekOrigin.Begin);
+            var buf = new byte[(int)toRead];
+            int offset = 0;
+            while (offset < buf.Length)
+            {
+                int read = stream.Read(buf, offset, buf.Length - offset);
+                if (read == 0) break;
+                offset += read;
+            }
+            int start = 0;
+            if (len > maxBytes)
+            {
+                while (start < offset && (buf[start] & 0xC0) == 0x80) start++;
+            }
+            return Encoding.UTF8.GetString(buf, start, offset - start);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
     }
+
+    private static FileStream? OpenRegularFile(string path, string allowedRoot)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.LinkTarget is not null) return null;
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
+        var full = Path.GetFullPath(path);
+        var native = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+        var handle = CreateFileW(native, 0x80000000u /* GENERIC_READ */, 1u | 2u | 4u, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0x02200000u /* BACKUP_SEMANTICS | OPEN_REPARSE_POINT */, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            return null;
+        }
+        try
+        {
+            if (!GetFileInformationByHandleEx(handle, 9, out var attr, (uint)Marshal.SizeOf<AttributeTag>()))
+            {
+                handle.Dispose();
+                return null;
+            }
+            if ((attr.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device | FileAttributes.Offline)) != 0)
+            {
+                handle.Dispose();
+                return null;
+            }
+            var sb = new StringBuilder(32768);
+            var len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0 || len >= sb.Capacity)
+            {
+                handle.Dispose();
+                return null;
+            }
+            var actual = sb.ToString();
+            if (actual.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) actual = @"\\" + actual[8..];
+            else if (actual.StartsWith(@"\\?\", StringComparison.Ordinal)) actual = actual[4..];
+            if (!PathAuthorization.Within(PathAuthorization.Canonical(actual), allowedRoot))
+            {
+                handle.Dispose();
+                return null;
+            }
+            return new FileStream(handle, FileAccess.Read, 4096, false);
+        }
+        catch
+        {
+            handle.Dispose();
+            return null;
+        }
+    }
+
+    private static string? TryGetShortPath(string path)
+    {
+        try
+        {
+            var sb = new StringBuilder(1024);
+            uint n = GetShortPathNameW(path, sb, (uint)sb.Capacity);
+            return n > 0 && n < sb.Capacity ? sb.ToString() : null;
+        }
+        catch { return null; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AttributeTag { public uint Attributes; public uint Tag; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int informationClass, out AttributeTag information, uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder name, uint size, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathNameW(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
 
     private static string Listing(string dataDirectory)
     {

@@ -27,14 +27,17 @@ internal sealed class EmbeddingEngine : IDisposable
     private readonly NativeTokenizer tokenizer;
     private readonly ExecutionProviderManager providers;
     private readonly bool hasIntelQ32Graph;
+    private readonly bool hasIntelD256Graph;
     private readonly bool hasRyzenD256Graph;
-    private readonly string ryzenDynamicTextGraph;
-    private readonly object tokenizerLock = new();
+    private string RyzenDynamicTextGraph => (hasRyzenFp16 && providers.IsRyzenFp16DynamicTextActive)
+        ? "model_text_d256_fp16.onnx"
+        : "model_text_d256.onnx";
+    private readonly bool hasRyzenFp16;
     private int bulkGpuActive;
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
-    internal bool SupportsBatchedText => hasRyzenD256Graph;
+    internal bool SupportsBatchedText => hasRyzenD256Graph || hasIntelD256Graph;
     internal string QuantizationProfile => providers.IsRyzenNpuTextActive
         ? "a16w8-npu"
         : models.IsRyzenAI && providers.IsRyzenFp16DynamicTextActive && providers.IsRyzenNpuVisionConfigured
@@ -67,7 +70,7 @@ internal sealed class EmbeddingEngine : IDisposable
         "auto" => "device-auto-with-real-model-gates",
         "discrete-gpu" => "device-discrete-gpu-with-real-model-gates",
         "npu" => "device-npu-with-real-model-gates",
-        "gpu" => "device-gpu-with-real-model-gates",
+        "gpu" or "dml" => "device-gpu-with-real-model-gates",
         _ => throw new ArgumentException($"Unknown device preference: {preference}")
     };
 
@@ -81,13 +84,11 @@ internal sealed class EmbeddingEngine : IDisposable
             Preference = preference;
             ProviderDownloadsAllowed = false;
             hasIntelQ32Graph = models.IsIntelOpenVINO && File.Exists(models.Graph("model_text_q32.onnx"));
-            bool hasRyzenFp16 = models.IsRyzenAI && File.Exists(models.Graph("model_text_d256_fp16.onnx"));
+            hasIntelD256Graph = models.IsIntelOpenVINO && File.Exists(models.Graph("model_text_d256.onnx"));
+            hasRyzenFp16 = models.IsRyzenAI && File.Exists(models.Graph("model_text_d256_fp16.onnx"));
             bool hasRyzenFp32 = models.IsRyzenAI && File.Exists(models.Graph("model_text_d256.onnx"));
             hasRyzenD256Graph = hasRyzenFp16 || hasRyzenFp32;
             providers = new ExecutionProviderManager(models, preference);
-            ryzenDynamicTextGraph = (hasRyzenFp16 && providers.IsRyzenFp16DynamicTextActive)
-                ? "model_text_d256_fp16.onnx"
-                : "model_text_d256.onnx";
         }
         catch
         {
@@ -118,8 +119,7 @@ internal sealed class EmbeddingEngine : IDisposable
         if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
         if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
             throw new ArgumentException("Text exceeds 64 KiB UTF8");
-        long[] ids;
-        lock (tokenizerLock) ids = tokenizer.Encode(input);
+        long[] ids = tokenizer.Encode(input);
         if (ids.Length is <= 0 or > MaxTokens)
             throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
         if (HasMediaPlaceholderToken(ids))
@@ -134,8 +134,7 @@ internal sealed class EmbeddingEngine : IDisposable
         if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
         if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
             throw new ArgumentException("Text exceeds 64 KiB UTF8");
-        long[] ids;
-        lock (tokenizerLock) ids = tokenizer.Encode(input);
+        long[] ids = tokenizer.Encode(input);
         if (ids.Length is <= 0 or > MaxTokens)
             throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
         if (HasMediaPlaceholderToken(ids))
@@ -230,17 +229,37 @@ internal sealed class EmbeddingEngine : IDisposable
         {
             var w = windows[0];
             int seqLen = BucketSeqLen(w.ValidCount);
-            var bIds = new long[seqLen];
-            var bMask = new long[seqLen];
-            Array.Copy(w.Ids, 0, bIds, 0, w.ValidCount);
-            Array.Fill(bMask, 1L, 0, w.ValidCount);
-            var inputs = new[]
+            var bIds = ArrayPool<long>.Shared.Rent(seqLen);
+            var bMask = ArrayPool<long>.Shared.Rent(seqLen);
+            try
             {
-                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds, new[] { 1, seqLen })),
-                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask, new[] { 1, seqLen }))
-            };
-            var res = providers.Run(models.IsRyzenAI ? ryzenDynamicTextGraph : "model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: 1);
-            return NormalizeInPlace(res.Values);
+                Array.Clear(bIds, 0, seqLen);
+                Array.Clear(bMask, 0, seqLen);
+                Array.Copy(w.Ids, 0, bIds, 0, w.ValidCount);
+                Array.Fill(bMask, 1L, 0, w.ValidCount);
+                var inputs = new[]
+                {
+                    NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(bIds.AsMemory(0, seqLen), new[] { 1, seqLen })),
+                    NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask.AsMemory(0, seqLen), new[] { 1, seqLen }))
+                };
+                var dynamicGraph = models.IsRyzenAI ? RyzenDynamicTextGraph : "model_text_d256.onnx";
+                GraphResult res;
+                try
+                {
+                    res = providers.Run(dynamicGraph, inputs, "sentence_embedding", expectedRows: 1, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
+                }
+                catch (Exception ex) when (dynamicGraph == "model_text_d256_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
+                {
+                    Console.Error.WriteLine($"FP16 dynamic text fallback to FP32: {ex.GetType().Name}: {ex.Message}");
+                    res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: 1);
+                }
+                return NormalizeInPlace(res.Values);
+            }
+            finally
+            {
+                ArrayPool<long>.Shared.Return(bIds);
+                ArrayPool<long>.Shared.Return(bMask);
+            }
         }
 
         var accum = new float[Dimension];
@@ -280,9 +299,9 @@ internal sealed class EmbeddingEngine : IDisposable
             long[][] batchEncoded;
             try
             {
-                lock (tokenizerLock) batchEncoded = tokenizer.EncodeBatch(pendingTexts);
+                batchEncoded = tokenizer.EncodeBatch(pendingTexts);
             }
-            catch (InvalidDataException)
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException)
             {
                 // Fallback per-item if batch encoding hits a single malformed UTF-16/UTF-8 edge case.
                 batchEncoded = new long[pendingTexts.Count][];
@@ -290,13 +309,13 @@ internal sealed class EmbeddingEngine : IDisposable
                 {
                     try
                     {
-                        lock (tokenizerLock) batchEncoded[p] = tokenizer.Encode(pendingTexts[p]);
+                        batchEncoded[p] = tokenizer.Encode(pendingTexts[p]);
                     }
-                    catch (ArgumentException ex)
+                    catch (Exception itemEx) when (itemEx is ArgumentException or InvalidDataException)
                     {
                         int itemIdx = pendingIndices[p];
-                        errors[itemIdx] = $"{ex.GetType().Name}: {ex.Message}";
-                        Console.Error.WriteLine($"Item {itemIdx} failed: {ex.GetType().Name}");
+                        errors[itemIdx] = $"{itemEx.GetType().Name}: {itemEx.Message}";
+                        Console.Error.WriteLine($"Item {itemIdx} failed: {itemEx.GetType().Name}");
                     }
                 }
             }
@@ -518,7 +537,7 @@ internal sealed class EmbeddingEngine : IDisposable
         HashSet<int>? fallbackItems = null)
     {
         // Larger DirectML batches amortize kernel launch and CPU-GPU sync overhead; fallbackItems catches any OOM/runtime error per item.
-        int maxBatchSize = forcedSeqLen is <= 128 ? 32 : 16;
+        int maxBatchSize = forcedSeqLen is <= 64 ? 64 : forcedSeqLen is <= 128 ? 32 : 16;
         foreach (var batch in windowJobs.Chunk(maxBatchSize))
         {
             if (fallbackItems is not null && batch.All(x => fallbackItems.Contains(x.ItemIndex))) continue;
@@ -551,7 +570,17 @@ internal sealed class EmbeddingEngine : IDisposable
                 };
                 try
                 {
-                    var res = providers.Run(models.IsRyzenAI ? ryzenDynamicTextGraph : "model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                    var dynamicGraph = models.IsRyzenAI ? RyzenDynamicTextGraph : "model_text_d256.onnx";
+                    GraphResult res;
+                    try
+                    {
+                        res = providers.Run(dynamicGraph, inputs, "sentence_embedding", expectedRows: paddedB, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
+                    }
+                    catch (Exception ex) when (dynamicGraph == "model_text_d256_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
+                    {
+                        Console.Error.WriteLine($"FP16 dynamic text batch fallback to FP32: {ex.GetType().Name}: {ex.Message}");
+                        res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                    }
                     for (int r = 0; r < b; r++)
                     {
                         if (fallbackItems is not null && fallbackItems.Contains(batch[r].ItemIndex)) continue;
@@ -659,6 +688,10 @@ internal sealed class EmbeddingEngine : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         if (models.IsModernPlatform)
         {
+            if (patchCount > 0 && (pixels.Length < patchCount * 768 || positions.Length < patchCount * 2))
+                throw new ArgumentException("Vision pixel/position buffers are smaller than patchCount.");
+            if (!AllFinite(pixels) || !ValidPositionsRange(positions))
+                throw new ArgumentException("Invalid vision pixels or positions");
             var validCount = CountValidPatches(positions);
             if (validCount <= 0 || validCount % 9 != 0 || validCount > 1260)
                 throw new ArgumentException("Static vision encoder requires 1..1260 valid patches divisible by 9");
@@ -732,7 +765,7 @@ internal sealed class EmbeddingEngine : IDisposable
             NamedOnnxValue.CreateFromTensor("unsqueeze_5", FloatTensor(pre["unsqueeze_5"])),
             NamedOnnxValue.CreateFromTensor("expand", FloatTensor(pre["expand"]))
         };
-        var trunk = providers.Run("vision_trunk_140_npu_a16w8.onnx", trunkInputs, "add_6590");
+        var trunk = providers.Run("vision_trunk_140_npu_a16w8.onnx", trunkInputs, "add_6590", allowCpuFallback: false);
 
         var postInputs = new[]
         {
@@ -741,6 +774,42 @@ internal sealed class EmbeddingEngine : IDisposable
             NamedOnnxValue.CreateFromTensor("_to_copy_3", FloatTensor(pre["_to_copy_3"]))
         };
         return providers.Run("vision_post_140.onnx", postInputs, "image_features");
+    }
+
+    internal float[] EmbedAudio(float[] features, bool[] mask, int frameCount)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (!models.IsModernPlatform || frameCount <= 999)
+        {
+            var rows = EncodeAudio(features, mask, frameCount);
+            return EmbedFeatures(rows, "audio");
+        }
+        if (frameCount is <= 0 or > 3000 || features.Length != frameCount * 128 || mask.Length != frameCount || !AllFinite(features))
+            throw new ArgumentException("Audio requires 1..3000 frames with 128 features and one mask per frame");
+        var accum = new float[Dimension];
+        long totalValidFrames = 0;
+        for (int offset = 0; offset < frameCount; offset += 999)
+        {
+            int take = Math.Min(999, frameCount - offset);
+            int validSliceFrames = 0;
+            for (int f = 0; f < take; f++)
+            {
+                if (mask[offset + f]) validSliceFrames++;
+            }
+            if (validSliceFrames == 0) continue;
+            var sliceFeats = new float[take * 128];
+            Array.Copy(features, offset * 128, sliceFeats, 0, take * 128);
+            var sliceMask = new bool[take];
+            Array.Copy(mask, offset, sliceMask, 0, take);
+            var rows = EncodeAudio(sliceFeats, sliceMask, take);
+            var vec = EmbedFeatures(rows, "audio");
+            float weight = validSliceFrames;
+            for (int i = 0; i < Dimension; i++)
+                accum[i] += vec[i] * weight;
+            totalValidFrames += validSliceFrames;
+        }
+        if (totalValidFrames == 0) throw new ArgumentException("Audio mask is empty");
+        return NormalizeInPlace(accum);
     }
 
     internal float[] EncodeAudio(float[] features, bool[] mask, int frameCount)
@@ -849,7 +918,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 GraphResult result;
                 try
                 {
-                    result = providers.Run(primaryGraph, inputs, "sentence_embedding");
+                    result = providers.Run(primaryGraph, inputs, "sentence_embedding", allowCpuFallback: primaryGraph != "model_image_s144_fp16.onnx");
                 }
                 catch (Exception ex) when (primaryGraph == "model_image_s144_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
                 {
@@ -878,7 +947,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 GraphResult result;
                 try
                 {
-                    result = providers.Run(primaryAudioGraph, inputs, "sentence_embedding");
+                    result = providers.Run(primaryAudioGraph, inputs, "sentence_embedding", allowCpuFallback: primaryAudioGraph != "model_audio_10s_fp16.onnx");
                 }
                 catch (Exception ex) when (primaryAudioGraph == "model_audio_10s_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
                 {
@@ -894,8 +963,7 @@ internal sealed class EmbeddingEngine : IDisposable
         var prompt = (kind == "audio" ? "<|audio>" : "<|image>")
             + string.Concat(Enumerable.Repeat(marker, rows.Length / 512))
             + (kind == "audio" ? "<audio|>" : "<image|>");
-        long[] markerIds;
-        lock (tokenizerLock) markerIds = tokenizer.Encode(prompt);
+        long[] markerIds = tokenizer.Encode(prompt);
         return Embed(markerIds, rows, kind);
     }
 

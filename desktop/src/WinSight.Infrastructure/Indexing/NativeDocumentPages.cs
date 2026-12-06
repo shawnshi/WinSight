@@ -72,6 +72,7 @@ internal sealed class NativeDocumentPages
         bool anyPageNeedsRender = !scanOnlyVisualMode || Enumerable.Range(1, targetPages).Any(p => pageBodyLength.GetValueOrDefault(p) < MinNativeTextCharsPerPage);
         var problems = new List<string>();
         bool transientFailure = false;
+        bool visualCapSkipped = false;
         bool ocrSampledForBackfill = false;
         int visualPages = 0, ocrPages = 0, handledPages = 0;
 
@@ -305,9 +306,16 @@ internal sealed class NativeDocumentPages
                         {
                             await page.DisposeAsync().ConfigureAwait(false);
                             page = null;
-                            handledPages++;
-                            if (ocrChunks.Count > 0)
-                                pendingPages.Add((null, number, location, pageFields, regions, ocrChunks, false));
+                            if (ocrChunks.Count == 0 && pageBodyLength.GetValueOrDefault(number) < MinNativeTextCharsPerPage)
+                            {
+                                visualCapSkipped = true;
+                            }
+                            else
+                            {
+                                handledPages++;
+                                if (ocrChunks.Count > 0)
+                                    pendingPages.Add((null, number, location, pageFields, regions, ocrChunks, false));
+                            }
                         }
 
                         if (pendingPages.Count(p => p.NeedVisual) >= PageBatchSize || pendingPages.Count >= 8 || number == targetPages)
@@ -370,10 +378,11 @@ internal sealed class NativeDocumentPages
             bool hasUncoveredLaterPages = pages > MaxPages
                 && Enumerable.Range(MaxPages + 1, pages - MaxPages).Any(p => pageBodyLength.GetValueOrDefault(p) < MinNativeTextCharsPerPage);
             if (hasUncoveredLaterPages) problems.Add($"PDF visual/OCR page coverage limited to first{MaxPages} pages; extractable text may cover later pages.");
+            if (visualCapSkipped) problems.Add($"PDF visual page coverage limited to {MaxSmartVisualPages} visual pages.");
             if (textLimited) problems.Add("PDF text extraction limit reached.");
             if (textSampledForBackfill || ocrSampledForBackfill) problems.Add(FilePolicy.SampledInlineBackfillDetail);
-            completeCoverage = handledPages >= targetPages && !hasUncoveredLaterPages && !transientFailure;
-            stablePolicy = hasUncoveredLaterPages && handledPages >= MaxPages && !transientFailure && !textLimited && problems.Count == 1;
+            completeCoverage = handledPages >= targetPages && !hasUncoveredLaterPages && !visualCapSkipped && !transientFailure;
+            stablePolicy = (hasUncoveredLaterPages || visualCapSkipped) && !transientFailure && !textLimited && problems.Count == 1;
         }
         else
         {

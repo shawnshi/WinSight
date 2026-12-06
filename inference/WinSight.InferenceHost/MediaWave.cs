@@ -37,7 +37,17 @@ internal static class MediaWave
                 uint byteRate = reader.ReadUInt32();
                 ushort align = reader.ReadUInt16();
                 ushort bits = reader.ReadUInt16();
-                if (format != 1 || channels != 1 || rate != 16000 || bits != 16)
+                bool validFormat = format == 1;
+                if (format == 0xFFFE && length >= 40)
+                {
+                    ushort cbSize = reader.ReadUInt16();
+                    ushort validBits = reader.ReadUInt16();
+                    _ = reader.ReadUInt32(); // channelMask
+                    var subFormat = reader.ReadBytes(16);
+                    var pcmGuid = new Guid("00000001-0000-0010-8000-00aa00389b71").ToByteArray();
+                    validFormat = cbSize >= 22 && validBits is 0 or 16 && subFormat.AsSpan().SequenceEqual(pcmGuid);
+                }
+                if (!validFormat || channels != 1 || rate != 16000 || bits != 16)
                     throw new NotSupportedException("Only 16 kHz mono PCM16 WAV is accepted; decode/resample upstream explicitly.");
                 if (align != 2 || byteRate != 32000)
                     throw new InvalidDataException("Inconsistent PCM16 WAV block alignment or byte rate.");

@@ -151,7 +151,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     allowDeferredStages: !pages,
                     reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null,
                     inlineEmbeddingCap: inlineCap);
-                if (!defer)
+                if (!defer || approved.Force)
                 {
                     await service.IndexAsync(approved, progress, token);
                 }
@@ -176,15 +176,6 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
 
                     // Manual and watcher passes share one durable queue so progress survives a restart.
                     var queue = new IncrementalIndexQueue(repository,
-                        indexPaths: (roots, paths, code, ct) =>
-                        {
-                            var filteredPaths = (!code && skipExtensions.Count > 0)
-                                ? paths.Where(p => !SkipTypesPolicy.MatchesPath(p, skipExtensions)).ToArray()
-                                : paths;
-                            return filteredPaths.Count == 0
-                                ? Task.CompletedTask
-                                : service.IndexPathsAsync(roots, filteredPaths, code, batchProgress, ct, approved.Documents, approved.Force);
-                        },
                         onError: error => {
                             if (error is not ObjectDisposedException)
                             {
@@ -198,7 +189,17 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                             .Distinct(StringComparer.OrdinalIgnoreCase)
                             .ToArray(),
                         ExcludedRoots = approved.Excluded ?? [],
-                        SkipExtensions = skipExtensions
+                        SkipExtensions = skipExtensions,
+                        MaxFileBytes = approved.MaxFileBytes,
+                        IndexPathsWithTasks = (roots, paths, code, tasksByPath, ct) =>
+                        {
+                            var filteredPaths = (!code && skipExtensions.Count > 0)
+                                ? paths.Where(p => !SkipTypesPolicy.MatchesPath(p, skipExtensions)).ToArray()
+                                : paths;
+                            return filteredPaths.Count == 0
+                                ? Task.CompletedTask
+                                : service.IndexPathsAsync(roots, filteredPaths, code, batchProgress, ct, approved.Documents, approved.Force, tasksByPath, approved.MaxFileBytes);
+                        }
                     };
                     await queue.InitializeAsync(token);
 
@@ -277,7 +278,13 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
         if (changed && !paused && stopping == 0) background?.RequestReconciliation();
     }
 
-    private async Task IndexPathsBackgroundAsync(IReadOnlyList<string> roots, IReadOnlyList<string> paths, bool code, CancellationToken cancellationToken)
+    private Task IndexPathsBackgroundAsync(IReadOnlyList<string> roots, IReadOnlyList<string> paths, bool code, CancellationToken cancellationToken) =>
+        IndexPathsBackgroundCoreAsync(roots, paths, code, null, cancellationToken);
+
+    private Task IndexPathsBackgroundWithTasksAsync(IReadOnlyList<string> roots, IReadOnlyList<string> paths, bool code, IReadOnlyDictionary<string, IndexTask> tasksByPath, CancellationToken cancellationToken) =>
+        IndexPathsBackgroundCoreAsync(roots, paths, code, tasksByPath, cancellationToken);
+
+    private async Task IndexPathsBackgroundCoreAsync(IReadOnlyList<string> roots, IReadOnlyList<string> paths, bool code, IReadOnlyDictionary<string, IndexTask>? tasksByPath, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
@@ -368,7 +375,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                         !deferComplex && !code && mediaClient is not null && info is not null ? new NativeMediaSamplingService(mediaClient) : null,
                         null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && !deferComplex && mediaClient is null,
                         inlineEmbeddingCap: inlineCap);
-                    await service.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
+                    await service.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions, tasksByPath: tasksByPath).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (info is not null && ex is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception or NotSupportedException)
                 {
@@ -387,7 +394,7 @@ public async Task SetIndexingPausedAsync(bool paused, CancellationToken cancella
                     {
                         var lexicalFallback = new IndexingService(repository, new ContentExtractor(mediaClient), null,
                             null, null, null, allowDeferredStages: true, reportMissingMediaAsPartial: !code && mediaClient is null);
-                        await lexicalFallback.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions).ConfigureAwait(false);
+                        await lexicalFallback.IndexPathsAsync(roots, approvedPaths, code, null, token, docOptions, tasksByPath: tasksByPath).ConfigureAwait(false);
                     }
                     catch (Exception fallbackEx)
                     {
@@ -513,6 +520,8 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                 ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
                 if (Volatile.Read(ref migrationRunning) != 0)
                     throw new InvalidOperationException("Stop or wait for index migration before resetting failed files.");
+                using var runLock = AcquireRunLock()
+                    ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
                 var stores = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
                 var reset = 0;
                 foreach (var store in stores)
@@ -596,24 +605,24 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                     var generation = info.ProfileId[..Math.Min(12, info.ProfileId.Length)] + "-" + dictionary[..8] + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
                     backgroundError = "正在为新模型与分词词典重建索引（后台运行中，完成后将自动替换旧库）...";
                     NativeMediaProcessClient? mediaClient = null;
-                    Exception? rebuildFailure = null;
-                    try
+                    if (File.Exists(mediaHost))
                     {
-                        if (File.Exists(mediaHost))
+                        var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
+                        using var dataPin = SafeFile.Open(dataDirectory, directory: true);
+                        Directory.CreateDirectory(workspace);
+                        using var workspacePin = SafeFile.Open(workspace, directory: true);
+                        mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
                         {
-                            var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
-                            using var dataPin = SafeFile.Open(dataDirectory, directory: true);
-                            Directory.CreateDirectory(workspace);
-                            using var workspacePin = SafeFile.Open(workspace, directory: true);
-                            mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
-                            {
-                                HostExecutable = mediaHost,
-                                WorkspaceRoot = workspace,
-                                UseWarmImageWorker = true
-                            });
-                        }
+                            HostExecutable = mediaHost,
+                            WorkspaceRoot = workspace,
+                            UseWarmImageWorker = true
+                        });
+                    }
 
-                        var outcome = await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, async stagingRoot =>
+                    var outcome = await ExecuteGenerationRebuildAsync(
+                        generation,
+                        "Rebuild and native media shutdown failed.",
+                        async stagingRoot =>
                         {
                             await StageDatabaseAsync(Path.Combine(stagingRoot, "index.sqlite"), rebuildRequest, runIndexer: rebuildRoots.Length > 0,
                                 info, dictionary, generation, model, mediaClient, progress, token).ConfigureAwait(false);
@@ -622,48 +631,15 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                                 await StageDatabaseAsync(Path.Combine(stagingRoot, "code.sqlite"), codeRebuildRequest, runIndexer: codeRoots.Length > 0,
                                     info, dictionary, generation, model, mediaClient: null, progress, token).ConfigureAwait(false);
                             }
-                        }, async database =>
-                        {
-                            bool isCodeDb = string.Equals(Path.GetFileName(database), "code.sqlite", StringComparison.OrdinalIgnoreCase);
-                            if (!isCodeDb && rebuildRoots.Length == 0) return new[] { "empty-doc-scope" };
-                            if (isCodeDb && codeRoots.Length == 0) return new[] { "empty-code-scope" };
-                            // The probe must come from the staged data itself: a hardcoded word would fail whenever the
-                            // corpus simply does not contain it, blocking a perfectly good rebuild.
-                            await using var probe = new SqliteIndexRepository(database);
-                            await probe.InitializeAsync(token).ConfigureAwait(false);
-                            var files = await probe.ReadFileHeadersAsync(token).ConfigureAwait(false);
-                            if (files.Count == 0) return Array.Empty<string>();
-                            var sample = files.FirstOrDefault(file => file.State == "done");
-                            if (sample is null) return new[] { "files:" + files.Count };
-                            var term = Path.GetFileNameWithoutExtension(sample.Path);
-                            if (term.Length < 2) return new[] { "files:" + files.Count };
-                            var hits = await probe.KeywordSearchAsync(term, 3, token).ConfigureAwait(false);
-                            return hits.Count == 0 ? new[] { "files:" + files.Count } : new[] { "keyword:" + hits.Count };
-                        }, token, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, token)).ConfigureAwait(false);
+                        },
+                        rebuildRoots,
+                        codeRoots,
+                        mediaClient,
+                        token).ConfigureAwait(false);
 
-                        backgroundError = outcome.Switched
-                            ? "索引已针对新模型重建完成并切换。"
-                            : "索引重建未切换: " + (outcome.Detail ?? "未知原因");
-                    }
-                    catch (Exception error)
-                    {
-                        rebuildFailure = error;
-                        throw;
-                    }
-                    finally
-                    {
-                        if (mediaClient is not null)
-                        {
-                            try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
-                            catch (Exception cleanup)
-                            {
-                                indexing.ReportUnsettled(cleanup);
-                                if (rebuildFailure is not null)
-                                    throw new AggregateException("Rebuild and native media shutdown failed.", rebuildFailure, cleanup);
-                                throw;
-                            }
-                        }
-                    }
+                    backgroundError = outcome.Switched
+                        ? "索引已针对新模型重建完成并切换。"
+                        : "索引重建未切换: " + (outcome.Detail ?? "未知原因");
                 }
                 finally { backfillGate.Release(); }
             }, cancellationToken).ConfigureAwait(false);

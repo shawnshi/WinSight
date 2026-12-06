@@ -6,7 +6,7 @@ using WinSight.Core;
 
 namespace WinSight.App.ViewModels;
 
-public sealed class FoldersViewModel : INotifyPropertyChanged
+public sealed class FoldersViewModel : ObservableObject
 {
     private readonly ISettingsBackend backend;
     private readonly SemaphoreSlim saveGate = new(1, 1);
@@ -33,17 +33,19 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
                 OnPropertyChanged(nameof(CurrentFolders));
                 OnPropertyChanged(nameof(CurrentSkipped));
                 OnPropertyChanged(nameof(ShowExtensionExclusions));
+                OnPropertyChanged(nameof(ExclusionHeaderText));
             }
         }
     }
 
-    public string CurrentScopeTitle => isCodeScope ? "已授权代码仓库 (code: 隔离库)" : "已授权文档与媒体目录";
+    public string CurrentScopeTitle => isCodeScope ? "已授权代码仓库 (code: 专属范围)" : "已授权文档与媒体目录";
     public string CurrentScopeSubtitle => isCodeScope
-        ? "独立存储于 code.sqlite，仅在输入 code: 前缀或代码筛选时参与检索。"
+        ? "仅在输入 code: 前缀或切换到“代码”筛选时检索以下目录（支持拖入文件夹）。"
         : "WinSight 仅对下方显式授权的目录执行全文与多模态向量检索（支持拖入文件夹）。";
     public ObservableCollection<string> CurrentFolders => isCodeScope ? CodeFolders : Folders;
     public ObservableCollection<string> CurrentSkipped => isCodeScope ? CodeSkipped : Skipped;
     public bool ShowExtensionExclusions => !isCodeScope;
+    public string ExclusionHeaderText => $"排除规则（{CurrentSkipped.Count + (ShowExtensionExclusions ? SkipTypes.Count : 0)} 项）";
 
     private bool isInitialized;
     private long loadVersion;
@@ -65,7 +67,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
                 return (Folders.Count > 0 || settings.CodeFolders.Count > 0)
                     ? "运行中：后台监听已启用，文件变动自动增量更新。"
                     : "等待配置：请至少添加一个搜索目录以启动实时监听。";
-            return "未启用：后台监听处于关闭状态。可随时手动点击‘全部重新索引’。";
+            return "未启用：后台监听处于关闭状态，可随时点击右下角“立即索引”。";
         }
     }
 
@@ -174,7 +176,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("revision conflict", StringComparison.OrdinalIgnoreCase))
         {
-            await ReloadAfterSaveFailureAsync($"Revision conflict: {ex.Message}");
+            await ReloadAfterSaveFailureAsync($"配置冲突，已自动刷新：{ex.Message}");
             return false;
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("Stop indexing before changing settings", StringComparison.OrdinalIgnoreCase))
@@ -184,7 +186,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            await ReloadAfterSaveFailureAsync($"Confirmation error: {ex.Message}");
+            await ReloadAfterSaveFailureAsync($"保存配置失败：{ex.Message}");
             return false;
         }
         finally { saveGate.Release(); }
@@ -309,7 +311,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
             latest.CodeSkipped = [.. CodeSkipped];
             latest.SkipTypes = [.. SkipTypes];
             latest.BackgroundIndexingEnabled = backgroundIndexingEnabled;
-            if (backgroundIndexingEnabled && (Folders.Count > 0 || CodeFolders.Count > 0))
+            if (Folders.Count > 0 || CodeFolders.Count > 0)
             {
                 latest.SetUp = true;
             }
@@ -319,13 +321,14 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(IsSetUp));
             OnPropertyChanged(nameof(IsMonitoringActive));
             OnPropertyChanged(nameof(MonitoringStatusText));
+            OnPropertyChanged(nameof(ExclusionHeaderText));
             SettingsChanged?.Invoke(this, EventArgs.Empty);
             StatusMessage = "目录配置已自动保存。";
             return true;
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("revision conflict", StringComparison.OrdinalIgnoreCase))
         {
-            await ReloadAfterSaveFailureAsync($"Revision conflict: {ex.Message}");
+            await ReloadAfterSaveFailureAsync($"配置冲突，已自动刷新：{ex.Message}");
             return false;
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("Stop indexing before changing settings", StringComparison.OrdinalIgnoreCase))
@@ -335,7 +338,7 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            await ReloadAfterSaveFailureAsync($"Save error: {ex.Message}");
+            await ReloadAfterSaveFailureAsync($"保存失败：{ex.Message}");
             return false;
         }
     }
@@ -347,17 +350,4 @@ public sealed class FoldersViewModel : INotifyPropertyChanged
     }
 
     public event EventHandler? SettingsChanged;
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
-    {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
-
-    private bool SetProperty<T>(ref T storage, T value, [CallerMemberName] string? propertyName = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(storage, value)) return false;
-        storage = value;
-        OnPropertyChanged(propertyName);
-        return true;
-    }
 }

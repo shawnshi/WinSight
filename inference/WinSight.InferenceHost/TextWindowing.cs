@@ -115,7 +115,9 @@ internal static class TextWindowing
     {
         double sum = 0;
         for (int i = 0; i < vec.Length; i++) sum += (double)vec[i] * vec[i];
-        float inv = (float)(1.0 / Math.Max(1e-12, Math.Sqrt(sum)));
+        if (!double.IsFinite(sum) || sum <= 1e-24)
+            throw new InvalidDataException("Cannot L2-normalize a zero or non-finite embedding vector.");
+        float inv = (float)(1.0 / Math.Sqrt(sum));
         for (int i = 0; i < vec.Length; i++) vec[i] *= inv;
         return vec;
     }

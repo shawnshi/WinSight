@@ -104,25 +104,73 @@ pub unsafe extern "C" fn ws_tokenizer_encode_batch(
         }
         let all_bytes = if max_end == 0 { &[] } else { slice::from_raw_parts(texts_ptr, max_end) };
 
-        let mut flat_ids = Vec::<u32>::with_capacity(item_count * 64);
-        let mut counts = Vec::<usize>::with_capacity(item_count);
         let add_special = special == 1;
-        for i in 0..item_count {
-            let len = lengths[i];
-            if len == 0 && !add_special {
-                counts.push(0);
-                continue;
+        let tokenizer = &*handle;
+        let encode_range = |range: std::ops::Range<usize>| -> Result<(Vec<u32>, Vec<usize>), String> {
+            let mut local_ids = Vec::<u32>::with_capacity(range.len() * 64);
+            let mut local_counts = Vec::<usize>::with_capacity(range.len());
+            for i in range {
+                let len = lengths[i];
+                if len == 0 && !add_special {
+                    local_counts.push(0);
+                    continue;
+                }
+                let item_bytes = if len == 0 { &[] } else { &all_bytes[offsets[i]..offsets[i] + len] };
+                let text = str::from_utf8(item_bytes).map_err(|e| e.to_string())?;
+                let encoding = tokenizer.encode(text, add_special).map_err(|e| e.to_string())?;
+                let slice_ids = encoding.get_ids();
+                if local_ids.len().saturating_add(slice_ids.len()) > 16 * 1024 * 1024 {
+                    return Err("Tokenizer batch output exceeds 16M tokens".into());
+                }
+                local_counts.push(slice_ids.len());
+                local_ids.extend_from_slice(slice_ids);
             }
-            let item_bytes = if len == 0 { &[] } else { &all_bytes[offsets[i]..offsets[i] + len] };
-            let text = str::from_utf8(item_bytes).map_err(|e| e.to_string())?;
-            let encoding = (*handle).encode(text, add_special).map_err(|e| e.to_string())?;
-            let slice_ids = encoding.get_ids();
-            if flat_ids.len().saturating_add(slice_ids.len()) > 16 * 1024 * 1024 {
-                return Err("Tokenizer batch output exceeds 16M tokens".into());
+            Ok((local_ids, local_counts))
+        };
+
+        let (flat_ids, counts) = if item_count >= 16 {
+            let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let workers = avail.clamp(1, 8).min((item_count / 4).max(1));
+            if workers > 1 {
+                let chunk_size = item_count.div_ceil(workers);
+                let chunk_results: Vec<Result<(Vec<u32>, Vec<usize>), String>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..item_count)
+                        .step_by(chunk_size)
+                        .map(|start| {
+                            let end = (start + chunk_size).min(item_count);
+                            scope.spawn(move || encode_range(start..end))
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| match h.join() {
+                        Ok(res) => res,
+                        Err(_) => Err("Tokenizer batch worker panicked".into()),
+                    }).collect()
+                });
+                let mut total_ids_len: usize = 0;
+                let mut merged_counts = Vec::<usize>::with_capacity(item_count);
+                let mut chunks = Vec::with_capacity(chunk_results.len());
+                for res in chunk_results {
+                    let (ids, c) = res?;
+                    total_ids_len = total_ids_len
+                        .checked_add(ids.len())
+                        .ok_or_else(|| "Tokenizer batch output overflow".to_string())?;
+                    if total_ids_len > 16 * 1024 * 1024 {
+                        return Err("Tokenizer batch output exceeds 16M tokens".into());
+                    }
+                    merged_counts.extend_from_slice(&c);
+                    chunks.push(ids);
+                }
+                let mut merged_ids = Vec::<u32>::with_capacity(total_ids_len);
+                for ids in chunks {
+                    merged_ids.extend_from_slice(&ids);
+                }
+                (merged_ids, merged_counts)
+            } else {
+                encode_range(0..item_count)?
             }
-            counts.push(slice_ids.len());
-            flat_ids.extend_from_slice(slice_ids);
-        }
+        } else {
+            encode_range(0..item_count)?
+        };
 
         let ids_box = flat_ids.into_boxed_slice();
         let counts_box = counts.into_boxed_slice();
@@ -219,6 +267,75 @@ mod tests {
             let mut buf = Vec::new();
             let mut offsets = Vec::new();
             let mut lengths = Vec::new();
+            for s in &samples {
+                offsets.push(buf.len());
+                lengths.push(s.len());
+                buf.extend_from_slice(s.as_bytes());
+            }
+
+            let mut flat_ids = ptr::null_mut();
+            let mut total_ids = 0;
+            let mut counts_ptr = ptr::null_mut();
+            assert_eq!(
+                ws_tokenizer_encode_batch(
+                    handle,
+                    buf.as_ptr(),
+                    offsets.as_ptr(),
+                    lengths.as_ptr(),
+                    samples.len(),
+                    1,
+                    &mut flat_ids,
+                    &mut total_ids,
+                    &mut counts_ptr,
+                    &mut error
+                ),
+                0
+            );
+            let counts = slice::from_raw_parts(counts_ptr, samples.len());
+            let flat = if total_ids == 0 { &[] } else { slice::from_raw_parts(flat_ids, total_ids) };
+            let mut cursor = 0;
+            for (i, exp) in expected.iter().enumerate() {
+                assert_eq!(counts[i], exp.len());
+                assert_eq!(&flat[cursor..cursor + counts[i]], exp.as_slice());
+                cursor += counts[i];
+            }
+            assert_eq!(cursor, total_ids);
+            ws_tokenizer_ids_free(flat_ids, total_ids);
+            ws_tokenizer_counts_free(counts_ptr, samples.len());
+            ws_tokenizer_free(handle);
+        }
+    }
+
+    #[test]
+    fn batch_encode_parallel_matches_single_encode() {
+        let path = std::env::var("WINSIGHT_TEST_TOKENIZER").expect("Set pinned tokenizer path");
+        let json = std::fs::read(path).unwrap();
+        let base = [
+            "WinSight DirectML Ryzen AI XDNA2",
+            "医疗数智化转型语义检索与证据链审计",
+            "",
+            "<|image>中文<|image|><image|>",
+        ];
+        let samples: Vec<String> = (0..64)
+            .map(|i| if i % 4 == 2 { String::new() } else { format!("{} #{i}", base[i % base.len()]) })
+            .collect();
+        unsafe {
+            let mut handle = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            assert_eq!(ws_tokenizer_new(json.as_ptr(), json.len(), &mut handle, &mut error), 0);
+
+            let mut expected = Vec::with_capacity(samples.len());
+            for s in &samples {
+                let mut ids = ptr::null_mut();
+                let mut count = 0;
+                assert_eq!(ws_tokenizer_encode(handle, s.as_ptr(), s.len(), 1, &mut ids, &mut count, &mut error), 0);
+                expected.push(slice::from_raw_parts(ids, count).to_vec());
+                ws_tokenizer_ids_free(ids, count);
+            }
+
+            let mut buf = Vec::new();
+            let mut offsets = Vec::with_capacity(samples.len());
+            let mut lengths = Vec::with_capacity(samples.len());
             for s in &samples {
                 offsets.push(buf.len());
                 lengths.push(s.len());

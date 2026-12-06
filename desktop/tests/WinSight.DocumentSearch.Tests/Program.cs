@@ -271,7 +271,7 @@ await using(var sql=new SqliteConnection($"Data Source={repository.DatabasePath}
 {
     await sql.OpenAsync();
     using var command=sql.CreateCommand();command.CommandText="PRAGMA user_version";
-    Check("No schema migration",Convert.ToInt64(await command.ExecuteScalarAsync())==5);
+    Check("No schema migration",Convert.ToInt64(await command.ExecuteScalarAsync())==6);
     command.CommandText="SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$path",word);var originalAnchors=(string)(await command.ExecuteScalarAsync())!;
     command.CommandText="UPDATE file_anchors SET anchors_json=$aj WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$aj","[]");await command.ExecuteNonQueryAsync();
     try{await repository.GetFileAsync(word);Check("Malformed out-of-line anchor metadata is not empty",false);}catch(InvalidDataException){Check("Malformed out-of-line anchor metadata is not empty",true);}

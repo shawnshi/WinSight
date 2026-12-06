@@ -125,9 +125,31 @@ public static class IndexRebuildCoordinator
             return;
         }
 
-        if (!Directory.Exists(journal.PreviousDirectory)) return;
-        bool hasBackup = journal.DbNames.Any(db => File.Exists(Path.Combine(journal.PreviousDirectory, db)));
-        if (!hasBackup) return;
+        bool hasBackup = Directory.Exists(journal.PreviousDirectory)
+            && journal.DbNames.Any(db => File.Exists(Path.Combine(journal.PreviousDirectory, db)));
+        if (!hasBackup)
+        {
+            if (anyStagedMainRemaining)
+            {
+                SqliteConnection.ClearAllPools();
+                foreach (var dbName in journal.DbNames)
+                {
+                    var liveBase = Path.Combine(indexDirectory, dbName);
+                    var stageBase = Path.Combine(journal.StagingRoot, dbName);
+                    foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
+                    {
+                        var liveFile = liveBase + suffix;
+                        var stageFile = stageBase + suffix;
+                        if (File.Exists(liveFile) && !File.Exists(stageFile))
+                        {
+                            try { Directory.CreateDirectory(journal.StagingRoot); File.Move(liveFile, stageFile, overwrite: false); } catch { }
+                        }
+                    }
+                }
+                try { File.Delete(journalPath); } catch { }
+            }
+            return;
+        }
 
         SqliteConnection.ClearAllPools();
         foreach (var dbName in journal.DbNames)
@@ -157,7 +179,8 @@ public static class IndexRebuildCoordinator
     /// </summary>
     public static async Task<RebuildOutcome> RebuildAsync(string indexDirectory, string generation, Func<string, Task> build,
         Func<string, Task<IReadOnlyList<string>>> fixedQueryProbe, CancellationToken cancellationToken = default,
-        Func<Func<Task<RebuildOutcome>>, Task<RebuildOutcome>>? swapGuard = null)
+        Func<Func<Task<RebuildOutcome>>, Task<RebuildOutcome>>? swapGuard = null,
+        bool retireAbsentCodeDb = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(generation);
         var stagingRoot = Path.Combine(indexDirectory, "rebuild", generation);
@@ -191,11 +214,15 @@ public static class IndexRebuildCoordinator
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var dbNames = new List<string> { "index.sqlite" };
-                if (File.Exists(stagingCodeDatabase)) dbNames.Add("code.sqlite");
+                bool stagingHasCodeDb = File.Exists(stagingCodeDatabase);
+                if (stagingHasCodeDb) dbNames.Add("code.sqlite");
+                var prevDbNames = new List<string>(dbNames);
+                if (retireAbsentCodeDb && !stagingHasCodeDb && File.Exists(Path.Combine(indexDirectory, "code.sqlite")))
+                    prevDbNames.Add("code.sqlite");
 
-                foreach (var dbName in dbNames)
+                foreach (var dbName in prevDbNames)
                 {
-                    CheckpointTruncateIfPresent(Path.Combine(stagingRoot, dbName));
+                    if (dbNames.Contains(dbName)) CheckpointTruncateIfPresent(Path.Combine(stagingRoot, dbName));
                     CheckpointTruncateIfPresent(Path.Combine(indexDirectory, dbName));
                 }
                 SqliteConnection.ClearAllPools();
@@ -204,7 +231,7 @@ public static class IndexRebuildCoordinator
                 if (Directory.Exists(previous)) Directory.Delete(previous, true);
                 var journalPath = Path.Combine(indexDirectory, SwitchJournalFile);
                 var journalTmpPath = journalPath + ".tmp";
-                File.WriteAllText(journalTmpPath, JsonSerializer.Serialize(new SwitchJournal(generation, stagingRoot, previous, dbNames.ToArray())));
+                File.WriteAllText(journalTmpPath, JsonSerializer.Serialize(new SwitchJournal(generation, stagingRoot, previous, prevDbNames.ToArray())));
                 File.Move(journalTmpPath, journalPath, overwrite: true);
 
                 var movedToPrevious = new List<(string DbName, string Suffix)>();
@@ -212,10 +239,10 @@ public static class IndexRebuildCoordinator
                 bool switched = false;
                 try
                 {
-                    foreach (var dbName in dbNames)
+                    foreach (var dbName in prevDbNames)
                     {
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
                         {
                             var source = liveBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -229,7 +256,7 @@ public static class IndexRebuildCoordinator
                     {
                         var stageBase = Path.Combine(stagingRoot, dbName);
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
                         {
                             var source = stageBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -261,7 +288,7 @@ public static class IndexRebuildCoordinator
                     }
                     foreach (var dbName in affectedDbs)
                     {
-                        foreach (var suffix in new[] { "-wal", "-shm", ".vecbin" })
+                        foreach (var suffix in new[] { "-wal", "-shm", ".vecbin", ".vecbin.delta" })
                         {
                             var leftover = Path.Combine(indexDirectory, dbName + suffix);
                             try { if (File.Exists(leftover)) File.Delete(leftover); } catch { }
@@ -311,10 +338,14 @@ public static class IndexRebuildCoordinator
         }
         var orphans = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s LEFT JOIN files f ON f.id=s.file WHERE f.id IS NULL")!);
         if (orphans != 0) return ("orphan segments: " + orphans, segments);
-        var unindexed = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s LEFT JOIN fts ON fts.rowid=s.id WHERE fts.rowid IS NULL")!);
+        var unindexed = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s LEFT JOIN fts ON fts.rowid=s.id WHERE fts.rowid IS NULL AND (s.kind='name' OR length(trim(replace(coalesce(s.excerpt,''), char(65279), ''))) > 0)")!);
         if (unindexed != 0) return ("segments missing from the original FTS: " + unindexed, segments);
-        var unsegmented = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s JOIN fts ON fts.rowid=s.id LEFT JOIN fts_seg ON fts_seg.rowid=s.id WHERE fts_seg.rowid IS NULL")!);
-        if (unsegmented != 0) return ("segments missing from the segmented FTS: " + unsegmented, segments);
+        var hasFtsSeg = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fts_seg'")!) > 0;
+        if (hasFtsSeg)
+        {
+            var unsegmented = long.Parse(Scalar(connection, "SELECT COUNT(*) FROM segments s JOIN fts ON fts.rowid=s.id LEFT JOIN fts_seg ON fts_seg.rowid=s.id WHERE fts_seg.rowid IS NULL")!);
+            if (unsegmented != 0) return ("segments missing from the segmented FTS: " + unsegmented, segments);
+        }
         // A fixed probe set must return at least one hit; the caller supplies queries that are known to match.
         var hits = await probe(database).ConfigureAwait(false);
         if (hits.Count == 0) return ("fixed query set returned no hits (files=" + files + ", segments=" + segments + ")", segments);

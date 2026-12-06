@@ -39,9 +39,14 @@ private readonly object backfillCancelSync = new();
 private CancellationTokenSource? activeBackfillCts;
 private int backfillPreemptions;
 
-private readonly object runLockSync = new();
-private IndexRunLock? activeRunLock;
-private int activeRunLockCount;
+    private readonly object runLockSync = new();
+    private IndexRunLock? activeRunLock;
+    private int activeRunLockCount;
+
+    private readonly object readerSync = new();
+    private int activeReaders;
+    private bool blockingReaders;
+    private TaskCompletionSource readersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
 private readonly SemaphoreSlim reconfiguration = new(1, 1);
 
@@ -172,32 +177,61 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
             var previousSkipExtensions = SkipTypesPolicy.ToExtensionSet(settings.SkipTypes);
             var updatedSkipExtensions = SkipTypesPolicy.ToExtensionSet(updated.SkipTypes);
             bool skipTypesChanged = !previousSkipExtensions.SetEquals(updatedSkipExtensions);
+            bool docScopeChanged = skipTypesChanged
+                || !(settings.Folders ?? []).SequenceEqual(updated.Folders ?? [], StringComparer.OrdinalIgnoreCase)
+                || !(settings.Skipped ?? []).SequenceEqual(updated.Skipped ?? [], StringComparer.OrdinalIgnoreCase);
+            bool codeScopeChanged = !(settings.CodeFolders ?? []).SequenceEqual(updated.CodeFolders ?? [], StringComparer.OrdinalIgnoreCase)
+                || !(settings.CodeSkipped ?? []).SequenceEqual(updated.CodeSkipped ?? [], StringComparer.OrdinalIgnoreCase);
 
             await settingsStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
             settings = await settingsStore.LoadAsync(CancellationToken.None).ConfigureAwait(false);
             if (requiresEngineReset)
             {
-                await ReleaseResourcesAsync().ConfigureAwait(false);
+                try { await ReleaseResourcesAsync().ConfigureAwait(false); }
+                finally { ResumeReadersIfAlive(); }
             }
-            if (skipTypesChanged && !readOnlyRepositories)
+            if ((docScopeChanged || codeScopeChanged) && !readOnlyRepositories)
             {
-                var docDbPath = Path.Combine(IndexDirectory, "index.sqlite");
-                if (File.Exists(docDbPath))
+                using var runLock = AcquireRunLock();
+                if (docScopeChanged)
                 {
-                    try
+                    var docDbPath = Path.Combine(IndexDirectory, "index.sqlite");
+                    if (File.Exists(docDbPath))
                     {
-                        await using var docRepo = new SqliteIndexRepository(docDbPath);
-                        await docRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-                        if (updatedSkipExtensions.Count > 0)
+                        try
                         {
-                            var purged = await docRepo.PurgeExcludedExtensionsAsync(updatedSkipExtensions, CancellationToken.None).ConfigureAwait(false);
-                            if (purged > 0) AppLog.Info($"Purged {purged} excluded document file(s) after SkipTypes change.");
+                            await using var docRepo = new SqliteIndexRepository(docDbPath);
+                            await docRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+                            if (skipTypesChanged && updatedSkipExtensions.Count > 0)
+                            {
+                                var purged = await docRepo.PurgeExcludedExtensionsAsync(updatedSkipExtensions, CancellationToken.None).ConfigureAwait(false);
+                                if (purged > 0) AppLog.Info($"Purged {purged} excluded document file(s) after SkipTypes change.");
+                            }
+                            await docRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                            await docRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
                         }
-                        await docRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                        {
+                            AppLog.Warn("Failed to purge excluded document files or clear USN checkpoints after scope update.", ex);
+                        }
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                }
+                if (codeScopeChanged)
+                {
+                    var codeDbPath = Path.Combine(IndexDirectory, "code.sqlite");
+                    if (File.Exists(codeDbPath))
                     {
-                        AppLog.Warn("Failed to purge excluded document files or clear USN checkpoints after SkipTypes update.", ex);
+                        try
+                        {
+                            await using var codeRepo = new SqliteIndexRepository(codeDbPath);
+                            await codeRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+                            await codeRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                            await codeRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                        {
+                            AppLog.Warn("Failed to clear code USN checkpoints after scope update.", ex);
+                        }
                     }
                 }
             }
@@ -288,6 +322,8 @@ private async Task ReleaseResourcesAsync()
         var failures = new List<Exception>();
         try { await StopSourceOperationsAsync(); }
         catch(Exception error) { failures.Add(error); }
+        try { await DrainActiveReadersAsync(CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception error) { failures.Add(error); }
         await repositoryGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -352,6 +388,7 @@ private async Task StartWatchingAsync()
                 isOnAcPower: isOnAcPower,
                 repository: repository,
                 indexPaths: IndexPathsBackgroundAsync,
+                indexPathsWithTasks: IndexPathsBackgroundWithTasksAsync,
                 releaseCaches: ReleaseCachesForMemoryPressureAsync,
                 codeRepository: codeRepository,
                 canUpgradeMediaSampling: () => !settings.DeferComplexParse && Volatile.Read(ref backgroundEmbeddingUnavailable) == 0 && File.Exists(mediaHostPath));
@@ -736,12 +773,87 @@ public async ValueTask DisposeAsync()
         public void Dispose() => Interlocked.Exchange(ref owner, null)?.ReleaseBackfillPreemption();
     }
 
+    private ReaderLease EnterReader()
+    {
+        lock (readerSync)
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0 || blockingReaders, this);
+            if (activeReaders == 0 && readersDrained.Task.IsCompleted)
+                readersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            activeReaders++;
+            return new ReaderLease(this);
+        }
+    }
+
+    private bool TryEnterReader(out ReaderLease? lease)
+    {
+        lock (readerSync)
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+            if (blockingReaders)
+            {
+                lease = null;
+                return false;
+            }
+            if (activeReaders == 0 && readersDrained.Task.IsCompleted)
+                readersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            activeReaders++;
+            lease = new ReaderLease(this);
+            return true;
+        }
+    }
+
+    private void ExitReader()
+    {
+        lock (readerSync)
+        {
+            if (activeReaders <= 0) return;
+            activeReaders--;
+            if (activeReaders == 0 && blockingReaders)
+                readersDrained.TrySetResult();
+        }
+    }
+
+    private async Task DrainActiveReadersAsync(CancellationToken cancellationToken)
+    {
+        Task? waitTask = null;
+        lock (readerSync)
+        {
+            blockingReaders = true;
+            if (activeReaders > 0)
+                waitTask = readersDrained.Task;
+        }
+        if (waitTask is not null)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            try { await waitTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+        }
+    }
+
+    private void ResumeReadersIfAlive()
+    {
+        lock (readerSync)
+        {
+            if (!disposed && stopping == 0)
+                blockingReaders = false;
+        }
+    }
+
+    private sealed class ReaderLease(DesktopBackend owner) : IDisposable
+    {
+        private DesktopBackend? owner = owner;
+        public void Dispose() => Interlocked.Exchange(ref owner, null)?.ExitReader();
+    }
+
     private async Task<RebuildOutcome> ExecuteProtectedRebuildSwapAsync(Func<Task<RebuildOutcome>> performSwitch, CancellationToken cancellationToken)
     {
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+            await DrainActiveReadersAsync(cancellationToken).ConfigureAwait(false);
             await repositoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -750,7 +862,11 @@ public async ValueTask DisposeAsync()
             }
             finally { repositoryGate.Release(); }
         }
-        finally { lifecycle.Release(); }
+        finally
+        {
+            ResumeReadersIfAlive();
+            lifecycle.Release();
+        }
     }
 
 private async Task RetireLifetimeAsync(Task cancelled)

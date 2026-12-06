@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -9,7 +11,7 @@ using UglyToad.PdfPig;
 
 namespace WinSight.Infrastructure.Extraction;
 
-public sealed class ContentExtractor : IContentExtractor
+public sealed partial class ContentExtractor : IContentExtractor
 {
     private readonly NativeMediaProcessClient? nativeMedia;
     public ContentExtractor() { }
@@ -17,7 +19,23 @@ public sealed class ContentExtractor : IContentExtractor
     internal const int MaxCharacters = 9_000_000;
     internal const int MaxSegments = 5000;
     internal const long MaxBytes = 32L * 1024 * 1024;
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+
+    [GeneratedRegex("[ \\t\u00A0]+", RegexOptions.None, 2000)]
+    private static partial Regex HorizontalSpaceRegex();
+    [GeneratedRegex(@"\n\s*\n\s*\n+", RegexOptions.None, 2000)]
+    private static partial Regex BlankLinesRegex();
+    [GeneratedRegex(@"<script\b.*?</script\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline, 2000)]
+    private static partial Regex HtmlScriptRegex();
+    [GeneratedRegex(@"<style\b.*?</style\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline, 2000)]
+    private static partial Regex HtmlStyleRegex();
+    [GeneratedRegex(@"<!--.*?-->", RegexOptions.IgnoreCase | RegexOptions.Singleline, 2000)]
+    private static partial Regex HtmlCommentRegex();
+    [GeneratedRegex(@"<head\b.*?</head\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline, 2000)]
+    private static partial Regex HtmlHeadRegex();
+    [GeneratedRegex(@"<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>", RegexOptions.IgnoreCase, 2000)]
+    private static partial Regex HtmlBlockBreakRegex();
+    [GeneratedRegex("<[^>]+>", RegexOptions.None, 2000)]
+    private static partial Regex HtmlTagRegex();
 
     public bool CanExtract(string path, bool code) => FilePolicy.Kind(path, code) is not null;
 
@@ -32,7 +50,16 @@ public sealed class ContentExtractor : IContentExtractor
         var kind = FilePolicy.Kind(path, code);
         if (kind is null) return new([], "skipped", "Unsupported, generated, data or secret file type.");
         using var file = SafeFile.Open(path);
-        var stream = file.Stream!;
+        return await ExtractAsync(path, file.Stream!, code, options, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<ExtractionResult> ExtractAsync(string path, Stream stream, bool code, DocumentExtractionOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        path = FilePolicy.Normalize(path);
+        var kind = FilePolicy.Kind(path, code);
+        if (kind is null) return new([], "skipped", "Unsupported, generated, data or secret file type.");
         var limit = code ? FilePolicy.Extension(path) == "ipynb" ? 20L << 20 : 1L << 20 : MaxBytes;
         if (stream.Length > limit) return new([], "skipped", $"File exceeds extraction byte limit ({limit}).");
         if (stream.Length == 0) return new([], "skipped", "Empty file.");
@@ -187,6 +214,8 @@ public sealed class ContentExtractor : IContentExtractor
                 continue;
             }
             // PDF rendering/OCR are not available through PdfPig; scans must not look successfully indexed.
+            if (text.Contains("PRIVATE KEY-----", StringComparison.Ordinal))
+                return new([], "skipped", "Secret key material excluded.");
             if (text.Length < 200) { noText++; partial = true; }
             if (text.Length == 0) continue;
             var remaining = Math.Min(65536, MaxCharacters - chars);
@@ -229,7 +258,7 @@ public sealed class ContentExtractor : IContentExtractor
             var text = source.ValueKind switch
             {
                 JsonValueKind.String => source.GetString()!,
-                JsonValueKind.Array => string.Concat(source.EnumerateArray().Select(s => s.GetString())),
+                JsonValueKind.Array => ConcatStringArray(source),
                 _ => throw new InvalidDataException("Notebook cell source must be a string or strings.")
             };
             characters += text.Length;
@@ -246,6 +275,18 @@ public sealed class ContentExtractor : IContentExtractor
             if (segments.Count >= MaxSegments) { partial = true; break; }
         }
         return Result(segments, partial, "Notebook line/cell limit reached.", Title(path));
+    }
+
+    private static string ConcatStringArray(JsonElement array)
+    {
+        var sb = new StringBuilder();
+        foreach (var item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("Notebook cell source array must contain only strings.");
+            sb.Append(item.GetString());
+        }
+        return sb.ToString();
     }
 
     private static string? CodeRejection(string text, bool source)
@@ -373,8 +414,8 @@ public sealed class ContentExtractor : IContentExtractor
 
     internal static (List<IndexSegment>, bool) Chunks(string text, CancellationToken token)
     {
-        text = Regex.Replace(text, "[ \\t\u00A0]+", " ", RegexOptions.None, RegexTimeout).Trim();
-        text = Regex.Replace(text, @"\n\s*\n\s*\n+", "\n\n", RegexOptions.None, RegexTimeout);
+        text = HorizontalSpaceRegex().Replace(text, " ").Trim();
+        text = BlankLinesRegex().Replace(text, "\n\n");
         var result = new List<IndexSegment>();
         var start = 0;
         while (start < text.Length && result.Count < MaxSegments)
@@ -392,11 +433,102 @@ public sealed class ContentExtractor : IContentExtractor
 
     private static string HtmlText(string html)
     {
-        foreach (var pattern in new[] { @"<script\b.*?</script\s*>", @"<style\b.*?</style\s*>", @"<!--.*?-->", @"<head\b.*?</head\s*>" })
-            html = Regex.Replace(html, pattern, " ", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeout);
-        html = Regex.Replace(html, @"<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>", "\n", RegexOptions.IgnoreCase, RegexTimeout);
-        return WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", " ", RegexOptions.None, RegexTimeout));
+        html = HtmlScriptRegex().Replace(html, " ");
+        html = HtmlStyleRegex().Replace(html, " ");
+        html = HtmlCommentRegex().Replace(html, " ");
+        html = HtmlHeadRegex().Replace(html, " ");
+        html = HtmlBlockBreakRegex().Replace(html, "\n");
+        return WebUtility.HtmlDecode(HtmlTagRegex().Replace(html, " "));
     }
     internal static string Prefix(string text, int length) => FilePolicy.Prefix(text, length);
     internal static string Title(string path) => FilePolicy.Title(path);
+
+    /// <summary>
+    /// Seekable pass-through stream wrapper that incrementally hashes contiguous prefixes [0..hashedUpTo]
+    /// during extraction so callers avoid a second file open and full-stream rewind for SHA-256 snapshotting.
+    /// </summary>
+    internal sealed class HashingReadStream(Stream inner) : Stream
+    {
+        private readonly IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private long hashedUpTo;
+
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private void TrackBytes(long readStart, ReadOnlySpan<byte> slice)
+        {
+            if (slice.Length == 0) return;
+            long readEnd = readStart + slice.Length;
+            if (readStart <= hashedUpTo && readEnd > hashedUpTo)
+            {
+                int deltaOffset = (int)(hashedUpTo - readStart);
+                int deltaCount = (int)(readEnd - hashedUpTo);
+                hasher.AppendData(slice.Slice(deltaOffset, deltaCount));
+                hashedUpTo = readEnd;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            long start = inner.Position;
+            int n = inner.Read(buffer);
+            if (n > 0) TrackBytes(start, buffer[..n]);
+            return n;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            long start = inner.Position;
+            int n = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (n > 0) TrackBytes(start, buffer.Span[..n]);
+            return n;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        internal async Task<string> CompleteHashAsync(CancellationToken cancellationToken)
+        {
+            long length = inner.Length;
+            if (hashedUpTo < length)
+            {
+                inner.Position = hashedUpTo;
+                var buf = ArrayPool<byte>.Shared.Rent(65536);
+                try
+                {
+                    while (true)
+                    {
+                        int n = await inner.ReadAsync(buf, cancellationToken).ConfigureAwait(false);
+                        if (n == 0) break;
+                        hasher.AppendData(buf.AsSpan(0, n));
+                        hashedUpTo += n;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+            return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) hasher.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 }

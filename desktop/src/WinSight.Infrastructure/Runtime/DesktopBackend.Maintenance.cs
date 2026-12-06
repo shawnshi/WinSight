@@ -73,6 +73,9 @@ private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken can
             var blockers = await MigrationHostileWorkAsync(cancellationToken, includeMigration: false).ConfigureAwait(false);
             if (blockers.Count != 0)
                 return new IndexMigrationResult("Refused", IndexDirectory, targetDirectory, "Blocked: " + string.Join("; ", blockers) + ".");
+            using var runLock = AcquireRunLock();
+            if (runLock is null)
+                return new IndexMigrationResult("Refused", IndexDirectory, targetDirectory, "Blocked: another WinSight process is currently holding the index lock.");
             var outcome = await new IndexMigrationService().MigrateAsync(IndexDirectory, targetDirectory, cancellationToken).ConfigureAwait(false);
             if (outcome.Phase != MigrationPhase.Switched)
                 return new IndexMigrationResult(outcome.Phase.ToString(), outcome.Source, outcome.Target, outcome.Detail);
@@ -108,7 +111,16 @@ private async Task<List<string>> MigrationHostileWorkAsync(CancellationToken can
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         var info = await GetEmbeddings().GetInfoAsync(cancellationToken).ConfigureAwait(false);
         var dictionary = NativeSegmenter.Fingerprint(Array.Empty<string>());
-        return IndexRebuildCoordinator.NeedsRebuild(IndexDirectory, info.ProfileId, dictionary);
+        ReaderLease? lease;
+        while (!TryEnterReader(out lease))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
+        using (lease)
+        {
+            return IndexRebuildCoordinator.NeedsRebuild(IndexDirectory, info.ProfileId, dictionary);
+        }
     }
 
 public string RebuildStatus => rebuildStatus;
@@ -217,12 +229,11 @@ public string RebuildStatus => rebuildStatus;
                             var dictionary = NativeSegmenter.Fingerprint(Array.Empty<string>());
                             var stageCodeDb = codeRoots.Length > 0 || File.Exists(Path.Combine(IndexDirectory, "code.sqlite"));
                             var generation = currentInfo.ProfileId[..Math.Min(12, currentInfo.ProfileId.Length)] + "-" + dictionary[..8] + "-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-                            NativeMediaProcessClient? mediaClient = null;
-                            Exception? rebuildFailure = null;
-                            try
-                            {
-                                mediaClient = GetMediaClient();
-                                var outcome = await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, async stagingRoot =>
+                            NativeMediaProcessClient? mediaClient = GetMediaClient();
+                            var outcome = await ExecuteGenerationRebuildAsync(
+                                generation,
+                                "Manual rebuild and native media shutdown failed.",
+                                async stagingRoot =>
                                 {
                                     await StageDatabaseAsync(Path.Combine(stagingRoot, "index.sqlite"), approvedDocRequest, runIndexer: true,
                                         currentInfo, dictionary, generation, currentService, mediaClient, progress: null, workToken).ConfigureAwait(false);
@@ -231,46 +242,15 @@ public string RebuildStatus => rebuildStatus;
                                         await StageDatabaseAsync(Path.Combine(stagingRoot, "code.sqlite"), approvedCodeRequest, runIndexer: codeRoots.Length > 0,
                                             currentInfo, dictionary, generation, currentService, mediaClient: null, progress: null, workToken).ConfigureAwait(false);
                                     }
-                                }, async database =>
-                                {
-                                    bool isCodeDb = string.Equals(Path.GetFileName(database), "code.sqlite", StringComparison.OrdinalIgnoreCase);
-                                    if (!isCodeDb && currentRoots.Length == 0) return new[] { "empty-doc-scope" };
-                                    if (isCodeDb && codeRoots.Length == 0) return new[] { "empty-code-scope" };
-                                    await using var probe = new SqliteIndexRepository(database);
-                                    await probe.InitializeAsync(workToken).ConfigureAwait(false);
-                                    var files = await probe.ReadFileHeadersAsync(workToken).ConfigureAwait(false);
-                                    if (files.Count == 0) return Array.Empty<string>();
-                                    var sample = files.FirstOrDefault(file => file.State == "done");
-                                    if (sample is null) return new[] { "files:" + files.Count };
-                                    var term = Path.GetFileNameWithoutExtension(sample.Path);
-                                    if (term.Length < 2) return new[] { "files:" + files.Count };
-                                    var hits = await probe.KeywordSearchAsync(term, 3, workToken).ConfigureAwait(false);
-                                    return hits.Count == 0 ? new[] { "files:" + files.Count } : new[] { "keyword:" + hits.Count };
-                                }, workToken, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, workToken)).ConfigureAwait(false);
+                                },
+                                currentRoots,
+                                codeRoots,
+                                mediaClient,
+                                workToken).ConfigureAwait(false);
 
-                                rebuildStatus = outcome.Switched
-                                    ? "done: rebuilt with " + currentRoots.Length + " root(s); previous generation kept as " + Path.GetFileName(outcome.PreviousDirectory ?? "none")
-                                    : "failed: " + (outcome.Detail ?? "unknown");
-                            }
-                            catch (Exception error)
-                            {
-                                rebuildFailure = error;
-                                throw;
-                            }
-                            finally
-                            {
-                                if (mediaClient is not null)
-                                {
-                                    try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
-                                    catch (Exception cleanup)
-                                    {
-                                        indexing.ReportUnsettled(cleanup);
-                                        if (rebuildFailure is not null)
-                                            throw new AggregateException("Manual rebuild and native media shutdown failed.", rebuildFailure, cleanup);
-                                        throw;
-                                    }
-                                }
-                            }
+                            rebuildStatus = outcome.Switched
+                                ? "done: rebuilt with " + currentRoots.Length + " root(s); previous generation kept as " + Path.GetFileName(outcome.PreviousDirectory ?? "none")
+                                : "failed: " + (outcome.Detail ?? "unknown");
                         }
                         finally { backfillGate.Release(); }
                     }, stopToken).ConfigureAwait(false);
@@ -302,6 +282,58 @@ public string RebuildStatus => rebuildStatus;
         finally
         {
             if (!handedOff) Interlocked.Exchange(ref rebuildRunning, 0);
+        }
+    }
+
+    private async Task<RebuildOutcome> ExecuteGenerationRebuildAsync(
+        string generation,
+        string mediaShutdownFailureMessage,
+        Func<string, Task> stageAction,
+        string[] expectedDocRoots,
+        string[] expectedCodeRoots,
+        NativeMediaProcessClient? mediaClient,
+        CancellationToken token)
+    {
+        Exception? rebuildFailure = null;
+        try
+        {
+            return await IndexRebuildCoordinator.RebuildAsync(IndexDirectory, generation, stageAction, async database =>
+            {
+                bool isCodeDb = string.Equals(Path.GetFileName(database), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+                if (!isCodeDb && expectedDocRoots.Length == 0) return new[] { "empty-doc-scope" };
+                if (isCodeDb && expectedCodeRoots.Length == 0) return new[] { "empty-code-scope" };
+                // The probe must come from the staged data itself: a hardcoded word would fail whenever the
+                // corpus simply does not contain it, blocking a perfectly good rebuild.
+                await using var probe = new SqliteIndexRepository(database);
+                await probe.InitializeAsync(token).ConfigureAwait(false);
+                var files = await probe.ReadFileHeadersAsync(token).ConfigureAwait(false);
+                if (files.Count == 0) return Array.Empty<string>();
+                var sample = files.FirstOrDefault(file => file.State == "done");
+                if (sample is null) return new[] { "files:" + files.Count };
+                var term = Path.GetFileNameWithoutExtension(sample.Path);
+                if (term.Length < 2) return new[] { "files:" + files.Count };
+                var hits = await probe.KeywordSearchAsync(term, 3, token).ConfigureAwait(false);
+                return hits.Count == 0 ? new[] { "files:" + files.Count } : new[] { "keyword:" + hits.Count };
+            }, token, swapGuard: performSwitch => ExecuteProtectedRebuildSwapAsync(performSwitch, token), retireAbsentCodeDb: expectedCodeRoots.Length == 0).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            rebuildFailure = error;
+            throw;
+        }
+        finally
+        {
+            if (mediaClient is not null)
+            {
+                try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception cleanup)
+                {
+                    indexing.ReportUnsettled(cleanup);
+                    if (rebuildFailure is not null)
+                        throw new AggregateException(mediaShutdownFailureMessage, rebuildFailure, cleanup);
+                    throw;
+                }
+            }
         }
     }
 
@@ -372,6 +404,11 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 await JobStore.CompleteAsync(job, true, detail, cancellationToken).ConfigureAwait(false);
                 outcomes.Add(job.Id + ": " + detail);
             }
+            catch (Exception error) when (error is OperationCanceledException or IndexingInterruptedException)
+            {
+                JobStore.RequeueClaimed(job);
+                throw;
+            }
             catch (Exception error) when (error is IOException or InvalidOperationException or InvalidDataException or UnauthorizedAccessException or System.Data.Common.DbException or TimeoutException)
             {
                 await JobStore.CompleteAsync(job, false, "accepted but indexing failed: " + error.Message, cancellationToken).ConfigureAwait(false);
@@ -397,34 +434,41 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 while (await timer.WaitForNextTickAsync(lifetimeStop.Token).ConfigureAwait(false))
                 {
                     if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
-                        || indexing.State != IndexingControlState.Running || indexing.HasWork) continue;
+                        || indexing.State != IndexingControlState.Running) continue;
 
                     // Idle page reclamation: reclaim unused pages from deleted/reindexed files
-                    try
+                    if (!indexing.HasWork)
                     {
-                        if (await reconfiguration.WaitAsync(0, lifetimeStop.Token).ConfigureAwait(false))
+                        try
                         {
-                            try
+                            if (await reconfiguration.WaitAsync(0, lifetimeStop.Token).ConfigureAwait(false))
                             {
-                                if (stopping == 0 && Volatile.Read(ref migrationRunning) == 0 && Volatile.Read(ref rebuildRunning) == 0)
+                                try
                                 {
-                                    var repos = await GetRepositoriesAsync(lifetimeStop.Token).ConfigureAwait(false);
-                                    foreach (var repo in repos)
+                                    if (stopping == 0 && Volatile.Read(ref migrationRunning) == 0 && Volatile.Read(ref rebuildRunning) == 0)
                                     {
-                                        if (repo is SqliteIndexRepository sqliteRepo)
+                                        using var runLock = AcquireRunLock();
+                                        if (runLock is not null)
                                         {
-                                            var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, lifetimeStop.Token).ConfigureAwait(false);
-                                            if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
+                                            var repos = await GetRepositoriesAsync(lifetimeStop.Token).ConfigureAwait(false);
+                                            foreach (var repo in repos)
+                                            {
+                                                if (repo is SqliteIndexRepository sqliteRepo)
+                                                {
+                                                    var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, lifetimeStop.Token).ConfigureAwait(false);
+                                                    if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                finally { reconfiguration.Release(); }
                             }
-                            finally { reconfiguration.Release(); }
                         }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException) { }
 
-                    if (DateTimeOffset.UtcNow >= nextVecBinUpgradeRetryUtc)
+                    if (!indexing.HasWork && DateTimeOffset.UtcNow >= nextVecBinUpgradeRetryUtc)
                     {
                         try
                         {
@@ -442,7 +486,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     {
                         try
                         {
-                            await RunIdleBackfillTickAsync(128, lifetimeStop.Token).ConfigureAwait(false);
+                            await RunIdleBackfillTickAsync(256, lifetimeStop.Token).ConfigureAwait(false);
                         }
                         catch (IndexingPausedException)
                         {
@@ -459,7 +503,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         }
                     }
 
-                    if (MaintenanceJobStore.ReadGrant(dataDirectory) is null) continue;
+                    if (indexing.HasWork || MaintenanceJobStore.ReadGrant(dataDirectory) is null) continue;
                     var inbox = JobStore.Inbox;
                     if (!Directory.Exists(inbox) || Directory.GetFiles(inbox, "*.json").Length == 0) continue;
                     try
@@ -489,6 +533,10 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
     {
         if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
             || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            return 0;
+
+        using var runLock = AcquireRunLock();
+        if (runLock is null)
             return 0;
 
         var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
@@ -584,7 +632,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         }
         if (!hasPending) return 0;
 
-        int effectiveMax = fastFirstBacklog && maxSegments == 128 ? 1024 : maxSegments;
+        int effectiveMax = fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments;
         return await BackfillMissingEmbeddingsAsync(effectiveMax, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -602,26 +650,28 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
         ArgumentOutOfRangeException.ThrowIfNegative(maxSegments);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
-        const int batchSize = 64;
+        const int batchSize = 128;
         int totalProcessed = 0;
 
-        await indexing.RunConcurrentAsync(async token =>
+        var backfillRunCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+        lock (backfillCancelSync)
         {
-            if (Volatile.Read(ref migrationRunning) != 0)
-                throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
-            await backfillGate.WaitAsync(token).ConfigureAwait(false);
-            CancellationTokenSource? backfillRunCts = null;
-            try
+            if (backfillPreemptions > 0)
+                backfillRunCts.Cancel();
+            activeBackfillCts = backfillRunCts;
+        }
+        try
+        {
+            backfillRunCts.Token.ThrowIfCancellationRequested();
+            await indexing.RunConcurrentAsync(async token =>
             {
-                backfillRunCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                lock (backfillCancelSync)
+                if (Volatile.Read(ref migrationRunning) != 0)
+                    throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
+                await backfillGate.WaitAsync(token).ConfigureAwait(false);
+                try
                 {
-                    if (backfillPreemptions > 0)
-                        backfillRunCts.Cancel();
-                    activeBackfillCts = backfillRunCts;
-                }
-                var runToken = backfillRunCts.Token;
-                runToken.ThrowIfCancellationRequested();
+                    var runToken = token;
+                    runToken.ThrowIfCancellationRequested();
 
                 using var runLock = AcquireRunLock()
                     ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
@@ -671,7 +721,9 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 var totalWatch = Stopwatch.StartNew();
                 var heartbeatWatch = Stopwatch.StartNew();
                 string? firstFailure = null;
-                const int commitBatchSize = 256;
+                const int commitBatchSize = 1024;
+                const int maxPromptCacheEntries = 4096;
+                var promptVecCache = new Dictionary<string, float[]>(StringComparer.Ordinal);
                 var pendingUpdates = new List<SegmentVectorUpdate>(commitBatchSize);
                 Task? inflightFlush = null;
 
@@ -773,16 +825,27 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 foreach (var repo in stores)
                 {
                     long afterId = 0;
+                    Task<IReadOnlyList<PendingEmbeddingSegment>>? prefetchTask = null;
                     try
                     {
                         while (!runToken.IsCancellationRequested)
                         {
                             if (maxSegments > 0 && scheduledSegments >= maxSegments) break;
-                            int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 768;
+                            int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 2048;
                             int remainingBudget = maxSegments > 0 ? maxSegments - scheduledSegments : defaultBatch;
                             int queryLimit = Math.Min(remainingBudget, defaultBatch);
                             if (queryLimit <= 0) break;
-                            var segments = await repo.ReadPendingEmbeddingSegmentsAsync(queryLimit, afterId, runToken).ConfigureAwait(false);
+
+                            IReadOnlyList<PendingEmbeddingSegment> segments;
+                            if (prefetchTask is not null)
+                            {
+                                segments = await prefetchTask.ConfigureAwait(false);
+                                prefetchTask = null;
+                            }
+                            else
+                            {
+                                segments = await repo.ReadPendingEmbeddingSegmentsAsync(queryLimit, afterId, runToken).ConfigureAwait(false);
+                            }
                             if (segments.Count == 0) break;
                             // Advance cursor before grouping/length-sorting so keyset pagination never skips or loops.
                             afterId = segments[^1].Id;
@@ -792,57 +855,112 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                             }
                             batchesRun++;
 
+                            if (segments.Count == queryLimit)
+                            {
+                                int nextRemaining = maxSegments > 0 ? Math.Max(0, maxSegments - scheduledSegments - segments.Count) : 2048;
+                                int nextLimit = Math.Min(nextRemaining, 2048);
+                                if (nextLimit > 0)
+                                    prefetchTask = repo.ReadPendingEmbeddingSegmentsAsync(nextLimit, afterId, runToken);
+                            }
+
                             var groups = BuildCoalescedGroups(segments);
                             foreach (var chunk in groups.Chunk(batchSize))
                             {
                                 runToken.ThrowIfCancellationRequested();
-                                // Yield briefly only when a new-file indexing run is actively waiting to enter workGate.
-                                if (Volatile.Read(ref activeNewFileIndexWaiting) > 0)
+
+                                // Exact-prompt dedup across & within chunks: resolve cached or repeated prompts without extra inference IPC.
+                                var cachedOrDedupResults = new float[]?[chunk.Length];
+                                var uniqueInputs = new List<EmbeddingInput>(chunk.Length);
+                                var uniquePromptToSlot = new Dictionary<string, int>(chunk.Length, StringComparer.Ordinal);
+                                var chunkToUniqueSlot = new int[chunk.Length];
+                                for (int cIdx = 0; cIdx < chunk.Length; cIdx++)
                                 {
-                                    for (int y = 0; y < 2 && Volatile.Read(ref activeNewFileIndexWaiting) > 0; y++)
+                                    string prompt = chunk[cIdx].Prompt;
+                                    if (promptVecCache.TryGetValue(prompt, out var hitVec))
                                     {
-                                        await Task.Delay(25, runToken).ConfigureAwait(false);
+                                        cachedOrDedupResults[cIdx] = hitVec;
+                                        chunkToUniqueSlot[cIdx] = -1;
+                                    }
+                                    else if (uniquePromptToSlot.TryGetValue(prompt, out int slot))
+                                    {
+                                        chunkToUniqueSlot[cIdx] = slot;
+                                    }
+                                    else
+                                    {
+                                        slot = uniqueInputs.Count;
+                                        uniquePromptToSlot[prompt] = slot;
+                                        uniqueInputs.Add(new EmbeddingInput("text", prompt));
+                                        chunkToUniqueSlot[cIdx] = slot;
                                     }
                                 }
 
-                                var inputs = chunk.Select(g => new EmbeddingInput("text", g.Prompt)).ToArray();
-
-                                IReadOnlyList<EmbeddingResult> results;
-                                const int maxPreemptRetries = 3;
-                                int preemptRetries = 0;
-                                while (true)
+                                IReadOnlyList<EmbeddingResult> results = Array.Empty<EmbeddingResult>();
+                                if (uniqueInputs.Count > 0)
                                 {
-                                    runToken.ThrowIfCancellationRequested();
-                                    var preemptToken = preemptRetries < maxPreemptRetries
-                                        ? (background?.BudgetController.BackfillInferenceToken ?? CancellationToken.None)
-                                        : CancellationToken.None;
-                                    try
+                                    // Yield briefly only when a new-file indexing run is actively waiting to enter workGate.
+                                    if (Volatile.Read(ref activeNewFileIndexWaiting) > 0)
                                     {
-                                        if (service is InferenceHostClient hostClient)
+                                        for (int y = 0; y < 2 && Volatile.Read(ref activeNewFileIndexWaiting) > 0; y++)
                                         {
-                                            results = await hostClient.EmbedAsync(inputs, runToken, preemptToken, maxTextBatch: batchSize).ConfigureAwait(false);
+                                            await Task.Delay(25, runToken).ConfigureAwait(false);
                                         }
-                                        else
-                                        {
-                                            using var embedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, preemptToken);
-                                            results = await service.EmbedAsync(inputs, embedCts.Token).ConfigureAwait(false);
-                                        }
-                                        break;
                                     }
-                                    catch (OperationCanceledException) when (!runToken.IsCancellationRequested && preemptToken.IsCancellationRequested)
+
+                                    var inputsArray = uniqueInputs.ToArray();
+                                    const int maxPreemptRetries = 3;
+                                    int preemptRetries = 0;
+                                    while (true)
                                     {
-                                        preemptRetries++;
-                                        AppLog.Info("Backfill chunk yielded to interactive search query; resuming after brief backoff.");
-                                        await Task.Delay(100, runToken).ConfigureAwait(false);
+                                        runToken.ThrowIfCancellationRequested();
+                                        var preemptToken = preemptRetries < maxPreemptRetries
+                                            ? (background?.BudgetController.BackfillInferenceToken ?? CancellationToken.None)
+                                            : CancellationToken.None;
+                                        try
+                                        {
+                                            if (service is InferenceHostClient hostClient)
+                                            {
+                                                results = await hostClient.EmbedAsync(inputsArray, runToken, preemptToken, maxTextBatch: 128).ConfigureAwait(false);
+                                            }
+                                            else
+                                            {
+                                                using var embedCts = CancellationTokenSource.CreateLinkedTokenSource(runToken, preemptToken);
+                                                results = await service.EmbedAsync(inputsArray, embedCts.Token).ConfigureAwait(false);
+                                            }
+                                            break;
+                                        }
+                                        catch (OperationCanceledException) when (!runToken.IsCancellationRequested && preemptToken.IsCancellationRequested)
+                                        {
+                                            preemptRetries++;
+                                            AppLog.Info("Backfill chunk yielded to interactive search query; resuming after brief backoff.");
+                                            await Task.Delay(100, runToken).ConfigureAwait(false);
+                                        }
                                     }
+                                    if (results.Count != inputsArray.Length)
+                                        throw new InvalidDataException($"Embedding service returned {results.Count} results for {inputsArray.Length} inputs.");
                                 }
-                                if (results.Count != chunk.Length)
-                                    throw new InvalidDataException($"Embedding service returned {results.Count} results for {chunk.Length} inputs.");
 
                                 int batchOk = 0;
                                 for (int i = 0; i < chunk.Length; i++)
                                 {
-                                    if (results[i].Error is null && results[i].Vector is { } vec)
+                                    float[]? vec = cachedOrDedupResults[i];
+                                    string? itemErr = null;
+                                    if (vec is null)
+                                    {
+                                        int uSlot = chunkToUniqueSlot[i];
+                                        var res = results[uSlot];
+                                        itemErr = res.Error;
+                                        if (itemErr is null && res.Vector is { } freshVec)
+                                        {
+                                            vec = freshVec;
+                                            if (!promptVecCache.ContainsKey(chunk[i].Prompt))
+                                            {
+                                                if (promptVecCache.Count >= maxPromptCacheEntries)
+                                                    promptVecCache.Clear();
+                                                promptVecCache[chunk[i].Prompt] = freshVec;
+                                            }
+                                        }
+                                    }
+                                    if (itemErr is null && vec is not null)
                                     {
                                         foreach (var seg in chunk[i].Segments)
                                         {
@@ -856,8 +974,8 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                         foreach (var seg in chunk[i].Segments)
                                         {
                                             failedItems++;
-                                            firstFailure ??= results[i].Error ?? "Embedding vector is missing.";
-                                            AppLog.Warn($"Vector backfill failed for segment {seg.Id}: {results[i].Error ?? "empty vector"}");
+                                            firstFailure ??= itemErr ?? "Embedding vector is missing.";
+                                            AppLog.Warn($"Vector backfill failed for segment {seg.Id}: {itemErr ?? "empty vector"}");
                                         }
                                     }
                                 }
@@ -877,6 +995,12 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     }
                     finally
                     {
+                        if (prefetchTask is not null)
+                        {
+                            try { await prefetchTask.ConfigureAwait(false); }
+                            catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                            prefetchTask = null;
+                        }
                         if (inflightFlush is not null)
                         {
                             try { await inflightFlush.ConfigureAwait(false); }
@@ -905,17 +1029,21 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             }
             finally
             {
-                lock (backfillCancelSync)
-                {
-                    if (ReferenceEquals(activeBackfillCts, backfillRunCts))
-                        activeBackfillCts = null;
-                }
-                backfillRunCts?.Dispose();
                 backfillGate.Release();
             }
-        }, linked.Token).ConfigureAwait(false);
+        }, backfillRunCts.Token).ConfigureAwait(false);
 
         return totalProcessed;
+        }
+        finally
+        {
+            lock (backfillCancelSync)
+            {
+                if (ReferenceEquals(activeBackfillCts, backfillRunCts))
+                    activeBackfillCts = null;
+            }
+            backfillRunCts.Dispose();
+        }
     }
 
     public async Task<StorageMetrics?> GetStorageMetricsAsync(CancellationToken cancellationToken = default)
@@ -976,6 +1104,8 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             ObjectDisposedException.ThrowIf(stopping != 0, this);
             if (Volatile.Read(ref migrationRunning) != 0)
                 throw new InvalidOperationException("Stop or wait for index migration before compacting the database.");
+            using var runLock = AcquireRunLock()
+                ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
             var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
             int reclaimed = 0;
             foreach (var repo in repos)

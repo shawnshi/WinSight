@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -20,6 +21,8 @@ internal sealed class HttpTransport
         listener.Prefixes.Add($"http://127.0.0.1:{port}/mcp/");
         listener.Start();
         var concurrency = new SemaphoreSlim(MaxConcurrentRequests, MaxConcurrentRequests);
+        var activeHandlers = new ConcurrentDictionary<long, Task>();
+        long requestSeq = 0;
         Log($"http listening on 127.0.0.1:{port}/mcp (loopback only)");
         try
         {
@@ -36,15 +39,20 @@ internal sealed class HttpTransport
                 }
                 if (!concurrency.Wait(0))
                 {
-                    try { WriteError(context.Response, 503, "busy", "Server is busy; too many concurrent requests."); } catch { }
+                    try { await WriteErrorAsync(context.Response, 503, "busy", "Server is busy; too many concurrent requests.").ConfigureAwait(false); } catch { }
                     continue;
                 }
-                _ = Task.Run(() => HandleAsync(context, token, dispatch, concurrency, cancellationToken), CancellationToken.None);
+                long reqId = Interlocked.Increment(ref requestSeq);
+                var task = Task.Run(() => HandleAsync(context, token, dispatch, concurrency, cancellationToken), CancellationToken.None);
+                activeHandlers[reqId] = task;
+                _ = task.ContinueWith(_ => activeHandlers.TryRemove(reqId, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
         finally
         {
             listener.Stop();
+            try { await Task.WhenAll([.. activeHandlers.Values]).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+            concurrency.Dispose();
         }
         return 0;
     }
@@ -55,27 +63,27 @@ internal sealed class HttpTransport
         {
             var request = context.Request;
             var response = context.Response;
-            void Reject(int status, string code, string message) => WriteError(response, status, code, message);
+            Task RejectAsync(int status, string code, string message) => WriteErrorAsync(response, status, code, message);
             if (!string.Equals(request.HttpMethod, "POST", StringComparison.Ordinal))
             {
-                Reject(405, "validation_error", "Only POST is allowed.");
+                await RejectAsync(405, "validation_error", "Only POST is allowed.").ConfigureAwait(false);
                 return;
             }
             if (!OriginAllowed(request.Headers["Origin"]))
             {
-                Reject(403, "unauthorized", "Origin is not permitted.");
+                await RejectAsync(403, "unauthorized", "Origin is not permitted.").ConfigureAwait(false);
                 return;
             }
             var authorization = request.Headers["Authorization"];
             if (authorization is null || !authorization.StartsWith("Bearer ", StringComparison.Ordinal) ||
                 !FixedEquals(authorization[7..], token))
             {
-                Reject(401, "unauthorized", "A valid bearer token is required.");
+                await RejectAsync(401, "unauthorized", "A valid bearer token is required.").ConfigureAwait(false);
                 return;
             }
             if (request.ContentLength64 > MaxBodyBytes)
             {
-                Reject(413, "validation_error", "Request body exceeds 1 MiB.");
+                await RejectAsync(413, "validation_error", "Request body exceeds 1 MiB.").ConfigureAwait(false);
                 return;
             }
             byte[] rawBuffer;
@@ -93,7 +101,7 @@ internal sealed class HttpTransport
                         total += read;
                         if (total > MaxBodyBytes)
                         {
-                            Reject(413, "validation_error", "Request body exceeds 1 MiB.");
+                            await RejectAsync(413, "validation_error", "Request body exceeds 1 MiB.").ConfigureAwait(false);
                             return;
                         }
                         ms.Write(chunk, 0, read);
@@ -101,7 +109,7 @@ internal sealed class HttpTransport
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    Reject(408, "timeout", "Request body read timed out.");
+                    await RejectAsync(408, "timeout", "Request body read timed out.").ConfigureAwait(false);
                     return;
                 }
                 rawBuffer = ms.ToArray();
@@ -109,17 +117,26 @@ internal sealed class HttpTransport
             string body = Encoding.UTF8.GetString(rawBuffer);
             if (body.Length == 0)
             {
-                Reject(400, "validation_error", "Empty or oversized body.");
+                await RejectAsync(400, "validation_error", "Empty or oversized body.").ConfigureAwait(false);
                 return;
             }
-            var reply = await dispatch(body).ConfigureAwait(false);
-            if (reply is null) { Write(response, 204, null); return; }
-            Write(response, 200, reply);
+            string? reply;
+            try
+            {
+                reply = await dispatch(body).WaitAsync(TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                await WriteErrorAsync(response, 504, "timeout", "Request timed out.").ConfigureAwait(false);
+                return;
+            }
+            if (reply is null) { await WriteAsync(response, 204, null).ConfigureAwait(false); return; }
+            await WriteAsync(response, 200, reply).ConfigureAwait(false);
         }
         catch (Exception error)
         {
             Log("http handler failed: " + error.GetType().Name + ": " + error.Message);
-            try { WriteError(context.Response, 500, "internal", "Internal server error."); } catch { }
+            try { await WriteErrorAsync(context.Response, 500, "internal", "Internal server error.").ConfigureAwait(false); } catch { }
         }
         finally
         {
@@ -127,8 +144,8 @@ internal sealed class HttpTransport
         }
     }
 
-    private static void WriteError(HttpListenerResponse response, int status, string code, string message) =>
-        Write(response, status, JsonSerializer.Serialize(new
+    private static Task WriteErrorAsync(HttpListenerResponse response, int status, string code, string message) =>
+        WriteAsync(response, status, JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
             id = (object?)null,
@@ -143,7 +160,9 @@ internal sealed class HttpTransport
     private static bool OriginAllowed(string? origin)
     {
         if (string.IsNullOrEmpty(origin)) return true;   // non-browser client; the bearer token still applies
-        return Uri.TryCreate(origin, UriKind.Absolute, out var uri) && uri.IsLoopback;
+        return Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            && uri.IsLoopback;
     }
 
     private static bool FixedEquals(string left, string right)
@@ -153,14 +172,15 @@ internal sealed class HttpTransport
         return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
     }
 
-    private static void Write(HttpListenerResponse response, int status, string? body)
+    private static async Task WriteAsync(HttpListenerResponse response, int status, string? body)
     {
         response.StatusCode = status;
         response.ContentType = "application/json; charset=utf-8";
         if (body is null) { response.Close(); return; }
         var bytes = Encoding.UTF8.GetBytes(body);
         response.ContentLength64 = bytes.Length;
-        response.OutputStream.Write(bytes, 0, bytes.Length);
+        using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await response.OutputStream.WriteAsync(bytes, writeCts.Token).ConfigureAwait(false);
         response.Close();
     }
 

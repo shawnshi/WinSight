@@ -13,6 +13,7 @@ public sealed class McpStdioServer
     private readonly ConcurrentDictionary<long, Task> inflightTasks = new();
     private long nextTaskId;
     private readonly SemaphoreSlim dispatchGate = new(8, 8);
+    private readonly SemaphoreSlim stdioInflightGate = new(16, 16);
     private readonly object writeGate = new();
 
     public McpStdioServer(McpBridgeStateMachine stateMachine, McpToolsHandler toolsHandler)
@@ -62,7 +63,22 @@ public sealed class McpStdioServer
                 }
 
                 long taskId = Interlocked.Increment(ref nextTaskId);
-                var task = TrackAndHandleLineAsync(taskId, lineResult.Line, cancellationToken);
+                bool acquiredInflight = false;
+                if (!lineResult.Line.Contains("notifications/cancelled", StringComparison.Ordinal))
+                {
+                    await stdioInflightGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    acquiredInflight = true;
+                }
+                Task task;
+                try
+                {
+                    task = TrackAndHandleLineAsync(taskId, lineResult.Line, acquiredInflight, cancellationToken);
+                }
+                catch
+                {
+                    if (acquiredInflight) stdioInflightGate.Release();
+                    throw;
+                }
                 inflightTasks[taskId] = task;
                 if (task.IsCompleted)
                 {
@@ -105,11 +121,11 @@ public sealed class McpStdioServer
         }
     }
 
-    private async Task TrackAndHandleLineAsync(long taskId, string line, CancellationToken globalCt)
+    private async Task TrackAndHandleLineAsync(long taskId, string line, bool releaseInflightGate, CancellationToken globalCt)
     {
         try
         {
-            await HandleLineAsync(line, EmitToStdout, globalCt).ConfigureAwait(false);
+            await HandleLineAsync(line, EmitToStdout, "stdio", globalCt).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (globalCt.IsCancellationRequested)
         {
@@ -120,11 +136,12 @@ public sealed class McpStdioServer
         }
         finally
         {
+            if (releaseInflightGate) stdioInflightGate.Release();
             inflightTasks.TryRemove(taskId, out _);
         }
     }
 
-    private async Task HandleLineAsync(string line, Action<string> emit, CancellationToken globalCt)
+    private async Task HandleLineAsync(string line, Action<string> emit, string sessionScope, CancellationToken globalCt)
     {
         JsonDocument doc;
         try
@@ -153,6 +170,12 @@ public sealed class McpStdioServer
                 return;
             }
 
+            if (!root.TryGetProperty("jsonrpc", out var rpcProp) || rpcProp.ValueKind != JsonValueKind.String || !string.Equals(rpcProp.GetString(), "2.0", StringComparison.Ordinal))
+            {
+                SendErrorResponse(null, -32600, "validation_error: Invalid or missing 'jsonrpc' version", emit, new { code = McpErrors.ValidationError });
+                return;
+            }
+
             if (!root.TryGetProperty("method", out var methodProp) || methodProp.ValueKind != JsonValueKind.String)
             {
                 SendErrorResponse(null, -32600, "validation_error: Missing 'method' in JSON-RPC request", emit, new { code = McpErrors.ValidationError });
@@ -161,35 +184,45 @@ public sealed class McpStdioServer
 
             string method = methodProp.GetString()!;
             object? idValue = null;
-            string? idString = null;
+            string? idKey = null;
             if (root.TryGetProperty("id", out var idProp))
             {
-                idValue = idProp.ValueKind switch
+                switch (idProp.ValueKind)
                 {
-                    JsonValueKind.Null => null,
-                    JsonValueKind.Number => idProp.TryGetInt64(out var intId) ? intId : idProp.GetRawText(),
-                    JsonValueKind.String => idProp.GetString(),
-                    _ => (object?)idProp.GetRawText()
-                };
-                idString = idValue?.ToString();
+                    case JsonValueKind.Null:
+                        idValue = null;
+                        break;
+                    case JsonValueKind.Number:
+                        idValue = idProp.TryGetInt64(out var intId) ? intId : idProp.GetRawText();
+                        idKey = $"{sessionScope}:N:{idValue}";
+                        break;
+                    case JsonValueKind.String:
+                        var sId = idProp.GetString()!;
+                        idValue = sId;
+                        idKey = $"{sessionScope}:S:{sId}";
+                        break;
+                    default:
+                        SendErrorResponse(null, -32600, "validation_error: Invalid JSON-RPC 'id' type", emit, new { code = McpErrors.ValidationError });
+                        return;
+                }
             }
 
             root.TryGetProperty("params", out var paramsProp);
 
-            // Notification: id is null
+            // Notification: id is absent or null
             bool isNotification = idValue == null;
 
             if (isNotification)
             {
-                HandleNotification(method, paramsProp);
+                HandleNotification(method, paramsProp, sessionScope);
                 return;
             }
 
             // Request
             using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(globalCt);
-            if (idString != null)
+            if (idKey != null)
             {
-                activeRequests[idString] = reqCts;
+                activeRequests[idKey] = reqCts;
             }
 
             try
@@ -198,15 +231,15 @@ public sealed class McpStdioServer
             }
             finally
             {
-                if (idString != null)
+                if (idKey != null)
                 {
-                    activeRequests.TryRemove(idString, out _);
+                    activeRequests.TryRemove(idKey, out _);
                 }
             }
         }
     }
 
-    private void HandleNotification(string method, JsonElement paramsElement)
+    private void HandleNotification(string method, JsonElement paramsElement, string sessionScope)
     {
         switch (method)
         {
@@ -218,16 +251,16 @@ public sealed class McpStdioServer
                 if (paramsElement.ValueKind == JsonValueKind.Object &&
                     paramsElement.TryGetProperty("requestId", out var reqIdProp))
                 {
-                    string reqId = reqIdProp.ValueKind switch
+                    string? reqKey = reqIdProp.ValueKind switch
                     {
-                        JsonValueKind.Number => reqIdProp.TryGetInt64(out var numReqId) ? numReqId.ToString() : reqIdProp.GetRawText(),
-                        JsonValueKind.String => reqIdProp.GetString() ?? "",
-                        _ => ""
+                        JsonValueKind.Number => $"{sessionScope}:N:{(reqIdProp.TryGetInt64(out var numReqId) ? numReqId.ToString() : reqIdProp.GetRawText())}",
+                        JsonValueKind.String => $"{sessionScope}:S:{reqIdProp.GetString() ?? ""}",
+                        _ => null
                     };
 
-                    if (!string.IsNullOrEmpty(reqId) && activeRequests.TryGetValue(reqId, out var cts))
+                    if (reqKey != null && activeRequests.TryGetValue(reqKey, out var cts))
                     {
-                        Console.Error.WriteLine($"[winsight-mcp] Cancelling request {reqId}.");
+                        Console.Error.WriteLine($"[winsight-mcp] Cancelling request {reqKey}.");
                         try { cts.Cancel(); }
                         catch (ObjectDisposedException) { }
                     }
@@ -342,10 +375,13 @@ public sealed class McpStdioServer
     /// Handles one JSON-RPC line and returns the reply instead of writing it. Both transports use this, so a
     /// reply can never be confused with a previous frame.
     /// </summary>
-    public async Task<string?> DispatchAsync(string line, CancellationToken cancellationToken)
+    public Task<string?> DispatchAsync(string line, CancellationToken cancellationToken) =>
+        DispatchAsync(line, cancellationToken, "shared");
+
+    public async Task<string?> DispatchAsync(string line, CancellationToken cancellationToken, string sessionScope)
     {
         string? reply = null;
-        await HandleLineAsync(line, message => reply = message, cancellationToken).ConfigureAwait(false);
+        await HandleLineAsync(line, message => reply = message, sessionScope, cancellationToken).ConfigureAwait(false);
         return reply;
     }
 
@@ -380,7 +416,7 @@ public sealed class BoundedLineReader : IDisposable
     public async Task<LineReadResult> ReadLineAsync(CancellationToken ct)
     {
         using var memoryStream = new MemoryStream();
-        int totalBytes = 0;
+        long totalBytes = 0;
         bool exceeded = false;
 
         while (true)
@@ -420,13 +456,14 @@ public sealed class BoundedLineReader : IDisposable
             memoryStream.WriteByte(b);
         }
 
-        if (exceeded)
+        int reportedBytes = (int)Math.Min(totalBytes, int.MaxValue);
+        if (exceeded || totalBytes > maxBytes)
         {
-            return new LineReadResult("", totalBytes, true, false);
+            return new LineReadResult("", reportedBytes, true, false);
         }
 
         string line = Encoding.UTF8.GetString(memoryStream.ToArray());
-        return new LineReadResult(line, totalBytes, false, false);
+        return new LineReadResult(line, reportedBytes, false, false);
     }
 
     public void Dispose()

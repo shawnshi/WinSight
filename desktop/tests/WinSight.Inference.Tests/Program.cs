@@ -811,6 +811,29 @@ await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurr
         $"Dual-lane concurrent interactive ({swInteractive.Elapsed.TotalMilliseconds:F1}ms) did not overtake batch64 ({bulkMs:F1}ms).");
     Console.WriteLine($"INFO PERF-09 batch64={bulkMs:F1}ms, concurrentInteractive={swInteractive.Elapsed.TotalMilliseconds:F1}ms, cosineParity={dot:F7}");
 });
+await Test("INV-H07-VECTOR-ZERO-NORM throws InvalidDataException", () =>
+{
+    var zeroBlob = new byte[VectorContract.Int8ByteCount];
+    System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(zeroBlob.AsSpan(0, 4), 1.0f);
+    bool threw = false;
+    try { VectorContract.DequantizeInt8(zeroBlob); }
+    catch (InvalidDataException) { threw = true; }
+    Check(threw, "Zero-norm int8 blob must throw InvalidDataException.");
+    return Task.CompletedTask;
+});
+await Test("INV-H07-BUCKET-BATCH-SIZE caps >32 cleanly", () =>
+{
+    int b1 = EpPlacementPolicy.BucketBatchSize(33, 32);
+    int b2 = EpPlacementPolicy.BucketBatchSize(17, 32);
+    Check(b1 == 32 && b2 == 32, $"BucketBatchSize returned unexpected values: {b1}, {b2}");
+    return Task.CompletedTask;
+});
+await Test("INV-H07-MEDIA-AUDIO-EXTRACT finite padded features", () =>
+{
+    var audio = MediaAudio.Extract(new double[1600]);
+    Check(audio.FrameCount > 0 && audio.Features.All(float.IsFinite), "MediaAudio.Extract produced non-finite or empty features.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

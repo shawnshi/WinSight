@@ -1,6 +1,7 @@
 using System.IO;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage.Streams;
@@ -33,13 +34,14 @@ public sealed partial class SearchPage : Page
     /// <summary>Hosts that drive the page headlessly (tests) turn the one-time tip off.</summary>
     internal bool FirstRunTipEnabled { get; set; } = true;
 
-    public SearchPage(IDesktopBackend backend, AppSettings? settings = null, string? dataDirectory = null)
+    public SearchPage(IDesktopBackend backend, AppSettings? settings = null, string? dataDirectory = null, SearchLayoutStore? layoutStore = null)
     {
         var stateDirectory = dataDirectory ?? CommandLineParser.DefaultDataDirectory;
-        layout = new SearchLayoutStore(SearchLayoutStore.FileIn(stateDirectory));
+        layout = layoutStore ?? new SearchLayoutStore(SearchLayoutStore.FileIn(stateDirectory));
         ViewModel = new QuickSearchViewModel(backend, history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDirectory)));
         InitializeComponent();
-        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+        ViewModel.SetThemeAnchor(this);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
     }
 
@@ -47,8 +49,8 @@ public sealed partial class SearchPage : Page
     {
         if (e.PropertyName == nameof(QuickSearchViewModel.IsLoading) && !ViewModel.IsLoading)
             DispatcherQueue?.TryEnqueue(AnnounceStatus);
-        if (e.PropertyName == nameof(QuickSearchViewModel.SelectedKind))
-            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind));
+        if (e.PropertyName is nameof(QuickSearchViewModel.SelectedKind) or nameof(QuickSearchViewModel.EffectiveSelectedKind))
+            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind));
         if (e.PropertyName == nameof(QuickSearchViewModel.SelectedItem))
         {
             DispatcherQueue?.TryEnqueue(() =>
@@ -59,7 +61,6 @@ public sealed partial class SearchPage : Page
         }
     }
 
-    /// <summary>Tells Narrator how a finished search ended; without it a screen-reader user hears nothing after typing.</summary>
     private void AnnounceStatus()
     {
         if (StatusLine is null || string.IsNullOrEmpty(ViewModel.StatusText)) return;
@@ -75,6 +76,18 @@ public sealed partial class SearchPage : Page
     {
         if (args.Item is not SearchItemViewModel item) return;
         if (args.InRecycleQueue) { item.CancelThumbnail(); return; }
+        item.AttachThemeAnchor(this);
+        if (args.ItemContainer.ContentTemplateRoot is FrameworkElement root)
+        {
+            if (root.FindName("TierATitle") is TextBlock tierA)
+                TextHighlightHelper.ApplyInlineHighlights(tierA, item.RowTitle, item.HighlightQuery, emphasizeBaseWeight: true);
+            if (root.FindName("TierBTitle") is TextBlock tierB)
+                TextHighlightHelper.ApplyInlineHighlights(tierB, item.RowTitle, item.HighlightQuery, emphasizeBaseWeight: false);
+            if (root.FindName("TierASubtitle") is TextBlock subA)
+                TextHighlightHelper.ApplyInlineHighlights(subA, item.SubtitleText, item.HighlightQuery);
+            if (root.FindName("TierBSubtitle") is TextBlock subB)
+                TextHighlightHelper.ApplyInlineHighlights(subB, item.SubtitleText, item.HighlightQuery);
+        }
         _ = item.EnsureThumbnailAsync();
     }
 
@@ -93,9 +106,16 @@ public sealed partial class SearchPage : Page
     private async void OnCopyAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
+        bool shiftHeld = IsKeyDown(VirtualKey.Shift);
+        if (shiftHeld)
+        {
+            CopyExcerpt(ViewModel.SelectedItem);
+            return;
+        }
         await UiErrorGuard.RunSafeAsync(async () =>
         {
-            if (ViewModel.SelectedItem is { } item) await ViewModel.CopyHitAsync(item);
+            if (ViewModel.SelectedItem is { } item && await ViewModel.CopyHitAsync(item))
+                ViewModel.StatusText = "已复制完整路径到剪贴板";
         }, "SearchPage.OnCopyAccelerator", ShowPreviewError);
     }
 
@@ -120,23 +140,6 @@ public sealed partial class SearchPage : Page
 
     private static readonly Windows.UI.ViewManagement.UISettings SystemUi = new();
 
-    /// <summary>Short deceleration fade so a new selection settles in instead of snapping; skipped when Windows animations are off.</summary>
-    private void AnimateStageIn()
-    {
-        try
-        {
-            if (!SystemUi.AnimationsEnabled || DetailScroll is null) return;
-            var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(DetailScroll);
-            var compositor = visual.Compositor;
-            var fade = compositor.CreateScalarKeyFrameAnimation();
-            fade.InsertKeyFrame(0f, 0.15f);
-            fade.InsertKeyFrame(1f, 1f, compositor.CreateCubicBezierEasingFunction(new System.Numerics.Vector2(0f, 0f), new System.Numerics.Vector2(0f, 1f)));
-            fade.Duration = TimeSpan.FromMilliseconds(180);
-            visual.StartAnimation("Opacity", fade);
-        }
-        catch (Exception error) { AppLog.Warn("stage animation skipped", error); }
-    }
-
     private void UpdateHeroStage(SearchItemViewModel? selected)
     {
         if (heroStageInitialized && !previewSessionOpen && ReferenceEquals(currentHeroItem, selected))
@@ -148,7 +151,6 @@ public sealed partial class SearchPage : Page
     {
         heroStageInitialized = true;
         currentHeroItem = previewSessionOpen ? null : selected;
-        AnimateStageIn();
         heroPreviewCts?.Cancel();
         heroPreviewCts?.Dispose();
         heroPreviewCts = new CancellationTokenSource();
@@ -176,16 +178,14 @@ public sealed partial class SearchPage : Page
             else DocumentRasterImage.Visibility = Visibility.Collapsed;
             if (HeroDocumentCard != null)
             {
-                HeroDocumentCard.Padding = new Thickness(20, 16, 20, 16);
-                HeroDocumentCard.MaxHeight = 360;
+                HeroDocumentCard.Padding = new Thickness(18, 14, 18, 14);
+                HeroDocumentCard.MaxHeight = 440;
             }
         }
         if (DocumentMetadataFallback != null)
             DocumentMetadataFallback.Visibility = selected?.MetadataFallbackCardVisibility ?? Visibility.Collapsed;
         if (DocumentExcerptScroll != null)
             DocumentExcerptScroll.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
-        if (HeroTier2Metadata != null)
-            HeroTier2Metadata.Visibility = selected?.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         if (HeroPreviewNotice != null) HeroPreviewNotice.Visibility = Visibility.Collapsed;
         if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
 
@@ -194,7 +194,7 @@ public sealed partial class SearchPage : Page
             if (HeroPreviewImage != null) HeroPreviewImage.Source = null;
             return;
         }
-        if (previewSessionOpen) return; // stage is hidden behind the drawer; reload happens on close
+        if (previewSessionOpen) return;
 
         if (selected.IsImageVisibility == Visibility.Visible && File.Exists(selected.Path))
         {
@@ -209,11 +209,10 @@ public sealed partial class SearchPage : Page
                 }
             }
             catch (OperationCanceledException) { return; }
-            catch (Exception ex) { WinSight.Core.Diagnostics.AppLog.Warn("SearchPage.UpdateHeroPreviewAsync", ex); }
+            catch (Exception ex) { AppLog.Warn("SearchPage.UpdateHeroPreviewAsync", ex); }
         }
         if (HeroPreviewImage != null) HeroPreviewImage.Source = null;
 
-        // Auto-load high-resolution page raster preview for documents (PPTX slides, PDF pages)
         if (selected.IsDocumentVisibility == Visibility.Visible && DocumentRasterImage != null)
         {
             ISourcePreview? preview = null;
@@ -263,7 +262,6 @@ public sealed partial class SearchPage : Page
                     else DocumentRasterImage.Visibility = Visibility.Visible;
                     if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
                     if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
-                    if (HeroTier2Metadata != null) HeroTier2Metadata.Visibility = Visibility.Visible;
                     if (!preview.SourceCurrent && HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
                     {
                         HeroPreviewNoticeText.Text = preview.Notice;
@@ -295,7 +293,10 @@ public sealed partial class SearchPage : Page
                 else
                 {
                     if (!string.IsNullOrWhiteSpace(preview.Excerpt) && CanvasExcerptBlock != null)
+                    {
                         CanvasExcerptBlock.Text = preview.Excerpt;
+                        ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
+                    }
                     if (HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
                     {
                         string ext = Path.GetExtension(selected.Path).TrimStart('.').ToLowerInvariant();
@@ -327,7 +328,6 @@ public sealed partial class SearchPage : Page
             {
                 loadingBadgeCts.Cancel();
                 if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
-                // The preview holds a pin on the source file and a rendered artifact; the decoded bitmap no longer needs either.
                 if (preview is not null)
                 {
                     try { await preview.DisposeAsync(); }
@@ -366,7 +366,6 @@ public sealed partial class SearchPage : Page
     }
 
     private void OnDetailScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
-
     private void OnDocumentRasterScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
 
     private void OnHeroFitModeToggleClick(object sender, RoutedEventArgs e)
@@ -385,12 +384,12 @@ public sealed partial class SearchPage : Page
 
         double detailHeight = DetailScroll?.ActualHeight > 0
             ? DetailScroll.ActualHeight
-            : Math.Max(420, (ResultsCard?.ActualHeight ?? 700) - 64);
-        double reserved = HeroPreviewNotice?.Visibility == Visibility.Visible ? 220 : 185;
+            : Math.Max(420, (ResultsCard?.ActualHeight ?? 700) - 160);
+        double reserved = HeroPreviewNotice?.Visibility == Visibility.Visible ? 96 : 64;
         double availRasterHeight = Math.Clamp(detailHeight - reserved, 220, 740);
 
         if (HeroDocumentCard != null)
-            HeroDocumentCard.MaxHeight = availRasterHeight + 68;
+            HeroDocumentCard.MaxHeight = availRasterHeight + 64;
         DocumentRasterScroll.MaxHeight = availRasterHeight;
 
         double rawWidth = DocumentRasterScroll.ViewportWidth > 0 ? DocumentRasterScroll.ViewportWidth : DocumentRasterScroll.ActualWidth;
@@ -422,70 +421,17 @@ public sealed partial class SearchPage : Page
         await UiErrorGuard.RunSafeAsync(async () =>
         {
             if (ViewModel.SelectedItem is { } selected)
-            {
                 await ShowPreviewAsync(selected, keyboard: false);
-            }
         }, "SearchPage.OnDocumentRasterImageTapped", ShowPreviewError);
 
-    internal static void ApplyQueryHighlights(TextBlock? block, string? rawQuery)
-    {
-        if (block is null) return;
-        block.TextHighlighters.Clear();
-        if (string.IsNullOrWhiteSpace(rawQuery) || string.IsNullOrEmpty(block.Text)) return;
-
-        var q = rawQuery.Trim();
-        if (q.StartsWith("code:", StringComparison.OrdinalIgnoreCase)) q = q[5..].Trim();
-        if (string.IsNullOrWhiteSpace(q)) return;
-
-        var terms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in q.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-        {
-            var clean = part.Trim('"', '\'', '，', '。', ',', ';');
-            if (clean.Length >= 1) terms.Add(clean);
-            // For CJK phrases >= 4 chars (e.g. "卫宁健康"), also highlight 2-char sub-terms ("卫宁", "健康")
-            if (clean.Length >= 4 && clean.All(c => c >= 0x4E00 && c <= 0x9FFF))
-            {
-                for (int i = 0; i <= clean.Length - 2; i += 2)
-                    terms.Add(clean.Substring(i, 2));
-            }
-        }
-        if (terms.Count == 0) return;
-
-        var text = block.Text;
-        var highlighter = new Microsoft.UI.Xaml.Documents.TextHighlighter
-        {
-            Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(100, 242, 169, 0))
-        };
-        // High-contrast themes replace the brand amber with the system selection pair.
-        if (new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast
-            && Application.Current.Resources.TryGetValue("SystemColorHighlightColorBrush", out var hcBack) && hcBack is Microsoft.UI.Xaml.Media.Brush hcBackBrush
-            && Application.Current.Resources.TryGetValue("SystemColorHighlightTextColorBrush", out var hcFore) && hcFore is Microsoft.UI.Xaml.Media.Brush hcForeBrush)
-        {
-            highlighter.Background = hcBackBrush;
-            highlighter.Foreground = hcForeBrush;
-        }
-
-        foreach (var term in terms.OrderByDescending(t => t.Length))
-        {
-            int idx = 0;
-            while (idx < text.Length)
-            {
-                int found = text.IndexOf(term, idx, StringComparison.OrdinalIgnoreCase);
-                if (found < 0) break;
-                highlighter.Ranges.Add(new Microsoft.UI.Xaml.Documents.TextRange { StartIndex = found, Length = term.Length });
-                idx = found + Math.Max(1, term.Length);
-                if (highlighter.Ranges.Count >= 64) break;
-            }
-            if (highlighter.Ranges.Count >= 64) break;
-        }
-
-        if (highlighter.Ranges.Count > 0)
-            block.TextHighlighters.Add(highlighter);
-    }
+    internal static void ApplyQueryHighlights(TextBlock? block, string? rawQuery) =>
+        TextHighlightHelper.ApplyTextHighlighters(block, rawQuery);
 
     private void OnResultsDragItemsStarting(object sender, DragItemsStartingEventArgs e)
     {
-        var items = e.Items.OfType<SearchItemViewModel>().Where(i => System.IO.File.Exists(i.Path)).ToArray();
+        var items = e.Items.OfType<SearchItemViewModel>()
+            .Where(i => File.Exists(i.Path) || (i.IsFolder && Directory.Exists(i.Path)))
+            .ToArray();
         if (items.Length == 0)
         {
             e.Cancel = true;
@@ -498,18 +444,21 @@ public sealed partial class SearchPage : Page
             var deferral = request.GetDeferral();
             try
             {
-                var storageFiles = new List<Windows.Storage.IStorageItem>();
+                var storageItems = new List<Windows.Storage.IStorageItem>();
                 foreach (var item in items)
                 {
-                    try { storageFiles.Add(await Windows.Storage.StorageFile.GetFileFromPathAsync(item.Path)); }
+                    try
+                    {
+                        if (item.IsFolder)
+                            storageItems.Add(await Windows.Storage.StorageFolder.GetFolderFromPathAsync(item.Path));
+                        else
+                            storageItems.Add(await Windows.Storage.StorageFile.GetFileFromPathAsync(item.Path));
+                    }
                     catch { }
                 }
-                if (storageFiles.Count > 0) request.SetData(storageFiles);
+                if (storageItems.Count > 0) request.SetData(storageItems);
             }
-            catch (Exception ex)
-            {
-                AppLog.Warn("SearchPage.DragItemsStarting.SetDataProvider", ex);
-            }
+            catch (Exception ex) { AppLog.Warn("SearchPage.DragItemsStarting.SetDataProvider", ex); }
             finally
             {
                 try { deferral.Complete(); } catch { }
@@ -539,14 +488,19 @@ public sealed partial class SearchPage : Page
     private async void OnCopyPathCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) =>
         await UiErrorGuard.RunSafeAsync(async () =>
         {
-            if (CommandTarget(args) is { } item) await ViewModel.CopyHitAsync(item);
+            if (CommandTarget(args) is { } item && await ViewModel.CopyHitAsync(item))
+                ViewModel.StatusText = "已复制完整路径到剪贴板";
         }, "SearchPage.OnCopyPathCommand", ShowPreviewError);
 
-    private void OnCopyExcerptCommand(XamlUICommand sender, ExecuteRequestedEventArgs args)
+    private void OnCopyExcerptCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) => CopyExcerpt(CommandTarget(args));
+
+    private void CopyExcerpt(SearchItemViewModel? item)
     {
-        if (CommandTarget(args) is not { } item) return;
+        if (item is null) return;
         string text = !string.IsNullOrWhiteSpace(item.Excerpt) ? item.Excerpt : item.Path;
-        if (!UiErrorGuard.TrySetClipboardText(text, "SearchPage.CopyExcerpt", out var clipErr))
+        if (UiErrorGuard.TrySetClipboardText(text, "SearchPage.CopyExcerpt", out var clipErr))
+            ViewModel.StatusText = "已复制命中摘要到剪贴板";
+        else
             ShowPreviewError("写入剪贴板失败：" + clipErr);
     }
 
@@ -554,13 +508,15 @@ public sealed partial class SearchPage : Page
         await UiErrorGuard.RunSafeAsync(async () =>
         {
             if (CommandTarget(args) is not { } item) return;
-            var hwnd = WindowsShareService.ActiveWindowHandle;
-            await ViewModel.ShareHitAsync(item, hwnd).ConfigureAwait(true);
+            await ViewModel.ShareHitAsync(item, WindowsShareService.ActiveWindowHandle).ConfigureAwait(true);
         }, "SearchPage.ShareCommand", ShowPreviewError);
 
     private void OnPageActualThemeChanged(FrameworkElement sender, object args)
     {
-        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+        ViewModel.RefreshItemThemes();
+        ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
+        ApplyQueryHighlights(CodeExcerptBlock, ViewModel.Query);
     }
 
     public void SetInitialQuery(string query, string? kind = null)
@@ -583,32 +539,35 @@ public sealed partial class SearchPage : Page
             ? null
             : tag;
         ViewModel.SelectedKind = normalized;
-        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
     }
 
     private void OnKindPillClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag }) return;
+        if (sender is not ToggleButton { Tag: string tag }) return;
         var target = string.Equals(tag, "all", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(tag) ? null : tag;
         if (target is null) ViewModel.SelectedKind = null;
         else ViewModel.DrillIntoKind(target);
-        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.SelectedKind);
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+        SearchBox.Focus(FocusState.Programmatic);
     }
 
     private void OnBackNavClick(object sender, RoutedEventArgs e)
     {
         ViewModel.GoBack();
+        FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
     }
 
-    private void OnKindScrollRightClick(object sender, RoutedEventArgs e)
-    {
+    private void OnKindScrollRightClick(object sender, RoutedEventArgs e) =>
         FilterPillHelper.NudgeHorizontalScroll(KindPillScroll);
-    }
 
     private void OnSectionDrillClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: string kind } && !string.IsNullOrWhiteSpace(kind))
+        if (sender is Button { Tag: string kind } && !string.IsNullOrEmpty(kind))
+        {
             ViewModel.DrillIntoKind(kind);
+            FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+        }
     }
 
     private void OnModeSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -634,10 +593,8 @@ public sealed partial class SearchPage : Page
 
     private void OnSearchTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
-        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
-            sender.ItemsSource = ViewModel.History.Suggest(sender.Text, 6);
-        else
-            sender.IsSuggestionListOpen = false; // a programmatic or chosen text change must not leave a stale dropdown owning the arrow keys
+        // Keep AutoSuggestBox popup closed while typing so Up/Down arrows smoothly drive result selection instead of getting stolen.
+        sender.IsSuggestionListOpen = false;
     }
 
     private void OnSuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
@@ -649,14 +606,6 @@ public sealed partial class SearchPage : Page
     {
         if (args.ChosenSuggestion is string chosen) sender.Text = chosen;
         ViewModel.RecordCurrentQuery();
-    }
-
-    /// <summary>An empty, focused search box offers recent queries so repeat searches are two keystrokes.</summary>
-    private void OnSearchBoxGotFocus(object sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrEmpty(SearchBox.Text) || ViewModel.History.Items.Count == 0) return;
-        SearchBox.ItemsSource = ViewModel.History.Suggest(string.Empty, 6);
-        SearchBox.IsSuggestionListOpen = true;
     }
 
     private void OnClearHistoryClick(object sender, RoutedEventArgs e)
@@ -682,25 +631,32 @@ public sealed partial class SearchPage : Page
         return Find(SearchBox);
     }
 
-    private async void OnSearchBoxKeyDown(object sender, KeyRoutedEventArgs e)
+    private void OnSearchBoxKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        // While the suggestion dropdown is open, arrows and Enter belong to it.
-        if (SearchBox.IsSuggestionListOpen && e.Key is VirtualKey.Down or VirtualKey.Up or VirtualKey.Enter) return;
-        if (e.Key == VirtualKey.Down && ViewModel.Hits.Count > 0)
+        if (HasKeyModifier()) return;
+        if (e.Key is VirtualKey.Down or VirtualKey.Up && ViewModel.Hits.Count > 0)
         {
             e.Handled = true;
-            ViewModel.SelectedIndex = 0;
-            await UiErrorGuard.RunSafeAsync(() => FocusSelectedResultAsync(), "SearchPage.OnSearchBoxKeyDown", msg => ShowPreviewError(UiText.FocusFailed(msg)));
+            int delta = e.Key == VirtualKey.Down ? 1 : -1;
+            if (ViewModel.MoveSelection(delta) && ViewModel.SelectedItem is { } next)
+                ResultsListView.ScrollIntoView(next);
+            return;
         }
-        else if (e.Key == VirtualKey.Enter)
+        if (e.Key == VirtualKey.Enter)
         {
             ViewModel.RecordCurrentQuery();
             _ = ViewModel.OpenCurrentAsync();
             e.Handled = true;
+            return;
         }
-        else if (e.Key == VirtualKey.Escape && !string.IsNullOrEmpty(SearchBox.Text) && !previewSessionOpen)
+        if (e.Key == VirtualKey.Escape && !previewSessionOpen)
         {
-            ViewModel.Query = string.Empty;
+            if (!string.IsNullOrEmpty(SearchBox.Text))
+                ViewModel.Query = string.Empty;
+            else if (ViewModel.SelectedKind is not null)
+                ViewModel.SelectedKind = null;
+            else
+                return;
             e.Handled = true;
         }
     }
@@ -718,54 +674,14 @@ public sealed partial class SearchPage : Page
     private void OnResultsDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         if (ViewModel.SelectedItem is { } item)
-        {
             _ = ViewModel.OpenHitAsync(item);
-        }
     }
 
     private void OnOpenSelectedClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.SelectedItem is { } item)
-        {
             _ = ViewModel.OpenHitAsync(item);
-        }
     }
-
-    private async void OnPreviewSelectedClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(async () =>
-        {
-            if (ViewModel.SelectedItem is { } selected)
-            {
-                await ShowPreviewAsync(selected, keyboard: false);
-            }
-        }, "SearchPage.OnPreviewSelectedClick", ShowPreviewError);
-
-    private void OnOpenItemClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is SearchItemViewModel item)
-        {
-            _ = ViewModel.OpenHitAsync(item);
-        }
-    }
-
-    private void OnRevealItemClick(object sender, RoutedEventArgs e)
-    {
-        if ((sender as Button)?.Tag is SearchItemViewModel item)
-        {
-            _ = ViewModel.RevealHitAsync(item);
-        }
-    }
-
-    private async void OnCopyItemClick(object sender, RoutedEventArgs e) =>
-        await UiErrorGuard.RunSafeAsync(async () =>
-        {
-            if ((sender as Button)?.Tag is SearchItemViewModel item)
-            {
-                await ViewModel.CopyHitAsync(item);
-            }
-        }, "SearchPage.OnCopyItemClick", ShowPreviewError);
-
-    // ---- adaptive layout: draggable list width, two-level navigation when narrow ----
 
     private void OnResultsCardSizeChanged(object sender, SizeChangedEventArgs e) => UpdateColumns();
 
@@ -773,6 +689,21 @@ public sealed partial class SearchPage : Page
     {
         if (ResultsCard is null || ResultsCard.ActualWidth <= 0) return;
         var width = ResultsCard.ActualWidth;
+        if (previewSessionOpen && PreviewHost?.ActualWidth >= 820)
+        {
+            compact = false;
+            showingDetail = false;
+            ListColumn.MinWidth = SearchLayoutStore.MinListWidth;
+            SplitterColumn.Width = new GridLength(0);
+            ListSplitter.Visibility = Visibility.Collapsed;
+            ResultsListView.Visibility = Visibility.Visible;
+            StagePanel.Visibility = Visibility.Collapsed;
+            BackToListButton.Visibility = Visibility.Collapsed;
+            ListColumn.Width = new GridLength(1, GridUnitType.Star);
+            StageColumn.Width = new GridLength(0);
+            return;
+        }
+
         compact = width < CompactWidth;
         if (compact)
         {
@@ -809,7 +740,7 @@ public sealed partial class SearchPage : Page
 
     private void OnSplitterDragged(object? sender, double delta)
     {
-        if (compact) return;
+        if (compact || previewSessionOpen) return;
         var basis = ListColumn.Width.IsAbsolute ? ListColumn.Width.Value : ListColumn.ActualWidth;
         ListColumn.Width = new GridLength(SearchLayoutStore.ClampListWidth(basis + delta, ResultsCard.ActualWidth));
         StageColumn.Width = new GridLength(1, GridUnitType.Star);
@@ -817,7 +748,7 @@ public sealed partial class SearchPage : Page
 
     private void OnSplitterDragCompleted(object? sender, EventArgs e)
     {
-        if (!compact && ListColumn.Width.IsAbsolute) layout.ListWidth = ListColumn.Width.Value;
+        if (!compact && !previewSessionOpen && ListColumn.Width.IsAbsolute) layout.ListWidth = ListColumn.Width.Value;
         UpdateColumns();
     }
 
@@ -842,7 +773,7 @@ public sealed partial class SearchPage : Page
         {
             UpdateColumns();
             if (!FirstRunTipEnabled || layout.TipSeen) return;
-            await Task.Delay(900); // let the window settle and the user see the page first
+            await Task.Delay(900);
             if (IsLoaded && !layout.TipSeen) FirstRunTip.IsOpen = true;
         }, "SearchPage.OnPageLoaded");
 
@@ -856,6 +787,12 @@ public sealed partial class SearchPage : Page
     private async void OnResultsPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Handled || HasKeyModifier() || IsInteractiveChild(e.OriginalSource as DependencyObject)) return;
+        if (e.Key == VirtualKey.Up && ViewModel.SelectedIndex == 0)
+        {
+            e.Handled = true;
+            FocusSearchBox();
+            return;
+        }
         if (e.Key == VirtualKey.Right && ViewModel.SelectedItem is { IsSecondary: false, GroupExpanded: false, MoreCount: > 0 } closed)
         {
             e.Handled = true;
@@ -882,14 +819,17 @@ public sealed partial class SearchPage : Page
         }
     }
 
+    private static bool IsKeyDown(VirtualKey key) =>
+        Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
     private static bool HasKeyModifier() => new[] { VirtualKey.Control, VirtualKey.Menu, VirtualKey.Shift, VirtualKey.LeftWindows, VirtualKey.RightWindows }
-        .Any(key => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down));
+        .Any(IsKeyDown);
 
     private static bool IsInteractiveChild(DependencyObject? element)
     {
         while (element is not null && element is not ListViewItem && element is not ListView)
         {
-            if (element is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase or TextBox or PasswordBox or RichEditBox or ComboBox) return true;
+            if (element is ButtonBase or TextBox or PasswordBox or RichEditBox or ComboBox) return true;
             element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element);
         }
         return false;
@@ -915,7 +855,6 @@ public sealed partial class SearchPage : Page
                 await ShowPreviewAsync(selected, button.FocusState == FocusState.Keyboard);
         }, "SearchPage.OnPreviewItemClick", ShowPreviewError);
 
-    /// <summary>Lets the stage page image fly into the drawer so opening the preview reads as one object growing, not a swap.</summary>
     private void PrepareRasterHandoff()
     {
         try
@@ -933,9 +872,9 @@ public sealed partial class SearchPage : Page
             previewReturnFocus = new WeakReference<Control>(focused);
         previewSessionOpen = true;
         UpdatePreviewLayout();
+        UpdateColumns();
         PrepareRasterHandoff();
         PreviewHost.IsPaneOpen = true;
-        HeroStage.Visibility = Visibility.Collapsed; // the drawer shows the same page, so the stage steps aside instead of repeating it
         UpdateLayout();
         if (keyboard) SourcePreview.FocusCloseButton();
         try { await SourcePreview.ShowAsync(ViewModel, selected); }
@@ -955,7 +894,7 @@ public sealed partial class SearchPage : Page
         finally
         {
             PreviewHost.IsPaneOpen = false;
-            HeroStage.Visibility = Visibility.Visible;
+            UpdateColumns();
             UpdateHeroStage(ViewModel.SelectedItem);
             closingPreview = false;
             var returnFocus = previewReturnFocus;
@@ -984,7 +923,6 @@ public sealed partial class SearchPage : Page
         var selected = ViewModel.SelectedItem;
         var origin = FocusManager.GetFocusedElement(root);
         if (selected is not null) ResultsListView.ScrollIntoView(selected);
-        // Allow the input event and container realization to settle before an explicit target focus.
         await Task.Delay(16);
         if (!IsLoaded || XamlRoot != root || previewSessionOpen || !ReferenceEquals(selected, ViewModel.SelectedItem)
             || !ReferenceEquals(origin, FocusManager.GetFocusedElement(root))) return;
@@ -1011,10 +949,15 @@ public sealed partial class SearchPage : Page
         bool overlay = PreviewHost.ActualWidth < 820;
         PreviewHost.DisplayMode = overlay ? SplitViewDisplayMode.Overlay : SplitViewDisplayMode.Inline;
         SourcePreview.TabFocusNavigation = overlay ? KeyboardNavigationMode.Cycle : KeyboardNavigationMode.Local;
-        PreviewHost.OpenPaneLength = overlay ? PreviewHost.ActualWidth : Math.Clamp(PreviewHost.ActualWidth * .42, 340, 440);
+        PreviewHost.OpenPaneLength = overlay ? PreviewHost.ActualWidth : Math.Clamp(PreviewHost.ActualWidth * .56, 400, 680);
     }
 
-    private void OnPreviewHostSizeChanged(object sender, SizeChangedEventArgs e) => UpdatePreviewLayout();
+    private void OnPreviewHostSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdatePreviewLayout();
+        if (previewSessionOpen) UpdateColumns();
+    }
+
     private async void OnPreviewCloseRequested(object? sender, EventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPreviewCloseRequested", ShowPreviewError);
     private async void OnPreviewPaneClosed(SplitView sender, object args) =>
@@ -1029,24 +972,23 @@ public sealed partial class SearchPage : Page
     public string NoResultsTitle(string query) =>
         string.IsNullOrWhiteSpace(query) ? "没有结果" : $"没有找到与“{query.Trim()}”相关的结果";
 
+    public Visibility GetResultsVisibility(int count) => count > 0 && !ViewModel.IsSearching ? Visibility.Visible : Visibility.Collapsed;
+
     private void OnExampleChipClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is string text) SetInitialQuery(text);
-        SearchBox.Focus(FocusState.Programmatic);
+        if (sender is FrameworkElement { Tag: string text })
+        {
+            ViewModel.Query = text;
+            FocusSearchBox();
+        }
     }
 
     private void OnClearFilterClick(object sender, RoutedEventArgs e)
     {
-        SelectKindBar("all");
         ViewModel.SelectedKind = null;
-        ViewModel.TriggerSearch();
+        ViewModel.Query = string.Empty;
+        FocusSearchBox();
     }
 
     private void OnRetrySearchClick(object sender, RoutedEventArgs e) => ViewModel.TriggerSearch();
-
-    public Visibility GetResultsVisibility(int hitCount) =>
-        hitCount > 0 ? Visibility.Visible : Visibility.Collapsed;
-
-    public Visibility GetSelectedVisibility(SearchItemViewModel? item) =>
-        item is not null ? Visibility.Visible : Visibility.Collapsed;
 }

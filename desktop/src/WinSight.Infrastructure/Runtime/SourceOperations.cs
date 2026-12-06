@@ -149,7 +149,7 @@ public sealed partial class DesktopBackend
                 throw new UnauthorizedAccessException("Source is outside the current authorized selection or excluded.");
             var repository=(await GetRepositoriesAsync(token))[code?1:0];
             var file=(repository is Storage.SqliteIndexRepository sqliteRepo
-                ? await sqliteRepo.GetFileWithoutVectorsAsync(hit.Path,token)
+                ? await sqliteRepo.GetFilePreviewSnapshotAsync(hit.Path, hit.Source?.Location, token)
                 : await repository.GetFileAsync(hit.Path,token))
                 ??throw new InvalidOperationException("Source result is no longer indexed.");
             if(file.Id!=hit.FileId)throw new InvalidOperationException("Source result is stale; search again.");
@@ -445,228 +445,251 @@ public sealed partial class DesktopBackend
             }
             if (current || allowLiveDocRaster)
             {
-                string workspace=Path.Combine(dataDirectory,"source-preview");Directory.CreateDirectory(workspace);
-                string hostExe = source.Settings.InferenceExecutable ?? ResolveInferenceExecutable();
-                var client = GetPreviewServer(hostExe, workspace);
-                ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
-                    out var extension, out int targetPage, out int? targetParagraph, out string? targetSheet);
-                if (!current) targetParagraph = null;
-                resolvedPageNumber = targetPage;
-                long cacheSize = current ? source.File.Size : diskSize;
-                double cacheMtime = current ? source.File.ModifiedTime : diskMtime;
-                string cacheKey = $"{source.File.Path}|{cacheSize}|{cacheMtime:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
-                string cacheDir = Path.Combine(workspace, "cache");
-                string cachePrefix = $"{HashCacheKey(cacheKey)}_{targetPage}";
-                string? persistentRaster = null;
-                int? diskTotalPages = null;
-                if (Directory.Exists(cacheDir))
+                bool isRasterPreviewType = allowLiveDocRaster || source.File.Kind is "image" or "screenshot";
+                if (isRasterPreviewType)
                 {
-                    persistentRaster = Directory.EnumerateFiles(cacheDir, $"{cachePrefix}_of_*.png").FirstOrDefault();
-                    if (persistentRaster is not null)
+                    ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
+                        out var extension, out int targetPage, out int? targetParagraph, out string? targetSheet);
+                    if (!current) targetParagraph = null;
+                    resolvedPageNumber = targetPage;
+                    long cacheSize = current ? source.File.Size : diskSize;
+                    double cacheMtime = current ? source.File.ModifiedTime : diskMtime;
+                    string cacheKey = $"{source.File.Path}|{cacheSize}|{cacheMtime:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
+                    bool isFallbackThumbnail = false;
+
+                    if (RasterLruCache.TryGetValue(cacheKey, out var cachedRaster) && File.Exists(cachedRaster.RasterPath))
                     {
-                        string stem = Path.GetFileNameWithoutExtension(persistentRaster);
-                        int marker = stem.LastIndexOf("_of_", StringComparison.Ordinal);
-                        if (marker >= 0 && int.TryParse(stem[(marker + 4)..], out int parsedTotal) && parsedTotal > 0)
-                            diskTotalPages = parsedTotal;
+                        raster = cachedRaster.RasterPath;
+                        width = cachedRaster.PixelWidth;
+                        height = cachedRaster.PixelHeight;
+                        notice = cachedRaster.Notice;
+                        resolvedPageNumber = cachedRaster.PageNumber;
+                        totalPages = cachedRaster.TotalPages;
+                        PutRasterCache(cacheKey, cachedRaster with { CachedAt = DateTime.UtcNow });
                     }
                     else
                     {
-                        var legacy = Path.Combine(cacheDir, $"{cachePrefix}.png");
-                        if (File.Exists(legacy)) persistentRaster = legacy;
+                        string workspace = Path.Combine(dataDirectory, "source-preview");
+                        string cacheDir = Path.Combine(workspace, "cache");
+                        string cachePrefix = $"{HashCacheKey(cacheKey)}_{targetPage}";
+                        string? persistentRaster = null;
+                        int? diskTotalPages = null;
+                        if (Directory.Exists(cacheDir))
+                        {
+                            persistentRaster = Directory.EnumerateFiles(cacheDir, $"{cachePrefix}_of_*.png").FirstOrDefault();
+                            if (persistentRaster is not null)
+                            {
+                                string stem = Path.GetFileNameWithoutExtension(persistentRaster);
+                                int marker = stem.LastIndexOf("_of_", StringComparison.Ordinal);
+                                if (marker >= 0 && int.TryParse(stem[(marker + 4)..], out int parsedTotal) && parsedTotal > 0)
+                                    diskTotalPages = parsedTotal;
+                            }
+                            else
+                            {
+                                var legacy = Path.Combine(cacheDir, $"{cachePrefix}.png");
+                                if (File.Exists(legacy)) persistentRaster = legacy;
+                            }
+                        }
+
+                        if (persistentRaster is not null && TryReadPngDimensions(persistentRaster, out int diskW, out int diskH))
+                        {
+                            raster = persistentRaster;
+                            width = diskW;
+                            height = diskH;
+                            totalPages = diskTotalPages;
+                            notice = source.File.Kind is "image" or "screenshot"
+                                ? "已从本地缓存瞬时载入规范化图片预览；选框与索引 OCR 行坐标一致。"
+                                : totalPages is > 1
+                                    ? $"已从本地缓存瞬时载入第 {targetPage} / {totalPages} 页高清预览。"
+                                    : $"已从本地缓存瞬时载入第 {targetPage} 页高清预览。";
+                            try { File.SetLastWriteTimeUtc(persistentRaster, DateTime.UtcNow); } catch { }
+                            PutRasterCache(cacheKey, new(persistentRaster, diskW, diskH, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
+                        }
+                        else
+                        {
+                            Directory.CreateDirectory(workspace);
+                            string hostExe = source.Settings.InferenceExecutable ?? ResolveInferenceExecutable();
+                            var client = GetPreviewServer(hostExe, workspace);
+                            try
+                            {
+                                if (extension == "pdf")
+                                {
+                                    try
+                                    {
+                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, targetPage, 1600), token);
+                                        artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
+                                        notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
+                                    }
+                                    catch (Exception ex) when (ex is not OperationCanceledException && targetPage > 1 && ex.Message.Contains("outside the source", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        targetPage = 1;
+                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, 1, 1600), token);
+                                        artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
+                                        notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
+                                    }
+                                }
+                                else if (extension is "pptx" or "ppt")
+                                {
+                                    try
+                                    {
+                                        var page = await client.RenderPresentationPageAsync(new(source.File.Path, targetPage), token);
+                                        artifact = page;
+                                        if (page.State == "deferred") notice = $"演示文稿第 {targetPage} 页渲染已暂缓（{page.Reason}）；当前未附加 PowerPoint 自动化实例。";
+                                        else if (page.Slides.SingleOrDefault() is { } slide) { raster = slide.ArtifactPath; width = slide.PixelWidth; height = slide.PixelHeight; resolvedPageNumber = slide.Number; totalPages = page.SlideCount; notice = $"当前演示文稿第 {slide.Number} / {page.SlideCount} 页实时渲染画面。"; }
+                                        else notice = "未成功渲染所请求的幻灯片页面。";
+                                    }
+                                    catch (Exception ex) when (ex is not OperationCanceledException)
+                                    {
+                                        AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
+                                        notice = $"演示文稿幻灯片渲染不可用 ({ex.GetType().Name})。";
+                                    }
+                                    if (raster is null)
+                                    {
+                                        if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
+                                        if (extension == "pptx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                        {
+                                            isFallbackThumbnail = true;
+                                            artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
+                                            notice = $"已呈现演示文稿内置缩略图（因文件结构受限或 PowerPoint 未就绪，第 {targetPage} 页实时渲染已暂缓）。";
+                                        }
+                                    }
+                                }
+                                else if (extension is "docx" or "doc")
+                                {
+                                    try
+                                    {
+                                        var wordPage = await client.RenderWordPageAsync(new(source.File.Path, targetPage, 1600, targetParagraph), token);
+                                        artifact = wordPage; raster = wordPage.ArtifactPath; width = wordPage.PixelWidth; height = wordPage.PixelHeight;
+                                        resolvedPageNumber = wordPage.PageNumber;
+                                        totalPages = wordPage.PageCount > 1 ? wordPage.PageCount : null;
+                                        notice = wordPage.PageCount > 1
+                                            ? $"当前 Word 文档第 {resolvedPageNumber} / {wordPage.PageCount} 页排版画面。"
+                                            : "当前 Word 文档排版画面。";
+                                    }
+                                    catch (Exception ex) when (ex is not OperationCanceledException)
+                                    {
+                                        AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
+                                        if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
+                                        if (extension == "docx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                        {
+                                            isFallbackThumbnail = true;
+                                            artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
+                                            notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
+                                        }
+                                        else notice = $"已定位 {extension.ToUpperInvariant()} 文档内容（预览渲染不可用：{ex.GetType().Name}）。可点击“定位到此位置”以只读方式打开。";
+                                    }
+                                }
+                                else if (extension is "xlsx" or "xls")
+                                {
+                                    try
+                                    {
+                                        var excelPage = await client.RenderExcelPageAsync(new(source.File.Path, targetPage, 1600, targetSheet), token);
+                                        artifact = excelPage; raster = excelPage.ArtifactPath; width = excelPage.PixelWidth; height = excelPage.PixelHeight;
+                                        totalPages = excelPage.PageCount > 1 ? excelPage.PageCount : null;
+                                        notice = string.IsNullOrWhiteSpace(targetSheet)
+                                            ? $"当前 Excel 工作表第 {targetPage} 页排版画面。"
+                                            : $"当前 Excel 工作表「{targetSheet}」排版画面。";
+                                    }
+                                    catch (Exception ex) when (ex is not OperationCanceledException)
+                                    {
+                                        AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
+                                        if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
+                                        if (extension == "xlsx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
+                                        {
+                                            isFallbackThumbnail = true;
+                                            artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
+                                            notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
+                                        }
+                                        else notice = $"已定位 {extension.ToUpperInvariant()} 工作表内容。可点击“定位到此位置”以只读方式打开。";
+                                    }
+                                }
+                                else
+                                {
+                                    var image = await client.RenderRasterPreviewAsync(new(source.File.Path), token);
+                                    artifact = image; raster = image.ArtifactPath; width = image.PixelWidth; height = image.PixelHeight;
+                                    notice = "规范化当前图片；选框与索引 OCR 行坐标一致。";
+                                }
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception e) when (e is IOException or InvalidDataException or NotSupportedException or ArgumentException or TimeoutException)
+                            {
+                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", e);
+                                if (extension == "pdf" && (e.Message.Contains("0x80070056", StringComparison.OrdinalIgnoreCase) || e.Message.Contains("password", StringComparison.OrdinalIgnoreCase)))
+                                    notice = "此 PDF 已加密保护，无法直接渲染画面；请点击“打开文件”输入密码查看。";
+                                else
+                                    notice = $"光栅视图暂时不可用 ({e.GetType().Name})；已呈现正文内容。";
+                            }
+
+                            // 缓存渲染成功的单页文档图片及已校验原图到持久缓存目录，并立即释放临时 media-* 目录避免残留。
+                            bool cacheableRaster = allowLiveDocRaster || (current && source.File.Kind is "image" or "screenshot");
+                            if (cacheableRaster && !isFallbackThumbnail && !string.IsNullOrEmpty(raster) && File.Exists(raster))
+                            {
+                                try
+                                {
+                                    Directory.CreateDirectory(cacheDir);
+                                    string savedDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_of_{totalPages ?? 0}.png");
+                                    if (!File.Exists(savedDiskPath))
+                                    {
+                                        string tmpDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_{Guid.NewGuid():N}.tmp");
+                                        try
+                                        {
+                                            File.Copy(raster, tmpDiskPath, overwrite: true);
+                                            try { File.Move(tmpDiskPath, savedDiskPath, overwrite: false); }
+                                            catch (IOException) when (File.Exists(savedDiskPath)) { /* concurrent writer committed */ }
+                                        }
+                                        finally
+                                        {
+                                            try { if (File.Exists(tmpDiskPath)) File.Delete(tmpDiskPath); } catch { }
+                                        }
+                                    }
+                                    if (File.Exists(savedDiskPath))
+                                    {
+                                        PutRasterCache(cacheKey, new(savedDiskPath, width, height, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
+                                        raster = savedDiskPath;
+                                        if (artifact is not null)
+                                        {
+                                            await artifact.DisposeAsync().ConfigureAwait(false);
+                                            artifact = null;
+                                        }
+                                        if (Interlocked.CompareExchange(ref pruningDiskCache, 1, 0) == 0)
+                                        {
+                                            _ = Task.Run(() => { try { PruneDiskCache(cacheDir); } finally { Volatile.Write(ref pruningDiskCache, 0); } });
+                                        }
+                                    }
+                                }
+                                catch { /* non-fatal cache persistence */ }
+                            }
+                        }
                     }
                 }
-                bool isFallbackThumbnail = false;
-                if (RasterLruCache.TryGetValue(cacheKey, out var cachedRaster) && File.Exists(cachedRaster.RasterPath))
+                else if (source.File.Kind is "video" or "audio")
                 {
-                    raster = cachedRaster.RasterPath;
-                    width = cachedRaster.PixelWidth;
-                    height = cachedRaster.PixelHeight;
-                    notice = cachedRaster.Notice;
-                    resolvedPageNumber = cachedRaster.PageNumber;
-                    totalPages = cachedRaster.TotalPages;
-                    PutRasterCache(cacheKey, cachedRaster with { CachedAt = DateTime.UtcNow });
-                }
-                else if (persistentRaster is not null && TryReadPngDimensions(persistentRaster, out int diskW, out int diskH))
-                {
-                    raster = persistentRaster;
-                    width = diskW;
-                    height = diskH;
-                    totalPages = diskTotalPages;
-                    notice = totalPages is > 1
-                        ? $"已从本地缓存瞬时载入第 {targetPage} / {totalPages} 页高清预览。"
-                        : $"已从本地缓存瞬时载入第 {targetPage} 页高清预览。";
-                    try { File.SetLastWriteTimeUtc(persistentRaster, DateTime.UtcNow); } catch { }
-                    PutRasterCache(cacheKey, new(persistentRaster, diskW, diskH, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
+                    notice = source.File.Kind == "video"
+                        ? "已载入视频索引画面与字幕片段；点击“打开文件”播放视频。"
+                        : "已载入音频索引转录片段；点击“打开文件”播放音频。";
                 }
                 else
                 {
-                    try
-                    {
-                        if(extension=="pdf")
-                        {
-                            try
-                            {
-                                var page=await client.RenderPdfPageAsync(new(source.File.Path,targetPage,1600),token);artifact=page;raster=page.ArtifactPath;width=page.PixelWidth;height=page.PixelHeight;resolvedPageNumber=page.PageNumber;totalPages=page.PageCount;notice=$"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
-                            }
-                            catch (Exception ex) when (ex is not OperationCanceledException && targetPage > 1 && ex.Message.Contains("outside the source", StringComparison.OrdinalIgnoreCase))
-                            {
-                                targetPage = 1;
-                                var page = await client.RenderPdfPageAsync(new(source.File.Path, 1, 1600), token);
-                                artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
-                                notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
-                            }
-                        }
-                        else if(extension is "pptx" or "ppt")
-                        {
-                            try
-                            {
-                                var page=await client.RenderPresentationPageAsync(new(source.File.Path,targetPage),token);artifact=page;
-                                if(page.State=="deferred")notice=$"演示文稿第 {targetPage} 页渲染已暂缓（{page.Reason}）；当前未附加 PowerPoint 自动化实例。";
-                                else if(page.Slides.SingleOrDefault() is {} slide){raster=slide.ArtifactPath;width=slide.PixelWidth;height=slide.PixelHeight;resolvedPageNumber=slide.Number;totalPages=page.SlideCount;notice=$"当前演示文稿第 {slide.Number} / {page.SlideCount} 页实时渲染画面。";}
-                                else notice="未成功渲染所请求的幻灯片页面。";
-                            }
-                            catch(Exception ex)when(ex is not OperationCanceledException)
-                            {
-                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
-                                notice=$"演示文稿幻灯片渲染不可用 ({ex.GetType().Name})。";
-                            }
-                            if (raster is null)
-                            {
-                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (extension == "pptx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
-                                {
-                                    isFallbackThumbnail = true;
-                                    artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
-                                    notice = $"已呈现演示文稿内置缩略图（因文件结构受限或 PowerPoint 未就绪，第 {targetPage} 页实时渲染已暂缓）。";
-                                }
-                            }
-                        }
-                        else if(extension is "docx" or "doc")
-                        {
-                            try
-                            {
-                                var wordPage = await client.RenderWordPageAsync(new(source.File.Path, targetPage, 1600, targetParagraph), token);
-                                artifact = wordPage; raster = wordPage.ArtifactPath; width = wordPage.PixelWidth; height = wordPage.PixelHeight;
-                                resolvedPageNumber = wordPage.PageNumber;
-                                totalPages = wordPage.PageCount > 1 ? wordPage.PageCount : null;
-                                notice = wordPage.PageCount > 1
-                                    ? $"当前 Word 文档第 {resolvedPageNumber} / {wordPage.PageCount} 页排版画面。"
-                                    : "当前 Word 文档排版画面。";
-                            }
-                            catch (Exception ex) when (ex is not OperationCanceledException)
-                            {
-                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
-                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (extension == "docx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
-                                {
-                                    isFallbackThumbnail = true;
-                                    artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
-                                    notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
-                                }
-                                else notice = $"已定位 {extension.ToUpperInvariant()} 文档内容（预览渲染不可用：{ex.GetType().Name}）。可点击“定位到此位置”以只读方式打开。";
-                            }
-                        }
-                        else if(extension is "xlsx" or "xls")
-                        {
-                            try
-                            {
-                                var excelPage = await client.RenderExcelPageAsync(new(source.File.Path, targetPage, 1600, targetSheet), token);
-                                artifact = excelPage; raster = excelPage.ArtifactPath; width = excelPage.PixelWidth; height = excelPage.PixelHeight;
-                                totalPages = excelPage.PageCount > 1 ? excelPage.PageCount : null;
-                                notice = string.IsNullOrWhiteSpace(targetSheet)
-                                    ? $"当前 Excel 工作表第 {targetPage} 页排版画面。"
-                                    : $"当前 Excel 工作表「{targetSheet}」排版画面。";
-                            }
-                            catch (Exception ex) when (ex is not OperationCanceledException)
-                            {
-                                AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", ex);
-                                if (artifact is not null) { await artifact.DisposeAsync(); artifact = null; }
-                                if (extension == "xlsx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
-                                {
-                                    isFallbackThumbnail = true;
-                                    artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
-                                    notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
-                                }
-                                else notice = $"已定位 {extension.ToUpperInvariant()} 工作表内容。可点击“定位到此位置”以只读方式打开。";
-                            }
-                        }
-                        else if(source.File.Kind is "image" or "screenshot")
-                        {
-                            var image=await client.RenderRasterPreviewAsync(new(source.File.Path),token);artifact=image;raster=image.ArtifactPath;width=image.PixelWidth;height=image.PixelHeight;notice="规范化当前图片；选框与索引 OCR 行坐标一致。";
-                        }
-                        else if(source.File.Kind is "video" or "audio")
-                        {
-                            notice = source.File.Kind == "video"
-                                ? "已载入视频索引画面与字幕片段；点击“打开文件”播放视频。"
-                                : "已载入音频索引转录片段；点击“打开文件”播放音频。";
-                        }
-                        else
-                        {
-                            // 针对纯文本、Markdown、代码文件等，仅在安全文本扩展名或显式代码视图下从磁盘读取前部文本，避免将二进制旧格式读成乱码
-                            if ((PlainTextPreviewExtensions.Contains(extension) || code) && pin.Stream is not null && pin.Stream.CanRead)
-                            {
-                                try
-                                {
-                                    pin.Stream.Position = 0;
-                                    using var textReader = new StreamReader(pin.Stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
-                                    var textBuf = new char[24576];
-                                    int readChars = await textReader.ReadAsync(textBuf, token);
-                                    pin.Stream.Position = 0;
-                                    if (readChars > 0 && !textBuf.AsSpan(0, readChars).Contains('\0'))
-                                    {
-                                        sourceText = new string(textBuf, 0, readChars);
-                                        notice = $"文本 / Markdown 即时预览（已载入前 {readChars} 字符）；支持鼠标选中与复制。";
-                                    }
-                                }
-                                catch { /* fallback to indexed excerpt */ }
-                            }
-                            if (string.IsNullOrEmpty(notice) || notice == "已就绪，索引文本预览。")
-                                notice = "已定位索引上下文片段。点击“打开文件”查看完整内容。";
-                        }
-                    }
-                    catch(OperationCanceledException){throw;}
-                    catch(Exception e)when(e is IOException or InvalidDataException or NotSupportedException or ArgumentException or TimeoutException)
-                    {
-                        AppLog.Warn($"Preview render failed for .{extension}: {source.File.Path}", e);
-                        if (extension == "pdf" && (e.Message.Contains("0x80070056", StringComparison.OrdinalIgnoreCase) || e.Message.Contains("password", StringComparison.OrdinalIgnoreCase)))
-                            notice = "此 PDF 已加密保护，无法直接渲染画面；请点击“打开文件”输入密码查看。";
-                        else
-                            notice = $"光栅视图暂时不可用 ({e.GetType().Name})；已呈现正文内容。";
-                    }
-
-                    // 缓存渲染成功的单页文档图片到持久缓存目录，使后续秒开无需重复调度 Office（绝不把降级缩略图或图片误缓存到 source-preview/cache）
-                    bool cacheableDoc = extension is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
-                    if (cacheableDoc && !isFallbackThumbnail && !string.IsNullOrEmpty(raster) && File.Exists(raster))
+                    // 针对纯文本、Markdown、代码文件等，仅在安全文本扩展名或显式代码视图下从磁盘读取前部文本，避免将二进制旧格式读成乱码
+                    if ((PlainTextPreviewExtensions.Contains(docExt) || code) && pin.Stream is not null && pin.Stream.CanRead)
                     {
                         try
                         {
-                            Directory.CreateDirectory(cacheDir);
-                            string savedDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_of_{totalPages ?? 0}.png");
-                            if (!File.Exists(savedDiskPath))
+                            pin.Stream.Position = 0;
+                            using var textReader = new StreamReader(pin.Stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+                            var textBuf = new char[24576];
+                            int readChars = await textReader.ReadAsync(textBuf, token);
+                            pin.Stream.Position = 0;
+                            if (readChars > 0 && !textBuf.AsSpan(0, readChars).Contains('\0'))
                             {
-                                string tmpDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_{Guid.NewGuid():N}.tmp");
-                                try
-                                {
-                                    File.Copy(raster, tmpDiskPath, overwrite: true);
-                                    try { File.Move(tmpDiskPath, savedDiskPath, overwrite: false); }
-                                    catch (IOException) when (File.Exists(savedDiskPath)) { /* concurrent writer committed */ }
-                                }
-                                finally
-                                {
-                                    try { if (File.Exists(tmpDiskPath)) File.Delete(tmpDiskPath); } catch { }
-                                }
-                            }
-                            if (File.Exists(savedDiskPath))
-                            {
-                                PutRasterCache(cacheKey, new(savedDiskPath, width, height, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
-                                if (Interlocked.CompareExchange(ref pruningDiskCache, 1, 0) == 0)
-                                {
-                                    _ = Task.Run(() => { try { PruneDiskCache(cacheDir); } finally { Volatile.Write(ref pruningDiskCache, 0); } });
-                                }
+                                sourceText = new string(textBuf, 0, readChars);
+                                notice = $"文本 / Markdown 即时预览（已载入前 {readChars} 字符）；支持鼠标选中与复制。";
                             }
                         }
-                        catch { /* non-fatal cache persistence */ }
+                        catch { /* fallback to indexed excerpt */ }
                     }
+                    if (string.IsNullOrEmpty(notice) || notice == "已就绪，索引文本预览。")
+                        notice = "已定位索引上下文片段。点击“打开文件”查看完整内容。";
                 }
                 if (!current && staleNotice is not null && !notice.Contains("加密", StringComparison.Ordinal))
                 {

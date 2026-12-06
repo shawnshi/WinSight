@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.ComponentModel;
@@ -100,12 +101,19 @@ internal static partial class SearchText
         {
             int length = LCMapStringEx("zh-CN", simplifiedChinese, srcPtr, value.Length, null, 0, 0, 0, 0);
             if (length <= 0) throw new Win32Exception(Marshal.GetLastPInvokeError(), "Chinese normalization length failed.");
-            var buffer = new char[length];
-            fixed (char* dstPtr = buffer)
+            var buffer = ArrayPool<char>.Shared.Rent(length);
+            try
             {
-                int written = LCMapStringEx("zh-CN", simplifiedChinese, srcPtr, value.Length, dstPtr, length, 0, 0, 0);
-                if (written <= 0 || written > length) throw new Win32Exception(Marshal.GetLastPInvokeError(), "Chinese normalization failed.");
-                return new string(buffer, 0, written);
+                fixed (char* dstPtr = buffer)
+                {
+                    int written = LCMapStringEx("zh-CN", simplifiedChinese, srcPtr, value.Length, dstPtr, length, 0, 0, 0);
+                    if (written <= 0 || written > length) throw new Win32Exception(Marshal.GetLastPInvokeError(), "Chinese normalization failed.");
+                    return new string(buffer, 0, written);
+                }
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
             }
         }
     }
@@ -201,11 +209,10 @@ internal static partial class SearchText
     {
         foreach (char c in text)
         {
-            if (c >= 0x3040 && (c <= 0x9fff || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || char.IsSurrogate(c)))
-            {
-                if (!char.IsSurrogate(c)) return true;
+            if (c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff' or >= '\uac00' and <= '\ud7af' or >= '\uf900' and <= '\ufaff')
+                return true;
+            if (char.IsSurrogate(c))
                 return text.EnumerateRunes().Any(r => IsCjkRune(r.Value));
-            }
         }
         return false;
     }
@@ -261,12 +268,11 @@ internal static partial class SearchText
     /// </summary>
     internal static string SegmentedTokens(string text) => SegmentedTokensFromNormalized(Normalize(text));
 
-    internal static string SegmentedTokensFromNormalized(string normalizedText)
-    {
-        // Expects caller to have applied Normalize() already so indexing does not normalize twice per segment.
-        var tokens = NativeSegmenter.SegmentForIndex(normalizedText);
-        return string.Join(' ', tokens);
-    }
+    internal static string SegmentedTokensFromNormalized(string normalizedText) =>
+        NativeSegmenter.SegmentForIndexJoined(normalizedText);
+
+    internal static string[] SegmentedTokensBatchFromNormalized(IReadOnlyList<string> normalizedTexts) =>
+        NativeSegmenter.SegmentBatchForIndexJoined(normalizedTexts);
 
     // Single-character CJK function words and multi-character Chinese query/intent filler words.
     // Filtering them from queries prevents high-frequency stopwords from diluting coverage or triggering slow FTS scans.

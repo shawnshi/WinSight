@@ -20,111 +20,136 @@
             <KeyboardAccelerator Key="Number5" Modifiers="Control" Invoked="OnNavShortcutAccelerator"/>
         </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
-            <RowDefinition Height="36"/>
+            <RowDefinition Height="44"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Custom TitleBar drag region -->
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Background="Transparent" Padding="14,0,0,0">
+        <!-- Integrated Fluent 2 TitleBar drag region -->
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Background="Transparent" Padding="16,0,0,0">
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Image Source="ms-appx:///Assets/WinSight.png" Width="16" Height="16" AutomationProperties.Name="WinSight logo"/>
-                <TextBlock Text="WinSight 智寻" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <Image Source="ms-appx:///Assets/WinSight.png" Width="18" Height="18" AutomationProperties.Name="WinSight logo"/>
+                <TextBlock Text="WinSight 智寻" Style="{ThemeResource BodyStrongTextBlockStyle}" FontSize="13" VerticalAlignment="Center"/>
                 <TextBlock Text="· 本地多模态智能检索" Style="{ThemeResource CaptionTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center"/>
             </StackPanel>
         </Grid>
 
-        <!-- Main Navigation View (LeftCompact saves horizontal canvas while keeping icons + tooltips + Ctrl+1..5) -->
+        <!-- Main Navigation View -->
         <NavigationView Grid.Row="1"
                         x:Name="NavView"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="LeftCompact"
                         CompactPaneLength="48"
-                        OpenPaneLength="196"
-                        ItemInvoked="OnNavItemInvoked"
+                        OpenPaneLength="188"
                         SelectionChanged="OnNavSelectionChanged">
             <NavigationView.MenuItems>
-                <NavigationViewItem x:Name="NavSearch" Content="搜索 (Ctrl+1)" Tag="search" Icon="Find" ToolTipService.ToolTip="搜索 (Ctrl+1)"/>
-                <NavigationViewItem x:Name="NavFolders" Content="目录管理 (Ctrl+2)" Tag="folders" Icon="Folder" ToolTipService.ToolTip="目录管理 (Ctrl+2)"/>
-                <NavigationViewItem x:Name="NavStorage" Content="存储与模型 (Ctrl+3)" Tag="storage" Icon="Library" ToolTipService.ToolTip="存储与模型 (Ctrl+3)"/>
-                <NavigationViewItem x:Name="NavMcp" Content="MCP 控制台 (Ctrl+4)" Tag="mcp" Icon="Globe" ToolTipService.ToolTip="MCP 控制台 (Ctrl+4)"/>
+                <NavigationViewItem x:Name="NavSearch" Content="搜索" Tag="search" Icon="Find" ToolTipService.ToolTip="搜索 (Ctrl+1)"/>
+                <NavigationViewItem x:Name="NavFolders" Content="目录管理" Tag="folders" Icon="Folder" ToolTipService.ToolTip="目录管理 (Ctrl+2)"/>
+                <NavigationViewItem x:Name="NavStorage" Content="存储与模型" Tag="storage" Icon="Library" ToolTipService.ToolTip="存储与模型 (Ctrl+3)">
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge Value="{x:Bind ViewModel.FailedCount, Mode=OneWay}"
+                                   Visibility="{x:Bind ViewModel.HasFailedFiles, Mode=OneWay}"
+                                   Style="{ThemeResource CriticalValueInfoBadgeStyle}"/>
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavMcp" Content="MCP 控制台" Tag="mcp" Icon="Globe" ToolTipService.ToolTip="MCP 控制台 (Ctrl+4)"/>
             </NavigationView.MenuItems>
 
             <NavigationView.FooterMenuItems>
-                <NavigationViewItem x:Name="NavSettings" Content="设置 (Ctrl+5)" Tag="settings" Icon="Setting" ToolTipService.ToolTip="设置 (Ctrl+5)"/>
+                <NavigationViewItem x:Name="NavSettings" Content="设置" Tag="settings" Icon="Setting" ToolTipService.ToolTip="设置 (Ctrl+5)"/>
             </NavigationView.FooterMenuItems>
 
             <Frame x:Name="ContentFrame"/>
         </NavigationView>
 
-        <!-- Modern Compact Bottom Status Bar -->
-        <Border Grid.Row="2"
-                Background="{ThemeResource LayerFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="0,1,0,0"
-                Padding="16,7">
-            <Grid ColumnSpacing="16">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
+        <!-- Global Live Status Bar -->
+        <Grid Grid.Row="2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-                <!-- Left: Pill Status Badge with live state color -->
-                <Border Grid.Column="0" Style="{StaticResource WsPillBadgeStyle}" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <Ellipse Width="7" Height="7" Fill="{x:Bind ViewModel.StatusDotBrush, Mode=OneWay}" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="IndexingStateLabel"
-                                   Text="{x:Bind ViewModel.IndexingStateText, Mode=OneWay}"
-                                   AutomationProperties.LiveSetting="Polite"
-                                   FontWeight="SemiBold"
-                                   Style="{ThemeResource CaptionTextBlockStyle}"
-                                   VerticalAlignment="Center"/>
-                    </StackPanel>
-                </Border>
+            <ProgressBar Grid.Row="0"
+                         Height="2"
+                         MinHeight="2"
+                         IsIndeterminate="True"
+                         Visibility="{x:Bind ViewModel.IsIndexingActive, Mode=OneWay}"/>
 
-                <!-- Center: Live Progress & Stats Summary -->
-                <Grid Grid.Column="1" ColumnSpacing="14" VerticalAlignment="Center">
+            <Border Grid.Row="1"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="16,7">
+                <Grid ColumnSpacing="14">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0"
-                               Text="{x:Bind FormatStats(ViewModel.DoneCount, ViewModel.FilesCount), Mode=OneWay}"
-                               Style="{ThemeResource CaptionTextBlockStyle}"
-                               FontWeight="SemiBold"
-                               Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                               VerticalAlignment="Center"/>
-                    <Border Grid.Column="1" Width="1" Height="13" Background="{ThemeResource DividerStrokeColorDefaultBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Grid.Column="2"
-                               Text="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
-                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                               AutomationProperties.LiveSetting="Polite"
-                               Style="{ThemeResource CaptionTextBlockStyle}"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               VerticalAlignment="Center"/>
+
+                    <!-- Left: Live State Pill -->
+                    <Border Grid.Column="0" Style="{StaticResource WsPillBadgeStyle}" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Ellipse Width="7" Height="7" Fill="{x:Bind ViewModel.StatusDotBrush, Mode=OneWay}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="IndexingStateLabel"
+                                       Text="{x:Bind ViewModel.IndexingStateText, Mode=OneWay}"
+                                       AutomationProperties.LiveSetting="Polite"
+                                       FontWeight="SemiBold"
+                                       Style="{ThemeResource CaptionTextBlockStyle}"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Center: Live Stats + Status Message + Onboarding CTA -->
+                    <Grid Grid.Column="1" ColumnSpacing="12" VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="{x:Bind FormatStats(ViewModel.DoneCount, ViewModel.FilesCount), Mode=OneWay}"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                   VerticalAlignment="Center"/>
+                        <Border Grid.Column="1" Width="1" Height="13" Background="{ThemeResource DividerStrokeColorDefaultBrush}" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="2"
+                                   Text="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
+                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                   AutomationProperties.LiveSetting="Polite"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center"/>
+                        <HyperlinkButton Grid.Column="3"
+                                         Content="前往添加目录"
+                                         Click="OnAddFoldersQuickClick"
+                                         Visibility="{x:Bind ViewModel.ShowOnboardingCta, Mode=OneWay}"
+                                         Padding="6,2" FontSize="12"
+                                         VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <!-- Right: Indexing Controls -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button x:Name="PauseIndexingButton"
+                                Content="{x:Bind ViewModel.PauseActionText, Mode=OneWay}"
+                                IsEnabled="{x:Bind ViewModel.CanToggleIndexingPause, Mode=OneWay}"
+                                Click="OnPauseIndexingClick"
+                                AutomationProperties.AutomationId="PauseIndexingButton"
+                                ToolTipService.ToolTip="暂停或恢复本次会话的索引；搜索仍保持可用"
+                                CornerRadius="{StaticResource WsControlCornerRadius}" Padding="12,5"/>
+
+                        <Button x:Name="IndexNowButton" Content="立即索引"
+                                Click="OnIndexNowClick"
+                                IsEnabled="{x:Bind ViewModel.CanIndexNow, Mode=OneWay}"
+                                Style="{ThemeResource AccentButtonStyle}"
+                                CornerRadius="{StaticResource WsControlCornerRadius}" Padding="14,5"/>
+                    </StackPanel>
                 </Grid>
-
-                <!-- Right: Indexing Actions -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Button x:Name="PauseIndexingButton"
-                            Content="{x:Bind ViewModel.PauseActionText, Mode=OneWay}"
-                            IsEnabled="{x:Bind ViewModel.CanToggleIndexingPause, Mode=OneWay}"
-                            Click="OnPauseIndexingClick"
-                            AutomationProperties.AutomationId="PauseIndexingButton"
-                            ToolTipService.ToolTip="暂停或恢复本次会话的索引；搜索仍保持可用"
-                            CornerRadius="6" Padding="12,5"/>
-
-                    <Button x:Name="IndexNowButton" Content="立即索引"
-                            Click="OnIndexNowClick"
-                            IsEnabled="{x:Bind ViewModel.CanIndexNow, Mode=OneWay}"
-                            Style="{ThemeResource AccentButtonStyle}"
-                            CornerRadius="6" Padding="14,5"/>
-                </StackPanel>
-            </Grid>
-        </Border>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

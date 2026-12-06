@@ -15,9 +15,20 @@ internal static class WarmImageServer
     private sealed class PdfCacheState
     {
         internal PdfDocument? Document;
+        internal IDisposable? Stream;
         internal string? Path;
         internal long Size = -1;
         internal DateTime Mtime = DateTime.MinValue;
+
+        internal void ClearCached()
+        {
+            Document = null;
+            Stream?.Dispose();
+            Stream = null;
+            Path = null;
+            Size = -1;
+            Mtime = DateTime.MinValue;
+        }
     }
 
     internal static int Run()
@@ -82,7 +93,7 @@ internal static class WarmImageServer
                     {
                         try
                         {
-                            pdfCache.Document = null;
+                            pdfCache.ClearCached();
                             warmOcr.DisposeAsync().AsTask().GetAwaiter().GetResult();
                             WriteResponse(stdout, idClone, ok: true, payload: null, error: null);
                             return 0;
@@ -136,7 +147,7 @@ internal static class WarmImageServer
         }
         finally
         {
-            pdfCache.Document = null;
+            pdfCache.ClearCached();
             try { warmOcr.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         }
     }
@@ -180,8 +191,11 @@ internal static class WarmImageServer
         if (cache.Document is null || !string.Equals(cache.Path, sourcePath, StringComparison.OrdinalIgnoreCase)
             || cache.Size != fi.Length || cache.Mtime != fi.LastWriteTimeUtc)
         {
+            cache.ClearCached();
             using var sourcePin = NativeMediaCommand.OpenPinnedFilePublic(sourcePath, 256L * 1024 * 1024);
-            cache.Document = await NativeMediaCommand.LoadPdfSafeAsync(sourcePath, sourcePin.Length, CancellationToken.None).ConfigureAwait(false);
+            var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, sourcePin.Length, CancellationToken.None).ConfigureAwait(false);
+            cache.Document = doc;
+            cache.Stream = stream;
             cache.Path = sourcePath;
             cache.Size = fi.Length;
             cache.Mtime = fi.LastWriteTimeUtc;

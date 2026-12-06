@@ -66,8 +66,46 @@ public static class SkipTypesPolicy
     {
         if (string.IsNullOrWhiteSpace(path))
             return string.Empty;
-        return Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+        var stripped = StripNtfsStream(path);
+        var fileName = TrimTrailingDotsAndSpaces(Path.GetFileName(stripped));
+        return Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
     }
+
+    public static bool IsDeviceOrExtendedPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        static bool HasPrefix(string s) =>
+            s.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || s.StartsWith(@"\\.\", StringComparison.Ordinal)
+            || s.StartsWith(@"\??\", StringComparison.Ordinal);
+
+        if (HasPrefix(path)) return true;
+        var slashNorm = path.Replace('/', '\\');
+        if (HasPrefix(slashNorm)) return true;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (HasPrefix(full)) return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public static string StripNtfsStream(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return path;
+        int lastSep = path.LastIndexOfAny(['\\', '/']);
+        int searchStart = Math.Max(lastSep + 1, 2);
+        if (searchStart >= path.Length) return path;
+        int colon = path.IndexOf(':', searchStart);
+        return colon >= 0 ? path[..colon] : path;
+    }
+
+    public static string TrimTrailingDotsAndSpaces(string segment) =>
+        string.IsNullOrEmpty(segment) ? segment : segment.TrimEnd('.', ' ');
 
     public static bool MatchesPath(string? path, IEnumerable<string>? rawSkipTypes)
     {

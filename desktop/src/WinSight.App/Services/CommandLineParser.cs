@@ -29,11 +29,18 @@ public static class CommandLineParser
         isAutostart = false;
         errorMessage = null;
 
+        ArgumentNullException.ThrowIfNull(args);
         bool dataDirSeen = false;
 
         for (int i = 0; i < args.Length; i++)
         {
-            string arg = args[i];
+            string? rawArg = args[i];
+            if (rawArg is null)
+            {
+                errorMessage = "Null command-line argument is not allowed.";
+                return false;
+            }
+            string arg = rawArg;
 
             if (string.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase))
             {
@@ -42,18 +49,26 @@ public static class CommandLineParser
                     errorMessage = "Duplicate argument: --data-dir may only be specified once.";
                     return false;
                 }
-                if (i + 1 >= args.Length || args[i + 1].StartsWith('-'))
+                if (i + 1 >= args.Length || args[i + 1] is null || args[i + 1].StartsWith('-'))
                 {
                     errorMessage = "Missing value for --data-dir.";
                     return false;
                 }
                 string candidate = args[++i];
-                if (!Path.IsPathFullyQualified(candidate))
+                if (candidate.IndexOf('\0') >= 0 || !Path.IsPathFullyQualified(candidate))
                 {
                     errorMessage = "--data-dir must be an absolute path.";
                     return false;
                 }
-                dataDir = Path.GetFullPath(candidate);
+                try
+                {
+                    dataDir = Path.GetFullPath(candidate);
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    errorMessage = "--data-dir is not a valid path.";
+                    return false;
+                }
                 dataDirSeen = true;
             }
             else if (string.Equals(arg, "--smoke-test", StringComparison.OrdinalIgnoreCase))

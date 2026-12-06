@@ -9,7 +9,7 @@
     <ScrollViewer Padding="24,16,24,24">
         <ContentControl IsEnabled="{x:Bind ViewModel.IsInitialized, Mode=OneWay}"
                         IsTabStop="False" HorizontalContentAlignment="Stretch">
-            <StackPanel Spacing="20" MaxWidth="{StaticResource WsPageMaxWidth}" HorizontalAlignment="Left">
+            <StackPanel Spacing="20" MaxWidth="{StaticResource WsPageMaxWidth}" HorizontalAlignment="Stretch">
                 <!-- Header + Scope Switcher -->
                 <Grid ColumnSpacing="16">
                     <Grid.ColumnDefinitions>
@@ -19,7 +19,8 @@
                     <StackPanel Spacing="4">
                         <TextBlock Text="搜索目录管理" Style="{ThemeResource TitleTextBlockStyle}"/>
                         <TextBlock Text="管理用于即时关键词、多模态语义以及代码仓库检索的本地授权目录。"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap"/>
                     </StackPanel>
                     <SelectorBar x:Name="ScopeSelector" Grid.Column="1" VerticalAlignment="Center"
                                  SelectionChanged="OnScopeSelectorChanged">
@@ -38,7 +39,11 @@
                 <Border Style="{StaticResource WsCardStyle}"
                         AllowDrop="True" DragOver="OnFoldersDragOver" Drop="OnFoldersDrop">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
                             <StackPanel VerticalAlignment="Center" Spacing="2">
                                 <TextBlock Text="{x:Bind ViewModel.CurrentScopeTitle, Mode=OneWay}" Style="{ThemeResource SubtitleTextBlockStyle}"/>
                                 <TextBlock Text="{x:Bind ViewModel.CurrentScopeSubtitle, Mode=OneWay}"
@@ -46,10 +51,10 @@
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap"/>
                             </StackPanel>
-                            <Button x:Name="AddFolderButton" Content="添加目录"
+                            <Button x:Name="AddFolderButton" Grid.Column="1" Content="添加目录"
                                     AutomationProperties.AutomationId="AddFolderButton"
                                     Click="OnAddFolderClick"
-                                    HorizontalAlignment="Right" VerticalAlignment="Center"
+                                    VerticalAlignment="Center"
                                     CornerRadius="6" Padding="14,7"
                                     Style="{ThemeResource AccentButtonStyle}"/>
                         </Grid>
@@ -73,8 +78,8 @@
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <Border Background="{ThemeResource AccentFillColorTertiaryBrush}" CornerRadius="6" Width="32" Height="32">
-                                                <FontIcon Glyph="&#xED25;" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            <Border Background="{ThemeResource WsBadgeWordBgBrush}" CornerRadius="6" Width="32" Height="32">
+                                                <FontIcon Glyph="&#xED25;" FontSize="15" Foreground="{ThemeResource WsBadgeWordFgBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             </Border>
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                                 <TextBlock Text="{x:Bind}" Style="{ThemeResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
@@ -93,9 +98,9 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Background Indexing & Confirmation Card -->
+                <!-- Background Indexing Card -->
                 <Border Style="{StaticResource WsCardStyle}">
-                    <StackPanel Spacing="12">
+                    <StackPanel Spacing="10">
                         <Grid ColumnSpacing="16">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -104,41 +109,33 @@
 
                             <StackPanel Spacing="4" VerticalAlignment="Center">
                                 <TextBlock Text="后台实时监听与自动增量同步" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-                                <TextBlock Text="在系统空闲时自动监听已授权目录的文件变动并静默更新索引。"
+                                <TextBlock Text="文件新增或修改保存后，自动静默同步到索引库。"
                                            Style="{ThemeResource CaptionTextBlockStyle}"
-                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap"/>
                             </StackPanel>
 
                             <ToggleSwitch Grid.Column="1"
                                           IsOn="{x:Bind ViewModel.BackgroundIndexingEnabled, Mode=TwoWay}"
-                                          OnContent="已启用"
-                                          OffContent="已禁用"
+                                          OnContent="已开启"
+                                          OffContent="已关闭"
+                                          MinWidth="0"
                                           VerticalAlignment="Center"/>
                         </Grid>
 
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="{x:Bind ViewModel.MonitoringStatusText, Mode=OneWay}"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
-                                       VerticalAlignment="Center"/>
-                            <Button Grid.Column="1"
-                                    Content="确认目录并应用监听配置"
-                                    Click="OnConfirmFoldersClick"
-                                    CornerRadius="6"
-                                    Style="{ThemeResource AccentButtonStyle}"/>
-                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.MonitoringStatusText, Mode=OneWay}"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                   TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
 
-                <!-- Exclusion Rules Card (Skipped Subfolders & Extensions) -->
-                <Border Style="{StaticResource WsCardStyle}">
-                    <StackPanel Spacing="18">
+                <!-- Progressive Disclosure Exclusion Rules Expander -->
+                <Expander Header="{x:Bind ViewModel.ExclusionHeaderText, Mode=OneWay}"
+                          IsExpanded="False" HorizontalAlignment="Stretch">
+                    <StackPanel Spacing="16" Padding="0,8,0,0">
                         <StackPanel Spacing="10">
-                            <TextBlock Text="跳过的子目录" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                            <TextBlock Text="跳过的子目录" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -155,7 +152,7 @@
                                       BorderThickness="1"
                                       BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                       CornerRadius="6"
-                                      MinHeight="64"
+                                      MinHeight="48"
                                       MaxHeight="150">
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="x:String">
@@ -174,7 +171,7 @@
 
                         <StackPanel Spacing="10" Visibility="{x:Bind BoolToVisibility(ViewModel.ShowExtensionExclusions), Mode=OneWay}">
                             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
-                            <TextBlock Text="排除的文件扩展名" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                            <TextBlock Text="排除的文件扩展名" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -196,7 +193,7 @@
                                       BorderThickness="1"
                                       BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                       CornerRadius="6"
-                                      MinHeight="64"
+                                      MinHeight="48"
                                       MaxHeight="140">
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="x:String">
@@ -213,7 +210,7 @@
                             </ListView>
                         </StackPanel>
                     </StackPanel>
-                </Border>
+                </Expander>
             </StackPanel>
         </ContentControl>
     </ScrollViewer>

@@ -37,7 +37,8 @@ internal static class NativeMediaProtocol
                 filename.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_')) || filename.EndsWith('.') ||
                 filename.Contains("..", StringComparison.Ordinal))
                 throw new InvalidDataException("N1 artifact is not a relative single filename.");
-            var stem = Path.GetFileNameWithoutExtension(filename).ToUpperInvariant();
+            int dot = filename.IndexOf('.');
+            var stem = (dot >= 0 ? filename[..dot] : filename).ToUpperInvariant();
             if (stem is "CON" or "PRN" or "AUX" or "NUL" ||
                 stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) && char.IsDigit(stem[3]))
                 throw new InvalidDataException("N1 artifact uses a reserved device name.");

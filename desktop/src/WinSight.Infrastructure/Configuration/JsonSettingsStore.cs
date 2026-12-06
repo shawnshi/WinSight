@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text.Json;
 using WinSight.Core;
 
@@ -23,22 +24,29 @@ public sealed class JsonSettingsStore(string settingsPath) : ISettingsStore
             if (!File.Exists(SettingsPath)) return new AppSettings();
             await using var stream = new FileStream(SettingsPath, FileMode.Open, FileAccess.Read,
                 FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous);
-            var buffer = new byte[MaxBytes + 1];
-            var length = 0;
-            while (length < buffer.Length)
+            var buffer = ArrayPool<byte>.Shared.Rent(MaxBytes + 1);
+            try
             {
-                var read = await stream.ReadAsync(buffer.AsMemory(length), cancellationToken);
-                if (read == 0) break;
-                length += read;
+                var length = 0;
+                while (length < MaxBytes + 1)
+                {
+                    var read = await stream.ReadAsync(buffer.AsMemory(length, MaxBytes + 1 - length), cancellationToken);
+                    if (read == 0) break;
+                    length += read;
+                }
+                if (length > MaxBytes) throw new InvalidDataException("Settings exceed the 1 MiB limit.");
+                var bytes = buffer.AsMemory(0, length);
+                using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
+                RejectDuplicateProperties(document.RootElement);
+                var settings = JsonSerializer.Deserialize<AppSettings>(bytes.Span, Json)
+                    ?? throw new InvalidDataException("Settings must not be null.");
+                Validate(settings);
+                return settings;
             }
-            if (length > MaxBytes) throw new InvalidDataException("Settings exceed the 1 MiB limit.");
-            var bytes = buffer.AsMemory(0, length);
-            using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
-            RejectDuplicateProperties(document.RootElement);
-            var settings = JsonSerializer.Deserialize<AppSettings>(bytes.Span, Json)
-                ?? throw new InvalidDataException("Settings must not be null.");
-            Validate(settings);
-            return settings;
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
         finally { gate.Release(); }
     }
@@ -101,13 +109,12 @@ public sealed class JsonSettingsStore(string settingsPath) : ISettingsStore
         {
             if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
                 throw new InvalidDataException("Folder settings require absolute paths.");
-            if (path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\\?\GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+            if (PathAuthorization.IsDeviceOrExtendedPath(path))
                 throw new InvalidDataException("Device paths are not authorized folder roots.");
         }
         foreach (var path in new[] { settings.IndexDirectory, settings.ModelDirectory, settings.InferenceExecutable, settings.ManifestPath })
             if (path is not null && (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)
-                || path.StartsWith(@"\\.\", StringComparison.Ordinal)
-                || path.StartsWith(@"\\?\GLOBALROOT", StringComparison.OrdinalIgnoreCase)))
+                || PathAuthorization.IsDeviceOrExtendedPath(path)))
                 throw new InvalidDataException("Storage, model and executable paths must be absolute when supplied.");
         if (string.IsNullOrWhiteSpace(settings.Hotkey)) throw new InvalidDataException("Hotkey must not be empty.");
         if (settings.Accelerator is not ("auto" or "discrete-gpu" or "npu" or "gpu" or "cpu"))

@@ -14,9 +14,12 @@ public sealed record SearchHit(long FileId, string Path, string Kind, double Sco
     public bool Equals(SearchHit? other) => other is not null && FileId == other.FileId && Path == other.Path && Kind == other.Kind
         && Score.Equals(other.Score) && MatchType == other.MatchType && Excerpt == other.Excerpt && Location == other.Location
         && LocationEnd == other.LocationEnd && SegmentKind == other.SegmentKind && Equals(Source, other.Source)
+        && FileSize == other.FileSize && Nullable.Equals(ModifiedTime, other.ModifiedTime)
         && (Channels is null ? other.Channels is null : other.Channels is not null && Channels.SequenceEqual(other.Channels));
 
-    public override int GetHashCode() => HashCode.Combine(FileId, Path, Kind, Score, MatchType, Location, SegmentKind, Channels?.Count ?? -1);
+    public override int GetHashCode() => HashCode.Combine(
+        HashCode.Combine(FileId, Path, Kind, Score, MatchType, Location, SegmentKind, Channels?.Count ?? -1),
+        FileSize, ModifiedTime);
 }
 public sealed record SearchResponse(IReadOnlyList<SearchHit> Hits, TimeSpan Elapsed,
     bool SemanticAvailable, string? Notice = null, bool LexicalDegraded = false);
@@ -27,13 +30,38 @@ public sealed record SourceLocation(string Type, int? Page = null, int? Paragrap
     string? Sheet = null, string? Range = null, string? Part = null);
 public sealed record OcrTextRegion(int Line, double Left, double Top, double Width, double Height, string? Text = null);
 public sealed record SourceAnchor(SourceLocation Location, string Channel = "body",
-    IReadOnlyList<SearchField>? Fields = null, IReadOnlyList<OcrTextRegion>? Regions = null);
+    IReadOnlyList<SearchField>? Fields = null, IReadOnlyList<OcrTextRegion>? Regions = null)
+{
+    public bool Equals(SourceAnchor? other) => other is not null
+        && Equals(Location, other.Location)
+        && string.Equals(Channel, other.Channel, StringComparison.Ordinal)
+        && (Fields is null ? other.Fields is null : other.Fields is not null && Fields.SequenceEqual(other.Fields))
+        && (Regions is null ? other.Regions is null : other.Regions is not null && Regions.SequenceEqual(other.Regions));
+
+    public override int GetHashCode()
+    {
+        var hc = new HashCode();
+        hc.Add(Location);
+        hc.Add(Channel, StringComparer.Ordinal);
+        if (Fields is not null)
+        {
+            hc.Add(Fields.Count);
+            foreach (var f in Fields) hc.Add(f);
+        }
+        if (Regions is not null)
+        {
+            hc.Add(Regions.Count);
+            foreach (var r in Regions) hc.Add(r);
+        }
+        return hc.ToHashCode();
+    }
+}
 public sealed record DocumentExtractionOptions(bool IncludeWordComments = false, bool IncludeWordHeadersFooters = false);
 public sealed record IndexedFile(long Id, string Path, string Kind, long Size, double ModifiedTime,
     string State, string? Detail, string? Info, IReadOnlyList<IndexSegment> Segments);
 public sealed record ReconcileFileHeader(long Id, string Path, string Kind, long Size, double ModifiedTime,
     string State, string? Detail, bool HasNativeMediaRev, bool HasLegacyOfficeRev, bool HasSourceSha256);
-public sealed record BatchFileUpsert(IndexedFile File, string TaskPath, string? Tombstone = null);
+public sealed record BatchFileUpsert(IndexedFile File, string TaskPath, string? Tombstone = null, string? ExpectedTaskState = null, DateTimeOffset? ExpectedTaskDueUtc = null, int? ExpectedTaskAttempts = null);
 public sealed record KeywordMatch(long FileId, double Rank);
 public sealed record IndexProgress(string Phase, string? Path, int Completed, int Failed, int Partial,
     string? Detail = null);
@@ -120,6 +148,8 @@ public interface IIndexRepository : IAsyncDisposable
             await previous.ConfigureAwait(false);
             await AckTaskAsync(path, cancellationToken).ConfigureAwait(false);
         });
+    Task AckTasksIfUnchangedAsync(IReadOnlyList<IndexTask> tasks, CancellationToken cancellationToken = default) =>
+        AckTasksAsync(tasks.Select(t => t.Path).ToArray(), cancellationToken);
 
     Task EnqueueIndexTasksAsync(IReadOnlyList<IndexTask> tasks, CancellationToken cancellationToken = default) =>
         tasks.Count == 0 ? Task.CompletedTask
@@ -131,6 +161,8 @@ public interface IIndexRepository : IAsyncDisposable
     Task<IReadOnlyList<IndexTask>> ReadDueTasksAsync(int limit, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<IndexTask>>([]);
     Task<IndexTask?> GetTaskAsync(string path, CancellationToken cancellationToken = default) => Task.FromResult<IndexTask?>(null);
     Task UpdateTaskStateAsync(string path, string state, int attempts, DateTimeOffset dueUtc, string? reason = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    Task UpdateTaskStateIfUnchangedAsync(IndexTask expected, string state, int attempts, DateTimeOffset dueUtc, string? reason = null, CancellationToken cancellationToken = default) =>
+        UpdateTaskStateAsync(expected.Path, state, attempts, dueUtc, reason, cancellationToken);
     Task UpdateTasksStateAsync(IReadOnlyList<IndexTask> tasks, string state, DateTimeOffset dueUtc, CancellationToken cancellationToken = default) =>
         tasks.Count == 0 ? Task.CompletedTask
         : tasks.Aggregate(Task.CompletedTask, async (previous, task) =>
@@ -138,7 +170,11 @@ public interface IIndexRepository : IAsyncDisposable
             await previous.ConfigureAwait(false);
             await UpdateTaskStateAsync(task.Path, state, task.Attempts, dueUtc, task.Reason, cancellationToken).ConfigureAwait(false);
         });
+    Task UpdateTasksStateIfUnchangedAsync(IReadOnlyList<IndexTask> tasks, string state, DateTimeOffset dueUtc, CancellationToken cancellationToken = default) =>
+        UpdateTasksStateAsync(tasks, state, dueUtc, cancellationToken);
     Task AckTaskWithUpsertAsync(IndexedFile file, string taskPath, string? tombstone = null, CancellationToken cancellationToken = default) => UpsertFileAsync(file, cancellationToken);
+    Task AckTaskWithUpsertIfUnchangedAsync(IndexedFile file, IndexTask expectedTask, string? tombstone = null, CancellationToken cancellationToken = default) =>
+        AckTaskWithUpsertAsync(file, expectedTask.Path, tombstone, cancellationToken);
     async Task AckTasksWithUpsertsAsync(IReadOnlyList<BatchFileUpsert> items, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(items);
@@ -157,7 +193,42 @@ public interface IIndexRepository : IAsyncDisposable
         foreach (var file in files)
             await UpsertFileAsync(file, cancellationToken).ConfigureAwait(false);
     }
+    bool SkipPendingMarkerForLargeBatch => false;
     Task AckTaskWithDeleteAsync(string filePath, string taskPath, CancellationToken cancellationToken = default) => DeleteFileAsync(filePath, cancellationToken);
+    Task<IReadOnlyDictionary<string, IndexTask>> ReadTasksByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        paths.Count == 0 ? Task.FromResult<IReadOnlyDictionary<string, IndexTask>>(new Dictionary<string, IndexTask>(StringComparer.OrdinalIgnoreCase))
+        : ReadTasksByPathsFallbackAsync(paths, cancellationToken);
+
+    private async Task<IReadOnlyDictionary<string, IndexTask>> ReadTasksByPathsFallbackAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken)
+    {
+        var map = new Dictionary<string, IndexTask>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in paths)
+        {
+            var task = await GetTaskAsync(path, cancellationToken).ConfigureAwait(false);
+            if (task is not null) map[path] = task;
+        }
+        return map;
+    }
+
+    Task UpdateTaskStatesIfUnchangedAsync(
+        IReadOnlyList<(IndexTask Expected, string State, int Attempts, DateTimeOffset DueUtc, string? Reason)> updates,
+        CancellationToken cancellationToken = default) =>
+        updates.Count == 0 ? Task.CompletedTask
+        : updates.Aggregate(Task.CompletedTask, async (previous, u) =>
+        {
+            await previous.ConfigureAwait(false);
+            await UpdateTaskStateIfUnchangedAsync(u.Expected, u.State, u.Attempts, u.DueUtc, u.Reason, cancellationToken).ConfigureAwait(false);
+        });
+
+    Task AckTasksWithDeletesAsync(
+        IReadOnlyList<(string FilePath, string TaskPath)> deletes,
+        CancellationToken cancellationToken = default) =>
+        deletes.Count == 0 ? Task.CompletedTask
+        : deletes.Aggregate(Task.CompletedTask, async (previous, d) =>
+        {
+            await previous.ConfigureAwait(false);
+            await AckTaskWithDeleteAsync(d.FilePath, d.TaskPath, cancellationToken).ConfigureAwait(false);
+        });
     Task<int> TrimTasksAsync(int maxTasks = 50000, CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task<int> CountRetryableFailedTasksAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
@@ -167,7 +238,7 @@ public interface IIndexRepository : IAsyncDisposable
     async Task<int> CountFilesUnderAsync(string root, CancellationToken cancellationToken = default)
     {
         var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        var prefix = normalized + Path.DirectorySeparatorChar;
+        var prefix = Path.EndsInDirectorySeparator(normalized) ? normalized : normalized + Path.DirectorySeparatorChar;
         var files = await ReadFilesAsync(cancellationToken).ConfigureAwait(false);
         return files.Count(file => string.Equals(file.Path, normalized, StringComparison.OrdinalIgnoreCase)
             || file.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
@@ -429,12 +500,10 @@ public static class VectorContract
             vector[i] = val;
             normSq += (double)val * val;
         }
-        if (normSq > 1e-12)
-        {
-            float invNorm = (float)(1.0 / Math.Sqrt(normSq));
-            for (int i = 0; i < Dimension; i++) vector[i] *= invNorm;
-        }
-        Validate(vector);
+        if (!double.IsFinite(normSq) || normSq < 1e-12)
+            throw new InvalidDataException("Embedding must be nonzero and L2-normalized.");
+        float invNorm = (float)(1.0 / Math.Sqrt(normSq));
+        for (int i = 0; i < Dimension; i++) vector[i] *= invNorm;
         return vector;
     }
 }

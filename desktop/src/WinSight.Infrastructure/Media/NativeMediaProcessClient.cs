@@ -222,13 +222,16 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
                     files = null; return committedValue;
                 }
                 linked.Token.ThrowIfCancellationRequested();
+                MediaTaskFiles? nonWarmCleanup = null;
                 lock (gate)
                 {
                     ObjectDisposedException.ThrowIf(disposed, this);
-                    if (operation is NativeMediaOperation.Inspect or NativeMediaOperation.InspectImage or NativeMediaOperation.ExtractLegacyText or NativeMediaOperation.OfficeNavigation) files.Cleanup();
+                    if (operation is NativeMediaOperation.Inspect or NativeMediaOperation.InspectImage or NativeMediaOperation.ExtractLegacyText or NativeMediaOperation.OfficeNavigation)
+                        nonWarmCleanup = files;
                     files = null;
-                    return committedValue;
                 }
+                nonWarmCleanup?.Cleanup();
+                return committedValue;
             }
 
             linked.Token.ThrowIfCancellationRequested();
@@ -245,12 +248,15 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
             }
             linked.Token.ThrowIfCancellationRequested();
             bool shouldRetireWarm = warmImageRequests >= MaxWarmImageRequests;
+            MediaTaskFiles? cleanupFiles = null;
             lock (gate)
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
-                if (operation == NativeMediaOperation.InspectImage) files.Cleanup();
+                if (operation == NativeMediaOperation.InspectImage)
+                    cleanupFiles = files;
                 files = null;
             }
+            cleanupFiles?.Cleanup();
             if (shouldRetireWarm)
                 await RetireWarmImageWorkerGracefullyAsync().ConfigureAwait(false);
             return value;

@@ -15,6 +15,10 @@ if (args.Length >= 1 && args[0] == "--preview-stdio")
 {
     return await RunFakePreviewWorkerAsync(args);
 }
+if (args.Length >= 2 && args[0] == "--perf-bench")
+{
+    return await PerfBench.RunAsync(args[1]);
+}
 
 var root = Path.Combine(Path.GetTempPath(), "WinSight.Native.Runtime.Tests", Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
@@ -742,6 +746,153 @@ try
         int secondRun = await backend.TryUpgradeLegacyVecBinsIdleAsync();
         Check(secondRun == 0, $"Expected idempotent second pass upgraded=0, got {secondRun}.");
     });
+
+    await Test("PERF-12-BACKFILL-EXACT-PROMPT-DEDUP", async () =>
+    {
+        var caseDir = Path.Combine(root, "perf12-backfill-dedup");
+        var docsDir = Path.Combine(caseDir, "docs");
+        Directory.CreateDirectory(Path.Combine(docsDir, "dirA"));
+        Directory.CreateDirectory(Path.Combine(docsDir, "dirB"));
+        Directory.CreateDirectory(Path.Combine(caseDir, "index"));
+        await new JsonSettingsStore(Path.Combine(caseDir, "settings.json")).SaveAsync(new AppSettings
+        {
+            Folders = [docsDir],
+            SetUp = true,
+            BackgroundIndexingEnabled = false
+        });
+
+        var dbPath = Path.Combine(caseDir, "index", "index.sqlite");
+        await using (var seed = new SqliteIndexRepository(dbPath))
+        {
+            await seed.InitializeAsync();
+            await seed.SetMetaAsync("profile_id", "dedup-prof");
+            // Same filename ("shared.txt") -> identical FilePolicy title, plus 3 repeated identical segments each (6 segments total, 2 distinct prompts).
+            foreach (var sub in new[] { "dirA", "dirB" })
+            {
+                string fPath = Path.Combine(docsDir, sub, "shared.txt").Replace('\\', '/');
+                await seed.UpsertFileAsync(new IndexedFile(0, fPath, "doc", 100, 10, "partial", FilePolicy.DeferredBackfillOnlyDetail, null,
+                    [
+                        new IndexSegment("chunk", "none", 1, null, "duplicate boilerplate clause alpha", null),
+                        new IndexSegment("chunk", "none", 2, null, "duplicate boilerplate clause alpha", null),
+                        new IndexSegment("chunk", "none", 3, null, "unique clause beta", null)
+                    ]));
+            }
+        }
+
+        await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(caseDir, EnableBackgroundIndexing: false));
+        var countingEmb = new Phase1CountingFakeEmbeddings("dedup-prof");
+        typeof(DesktopBackend).GetField("embeddings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(backend, countingEmb);
+
+        int processed = await backend.BackfillMissingEmbeddingsAsync(maxSegments: 0);
+        Check(processed == 6, $"Expected all 6 deferred segments processed, got {processed}.");
+        Check(countingEmb.EmbedItems == 2, $"Exact-prompt dedup must embed only 2 unique prompts across 6 segments, got {countingEmb.EmbedItems}.");
+    });
+
+    await Test("PERF-13-PNG-SINGLEPASS-SECURITY", async () =>
+    {
+        var caseDir = Path.Combine(root, "perf13-png");
+        Directory.CreateDirectory(caseDir);
+        static byte[] BuildPng(int w, int h, Func<byte[], byte[]> mutateZlib, bool corruptCrc = false)
+        {
+            static uint Crc(ReadOnlySpan<byte> data)
+            {
+                uint c = uint.MaxValue;
+                foreach (byte b in data)
+                {
+                    c ^= b;
+                    for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+                }
+                return ~c;
+            }
+            static void Chunk(Stream s, string type, byte[] data, bool flipCrc = false)
+            {
+                Span<byte> hdr = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(hdr, data.Length);
+                Encoding.ASCII.GetBytes(type, hdr.Slice(4, 4));
+                s.Write(hdr);
+                s.Write(data);
+                byte[] crcInput = new byte[4 + data.Length];
+                hdr.Slice(4, 4).CopyTo(crcInput);
+                data.CopyTo(crcInput.AsSpan(4));
+                uint sum = Crc(crcInput) ^ (flipCrc ? 1u : 0u);
+                Span<byte> sumBytes = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(sumBytes, sum);
+                s.Write(sumBytes);
+            }
+            using var zMs = new MemoryStream();
+            using (var z = new System.IO.Compression.ZLibStream(zMs, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                byte[] row = new byte[1 + w * 3];
+                for (int x = 0; x < w; x++) { row[1 + x * 3] = (byte)x; row[2 + x * 3] = (byte)(x * 3); }
+                for (int y = 0; y < h; y++) z.Write(row);
+            }
+            byte[] zlibBytes = mutateZlib(zMs.ToArray());
+            using var outMs = new MemoryStream();
+            outMs.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+            byte[] ihdr = new byte[13];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr, w);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4), h);
+            ihdr[8] = 8; ihdr[9] = 2;
+            Chunk(outMs, "IHDR", ihdr);
+            Chunk(outMs, "IDAT", zlibBytes, corruptCrc);
+            Chunk(outMs, "IEND", []);
+            return outMs.ToArray();
+        }
+
+        string validPath = Path.Combine(caseDir, "valid_1600.png");
+        await File.WriteAllBytesAsync(validPath, BuildPng(1600, 1200, z => z));
+        using (var fs = new FileStream(validPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            WinSight.Infrastructure.Media.NativeMediaPng.ValidateDocumentPage(fs, 1600, 1200, 1600, CancellationToken.None);
+
+        foreach (int trail in new[] { 1, 4, 16 })
+        {
+            string p = Path.Combine(caseDir, $"trail_{trail}.png");
+            await File.WriteAllBytesAsync(p, BuildPng(64, 64, z => [.. z, .. new byte[trail]]));
+            using var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read);
+            bool threw = false;
+            try { WinSight.Infrastructure.Media.NativeMediaPng.ValidateDocumentPage(fs, 64, 64, 1600, CancellationToken.None); }
+            catch (InvalidDataException ex)
+            {
+                threw = ex.StackTrace?.Contains("ValidateScanlines", StringComparison.Ordinal) == true;
+            }
+            Check(threw, $"Trailing {trail}-byte zlib payload must fail in ValidateScanlines.");
+        }
+
+        string badCrcPath = Path.Combine(caseDir, "bad_crc.png");
+        await File.WriteAllBytesAsync(badCrcPath, BuildPng(64, 64, z => z, corruptCrc: true));
+        using (var fs = new FileStream(badCrcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            await Throws<InvalidDataException>(() => { WinSight.Infrastructure.Media.NativeMediaPng.ValidateDocumentPage(fs, 64, 64, 1600, CancellationToken.None); return Task.CompletedTask; });
+
+        string badAdlerPath = Path.Combine(caseDir, "bad_adler.png");
+        await File.WriteAllBytesAsync(badAdlerPath, BuildPng(64, 64, z => { var c = (byte[])z.Clone(); c[^1] ^= 0x55; return c; }));
+        using (var fs = new FileStream(badAdlerPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            await Throws<InvalidDataException>(() => { WinSight.Infrastructure.Media.NativeMediaPng.ValidateDocumentPage(fs, 64, 64, 1600, CancellationToken.None); return Task.CompletedTask; });
+
+        // Bad filter byte (filter = 5) in raw scanline
+        string badFilterPath = Path.Combine(caseDir, "bad_filter.png");
+        using (var badZ = new MemoryStream())
+        {
+            using (var zs = new System.IO.Compression.ZLibStream(badZ, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                byte[] badRow = new byte[1 + 64 * 3];
+                badRow[0] = 5; // invalid filter
+                for (int y = 0; y < 64; y++) zs.Write(badRow);
+            }
+            byte[] bfZlib = badZ.ToArray();
+            await File.WriteAllBytesAsync(badFilterPath, BuildPng(64, 64, _ => bfZlib));
+            using var fs = new FileStream(badFilterPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            bool threw = false;
+            try { WinSight.Infrastructure.Media.NativeMediaPng.ValidateDocumentPage(fs, 64, 64, 1600, CancellationToken.None); }
+            catch (InvalidDataException ex)
+            {
+                threw = ex.StackTrace?.Contains("ValidateScanlines", StringComparison.Ordinal) == true;
+            }
+            Check(threw, "Bad scanline filter byte must fail in ValidateScanlines.");
+        }
+    });
+
+    await InvariantRegressionCases.RunAsync(root, Test);
 }
 finally
 {
@@ -916,6 +1067,25 @@ internal sealed class Phase1FakeEmbeddings(string profileId, string modelName = 
             vec[0] = 1f;
             return new EmbeddingResult(vec);
         }).ToArray());
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+internal sealed class Phase1CountingFakeEmbeddings(string profileId) : IEmbeddingService
+{
+    private int embedItems;
+    internal int EmbedItems => Volatile.Read(ref embedItems);
+    public Task<EmbeddingInfo> GetInfoAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(new EmbeddingInfo(profileId, 768, "test", "fake-model", "rev1", "cpu", "validated", ["text"]));
+    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Add(ref embedItems, inputs.Count);
+        return Task.FromResult<IReadOnlyList<EmbeddingResult>>(inputs.Select(_ =>
+        {
+            var vec = new float[768];
+            vec[0] = 1f;
+            return new EmbeddingResult(vec);
+        }).ToArray());
+    }
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 

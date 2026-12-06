@@ -82,11 +82,30 @@ internal sealed class WindowsChildJob : IDisposable
             {
                 if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>()))
                     return;
-                process.PriorityClass = boost ? ProcessPriorityClass.Normal : ProcessPriorityClass.BelowNormal;
                 isBoosted = boost;
+                process.PriorityClass = boost ? ProcessPriorityClass.Normal : ProcessPriorityClass.BelowNormal;
             }
             catch (Exception error) when (error is ObjectDisposedException or InvalidOperationException or Win32Exception or NotSupportedException) { }
         }
+    }
+
+    internal static SafeFileHandle? TryCreateKillOnCloseJob()
+    {
+        var job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job.IsInvalid) { job.Dispose(); return null; }
+        var limits = new ExtendedLimits { Basic = new BasicLimits { LimitFlags = JobObjectLimitKillOnJobClose } };
+        if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>()))
+        {
+            job.Dispose();
+            return null;
+        }
+        return job;
+    }
+
+    internal static void TryAssign(SafeFileHandle? job, Process process)
+    {
+        if (job is not null && !job.IsInvalid && !job.IsClosed)
+            _ = AssignProcessToJobObject(job, process.SafeHandle);
     }
 
     public void Dispose()

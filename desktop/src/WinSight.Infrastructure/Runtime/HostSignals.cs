@@ -48,7 +48,7 @@ public sealed class HostSignals
 
         try
         {
-            if (!GetSystemPowerStatus(out var status))
+            if (!PowerSource.TryGetSystemPowerStatus(out var status))
             {
                 var error = new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read system power status.");
                 onError?.Invoke(error);
@@ -153,21 +153,6 @@ public sealed class HostSignals
             return new SystemMemoryInfo(AvailablePhysicalBytes: 0, CommitPercent: 100.0);
         }
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SystemPowerStatus
-    {
-        public byte AcLineStatus;
-        public byte BatteryFlag;
-        public byte BatteryLifePercent;
-        public byte SystemStatusFlag;
-        public uint BatteryLifeTime;
-        public uint BatteryFullLifeTime;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct LASTINPUTINFO

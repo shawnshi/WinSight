@@ -14,7 +14,11 @@ internal static class MediaImage
         double factor = Math.Sqrt(maxPatches * 256.0 / ((double)source.Width * source.Height));
         int height = (int)Math.Floor(factor * source.Height / 48) * 48;
         int width = (int)Math.Floor(factor * source.Width / 48) * 48;
-        if (height == 0 && width == 0) throw new InvalidDataException("Image target has zero area.");
+        if (height == 0 && width == 0)
+        {
+            height = 48;
+            width = 48;
+        }
         int maxSide = softTokens * 48;
         if (height == 0)
         {

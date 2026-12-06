@@ -1,9 +1,11 @@
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.Graphics;
 using Windows.System;
+using Windows.UI;
 using WinRT.Interop;
 using WinSight.App.Services;
 using WinSight.App.ViewModels;
@@ -22,6 +24,7 @@ public sealed partial class MainWindow : Window
     private readonly AppWindow appWindow;
     private readonly SearchLayoutStore? layoutStore;
     private readonly Dictionary<string, Page> cachedPages = new(StringComparer.Ordinal);
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer statusPollTimer;
     private bool isExiting;
 
     public IntPtr WindowHandle => windowHandle;
@@ -53,16 +56,38 @@ public sealed partial class MainWindow : Window
             titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
         }
 
+        ViewModel.SetThemeAnchor(RootGrid);
+        RootGrid.ActualThemeChanged += (_, _) =>
+        {
+            ApplyTitleBarColors(RootGrid.ActualTheme);
+            ViewModel.RefreshThemeBrushes();
+        };
+        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarInsets();
+        UpdateTitleBarInsets();
+
         RestoreWindowPlacement();
         appWindow.Closing += OnAppWindowClosing;
 
         backend.SettingsSaved += saved =>
         {
             this.settings = saved;
-            DispatcherQueue.TryEnqueue(() => ApplyTheme(saved.Theme));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                ApplyTheme(saved.Theme);
+                _ = ViewModel.InitializeAsync();
+            });
         };
 
         ApplyTheme(this.settings.Theme);
+
+        statusPollTimer = DispatcherQueue.CreateTimer();
+        statusPollTimer.Interval = TimeSpan.FromSeconds(3);
+        statusPollTimer.Tick += (_, _) =>
+        {
+            if (!isExiting && appWindow.IsVisible)
+                _ = ViewModel.RefreshStatusAsync();
+        };
+        statusPollTimer.Start();
 
         // Navigate to search page initially
         NavigateTo("search");
@@ -176,6 +201,7 @@ public sealed partial class MainWindow : Window
 
     public void Quit()
     {
+        statusPollTimer.Stop();
         SaveWindowPlacement();
         isExiting = true;
         Close();
@@ -197,6 +223,43 @@ public sealed partial class MainWindow : Window
                 "Dark" => ElementTheme.Dark,
                 _ => ElementTheme.Default
             };
+            ApplyTitleBarColors(root.ActualTheme);
+            ViewModel.RefreshThemeBrushes();
+        }
+    }
+
+    private void UpdateTitleBarInsets()
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+        double scale = RootGrid.XamlRoot?.RasterizationScale is > 0 ? RootGrid.XamlRoot.RasterizationScale : 1.0;
+        double rightPad = Math.Max(16, appWindow.TitleBar.RightInset / scale);
+        double leftPad = Math.Max(16, appWindow.TitleBar.LeftInset / scale);
+        AppTitleBar.Padding = new Thickness(leftPad, 0, rightPad, 0);
+    }
+
+    private void ApplyTitleBarColors(ElementTheme theme)
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+        var titleBar = appWindow.TitleBar;
+        bool dark = theme == ElementTheme.Dark
+            || (theme == ElementTheme.Default && Application.Current?.RequestedTheme == ApplicationTheme.Dark);
+        if (dark)
+        {
+            titleBar.ButtonForegroundColor = Color.FromArgb(255, 240, 242, 245);
+            titleBar.ButtonHoverForegroundColor = Color.FromArgb(255, 255, 255, 255);
+            titleBar.ButtonHoverBackgroundColor = Color.FromArgb(24, 255, 255, 255);
+            titleBar.ButtonPressedForegroundColor = Color.FromArgb(255, 220, 224, 230);
+            titleBar.ButtonPressedBackgroundColor = Color.FromArgb(16, 255, 255, 255);
+            titleBar.ButtonInactiveForegroundColor = Color.FromArgb(160, 200, 205, 212);
+        }
+        else
+        {
+            titleBar.ButtonForegroundColor = Color.FromArgb(255, 26, 35, 44);
+            titleBar.ButtonHoverForegroundColor = Color.FromArgb(255, 0, 0, 0);
+            titleBar.ButtonHoverBackgroundColor = Color.FromArgb(18, 0, 0, 0);
+            titleBar.ButtonPressedForegroundColor = Color.FromArgb(255, 50, 60, 70);
+            titleBar.ButtonPressedBackgroundColor = Color.FromArgb(30, 0, 0, 0);
+            titleBar.ButtonInactiveForegroundColor = Color.FromArgb(160, 90, 100, 112);
         }
     }
 
@@ -216,14 +279,6 @@ public sealed partial class MainWindow : Window
         args.Handled = true;
     }
 
-    private void OnNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
-    {
-        if (args.InvokedItemContainer?.Tag is string tag)
-        {
-            NavigateTo(tag);
-        }
-    }
-
     private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItemContainer?.Tag is string tag)
@@ -231,6 +286,8 @@ public sealed partial class MainWindow : Window
             NavigateTo(tag);
         }
     }
+
+    private void OnAddFoldersQuickClick(object sender, RoutedEventArgs e) => NavigateTo("folders");
 
     public void NavigateTo(string tag, string? initialQuery = null, string? initialKind = null)
     {
@@ -240,9 +297,9 @@ public sealed partial class MainWindow : Window
         {
             page = tag switch
             {
-                "search" => new SearchPage(backend, settings, dataDirectory),
+                "search" => new SearchPage(backend, settings, dataDirectory, layoutStore),
                 "folders" => CreateFoldersPage(),
-                "storage" => new StorageModelPage(backend, settings),
+                "storage" => new StorageModelPage(backend, settings, windowHandle),
                 "mcp" => new McpConsolePage(backend),
                 "settings" => new SettingsPage(backend, settings, hotkeyService, ApplyTheme, dataDirectory, () => NavigateTo("mcp")),
                 _ => null

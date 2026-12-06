@@ -35,7 +35,7 @@ internal sealed class BackendFixture : IAsyncDisposable
         string host = InstallHost(mode:mode,native:native);
         if (fallback) File.Copy(host,Path.Combine(Path.GetDirectoryName(host)!,"WinSight.InferenceHost.exe"));
         // Runtimeconfig names follow the real apphost binary's embedded DLL name. Keep CompositeHost files alongside renamed exe.
-        Settings = new AppSettings { SetUp = setup, BackgroundIndexingEnabled = backgroundSetting, Folders = [Input], ProcessorOnly = false, Accelerator = "cpu", CodeFolders = [Input],
+        Settings = new AppSettings { SetUp = setup, BackgroundIndexingEnabled = backgroundSetting, DeferComplexParse = false, Folders = [Input], ProcessorOnly = false, Accelerator = "cpu", CodeFolders = [Input],
             InferenceExecutable = fallback ? null : hostEnabled ? host : Path.Combine(App,"missing.exe"), ModelDirectory = Models, ManifestPath = Manifest };
         File.WriteAllText(Path.Combine(Data,"settings.json"), JsonSerializer.Serialize(Settings,new JsonSerializerOptions { PropertyNamingPolicy=JsonNamingPolicy.CamelCase }));
         Backend = await DesktopBackend.CreateAsync(new DesktopOptions(Data,App,backgroundHost));

@@ -5,19 +5,40 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage;
 using Windows.Storage.FileProperties;
 using Windows.Storage.Streams;
+using WinSight.App.Services;
 using WinSight.Core;
 
 namespace WinSight.App.ViewModels;
 
-public sealed class SearchItemViewModel : INotifyPropertyChanged
+public sealed class SearchItemViewModel : ObservableObject
 {
     private static readonly Windows.UI.ViewManagement.AccessibilitySettings Accessibility = new();
+    private static readonly Windows.UI.ViewManagement.UISettings UiSettings = new();
     private static readonly SemaphoreSlim ThumbnailGate = new(3);
+    private FrameworkElement? themeAnchor;
     private ImageSource? thumbnail;
     private bool thumbnailRequested;
     private CancellationTokenSource? thumbnailCts;
+    private string? highlightQuery;
 
-    public event PropertyChangedEventHandler? PropertyChanged;
+    public string? HighlightQuery
+    {
+        get => highlightQuery;
+        internal set => SetProperty(ref highlightQuery, value);
+    }
+
+    public void AttachThemeAnchor(FrameworkElement? anchor)
+    {
+        if (ReferenceEquals(themeAnchor, anchor)) return;
+        themeAnchor = anchor;
+        RefreshThemeBrushes();
+    }
+
+    public void RefreshThemeBrushes()
+    {
+        OnPropertyChanged(nameof(IconForegroundBrush));
+        OnPropertyChanged(nameof(IconBackgroundBrush));
+    }
 
 
     public SearchHit Hit { get; }
@@ -192,9 +213,9 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
         private set
         {
             thumbnail = value;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ThumbnailSource)));
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ThumbnailVisibility)));
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(BadgeVisibility)));
+            OnPropertyChanged(nameof(ThumbnailSource));
+            OnPropertyChanged(nameof(ThumbnailVisibility));
+            OnPropertyChanged(nameof(BadgeVisibility));
         }
     }
 
@@ -277,9 +298,22 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
                 if (normalized.StartsWith(normProfile, StringComparison.OrdinalIgnoreCase))
                     return "~" + normalized[normProfile.Length..];
             }
-            if (normalized.StartsWith("D:/OneDrive/", StringComparison.OrdinalIgnoreCase))
-                return "~/OneDrive/" + normalized["D:/OneDrive/".Length..];
             return normalized;
+        }
+    }
+
+    public string RowSubtitleCompact
+    {
+        get
+        {
+            var folder = ParentFolderLabel;
+            if (!string.IsNullOrWhiteSpace(Excerpt))
+            {
+                var single = Excerpt.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim();
+                if (single.Length > 48) single = single[..46] + "…";
+                return string.IsNullOrEmpty(folder) ? single : $"{folder} · {single}";
+            }
+            return string.IsNullOrEmpty(folder) ? FriendlyKindLabel : folder;
         }
     }
 
@@ -559,47 +593,53 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
         }
     }
 
-    public Microsoft.UI.Xaml.Media.SolidColorBrush IconForegroundBrush
+    private string BadgeTonePrefix
     {
         get
         {
-            Windows.UI.Color color;
-            if (IsFolder)
+            if (IsFolder) return "Media";
+            var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
+            return ext switch
             {
-                color = Windows.UI.Color.FromArgb(255, 227, 160, 8); // Warm Windows Folder Amber
-            }
-            else
-            {
-                var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
-                color = ext switch
+                "pdf" => "Pdf",
+                "xlsx" or "xls" or "csv" or "tsv" => "Excel",
+                "pptx" or "ppt" => "Ppt",
+                "docx" or "doc" or "rtf" or "odt" => "Word",
+                _ => Kind.ToLowerInvariant() switch
                 {
-                    "pdf" => Windows.UI.Color.FromArgb(255, 217, 48, 37),                         // PDF Crimson
-                    "xlsx" or "xls" or "csv" or "tsv" => Windows.UI.Color.FromArgb(255, 24, 128, 56), // Excel Emerald
-                    "pptx" or "ppt" => Windows.UI.Color.FromArgb(255, 227, 116, 0),               // PPT Amber Orange
-                    "docx" or "doc" or "rtf" or "odt" => Windows.UI.Color.FromArgb(255, 26, 115, 232), // Word Cobalt Blue
-                    _ => Kind.ToLowerInvariant() switch
-                    {
-                        "code" => Windows.UI.Color.FromArgb(255, 124, 58, 237),                   // Code Violet
-                        "picture" or "image" or "screenshot" => Windows.UI.Color.FromArgb(255, 0, 137, 123), // Image Teal
-                        "video" or "audio" => Windows.UI.Color.FromArgb(255, 219, 39, 119),       // Media Rose
-                        _ => Windows.UI.Color.FromArgb(255, 26, 115, 232)
-                    }
-                };
-            }
-            // High-contrast themes own every color: use the system foreground instead of the brand palette.
-            if (Accessibility.HighContrast)
-                color = new Windows.UI.ViewManagement.UISettings().GetColorValue(Windows.UI.ViewManagement.UIColorType.Foreground);
-            return new Microsoft.UI.Xaml.Media.SolidColorBrush(color);
+                    "code" => "Code",
+                    "picture" or "image" or "screenshot" => "Image",
+                    "video" or "audio" => "Media",
+                    "pdf" => "Pdf",
+                    _ => "Word"
+                }
+            };
         }
     }
 
-    public Microsoft.UI.Xaml.Media.SolidColorBrush IconBackgroundBrush
+    public Brush IconForegroundBrush
     {
         get
         {
-            if (Accessibility.HighContrast) return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
-            var fg = IconForegroundBrush.Color;
-            return new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(28, fg.R, fg.G, fg.B));
+            if (Accessibility.HighContrast)
+                return new SolidColorBrush(UiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Foreground));
+            var key = $"WsBadge{BadgeTonePrefix}FgBrush";
+            if (TextHighlightHelper.TryGetResourceBrush(themeAnchor, key, out var themed))
+                return themed;
+            return new SolidColorBrush(Windows.UI.Color.FromArgb(255, 29, 78, 216));
+        }
+    }
+
+    public Brush IconBackgroundBrush
+    {
+        get
+        {
+            if (Accessibility.HighContrast)
+                return new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
+            var key = $"WsBadge{BadgeTonePrefix}BgBrush";
+            if (TextHighlightHelper.TryGetResourceBrush(themeAnchor, key, out var themed))
+                return themed;
+            return new SolidColorBrush(Windows.UI.Color.FromArgb(24, 37, 99, 235));
         }
     }
 
@@ -633,7 +673,7 @@ public sealed class SearchItemViewModel : INotifyPropertyChanged
             if (groupExpanded == value) return;
             groupExpanded = value;
             foreach (var name in new[] { nameof(GroupExpanded), nameof(GroupToggleText), nameof(GroupToggleGlyph), nameof(ListAutomationName) })
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+                OnPropertyChanged(name);
         }
     }
 

@@ -19,7 +19,7 @@ public sealed class ClientConfigAssistant
     public const string ServerKey = "winsight";
 
     public async Task<ClientConfigPlan> PreviewAsync(string configPath, string bridgePath, ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default,
-        string? indexPath = null, string? dataDirectory = null)
+        string? indexPath = null, string? dataDirectory = null, bool replaceExisting = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(configPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(bridgePath);
@@ -62,21 +62,40 @@ public sealed class ClientConfigAssistant
             return new ClientConfigPlan(full, true, false, false, "One entry will be added; existing entries are preserved.",
                 new[] { Entry(transport, bridge, httpPort, expectedArgs) });
 
-        var command = existing["command"]?.GetValue<string>();
+        static string? TryString(JsonNode? node) =>
+            node is JsonValue v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null;
+
+        if (transport == ClientTransport.Http)
+        {
+            var expectedUrl = "http://127.0.0.1:" + httpPort + "/mcp/";
+            var existingUrl = TryString(existing["url"]);
+            var existingHeaders = existing["headers"] as JsonObject;
+            var existingAuth = TryString(existingHeaders?["Authorization"]);
+            if (string.Equals(existingUrl, expectedUrl, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(existingAuth, "Bearer ${WINSIGHT_MCP_TOKEN}", StringComparison.Ordinal))
+                return new ClientConfigPlan(full, true, true, false, "Already connected with this HTTP endpoint; nothing to change.", Array.Empty<string>());
+            if (replaceExisting)
+                return new ClientConfigPlan(full, true, false, false, "Existing entry will be replaced.", new[] { Entry(transport, bridge, httpPort, expectedArgs) });
+            return Blocked(full, true, "mcpServers." + ServerKey + " already points somewhere else (" + (existingUrl ?? TryString(existing["command"]) ?? "unknown") + "); it will not be overwritten without an explicit decision.");
+        }
+
+        var command = TryString(existing["command"]);
         var args = existing["args"] as JsonArray;
         var sameCommand = string.Equals(command, bridge, StringComparison.OrdinalIgnoreCase);
         var sameArgs = args is not null && args.Count == expectedArgs.Length
-            && Enumerable.Range(0, expectedArgs.Length).All(i => string.Equals(args[i]?.GetValue<string>(), expectedArgs[i], StringComparison.Ordinal));
+            && Enumerable.Range(0, expectedArgs.Length).All(i => string.Equals(TryString(args[i]), expectedArgs[i], StringComparison.Ordinal));
         if (sameCommand && sameArgs)
             return new ClientConfigPlan(full, true, true, false, "Already connected with this bridge; nothing to change.", Array.Empty<string>());
-        return Blocked(full, true, "mcpServers." + ServerKey + " already points somewhere else (" + (command ?? "no command") + "); it will not be overwritten without an explicit decision.");
+        if (replaceExisting)
+            return new ClientConfigPlan(full, true, false, false, "Existing entry will be replaced.", new[] { Entry(transport, bridge, httpPort, expectedArgs) });
+        return Blocked(full, true, "mcpServers." + ServerKey + " already points somewhere else (" + (command ?? TryString(existing["url"]) ?? "no command") + "); it will not be overwritten without an explicit decision.");
     }
 
     public async Task<ClientConfigPlan> ApplyAsync(string configPath, string bridgePath, bool replaceExisting = false,
         ClientTransport transport = ClientTransport.Stdio, int httpPort = 0, CancellationToken cancellationToken = default,
         string? indexPath = null, string? dataDirectory = null)
     {
-        var plan = await PreviewAsync(configPath, bridgePath, transport, httpPort, cancellationToken, indexPath, dataDirectory).ConfigureAwait(false);
+        var plan = await PreviewAsync(configPath, bridgePath, transport, httpPort, cancellationToken, indexPath, dataDirectory, replaceExisting).ConfigureAwait(false);
         if (plan.Blocked || plan.AlreadyConnected) return plan;
         var full = plan.Path;
         var bridge = System.IO.Path.GetFullPath(bridgePath);
@@ -117,7 +136,7 @@ public sealed class ClientConfigAssistant
         string? backup = null;
         if (File.Exists(full))
         {
-            backup = full + ".winsight-backup-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            backup = full + ".winsight-backup-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") + "-" + Guid.NewGuid().ToString("N")[..8];
             File.Copy(full, backup, overwrite: false);
         }
         var temporary = full + ".winsight-tmp-" + Guid.NewGuid().ToString("N");

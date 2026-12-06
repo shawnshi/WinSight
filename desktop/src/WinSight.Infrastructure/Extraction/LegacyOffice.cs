@@ -257,14 +257,18 @@ internal static class WordBinary
         var codepage = LegacyOffice.Windows1252();
         var text = new StringBuilder();
         var fieldCode = new Stack<bool>();
+        int prevCpEnd = 0;
+        long totalScannedChars = 0;
         for (var piece = 0; piece < pieces; piece++)
         {
             token.ThrowIfCancellationRequested();
             var cpStart = BitConverter.ToInt32(table, plc + piece * 4);
             var cpEnd = BitConverter.ToInt32(table, plc + (piece + 1) * 4);
             if (cpStart < 0 || cpEnd < 0) throw new InvalidDataException("Negative character position in Word piece table.");
+            if (cpStart < prevCpEnd) throw new InvalidDataException("Non-monotone character position in Word piece table.");
             if (cpStart >= ccpText) break;
             cpEnd = Math.Min(cpEnd, ccpText);
+            prevCpEnd = cpEnd;
             if (cpEnd <= cpStart) continue;
             var pcd = plc + (pieces + 1) * 4 + piece * 8;
             if (pcd + 8 > plc + plcLength) throw new InvalidDataException("Piece descriptor lies outside the piece table.");
@@ -275,12 +279,14 @@ internal static class WordBinary
             long bytes = compressed ? charCount : charCount * 2L;
             if (offset < 0 || bytes < 0 || offset > word.Length || bytes > word.Length - offset || charCount > int.MaxValue / 2)
                 throw new InvalidDataException("Text piece lies outside the document stream.");
+            totalScannedChars += charCount;
+            if (totalScannedChars > LegacyOffice.MaxTextCharacters * 4L) break;
             var characters = (int)charCount;
             var chunk = compressed ? codepage.GetString(word, (int)offset, characters) : Encoding.Unicode.GetString(word, (int)offset, characters * 2);
             Append(text, chunk, fieldCode);
             if (text.Length > LegacyOffice.MaxTextCharacters * 2) break;
         }
-        LegacyOffice.Finish(text, text.Length > LegacyOffice.MaxTextCharacters * 2, "doc", out var result);
+        LegacyOffice.Finish(text, text.Length > LegacyOffice.MaxTextCharacters * 2 || totalScannedChars > LegacyOffice.MaxTextCharacters * 4L, "doc", out var result);
         return result;
     }
 
@@ -290,7 +296,10 @@ internal static class WordBinary
         {
             switch (c)
             {
-                case '\u0013': fieldCode.Push(true); break;                       // field begin: instruction text follows
+                case '\u0013':
+                    if (fieldCode.Count >= 256) throw new InvalidDataException("Word field nesting exceeds 256 levels.");
+                    fieldCode.Push(true);
+                    break; // field begin: instruction text follows
                 case '\u0014': if (fieldCode.Count > 0) { fieldCode.Pop(); fieldCode.Push(false); } break; // separator: result follows
                 case '\u0015': if (fieldCode.Count > 0) fieldCode.Pop(); break;
                 default:

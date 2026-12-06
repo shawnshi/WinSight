@@ -104,7 +104,8 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         ResourceBudgetController? budgetController = null,
         Func<CancellationToken, Task>? releaseCaches = null,
         IIndexRepository? codeRepository = null,
-        Func<bool>? canUpgradeMediaSampling = null)
+        Func<bool>? canUpgradeMediaSampling = null,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>, bool, IReadOnlyDictionary<string, IndexTask>, CancellationToken, Task>? indexPathsWithTasks = null)
     {
         this.settings = settings;
         this.index = index;
@@ -126,19 +127,23 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                 AuthorizedRoots = settings.Folders,
                 ExcludedRoots = docExcluded,
                 SkipExtensions = skipExtensions,
-                CanUpgradeMediaSampling = canUpgradeMediaSampling
+                CanUpgradeMediaSampling = canUpgradeMediaSampling,
+                IndexPathsWithTasks = indexPathsWithTasks
             }
             : null);
         this.codeQueue = codeRepository != null
             ? new IncrementalIndexQueue(codeRepository, indexPaths, onError, reconcileInterval: effectiveReconcile)
             {
                 AuthorizedRoots = settings.CodeFolders,
-                ExcludedRoots = codeExcluded
+                ExcludedRoots = codeExcluded,
+                IndexPathsWithTasks = indexPathsWithTasks
             }
             : null;
         if (hostSignals != null)
         {
             this.hostSignals = hostSignals;
+            if (isOnAcPower is null)
+                this.isOnAcPower = () => this.hostSignals.GetPowerInfo().IsAcPower;
         }
         else if (isOnAcPower != null)
         {
@@ -215,20 +220,21 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         Signal();
     }
 
-    private (bool IsCode, string Root)? MatchScope(string fullPath)
+    private (string? DocRoot, string? CodeRoot) MatchScopes(string fullPath)
     {
-        (bool IsCode, string Root, int Length)? best = null;
+        string? docRoot = null;
         foreach (var f in settings.Folders)
         {
-            if (DesktopBackend.IsUnder(fullPath, f) && (best is null || f.Length > best.Value.Length))
-                best = (false, f, f.Length);
+            if (DesktopBackend.IsUnder(fullPath, f) && (docRoot is null || f.Length > docRoot.Length))
+                docRoot = f;
         }
+        string? codeRoot = null;
         foreach (var f in settings.CodeFolders)
         {
-            if (DesktopBackend.IsUnder(fullPath, f) && (best is null || f.Length > best.Value.Length || (f.Length == best.Value.Length && !best.Value.IsCode)))
-                best = (true, f, f.Length);
+            if (DesktopBackend.IsUnder(fullPath, f) && (codeRoot is null || f.Length > codeRoot.Length))
+                codeRoot = f;
         }
-        return best is { } match ? (match.IsCode, match.Root) : null;
+        return (docRoot, codeRoot);
     }
 
     private void TrackInflight(Func<Task> start)
@@ -269,26 +275,42 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
 
     private async Task PumpWatcherEventsAsync()
     {
+        var drained = new List<WatcherDispatch>(128);
+        var perQueue = new Dictionary<IncrementalIndexQueue, List<(string Path, string Root, bool Code, WatcherChangeTypes ChangeType, string? OldPath)>>();
         try
         {
-            await foreach (var item in watcherEvents.Reader.ReadAllAsync(stop.Token).ConfigureAwait(false))
+            while (await watcherEvents.Reader.WaitToReadAsync(stop.Token).ConfigureAwait(false))
             {
-                await EnqueueEventSafelyAsync(item.TargetQueue, item.Path, item.Root, item.IsCode, item.ChangeType, item.OldPath).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            onError(error);
-        }
-    }
+                drained.Clear();
+                while (drained.Count < 128 && watcherEvents.Reader.TryRead(out var item))
+                    drained.Add(item);
+                if (drained.Count == 0) continue;
 
-    private async Task EnqueueEventSafelyAsync(IncrementalIndexQueue targetQueue, string path, string root, bool isCode, WatcherChangeTypes changeType, string? oldPath)
-    {
-        try
-        {
-            await targetQueue.EnqueueEventAsync(path, root, isCode, changeType, oldPath, stop.Token).ConfigureAwait(false);
-            Signal();
+                perQueue.Clear();
+                foreach (var item in drained)
+                {
+                    if (!perQueue.TryGetValue(item.TargetQueue, out var list))
+                    {
+                        list = [];
+                        perQueue[item.TargetQueue] = list;
+                    }
+                    list.Add((item.Path, item.Root, item.IsCode, item.ChangeType, item.OldPath));
+                }
+
+                foreach (var (targetQueue, batch) in perQueue)
+                {
+                    try
+                    {
+                        await targetQueue.EnqueueEventsBatchAsync(batch, stop.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                    catch (Exception error)
+                    {
+                        onError(error);
+                    }
+                }
+                Signal();
+            }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception error)
@@ -308,42 +330,64 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         {
             if (args is RenamedEventArgs renIgnored && !ignoredRoots.Any(root => DesktopBackend.IsUnder(renIgnored.OldFullPath, root)))
             {
-                if (MatchScope(renIgnored.OldFullPath) is { } oldScope)
+                var (oldDocRoot, oldCodeRoot) = MatchScopes(renIgnored.OldFullPath);
+                if (oldDocRoot != null)
                 {
-                    var oldQueue = oldScope.IsCode ? codeQueue : queue;
-                    if (oldQueue != null)
-                        DispatchWatcherEvent(oldQueue, renIgnored.OldFullPath, oldScope.Root, oldScope.IsCode, WatcherChangeTypes.Deleted, null);
+                    if (queue != null)
+                        DispatchWatcherEvent(queue, renIgnored.OldFullPath, oldDocRoot, false, WatcherChangeTypes.Deleted, null);
                     else
                         Signal();
                 }
-                else
+                if (oldCodeRoot != null)
                 {
-                    Signal();
+                    if (codeQueue != null)
+                        DispatchWatcherEvent(codeQueue, renIgnored.OldFullPath, oldCodeRoot, true, WatcherChangeTypes.Deleted, null);
+                    else
+                        Signal();
                 }
+                if (oldDocRoot == null && oldCodeRoot == null)
+                    Signal();
             }
             return;
         }
 
-        var newScope = MatchScope(args.FullPath);
+        var (docRoot, codeRoot) = MatchScopes(args.FullPath);
         if (args is RenamedEventArgs ren)
         {
-            var oldScope = MatchScope(ren.OldFullPath);
-            if (oldScope is { } o && newScope is { } n && o.IsCode != n.IsCode)
+            var (oldDocRoot, oldCodeRoot) = MatchScopes(ren.OldFullPath);
+            void DispatchRenameForDomain(IncrementalIndexQueue? targetQueue, bool isCode, string? oldRoot, string? newRoot)
             {
-                var oldQueue = o.IsCode ? codeQueue : queue;
-                if (oldQueue != null) DispatchWatcherEvent(oldQueue, ren.OldFullPath, o.Root, o.IsCode, WatcherChangeTypes.Deleted, null);
-                var newQueue = n.IsCode ? codeQueue : queue;
-                if (newQueue != null) DispatchWatcherEvent(newQueue, args.FullPath, n.Root, n.IsCode, WatcherChangeTypes.Created, null);
-                return;
+                if (oldRoot == null && newRoot == null) return;
+                if (targetQueue == null) { Signal(); return; }
+                if (oldRoot != null && newRoot != null)
+                    DispatchWatcherEvent(targetQueue, args.FullPath, newRoot, isCode, WatcherChangeTypes.Renamed, ren.OldFullPath);
+                else if (oldRoot != null)
+                    DispatchWatcherEvent(targetQueue, ren.OldFullPath, oldRoot, isCode, WatcherChangeTypes.Deleted, null);
+                else
+                    DispatchWatcherEvent(targetQueue, args.FullPath, newRoot!, isCode, WatcherChangeTypes.Created, null);
             }
+            DispatchRenameForDomain(queue, false, oldDocRoot, docRoot);
+            DispatchRenameForDomain(codeQueue, true, oldCodeRoot, codeRoot);
+            return;
         }
 
-        bool isCode = newScope?.IsCode ?? false;
-        var targetQueue = isCode ? codeQueue : queue;
-        if (targetQueue != null)
+        if (docRoot != null || codeRoot != null)
         {
-            var root = newScope?.Root ?? Path.GetDirectoryName(args.FullPath) ?? args.FullPath;
-            DispatchWatcherEvent(targetQueue, args.FullPath, root, isCode, args.ChangeType, (args as RenamedEventArgs)?.OldFullPath);
+            if (docRoot != null)
+            {
+                if (queue != null) DispatchWatcherEvent(queue, args.FullPath, docRoot, false, args.ChangeType, null);
+                else Signal();
+            }
+            if (codeRoot != null)
+            {
+                if (codeQueue != null) DispatchWatcherEvent(codeQueue, args.FullPath, codeRoot, true, args.ChangeType, null);
+                else Signal();
+            }
+        }
+        else if (queue != null)
+        {
+            var root = Path.GetDirectoryName(args.FullPath) ?? args.FullPath;
+            DispatchWatcherEvent(queue, args.FullPath, root, false, args.ChangeType, null);
         }
         else
         {
@@ -526,8 +570,9 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                                     var budgets = budgetController.ComputeBudgets();
                                     var newFileBudget = budgets.FirstOrDefault(b => b.Class == "NewFileIndex");
                                     bool memoryConstrained = newFileBudget is not null && newFileBudget.State.EndsWith(":memory", StringComparison.Ordinal);
-                                    int limit = memoryConstrained ? 8 : 256;
-                                    int batchSize = memoryConstrained ? 4 : 32;
+                                    int extractConcurrency = Math.Max(1, newFileBudget?.ExtractConcurrency ?? 1);
+                                    int limit = memoryConstrained ? Math.Min(8, extractConcurrency * 8) : 512;
+                                    int batchSize = memoryConstrained ? Math.Min(4, extractConcurrency * 4) : 128;
 
                                     var processed = await activeQueue.ProcessReadyTasksAsync(limit, policyStop.Token, batchSize: batchSize).ConfigureAwait(false);
                                     var remaining = await activeQueue.GetTaskCountsAsync(policyStop.Token).ConfigureAwait(false);

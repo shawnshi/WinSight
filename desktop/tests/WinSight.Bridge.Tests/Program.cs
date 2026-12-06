@@ -232,6 +232,20 @@ try
         using var reply = await http.SendAsync(foreign);
         Check("http refuses a foreign origin", (int)reply.StatusCode == 403, ((int)reply.StatusCode).ToString());
     }
+    using (var fileOrigin = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+    {
+        fileOrigin.Headers.Add("Authorization", "Bearer " + token);
+        fileOrigin.Headers.Add("Origin", "file://127.0.0.1");
+        using var reply = await http.SendAsync(fileOrigin);
+        Check("INV-B12 http refuses non-http(s) loopback origin", (int)reply.StatusCode == 403, ((int)reply.StatusCode).ToString());
+    }
+    using (var httpsLocalOrigin = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+    {
+        httpsLocalOrigin.Headers.Add("Authorization", "Bearer " + token);
+        httpsLocalOrigin.Headers.Add("Origin", "https://127.0.0.1");
+        using var reply = await http.SendAsync(httpsLocalOrigin);
+        Check("INV-B12 http accepts https://127.0.0.1 origin", (int)reply.StatusCode == 200, ((int)reply.StatusCode).ToString());
+    }
     using (var authorized = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
     {
         authorized.Headers.Add("Authorization", "Bearer " + token);
@@ -433,6 +447,17 @@ await using (var p3Bridge = new StdioBridge(bridge, database, explicitStdio: tru
     Check("PHASE3-BRIDGE-NULL-ID-AND-BAD-CANCEL",
         Code(followStatus) is null && p3Bridge.Output.Count == outBefore + 1,
         $"outputCount={p3Bridge.Output.Count}, before={outBefore}");
+
+    // INV-B11: Invalid jsonrpc version and non-scalar array/bool request IDs must return -32600
+    var badProto = await Exchange(bridge, database, JsonSerializer.Serialize(new { jsonrpc = "1.0", id = 201, method = "get_index_status" }));
+    Check("INV-B11-BAD-JSONRPC-VERSION", badProto is not null && badProto.Contains("-32600", StringComparison.Ordinal), badProto ?? "null");
+    var arrId = await Exchange(bridge, database, "{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"tools/list\"}");
+    Check("INV-B11-NON-SCALAR-ARRAY-ID", arrId is not null && arrId.Contains("-32600", StringComparison.Ordinal), arrId ?? "null");
+
+    // INV-B03: Mismatched expectedVersion triggers stale_reference after referencing file in session search
+    await p3Bridge.Tool("search_files", new { query = corpus[0].Query, topK = 3 });
+    var staleReply = await p3Bridge.Tool("read_file_context", new { path = Path.Combine(docs, corpus[0].Name), startLine = 1, lineCount = 5, expectedVersion = "0.0" });
+    Check("INV-B03-STALE-VERSION", Code(staleReply) == "stale_reference", staleReply.GetRawText());
 }
 
 var failed = checks.Count(c => !c.Pass);

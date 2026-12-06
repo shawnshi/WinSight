@@ -7,12 +7,14 @@ internal static class PowerSource
 {
     internal static bool IsOnAcPower()
     {
-        if (!GetSystemPowerStatus(out var status)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read system power status.");
+        if (!TryGetSystemPowerStatus(out var status)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read system power status.");
         return status.AcLineStatus == 1;
     }
 
+    internal static bool TryGetSystemPowerStatus(out SystemPowerStatus status) => GetSystemPowerStatus(out status);
+
     [StructLayout(LayoutKind.Sequential)]
-    private struct SystemPowerStatus
+    internal struct SystemPowerStatus
     {
         public byte AcLineStatus;
         public byte BatteryFlag;

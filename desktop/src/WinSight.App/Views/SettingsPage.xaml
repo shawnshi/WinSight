@@ -7,25 +7,32 @@
     mc:Ignorable="d">
 
     <ScrollViewer Padding="24,16,24,24">
-        <StackPanel Spacing="20" MaxWidth="{StaticResource WsPageMaxWidth}" HorizontalAlignment="Left">
-            <!-- Header + Live Auto-Save Status -->
+        <StackPanel Spacing="20" MaxWidth="{StaticResource WsPageMaxWidth}" HorizontalAlignment="Stretch">
+            <!-- Header + Single Auto-Save Feedback Pill -->
             <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
                 <StackPanel Spacing="4">
                     <TextBlock Text="系统设置" Style="{ThemeResource TitleTextBlockStyle}"/>
-                    <TextBlock Text="配置全局快捷键、后台索引计划、外观主题与 AI 硬件加速（开关与选择器即改即存）。"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <TextBlock Text="配置全局快捷键、外观主题、后台调度窗口与解析偏好；所有更改均即时自动保存。"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"/>
                 </StackPanel>
-                <TextBlock Text="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
-                           HorizontalAlignment="Right" VerticalAlignment="Center"
-                           Style="{ThemeResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                <Border Grid.Column="1" Style="{StaticResource WsPillBadgeStyle}" VerticalAlignment="Center"
+                        Visibility="{x:Bind BoolToVisibility(ViewModel.HasStatusMessage), Mode=OneWay}">
+                    <TextBlock Text="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
+                               Style="{ThemeResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                </Border>
             </Grid>
 
             <!-- Hotkey Section with Key Recorder -->
             <Border Style="{StaticResource WsCardStyle}">
                 <StackPanel Spacing="12">
-                    <TextBlock Text="全局快捷键" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-                    <TextBlock Text="从 Windows 任何位置呼出快捷搜索栏的全局快捷键（支持点击录制后直接按下组合键）。"
+                    <TextBlock Text="全局呼出快捷键" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                    <TextBlock Text="在任意桌面窗口快速呼出 WinSight 浮窗搜索（录制后自动生效）。"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
 
                     <Grid ColumnSpacing="8">
@@ -42,13 +49,13 @@
                                  VerticalAlignment="Center"/>
 
                         <ToggleButton x:Name="RecordHotkeyButton" Grid.Column="1"
-                                      Content="按下组合键录制"
+                                      Content="录制快捷键"
                                       Checked="OnRecordHotkeyChecked"
                                       Unchecked="OnRecordHotkeyUnchecked"
                                       CornerRadius="6" VerticalAlignment="Center"/>
 
                         <Button Grid.Column="2"
-                                Content="应用快捷键"
+                                Content="应用"
                                 Style="{ThemeResource AccentButtonStyle}"
                                 CornerRadius="6"
                                 Click="OnApplyHotkeyClick"
@@ -63,28 +70,10 @@
                 </StackPanel>
             </Border>
 
-            <!-- Background Indexing & Schedule Section -->
+            <!-- Indexing Schedule & Power Policy -->
             <Border Style="{StaticResource WsCardStyle}">
                 <StackPanel Spacing="16">
-                    <TextBlock Text="索引与计划" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-
-                    <Grid ColumnSpacing="16">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Spacing="2">
-                            <TextBlock Text="后台监听与增量索引" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="自动监听目录变动并在系统空闲时运行防抖增量队列。"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                        </StackPanel>
-                        <ToggleSwitch Grid.Column="1"
-                                      IsOn="{x:Bind ViewModel.BackgroundIndexingEnabled, Mode=TwoWay}"
-                                      Toggled="OnAutoSaveToggled"/>
-                    </Grid>
-
-                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                    <TextBlock Text="索引调度与电源策略" Style="{ThemeResource SubtitleTextBlockStyle}"/>
 
                     <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
@@ -93,16 +82,16 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
                             <TextBlock Text="限制在指定时段内自动索引" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="将重型索引限制在设定的起止时间窗口内运行（24 小时制）。"
+                            <TextBlock Text="仅在设定的起止时间段内运行自动索引（24 小时制），避免打扰专注工作。"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
-                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                         </StackPanel>
                         <ToggleSwitch Grid.Column="1"
                                       IsOn="{x:Bind ViewModel.IndexHoursOn, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
 
-                    <!-- Native WinUI 3 24-Hour TimePickers -->
                     <Grid ColumnSpacing="16" Visibility="{x:Bind BoolToVisibility(ViewModel.IndexHoursOn), Mode=OneWay}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -125,7 +114,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
                             <TextBlock Text="仅在使用交流电源时自动索引" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="使用电池或未知电源时暂停自动索引，断开电源后 30 秒内自动暂停。手动索引仍保持可用。"
+                            <TextBlock Text="使用电池供电时暂停自动更新，节省笔记本续航；手动触发索引不受限制。"
                                        TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -134,15 +123,16 @@
                                       AutomationProperties.AutomationId="AcOnlyIndexingToggle"
                                       AutomationProperties.Name="Automatic indexing on AC power only"
                                       IsOn="{x:Bind ViewModel.ProcessorOnly, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
                 </StackPanel>
             </Border>
 
-            <!-- Appearance & Integration Section -->
+            <!-- Appearance & Desktop Integration -->
             <Border Style="{StaticResource WsCardStyle}">
                 <StackPanel Spacing="16">
-                    <TextBlock Text="外观与系统集成" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                    <TextBlock Text="外观与桌面集成" Style="{ThemeResource SubtitleTextBlockStyle}"/>
 
                     <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
@@ -151,7 +141,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
                             <TextBlock Text="应用主题" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="选择跟随系统、浅色或深色模式。"
+                            <TextBlock Text="选择跟随系统、浅色纸墨或深色模式。"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
@@ -171,13 +161,13 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
                             <TextBlock Text="托盘图标单击行为" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="单击任务栏托盘图标时触发的操作。"
+                            <TextBlock Text="单击系统任务栏右下角图标时打开快捷浮窗或完整主窗口。"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
                         <ComboBox Grid.Column="1" x:Name="TrayClickComboBox" SelectionChanged="OnTrayClickSelectionChanged">
-                            <ComboBoxItem Content="呼出快捷搜索栏" Tag="panel"/>
-                            <ComboBoxItem Content="打开主窗口" Tag="window"/>
+                            <ComboBoxItem Content="呼出快捷搜索浮窗" Tag="panel"/>
+                            <ComboBoxItem Content="打开完整主窗口" Tag="window"/>
                         </ComboBox>
                     </Grid>
 
@@ -190,12 +180,12 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
                             <TextBlock Text="首选代码编辑器" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="打开代码搜索结果时使用的外部编辑器。"
+                            <TextBlock Text="打开 code: 命中的源码文件并定位到指定行时使用的编辑器。"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
                         <ComboBox Grid.Column="1" x:Name="CodeEditorComboBox" SelectionChanged="OnCodeEditorSelectionChanged">
-                            <ComboBoxItem Content="系统默认程序 (记事本)" Tag="default"/>
+                            <ComboBoxItem Content="系统默认程序" Tag="default"/>
                             <ComboBoxItem Content="Visual Studio Code (code)" Tag="vscode"/>
                             <ComboBoxItem Content="Cursor (cursor)" Tag="cursor"/>
                             <ComboBoxItem Content="Windsurf (windsurf)" Tag="windsurf"/>
@@ -212,22 +202,23 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
-                            <TextBlock Text="开机自动启动" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="登录 Windows 时在系统托盘静默启动（仅当前用户启动项）。"
+                            <TextBlock Text="开机静默启动" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="登录 Windows 时自动在系统托盘就绪。"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
                         <ToggleSwitch Grid.Column="1"
                                       IsOn="{x:Bind ViewModel.OpenAtLogin, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
                 </StackPanel>
             </Border>
 
-            <!-- Hardware & Inference Acceleration Section -->
+            <!-- Document Parsing & AI Acceleration Preferences -->
             <Border Style="{StaticResource WsCardStyle}">
                 <StackPanel Spacing="16">
-                    <TextBlock Text="AI 与硬件加速" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                    <TextBlock Text="文档解析与本地加速偏好" Style="{ThemeResource SubtitleTextBlockStyle}"/>
 
                     <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
@@ -235,8 +226,8 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2">
-                            <TextBlock Text="加速设备选择" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="选择首选硬件加速设备。自动模式使用 DirectML GPU 处理批量文本与融合、AMD XDNA 2 NPU（A16W8 X2）加速视觉主干；NPU 模式同时将文本主干切换至 XDNA 2 NPU。"
+                            <TextBlock Text="AI 硬件加速策略" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="自动优先选用本机独立显卡与 NPU 加速检索向量计算，不可用时自动平滑回退至 CPU。"
                                        TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -246,11 +237,11 @@
                                   AutomationProperties.AutomationId="AcceleratorComboBox"
                                   AutomationProperties.Name="Acceleration device"
                                   SelectionChanged="OnAcceleratorSelectionChanged">
-                            <ComboBoxItem Content="自动选择 (优先独立显卡/NPU)" Tag="auto"/>
-                            <ComboBoxItem Content="独立显卡 (Discrete GPU)" Tag="discrete-gpu"/>
-                            <ComboBoxItem Content="神经网络处理器 (NPU)" Tag="npu"/>
-                            <ComboBoxItem Content="显卡 (GPU)" Tag="gpu"/>
-                            <ComboBoxItem Content="处理器 (CPU)" Tag="cpu"/>
+                            <ComboBoxItem Content="自动优选 (推荐)" Tag="auto"/>
+                            <ComboBoxItem Content="优先独立显卡 (Discrete GPU)" Tag="discrete-gpu"/>
+                            <ComboBoxItem Content="优先 NPU 神经网络芯片" Tag="npu"/>
+                            <ComboBoxItem Content="优先任意显卡 (GPU)" Tag="gpu"/>
+                            <ComboBoxItem Content="仅使用处理器 (CPU)" Tag="cpu"/>
                         </ComboBox>
                     </Grid>
 
@@ -262,8 +253,8 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                            <TextBlock Text="索引期间生成页面图像 (PDF / PPTX 栅格化)" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="默认关闭。开启后支持页面级视觉检索与扫描件 OCR，但会增加后台渲染耗时。"
+                            <TextBlock Text="建库时同时生成文档页面缩略图" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="开启后可识别扫描版 PDF/PPTX 页面画面中的文字与视觉内容（OCR），首次建库耗时将相应增加。"
                                        TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -273,6 +264,7 @@
                                       AutomationProperties.AutomationId="PageImagesToggle"
                                       AutomationProperties.Name="Generate page images during indexing"
                                       IsOn="{x:Bind ViewModel.GeneratePageImages, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
 
@@ -284,8 +276,8 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                            <TextBlock Text="允许注册硬件执行提供程序 (Windows ML / Foundry)" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="允许自动发现并注册本机适用的 DirectML、NPU 或 GPU 硬件加速组件。"
+                            <TextBlock Text="自动启用本机 AI 硬件加速驱动" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="允许检测并加载本机 Windows ML 支持的 GPU / NPU 加速组件（可前往“存储与模型”查看设备探测详情）。"
                                        TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -295,12 +287,13 @@
                                       AutomationProperties.AutomationId="InstallExecutionProvidersToggle"
                                       AutomationProperties.Name="Allow Windows ML to install and register execution providers"
                                       IsOn="{x:Bind ViewModel.InstallExecutionProviders, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
                 </StackPanel>
             </Border>
 
-            <!-- Streamlined MCP Entry Card (Links to dedicated MCP Console) -->
+            <!-- Streamlined MCP Quick Entry -->
             <Border Style="{StaticResource WsCardStyle}">
                 <Grid ColumnSpacing="16">
                     <Grid.ColumnDefinitions>
@@ -309,8 +302,8 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Spacing="4">
-                        <TextBlock Text="AI 智能体 MCP 服务集成 (SDK 2.0)" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-                        <TextBlock Text="启用后可通过 MCP 控制台一键导出 Claude / Cursor / VS Code 客户端接入配置。"
+                        <TextBlock Text="MCP 智能体本地服务" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                        <TextBlock Text="开启后可让 Claude、Cursor、VS Code 等智能体直接检索本地知识库。"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextWrapping="Wrap"/>
@@ -319,99 +312,16 @@
                             CornerRadius="6" VerticalAlignment="Center" Click="OnOpenMcpConsoleClick"/>
                     <ToggleSwitch Grid.Column="2" VerticalAlignment="Center"
                                   IsOn="{x:Bind ViewModel.EnableMcpServer, Mode=TwoWay}"
-                                  OnContent="已启用" OffContent="已停用"
+                                  OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                   Toggled="OnAutoSaveToggled"
                                   AutomationProperties.AutomationId="McpServerToggle"/>
                 </Grid>
             </Border>
 
-            <!-- Collapsible Advanced Diagnostics & Maintenance Section -->
-            <Expander Header="高级存储迁移、索引代际与底层驱动诊断" IsExpanded="False" HorizontalAlignment="Stretch">
-                <StackPanel Spacing="16" Margin="0,12,0,0">
-                    <Border Style="{StaticResource WsCardStyle}" Padding="18">
-                        <StackPanel Spacing="10">
-                            <TextBlock Text="模型与计算设备规模" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="{x:Bind ViewModel.ModelsSummary, Mode=OneWay}" TextWrapping="Wrap"
-                                       AutomationProperties.AutomationId="ModelsSummary"/>
-                            <TextBlock Text="{x:Bind ViewModel.VectorScale, Mode=OneWay}" TextWrapping="Wrap"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       AutomationProperties.AutomationId="VectorScaleSummary"/>
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <Button Content="刷新模型状态" CornerRadius="6" Click="OnRefreshModelsClick"
-                                        AutomationProperties.AutomationId="RefreshModelsButton"/>
-                                <Button Content="评估向量规模" CornerRadius="6" Click="OnMeasureVectorsClick"
-                                        AutomationProperties.AutomationId="MeasureVectorsButton"/>
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource WsCardStyle}" Padding="18">
-                        <StackPanel Spacing="10">
-                            <TextBlock Text="索引存储目录迁移" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="将索引安全迁移至新的空目录，校验通过后自动切换路径，原目录保留作为备份。"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                       TextWrapping="Wrap"/>
-                            <TextBox Header="目标目录路径" Text="{x:Bind ViewModel.MigrationTarget, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                     PlaceholderText="D:\WinSightIndex"
-                                     AutomationProperties.AutomationId="MigrationTargetBox"/>
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <Button Content="预检路径" CornerRadius="6" Click="OnInspectMigrationClick"
-                                        AutomationProperties.AutomationId="InspectMigrationButton"/>
-                                <Button Content="开始迁移" CornerRadius="6" Click="OnMigrateIndexClick"
-                                        IsEnabled="{x:Bind ViewModel.CanMigrate, Mode=OneWay}"
-                                        AutomationProperties.AutomationId="MigrateIndexButton"/>
-                            </StackPanel>
-                            <TextBlock Text="{x:Bind ViewModel.MigrationSummary, Mode=OneWay}" TextWrapping="Wrap"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       AutomationProperties.AutomationId="MigrationSummary"/>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource WsCardStyle}" Padding="18">
-                        <StackPanel Spacing="10">
-                            <TextBlock Text="索引代际版本与全量重建" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="{x:Bind ViewModel.RebuildSummary, Mode=OneWay}" TextWrapping="Wrap"
-                                       AutomationProperties.AutomationId="RebuildSummary"/>
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <Button Content="检查代际" CornerRadius="6" Click="OnRefreshRebuildClick"
-                                        AutomationProperties.AutomationId="RefreshRebuildButton"/>
-                                <Button Content="重建索引" CornerRadius="6" Click="OnStartRebuildClick"
-                                        AutomationProperties.AutomationId="StartRebuildButton"/>
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource WsCardStyle}" Padding="18">
-                        <StackPanel Spacing="10">
-                            <TextBlock Text="Windows ML / NPU 与硬件加速探针" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                            <TextBlock Text="{x:Bind ViewModel.NpuSummary, Mode=OneWay}" TextWrapping="Wrap"
-                                       AutomationProperties.AutomationId="NpuSummary"/>
-                            <ItemsControl ItemsSource="{x:Bind ViewModel.NpuDevices, Mode=OneWay}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="x:String">
-                                        <TextBlock Text="{x:Bind}" Style="{ThemeResource CaptionTextBlockStyle}"
-                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                            <TextBlock Text="{x:Bind ViewModel.NpuQualification, Mode=OneWay}" TextWrapping="Wrap"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       AutomationProperties.AutomationId="NpuQualification"/>
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <Button Content="探测硬件与 NPU 宿主" CornerRadius="6" Click="OnProbeNpuClick"
-                                        IsEnabled="{x:Bind ViewModel.CanProbeNpu, Mode=OneWay}"
-                                        AutomationProperties.AutomationId="ProbeNpuButton"/>
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </Expander>
-
-            <!-- About -->
+            <!-- Support Diagnostics & About -->
             <Border Style="{StaticResource WsCardStyle}">
-                <StackPanel Spacing="10">
-                    <TextBlock Text="关于 WinSight" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                <StackPanel Spacing="12">
+                    <TextBlock Text="诊断与关于" Style="{ThemeResource SubtitleTextBlockStyle}"/>
                     <Grid ColumnSpacing="16" RowSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -421,58 +331,62 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
-                        <TextBlock Text="当前版本" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <TextBlock Grid.Row="0" Text="当前版本" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.AppVersion, Mode=OneWay}"
                                    AutomationProperties.AutomationId="AboutVersion" IsTextSelectionEnabled="True"/>
-                        <TextBlock Grid.Row="1" Text="开源主页" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <TextBlock Grid.Row="1" Text="项目主页" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         <HyperlinkButton Grid.Row="1" Grid.Column="1"
                                          Content="{x:Bind ViewModel.RepositoryUrl}"
                                          NavigateUri="{x:Bind ViewModel.RepositoryUrl}"
                                          AutomationProperties.AutomationId="AboutRepositoryLink"
                                          Padding="0"/>
                     </Grid>
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button Content="导出诊断日志包" CornerRadius="6"
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Content="导出脱敏诊断包" CornerRadius="6"
                                 AutomationProperties.AutomationId="ExportDiagnosticsButton"
                                 Click="OnExportDiagnosticsClick"/>
-                        <TextBlock x:Name="DiagnosticsStatus"
+                        <TextBlock x:Name="DiagnosticsStatus" Grid.Column="1"
                                    VerticalAlignment="Center"
                                    AutomationProperties.AutomationId="DiagnosticsStatus"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextWrapping="Wrap"/>
-                    </StackPanel>
-                    <TextBox Header="更新检查源地址 (可选，仅限 https)"
-                             Text="{x:Bind ViewModel.UpdateFeedUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                             PlaceholderText="https://example.org/winsight/update.json"
-                             AutomationProperties.AutomationId="UpdateFeedUrlBox"/>
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button Content="检查更新" CornerRadius="6"
+                    </Grid>
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Content="检查版本更新" CornerRadius="6"
                                 AutomationProperties.AutomationId="CheckForUpdatesButton"
                                 Click="OnCheckForUpdatesClick"/>
-                        <HyperlinkButton x:Name="UpdateLink" Visibility="Collapsed" Content="前往下载页面"
+                        <HyperlinkButton x:Name="UpdateLink" Grid.Column="1" Visibility="Collapsed" Content="前往下载页面"
                                          AutomationProperties.AutomationId="UpdateDownloadLink"/>
-                        <TextBlock x:Name="UpdateStatus"
+                        <TextBlock x:Name="UpdateStatus" Grid.Column="2"
                                    VerticalAlignment="Center"
                                    AutomationProperties.AutomationId="UpdateStatus"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextWrapping="Wrap"/>
-                    </StackPanel>
+                    </Grid>
+
+                    <Expander Header="高级：自定义更新源（企业或离线镜像）" IsExpanded="False" HorizontalAlignment="Stretch">
+                        <TextBox Header="HTTPS 更新清单地址"
+                                 Text="{x:Bind ViewModel.UpdateFeedUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 PlaceholderText="https://example.org/winsight/update.json"
+                                 LostFocus="OnUpdateFeedLostFocus"
+                                 KeyDown="OnUpdateFeedKeyDown"
+                                 AutomationProperties.AutomationId="UpdateFeedUrlBox"/>
+                    </Expander>
                 </StackPanel>
             </Border>
-
-            <!-- Save Button and Feedback (also auto-saves on toggle/combo/time changes) -->
-            <StackPanel Orientation="Horizontal" Spacing="16">
-                <Button Content="保存全部设置"
-                        Style="{ThemeResource AccentButtonStyle}"
-                        CornerRadius="6"
-                        Click="OnSaveSettingsClick"/>
-                <TextBlock Text="{x:Bind ViewModel.StatusMessage, Mode=OneWay}"
-                           VerticalAlignment="Center"
-                           Style="{ThemeResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-            </StackPanel>
         </StackPanel>
     </ScrollViewer>
 </Page>

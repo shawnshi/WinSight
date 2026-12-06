@@ -17,7 +17,7 @@ internal sealed class PipeTransport
     private const int MaxConcurrentConnections = 4;
     private static readonly TimeSpan AuthHandshakeTimeout = TimeSpan.FromSeconds(5);
 
-    internal static async Task<int> RunAsync(string pipeName, string token, Func<string, Task<string?>> dispatch, CancellationToken cancellationToken)
+    internal static async Task<int> RunAsync(string pipeName, string token, Func<string, string, Task<string?>> dispatch, CancellationToken cancellationToken)
     {
         var connectionGate = new SemaphoreSlim(MaxConcurrentConnections, MaxConcurrentConnections);
         var activeClients = new ConcurrentDictionary<long, Task>();
@@ -61,7 +61,8 @@ internal sealed class PipeTransport
             }
             Log("pipe client connected");
             long id = Interlocked.Increment(ref clientSeq);
-            var clientTask = Task.Run(() => HandleClientAsync(server, connectionGate, token, dispatch, cancellationToken), CancellationToken.None);
+            string sessionScope = $"pipe:{id}";
+            var clientTask = Task.Run(() => HandleClientAsync(server, connectionGate, token, line => dispatch(line, sessionScope), cancellationToken), CancellationToken.None);
             activeClients[id] = clientTask;
             _ = clientTask.ContinueWith(_ => activeClients.TryRemove(id, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }

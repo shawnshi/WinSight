@@ -1,11 +1,9 @@
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 
 namespace WinSight.App.ViewModels;
 
-public sealed class StorageModelViewModel : INotifyPropertyChanged
+public sealed class StorageModelViewModel : ObservableObject
 {
     private readonly IDesktopBackend backend;
     private EngineStatus? status;
@@ -13,43 +11,45 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
     private bool isInspecting;
     private bool hasEmbeddingInfo;
     private string? inspectionError;
-    private string statusMessage = "点击‘探查模型与嵌入引擎’以测试向量宿主与硬件加速状态。";
+    private string statusMessage = "点击下方按钮探测向量宿主与本机硬件加速状态。";
+    private string queueActionStatus = string.Empty;
 
     private IndexingQueueStatus? queue;
     public string QueueSummary => queue is null
-        ? "队列状态不可用。"
-        : $"等待处理 {queue.Pending}，等待稳定 {queue.Stabilizing}，就绪 {queue.Ready}，运行中 {queue.Running}，失败 {queue.Failed}，推迟 {queue.Deferred}";
+        ? "暂无队列活动记录。"
+        : $"等待处理 {queue.Pending} · 稳定等待 {queue.Stabilizing} · 就绪 {queue.Ready} · 处理中 {queue.Running} · 失败 {queue.Failed} · 延后 {queue.Deferred}";
+
     public string QueueHealth => queue is null
         ? "—"
-        : $"已丢弃 {queue.Dropped} · 监听溢出 {queue.WatcherOverflows} · 上次对账 {(queue.LastReconcileUtc is { } at ? at.ToLocalTime().ToString("HH:mm:ss") : "从未")} · 同步引擎: {DescribeUsn(queue.UsnState)}";
-    /// <summary>Adds the practical meaning to the raw USN state: no volume access means watcher + periodic reconcile, not a fault.</summary>
+        : $"已忽略 {queue.Dropped} · 监听溢出 {queue.WatcherOverflows} · 上次校对 {(queue.LastReconcileUtc is { } at ? at.ToLocalTime().ToString("HH:mm:ss") : "尚未执行")} · 同步模式：{DescribeUsn(queue.UsnState)}";
+
     internal static string DescribeUsn(string state) => state switch
     {
-        "manual-mode" => "手动全速索引模式",
-        "background-disabled" => "后台监听未开启 (按需手动索引)",
+        "manual-mode" => "手动全速索引",
+        "background-disabled" => "后台自动同步未开启（按需手动索引）",
         "starting" or "initializing" or "not-attempted" => "正在初始化同步引擎…",
-        "active" => "NTFS USN 极速变更日志已激活",
-        _ when state.StartsWith("usn_caught_up", StringComparison.Ordinal) => "NTFS USN 极速变更日志已同步 (" + state + ")",
-        _ when state.Contains("access-denied", StringComparison.Ordinal) => state + " - 读取 NTFS 变更日志需要管理员权限；文件监听与定时对账机制正持续同步文件变动",
+        "active" => "NTFS 变更日志实时跟踪已就绪",
+        _ when state.StartsWith("usn_caught_up", StringComparison.Ordinal) => "NTFS 变更日志已对齐",
+        _ when state.Contains("access-denied", StringComparison.Ordinal) => "目录监听与定时校对持续同步（变更日志需管理员权限）",
         _ => state
     };
 
     private IReadOnlyList<string> failures = Array.Empty<string>();
-    public string FailureSummary => failures.Count == 0 ? "无文件索引失败记录。" : string.Join(" | ", failures);
+    public IReadOnlyList<string> FailureItems => failures;
+    public string FailureSummary => failures.Count == 0 ? "无文件索引失败记录。" : string.Join(Environment.NewLine, failures);
     public bool HasFailures => failures.Count > 0;
+    public string QueueActionStatus
+    {
+        get => queueActionStatus;
+        private set => SetProperty(ref queueActionStatus, value);
+    }
 
-    /// <summary>
-    /// The classes are an advisory estimate of what the host could afford (power, idle time, memory). Background indexing itself
-    /// is gated by the schedule and "AC power only" settings, so a "paused:idle" row does not mean indexing stopped.
-    /// </summary>
     public IReadOnlyList<string> BudgetRows => queue is null || queue.Budgets.Count == 0
         ? Array.Empty<string>()
-        : queue.Budgets.Select(b => $"资源调度档位 ({b.Class}): 提取并发 {b.ExtractConcurrency}, 推理并发 {b.InferenceConcurrency} ({b.State})").ToArray();
+        : queue.Budgets.Select(b => $"调度档位（{b.Class}）：解析并发 {b.ExtractConcurrency} · 向量并发 {b.InferenceConcurrency}").ToArray();
 
-    public string MigrationNotice =>
-        $"Local preview. Active index: {DatabasePath}. Legacy indexes are not migrated.";
-
-    public string DatabasePath => status?.IndexPath ?? "Isolated Preview Database";
+    public string MigrationNotice => $"当前生效索引库：{DatabasePath}";
+    public string DatabasePath => status?.IndexPath ?? "默认本地索引库";
     public int FilesCount => status?.Files ?? 0;
     public int DoneCount => status?.Done ?? 0;
     public int PendingCount => status?.Pending ?? 0;
@@ -67,14 +67,28 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
     public bool HasEmbeddingInfo
     {
         get => hasEmbeddingInfo;
-        private set => SetProperty(ref hasEmbeddingInfo, value);
+        private set
+        {
+            if (SetProperty(ref hasEmbeddingInfo, value))
+                OnPropertyChanged(nameof(ModelReadinessText));
+        }
     }
 
     public string? InspectionError
     {
         get => inspectionError;
-        private set => SetProperty(ref inspectionError, value);
+        private set
+        {
+            if (SetProperty(ref inspectionError, value))
+                OnPropertyChanged(nameof(ModelReadinessText));
+        }
     }
+
+    public string ModelReadinessText => !string.IsNullOrEmpty(inspectionError)
+        ? "模型探查异常"
+        : hasEmbeddingInfo
+            ? "向量引擎已就绪"
+            : "硬件未探查";
 
     public string StatusMessage
     {
@@ -82,13 +96,13 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         private set => SetProperty(ref statusMessage, value);
     }
 
-    public string ProfileId => embeddingInfo?.ProfileId ?? "Not inspected";
+    public string ProfileId => embeddingInfo?.ProfileId ?? "尚未探查";
     public int Dimension => embeddingInfo?.Dimension ?? 768;
-    public string RuntimeHost => embeddingInfo?.Runtime ?? "WinSight.InferenceHost (CPU)";
-    public string ModelName => embeddingInfo?.Model ?? "nomic-ai/nomic-embed-text-v1.5";
-    public string Revision => embeddingInfo?.Revision ?? "N/A";
-    public string RequestedProvider => embeddingInfo?.RequestedProvider ?? "CPU (Default)";
-    public string ValidationStatus => embeddingInfo?.Validation ?? "Unprobed";
+    public string RuntimeHost => embeddingInfo?.Runtime ?? "WinSight 本地推理宿主";
+    public string ModelName => embeddingInfo?.Model ?? "EmbeddingGemma-2 多模态向量模型";
+    public string Revision => embeddingInfo?.Revision ?? "—";
+    public string RequestedProvider => embeddingInfo?.RequestedProvider ?? "尚未检测";
+    public string ValidationStatus => embeddingInfo?.Validation ?? "尚未校验";
     public IReadOnlyList<string> Capabilities => embeddingInfo?.Capabilities ?? [];
     public string BackendStatusRaw => embeddingInfo?.BackendStatus ?? "";
     public string BackendStatusSummary => SummarizeBackendStatus(embeddingInfo?.BackendStatus);
@@ -102,7 +116,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
     private long metricsRefreshVersion;
 
     public string DatabaseSizeText => metrics is null ? "—" : FormatBytes(metrics.DatabaseBytes);
-    public string PreviewCacheSizeText => metrics is null ? "—" : $"{metrics.PreviewCacheFiles} 个文件 · {FormatBytes(metrics.PreviewCacheBytes)}";
+    public string PreviewCacheSizeText => metrics is null ? "—" : $"{metrics.PreviewCacheFiles} 项 · {FormatBytes(metrics.PreviewCacheBytes)}";
     public string VectorCoverageText => metrics is null || metrics.TotalSegments <= 0
         ? "—"
         : $"{metrics.EmbeddedSegments:N0} / {metrics.TotalSegments:N0} ({VectorCoveragePercent:F1}%)";
@@ -115,9 +129,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         private set
         {
             if (SetProperty(ref isBackfilling, value))
-            {
                 OnPropertyChanged(nameof(CanStartBackfill));
-            }
         }
     }
     public bool CanStartBackfill => !isBackfilling;
@@ -126,6 +138,35 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         get => maintenanceStatus;
         private set => SetProperty(ref maintenanceStatus, value);
     }
+
+    // Consolidated Advanced Maintenance (Migration, Rebuild, Hardware/NPU Probe)
+    private string migrationTarget = "";
+    private string migrationSummary = "选择新的空目录后可安全迁移索引数据库，原索引将保留为备份。";
+    private bool migrationBusy;
+    public string MigrationTarget
+    {
+        get => migrationTarget;
+        set => SetProperty(ref migrationTarget, value ?? "");
+    }
+    public string MigrationSummary => migrationSummary;
+    public bool CanMigrate => !migrationBusy;
+
+    private string rebuildSummary = "仅在切换模型或词典版本后需要执行全量索引重建。";
+    public string RebuildSummary => rebuildSummary;
+
+    private string npuSummary = "尚未执行硬件探查。";
+    private IReadOnlyList<string> npuDevices = Array.Empty<string>();
+    private string npuQualification = "首次加载模型后将显示各模态执行设备路由。";
+    private bool npuBusy;
+    public string NpuSummary => npuSummary;
+    public IReadOnlyList<string> NpuDevices => npuDevices;
+    public string NpuQualification => npuQualification;
+    public bool NpuBusy
+    {
+        get => npuBusy;
+        private set { if (SetProperty(ref npuBusy, value)) OnPropertyChanged(nameof(CanProbeNpu)); }
+    }
+    public bool CanProbeNpu => !npuBusy;
 
     private static string FormatBytes(long bytes) => bytes switch
     {
@@ -166,10 +207,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                 OnPropertyChanged(nameof(VectorCoveragePercent));
             }
         }
-        catch (ObjectDisposedException)
-        {
-            // App/backend is shutting down; ignore silently.
-        }
+        catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
             StatusMessage = $"状态读取失败：{ex.Message}";
@@ -206,16 +244,16 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
             {
                 if (p.Processed == 0 && p.Remaining < 0)
                 {
-                    MaintenanceStatus = "推理宿主已就绪，正在扫描待补全的语义分段…";
+                    MaintenanceStatus = "推理宿主已就绪，正在扫描待补全分段…";
                 }
                 else if (p.Processed == 0 && p.Remaining > 0)
                 {
-                    MaintenanceStatus = $"正在后台补全语义向量：已就绪，正在计算首批 {p.Remaining:N0} 条分段…";
+                    MaintenanceStatus = $"正在后台补全语义向量：本批 {p.Remaining:N0} 条…";
                 }
                 else
                 {
                     MaintenanceStatus = p.Remaining > 0
-                        ? $"正在后台补全语义向量：已生成 {p.Processed:N0} 条（本批 {p.Remaining:N0} 条）…"
+                        ? $"正在后台补全语义向量：已生成 {p.Processed:N0} 条（本批剩余约 {p.Remaining:N0} 条）…"
                         : $"正在后台补全语义向量：已生成 {p.Processed:N0} 条…";
                     if (p.Processed > 0 && baseTotal > 0 && metrics is not null)
                     {
@@ -227,11 +265,8 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                             OnPropertyChanged(nameof(VectorCoveragePercent));
                         }
                     }
-                    // Slow background refresh (30s) avoids saturating SQLite auxReadDb and pinning WAL read marks.
                     if (Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= 30_000)
-                    {
                         _ = RefreshCoverageCounterOnlyAsync();
-                    }
                 }
             });
             int added = await backend.RunVectorBackfillAsync(0, progress, backfillCts.Token);
@@ -242,12 +277,12 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            MaintenanceStatus = "已停止向量补全（已生成的向量已持久化保存）。";
+            MaintenanceStatus = "已停止向量补全（已生成的向量已保存）。";
             await RefreshStatusAsync();
         }
         catch (IndexingPausedException)
         {
-            MaintenanceStatus = "全局索引处于暂停状态，请先点击右下角“继续索引”后再启动向量补全。";
+            MaintenanceStatus = "全局索引处于暂停状态，请先点击右下角“恢复索引”后再启动向量补全。";
         }
         catch (Exception ex)
         {
@@ -276,14 +311,8 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                 OnPropertyChanged(nameof(VectorCoveragePercent));
             }
         }
-        catch (ObjectDisposedException)
-        {
-            // App/backend is shutting down; ignore silently.
-        }
-        catch (Exception ex)
-        {
-            AppLog.Warn("Failed to refresh vector coverage counter during backfill", ex);
-        }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex) { AppLog.Warn("Failed to refresh vector coverage counter during backfill", ex); }
         finally
         {
             Volatile.Write(ref lastCoverageRefreshTick, Environment.TickCount64);
@@ -298,7 +327,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         try
         {
             int deleted = await backend.ClearPreviewCacheAsync();
-            MaintenanceStatus = $"已清理 {deleted} 个离线预览缓存文件。";
+            MaintenanceStatus = $"已清理 {deleted} 个页面预览缓存文件（源文件不受影响）。";
             await RefreshStatusAsync();
         }
         catch (Exception ex)
@@ -313,13 +342,13 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         {
             int pages = await backend.CompactDatabaseAsync();
             MaintenanceStatus = pages > 0
-                ? $"数据库整理完成，已回收 {pages:N0} 个空闲页。"
-                : "数据库空间已紧凑，暂无待回收空闲页。";
+                ? $"索引空间整理完成，已释放 {pages:N0} 个空闲页。"
+                : "索引空间已很紧凑，暂无需释放。";
             await RefreshStatusAsync();
         }
         catch (Exception ex)
         {
-            MaintenanceStatus = $"数据库整理失败：{ex.Message}";
+            MaintenanceStatus = $"整理索引空间失败：{ex.Message}";
         }
     }
 
@@ -328,30 +357,25 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         try
         {
             var count = await backend.ResetFailedFilesAsync();
-            StatusMessage = count > 0 
-                ? $"已重置 {count} 个文件为待处理状态，正在启动索引..."
-                : "当前没有需要重置的文件。";
+            QueueActionStatus = count > 0
+                ? $"已将 {count} 个异常文件重新加入队列并开始处理…"
+                : "当前没有需要重试的异常文件。";
             await RefreshStatusAsync();
             if (count > 0)
             {
                 var s = await backend.LoadSettingsAsync();
                 if (s.Folders.Count > 0)
-                {
-                    _ = backend.IndexAsync(new IndexRequest(s.Folders, Excluded: s.Skipped, SkipTypes: s.SkipTypes, Code: false, AllowPowerPointAutomation: true));
-                }
+                    _ = backend.IndexAsync(new IndexRequest(s.Folders, Excluded: s.Skipped, SkipTypes: s.SkipTypes, Code: false, AllowPowerPointAutomation: true, GeneratePageImages: s.GeneratePageImages));
                 if (s.CodeFolders.Count > 0)
-                {
                     _ = backend.IndexAsync(new IndexRequest(s.CodeFolders, Excluded: s.CodeSkipped, SkipTypes: null, Code: true, AllowPowerPointAutomation: false));
-                }
             }
         }
         catch (Exception ex)
         {
-            StatusMessage = $"重试失败文件出错: {ex.Message}";
+            QueueActionStatus = $"重试失败文件出错：{ex.Message}";
         }
     }
 
-    // The queue status is a read-only projection of the live coordinator; it never mutates indexing.
     internal async Task RefreshQueueStatusAsync()
     {
         try
@@ -366,8 +390,9 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         catch (Exception ex)
         {
             queue = null;
-            StatusMessage = $"Queue status unavailable: {ex.Message}";
+            QueueActionStatus = $"暂时无法读取队列状态：{ex.Message}";
         }
+        OnPropertyChanged(nameof(FailureItems));
         OnPropertyChanged(nameof(FailureSummary));
         OnPropertyChanged(nameof(HasFailures));
         OnPropertyChanged(nameof(QueueSummary));
@@ -375,15 +400,12 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(BudgetRows));
     }
 
-    // Explicit user action: GetEmbeddingInfo starts the model host and hashes weights.
-    // Must NOT be called automatically on page load.
     public async Task InspectModelAsync()
     {
         if (IsInspecting) return;
-
         IsInspecting = true;
         InspectionError = null;
-        StatusMessage = "Starting inference host and checking model contract...";
+        StatusMessage = "正在启动推理宿主并校验模型配置…";
 
         try
         {
@@ -406,7 +428,7 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         {
             HasEmbeddingInfo = false;
             InspectionError = ex.Message;
-            StatusMessage = $"Inspection error: {ex.Message}";
+            StatusMessage = $"模型探查失败：{ex.Message}";
         }
         finally
         {
@@ -414,29 +436,161 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
         }
     }
 
+    public async Task InspectMigrationAsync()
+    {
+        if (migrationBusy) return;
+        if (string.IsNullOrWhiteSpace(migrationTarget))
+        {
+            migrationSummary = "请先选择或输入新的空目录路径。";
+            OnPropertyChanged(nameof(MigrationSummary));
+            return;
+        }
+        migrationBusy = true;
+        OnPropertyChanged(nameof(CanMigrate));
+        try
+        {
+            var res = await backend.InspectMigrationAsync(migrationTarget.Trim());
+            migrationSummary = res is null ? "当前模式不支持索引迁移。" : $"预检（{res.Phase}）：{res.Detail}";
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            migrationSummary = "目录预检失败：" + ex.Message;
+        }
+        finally
+        {
+            migrationBusy = false;
+            OnPropertyChanged(nameof(MigrationSummary));
+            OnPropertyChanged(nameof(CanMigrate));
+        }
+    }
+
+    public async Task MigrateIndexAsync()
+    {
+        if (migrationBusy) return;
+        if (string.IsNullOrWhiteSpace(migrationTarget))
+        {
+            migrationSummary = "请先选择或输入新的空目录路径。";
+            OnPropertyChanged(nameof(MigrationSummary));
+            return;
+        }
+        migrationBusy = true;
+        OnPropertyChanged(nameof(CanMigrate));
+        try
+        {
+            var blockers = await backend.DescribeMigrationBlockersAsync();
+            if (blockers.Count != 0)
+            {
+                migrationSummary = "暂无法迁移，请先结束或暂停以下任务：" + string.Join("；", blockers);
+                return;
+            }
+            migrationSummary = "正在迁移索引数据并校验完整性…";
+            OnPropertyChanged(nameof(MigrationSummary));
+            var res = await backend.MigrateIndexAsync(migrationTarget.Trim());
+            migrationSummary = res is null ? "当前模式不支持索引迁移。" : $"迁移结果（{res.Phase}）：{res.Detail}";
+            await RefreshStatusAsync();
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            migrationSummary = "迁移失败：" + ex.Message;
+        }
+        finally
+        {
+            migrationBusy = false;
+            OnPropertyChanged(nameof(MigrationSummary));
+            OnPropertyChanged(nameof(CanMigrate));
+        }
+    }
+
+    public async Task RefreshRebuildStateAsync()
+    {
+        try
+        {
+            var needed = await backend.RebuildNeededAsync();
+            rebuildSummary = needed
+                ? "检测到模型或词典代际已更新，建议执行全量重建以确保最佳召回。"
+                : "当前索引格式与正在运行的模型及词典完全匹配，无需重建。";
+            if (backend.RebuildStatus != "idle") rebuildSummary += $"（状态：{backend.RebuildStatus}）";
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or TimeoutException)
+        {
+            rebuildSummary = "读取代际状态失败：" + ex.Message;
+        }
+        OnPropertyChanged(nameof(RebuildSummary));
+    }
+
+    public async Task StartRebuildAsync()
+    {
+        try
+        {
+            var outcome = await backend.StartRebuildAsync();
+            rebuildSummary = outcome == "started"
+                ? "全量索引重建已在后台启动，可在上方进度栏查看实时进展。"
+                : "未能启动全量重建：" + outcome;
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or TimeoutException)
+        {
+            rebuildSummary = "启动全量重建失败：" + ex.Message;
+        }
+        OnPropertyChanged(nameof(RebuildSummary));
+    }
+
+    public async Task ProbeNpuAsync()
+    {
+        if (npuBusy) return;
+        NpuBusy = true;
+        npuSummary = "正在检测本机 NPU / GPU 加速支持…";
+        OnPropertyChanged(nameof(NpuSummary));
+        try
+        {
+            var probe = await backend.ProbeWinMlAsync();
+            if (probe is null || probe.Error is { Length: > 0 })
+            {
+                npuSummary = "硬件加速探针暂不可用：" + (probe?.Error ?? "无可用后台服务");
+                npuDevices = Array.Empty<string>();
+            }
+            else
+            {
+                var accelerated = probe.Devices.Count(d => !string.Equals(d.Type, "CPU", StringComparison.OrdinalIgnoreCase));
+                npuSummary = $"推理运行时 {probe.OrtVersion} · 共检测到 {probe.Devices.Count} 台设备（含 {accelerated} 个 NPU/GPU 加速设备）";
+                npuDevices = probe.Devices.Select(d => $"{d.Ep} · {d.Type}（设备 {d.DeviceId}）").ToArray();
+            }
+            OnPropertyChanged(nameof(NpuSummary));
+            OnPropertyChanged(nameof(NpuDevices));
+
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var info = await backend.GetEmbeddingInfoAsync(cts.Token);
+                npuQualification = SettingsViewModel.FormatQualificationSummary(info.BackendStatus);
+            }
+            catch (OperationCanceledException)
+            {
+                npuQualification = "推理宿主当前正忙于后台任务，未能及时返回路由状态，请稍后重试。";
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or TimeoutException)
+            {
+                npuQualification = "暂无法获取加速路由状态：" + ex.Message;
+            }
+            OnPropertyChanged(nameof(NpuQualification));
+        }
+        finally
+        {
+            NpuBusy = false;
+        }
+    }
+
     public static string SummarizeBackendStatus(string? raw)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return "未提供状态";
+        if (string.IsNullOrWhiteSpace(raw)) return "暂未报告运行状态";
         try
         {
             using var doc = System.Text.Json.JsonDocument.Parse(raw);
             var root = doc.RootElement;
-            if (root.ValueKind != System.Text.Json.JsonValueKind.Object)
-            {
-                return Truncate(raw, 200);
-            }
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return Truncate(raw, 200);
 
             var parts = new List<string>();
-
-            if (root.TryGetProperty("epoch", out var epochProp) && epochProp.TryGetInt64(out var epoch))
-            {
-                parts.Add($"Epoch: {epoch}");
-            }
-
             if (root.TryGetProperty("device", out var deviceProp) && deviceProp.ValueKind == System.Text.Json.JsonValueKind.String)
-            {
-                parts.Add($"Device: {deviceProp.GetString()}");
-            }
+                parts.Add($"当前设备：{deviceProp.GetString()}");
 
             if (root.TryGetProperty("providers", out var providersProp) && providersProp.ValueKind == System.Text.Json.JsonValueKind.Array)
             {
@@ -446,79 +600,36 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                     if (item.ValueKind == System.Text.Json.JsonValueKind.Object)
                     {
                         var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
-                        var state = item.TryGetProperty("state", out var s) ? s.GetString() : null;
-                        if (name != null)
-                        {
-                            providerList.Add(state != null ? $"{name} ({state})" : name);
-                        }
+                        if (name != null) providerList.Add(name);
                     }
                     else if (item.ValueKind == System.Text.Json.JsonValueKind.String)
                     {
                         providerList.Add(item.GetString()!);
                     }
                 }
-                if (providerList.Count > 0)
-                {
-                    parts.Add($"Providers: {string.Join(", ", providerList)}");
-                }
+                if (providerList.Count > 0) parts.Add($"已注册引擎：{string.Join(", ", providerList)}");
             }
-
-            if (root.TryGetProperty("graphs", out var graphsProp) && graphsProp.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                var graphList = new List<string>();
-                foreach (var item in graphsProp.EnumerateArray())
-                {
-                    if (item.ValueKind == System.Text.Json.JsonValueKind.Object)
-                    {
-                        var g = item.TryGetProperty("graph", out var gp) ? gp.GetString() : null;
-                        var candidate = item.TryGetProperty("eligible_candidate", out var ec) ? ec.GetString() : null;
-                        var last = item.TryGetProperty("last_execution", out var le) ? le.GetString() : null;
-                        if (g != null)
-                        {
-                            graphList.Add($"{g}: {candidate ?? last ?? "CPU"}");
-                        }
-                    }
-                }
-                if (graphList.Count > 0)
-                {
-                    parts.Add($"Graphs: {string.Join("; ", graphList)}");
-                }
-            }
-
-            if (parts.Count > 0)
-            {
-                return string.Join(" | ", parts);
-            }
-
-            var props = root.EnumerateObject().Take(4)
-                .Select(p => $"{p.Name}: {Truncate(p.Value.ToString(), 40)}");
-            var summary = string.Join(", ", props);
-            return string.IsNullOrEmpty(summary) ? Truncate(raw, 200) : summary;
+            return parts.Count > 0 ? string.Join(" · ", parts) : Truncate(raw, 200);
         }
-        catch
-        {
-            return Truncate(raw, 200);
-        }
+        catch { return Truncate(raw, 200); }
     }
 
-    // The message must describe what the host actually reported, not a preferred default.
     internal static string DescribeInspection(EmbeddingInfo? info)
     {
-        if (info is null) return "Embedding host did not report status.";
-        var provider = info.RequestedProvider;
-        var preference = provider switch
+        if (info is null) return "向量推理宿主未返回状态。";
+        var preference = info.RequestedProvider switch
         {
-            "CPUExecutionProvider" => "cpu only",
-            "device-auto-with-real-model-gates" => "auto: discrete GPU, then NPU, then integrated GPU, then CPU",
-            "device-discrete-gpu-with-real-model-gates" => "discrete GPU only",
-            "device-npu-with-real-model-gates" => "NPU only",
-            "device-gpu-with-real-model-gates" => "any GPU",
-            _ => provider
+            "CPUExecutionProvider" => "仅使用 CPU",
+            "device-auto-with-real-model-gates" => "自动优选（独立显卡 → NPU → 核显 → CPU）",
+            "device-discrete-gpu-with-real-model-gates" => "仅使用独立显卡",
+            "device-npu-with-real-model-gates" => "仅使用 NPU",
+            "device-gpu-with-real-model-gates" => "优先使用 GPU",
+            _ => info.RequestedProvider
         };
         var graphs = SummarizeGraphRouting(info.BackendStatus);
         return graphs.Length == 0
-            ? $"Embedding host online. Device policy: {preference}. Acceleration qualifies on the first real embedding run."
-            : $"Embedding host online. Device policy: {preference}. Graph routing: {graphs}";
+            ? $"向量宿主在线 · 设备策略：{preference} · 首次真实推理时将完成加速验证。"
+            : $"向量宿主在线 · 设备策略：{preference} · 当前路由：{graphs}";
     }
 
     internal static string SummarizeGraphRouting(string? raw)
@@ -529,20 +640,6 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
             using var doc = System.Text.Json.JsonDocument.Parse(raw);
             var root = doc.RootElement;
             if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return string.Empty;
-            var rejected = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (root.TryGetProperty("providers", out var providers) && providers.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                foreach (var item in providers.EnumerateArray())
-                {
-                    if (item.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
-                    var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
-                    var state = item.TryGetProperty("state", out var s) ? s.GetString() : null;
-                    if (name is null || state is null) continue;
-                    var slash = name.IndexOf('/', StringComparison.Ordinal);
-                    if (slash > 0 && state.StartsWith("rejected:", StringComparison.Ordinal))
-                        rejected[name[..slash]] = state;
-                }
-            }
             if (!root.TryGetProperty("graphs", out var graphs) || graphs.ValueKind != System.Text.Json.JsonValueKind.Array) return string.Empty;
             var parts = new List<string>();
             foreach (var item in graphs.EnumerateArray())
@@ -551,41 +648,16 @@ public sealed class StorageModelViewModel : INotifyPropertyChanged
                 var graph = item.TryGetProperty("graph", out var g) ? g.GetString() : null;
                 if (graph is null) continue;
                 var eligible = item.TryGetProperty("eligible_candidate", out var ec) ? ec.GetString() : null;
-                var candidates = item.TryGetProperty("candidate_devices", out var cd) && cd.ValueKind == System.Text.Json.JsonValueKind.Array ? cd.GetArrayLength() : 0;
-                if (eligible is not null && !eligible.StartsWith("CPUExecutionProvider", StringComparison.Ordinal))
-                    parts.Add($"{graph}: {eligible}");
-                else if (rejected.TryGetValue(graph, out var reason))
-                    parts.Add($"{graph}: CPU, accelerator rejected ({reason})");
-                else if (candidates > 0)
-                    parts.Add($"{graph}: CPU, {candidates} candidate(s) await real-model qualification");
-                else
-                    parts.Add($"{graph}: CPU, no applicable device");
+                parts.Add(!string.IsNullOrWhiteSpace(eligible) ? $"{graph}: {eligible}" : $"{graph}: CPU");
             }
-            return string.Join("; ", parts);
+            return string.Join("；", parts);
         }
-        catch
-        {
-            return string.Empty;
-        }
+        catch { return string.Empty; }
     }
 
     private static string Truncate(string text, int maxLength)
     {
         var trimmed = text.Trim();
-        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength] + "...";
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
-    {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
-
-    private bool SetProperty<T>(ref T storage, T value, [CallerMemberName] string? propertyName = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(storage, value)) return false;
-        storage = value;
-        OnPropertyChanged(propertyName);
-        return true;
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength] + "…";
     }
 }

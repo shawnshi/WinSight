@@ -1,6 +1,4 @@
-using System.ComponentModel;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using WinSight.App.Services;
@@ -9,13 +7,13 @@ using WinSight.Core;
 namespace WinSight.App.ViewModels;
 
 /// <summary>
-/// Read-only view of the MCP bridge: how many maintenance requests are waiting, what recently happened, and
-/// which transports exist. Draining is the one action, and it goes through the same backend call as Settings.
+/// View model for the MCP Console: manages live enablement, client config generation,
+/// read-only status overview, and optional gated maintenance grants.
 /// </summary>
-public sealed class McpConsoleViewModel : INotifyPropertyChanged
+public sealed class McpConsoleViewModel : ObservableObject
 {
     private readonly IMcpBackend backend;
-    private string summary = "Loading the MCP bridge state…";
+    private string summary = "正在读取本地智能体服务状态…";
     private IReadOnlyList<string> recent = Array.Empty<string>();
     private IReadOnlyList<string> notes = Array.Empty<string>();
     private string actionResult = "";
@@ -27,9 +25,11 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     private string bridgeHealthStatus = "";
     private string rawStdioSnippet = "";
     private bool hasMaintenanceGrant;
-    private string maintenanceGrantStatus = "正在读取维护授权状态…";
-    private string serviceBadgeText = "正在检查 MCP 状态…";
+    private string maintenanceGrantStatus = "正在读取写入授权状态…";
+    private string serviceBadgeText = "正在检查状态…";
     private bool isServiceEnabled;
+    private bool mcpServerSettingEnabled;
+    private bool suppressToggleSave;
 
     public McpConsoleViewModel(IMcpBackend backend)
     {
@@ -53,6 +53,16 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     public string ClientPathHint => clientPathHint;
     public string BridgeHealthStatus => bridgeHealthStatus;
 
+    public bool McpServerSettingEnabled
+    {
+        get => mcpServerSettingEnabled;
+        set
+        {
+            if (SetProperty(ref mcpServerSettingEnabled, value) && !suppressToggleSave)
+                _ = SaveMcpToggleAsync(value);
+        }
+    }
+
     public string SelectedClient
     {
         get => selectedClient;
@@ -73,11 +83,37 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         }
     }
 
+    private async Task SaveMcpToggleAsync(bool enabled)
+    {
+        if (backend is not ISettingsBackend settingsBackend || busy) return;
+        busy = true;
+        Raise(nameof(CanDrain));
+        Raise(nameof(CanManageGrant));
+        try
+        {
+            var latest = await settingsBackend.LoadSettingsAsync();
+            latest.EnableMcpServer = enabled;
+            await settingsBackend.SaveSettingsAsync(latest);
+        }
+        catch (Exception ex)
+        {
+            actionResult = "保存 MCP 服务开关失败：" + ex.Message;
+            Raise(nameof(ActionResult));
+        }
+        finally
+        {
+            busy = false;
+            Raise(nameof(CanDrain));
+            Raise(nameof(CanManageGrant));
+        }
+        await RefreshAsync();
+    }
+
     public void UpdateSnippet()
     {
         if (string.IsNullOrWhiteSpace(rawStdioSnippet))
         {
-            configSnippet = "// 正在从活跃后台读取真实索引与数据目录配置…";
+            configSnippet = "// 正在从本地后台生成客户端配置…";
             Raise(nameof(ConfigSnippet));
             return;
         }
@@ -120,12 +156,12 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         var exe = candidates.FirstOrDefault(File.Exists);
         if (exe is null)
         {
-            bridgeHealthStatus = "未检测到 winsight-mcp.exe，请检查安装目录下的 bridge\\ 子目录。";
+            bridgeHealthStatus = "未检测到本地桥接程序（bridge\\winsight-mcp.exe）。";
         }
         else
         {
             var fi = new FileInfo(exe);
-            bridgeHealthStatus = $"✓ 桥接器就绪：{exe}（{fi.Length / 1024} KB · 更新于 {fi.LastWriteTime:yyyy-MM-dd HH:mm}）";
+            bridgeHealthStatus = $"桥接程序已就绪：{exe}（{fi.Length / 1024} KB · 更新于 {fi.LastWriteTime:yyyy-MM-dd HH:mm}）";
         }
         Raise(nameof(BridgeHealthStatus));
     }
@@ -133,9 +169,7 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
     public async Task CopyConfigAsync()
     {
         if (string.IsNullOrWhiteSpace(rawStdioSnippet))
-        {
             await RefreshAsync();
-        }
         CopyConfig();
     }
 
@@ -150,11 +184,11 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         if (string.IsNullOrWhiteSpace(configSnippet)) UpdateSnippet();
 #if WINDOWS
         if (UiErrorGuard.TrySetClipboardText(configSnippet, "McpConsoleViewModel.CopyConfig", out var clipErr))
-            copyFeedback = "✓ 已成功复制 MCP 配置到剪贴板！可直接粘贴至客户端配置文件中。";
+            copyFeedback = "已复制 MCP 客户端配置，可直接粘贴至右侧提示的配置文件中。";
         else
             copyFeedback = "写入剪贴板失败，请直接从上方文本框复制：" + clipErr;
 #else
-        copyFeedback = "✓ 已生成最新 MCP 配置。";
+        copyFeedback = "已生成最新 MCP 配置。";
 #endif
         Raise(nameof(CopyFeedback));
     }
@@ -177,12 +211,23 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
             }.Any(File.Exists);
             bool mcpEnabled = backend is ISettingsBackend settingsBackend
                 && (await settingsBackend.LoadSettingsAsync()).EnableMcpServer;
+
+            suppressToggleSave = true;
+            try
+            {
+                McpServerSettingEnabled = mcpEnabled;
+            }
+            finally
+            {
+                suppressToggleSave = false;
+            }
+
             isServiceEnabled = bridgeFound && mcpEnabled;
             serviceBadgeText = !bridgeFound
                 ? "未检测到桥接程序"
                 : mcpEnabled
-                    ? "MCP 服务已启用"
-                    : "MCP 服务已禁用（设置中开启）";
+                    ? "MCP 服务已开启"
+                    : "MCP 服务未开启";
             Raise(nameof(IsServiceEnabled));
             Raise(nameof(IsServiceNotEnabled));
             Raise(nameof(ServiceBadgeText));
@@ -191,27 +236,32 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
             var grantPreview = string.IsNullOrWhiteSpace(grant) ? null : grant.Trim();
             hasMaintenanceGrant = grantPreview is not null;
             maintenanceGrantStatus = grantPreview is not null
-                ? $"✓ 已签发维护授权（{grantPreview[..Math.Min(8, grantPreview.Length)]}…）：外部智能体可对已授权目录提交维护请求。"
-                : "未签发维护授权（只读模式：index_directory 请求将被拒绝）。";
+                ? $"已签发写入授权（{grantPreview[..Math.Min(8, grantPreview.Length)]}…）：外部智能体可对已授权目录提交索引维护请求。"
+                : "当前为只读模式（未签发授权）：外部智能体的目录更新请求将被拒绝。";
 
             var status = await backend.GetMcpConsoleStatusAsync();
-            if (status is null) { summary = "当前构建未启用 MCP 桥接状态查询。"; recent = Array.Empty<string>(); notes = Array.Empty<string>(); }
+            if (status is null)
+            {
+                summary = "当前运行模式未提供 MCP 队列状态查询。";
+                recent = Array.Empty<string>();
+                notes = Array.Empty<string>();
+            }
             else
             {
-                summary = $"待处理请求: {status.Pending} · 执行中: {status.Claimed} · 已完成: {status.Completed} · 传输协议: stdio 就绪";
-                recent = status.Recent.Count == 0 ? new[] { "尚无外部智能体提交目录维护请求。" } : status.Recent;
+                summary = $"待处理 {status.Pending} · 处理中 {status.Claimed} · 已完成 {status.Completed} · 本地直连就绪";
+                recent = status.Recent.Count == 0 ? new[] { "尚无外部智能体提交过目录更新请求。" } : status.Recent;
                 notes = new[]
                 {
-                    "search_files — 跨文档、PDF、表格、代码与图片的 RRF 混合语义检索工具",
-                    "read_file_context — 带行号、页码边界与二进制安全防护的受控上下文读取工具",
-                    "get_index_status — 查询本地索引数据库规模、向量覆盖率与运行状态",
-                    "index_directory — 在已授权目录范围内触发增量或全量索引更新"
+                    "search_files — 跨文档、表格、代码与图片的混合关键词检索",
+                    "read_file_context — 带页码与行号边界的安全原文读取",
+                    "get_index_status — 查看本地知识库规模、向量覆盖率与运行状态",
+                    "index_directory — 仅在已授权目录范围内请求增量或全量更新"
                 };
             }
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
         {
-            summary = "Reading the MCP state failed: " + error.Message;
+            summary = "读取 MCP 状态失败：" + error.Message;
         }
         Raise(nameof(Summary)); Raise(nameof(Recent)); Raise(nameof(Notes));
         Raise(nameof(HasMaintenanceGrant)); Raise(nameof(MaintenanceGrantStatus)); Raise(nameof(CanManageGrant));
@@ -225,8 +275,8 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         {
             var id = await backend.GrantMaintenanceAsync();
             actionResult = id is null
-                ? "当前构建不支持签发维护授权。"
-                : $"已创建维护授权（{id[..Math.Min(8, id.Length)]}…），权限已限制为仅当前用户独占读写。";
+                ? "当前版本不支持签发写入授权。"
+                : $"已开启写入授权（{id[..Math.Min(8, id.Length)]}…），权限仅限当前账户读写。";
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
         {
@@ -243,7 +293,7 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         try
         {
             await backend.RevokeMaintenanceAsync();
-            actionResult = "已吊销维护授权，所有待处理及后续维护请求将被拒绝。";
+            actionResult = "已吊销写入授权，外部智能体的更新请求将被自动拒绝。";
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
         {
@@ -260,16 +310,15 @@ public sealed class McpConsoleViewModel : INotifyPropertyChanged
         try
         {
             var outcomes = await backend.DrainMaintenanceJobsAsync();
-            actionResult = outcomes.Count == 0 ? "当前没有待处理的维护请求。" : string.Join("; ", outcomes);
+            actionResult = outcomes.Count == 0 ? "当前没有待处理的写入请求。" : string.Join("；", outcomes);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException)
         {
-            actionResult = "处理维护请求失败：" + error.Message;
+            actionResult = "执行待处理请求失败：" + error.Message;
         }
         finally { busy = false; Raise(nameof(CanDrain)); Raise(nameof(CanManageGrant)); Raise(nameof(ActionResult)); }
         await RefreshAsync();
     }
 
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void Raise(string name) => OnPropertyChanged(name);
 }

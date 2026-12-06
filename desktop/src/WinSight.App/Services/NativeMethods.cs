@@ -255,6 +255,10 @@ internal static class NativeMethods
         }
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static extern int MessageBox(IntPtr window, string text, string caption, uint type);
+
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWCP_ROUND = 2;
 

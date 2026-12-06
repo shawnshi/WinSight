@@ -43,47 +43,42 @@ public sealed class SingleInstanceService : IDisposable
         var showEventName = $"WinSight_NativePreview_{hash}_Show";
         var toggleEventName = $"WinSight_NativePreview_{hash}_Toggle";
 
-        // Do not swallow exceptions during mutex creation; true failures must not disguise as a secondary instance.
-        var mutex = new Mutex(true, mutexName, out bool createdNew);
-
-        if (!createdNew)
-        {
-            mutex.Dispose();
-            // Signal the running instance
-            try
-            {
-                if (isToggle)
-                {
-                    if (EventWaitHandle.TryOpenExisting(toggleEventName, out var targetToggleEvent))
-                    {
-                        using (targetToggleEvent)
-                        {
-                            targetToggleEvent.Set();
-                        }
-                    }
-                }
-                else
-                {
-                    if (EventWaitHandle.TryOpenExisting(showEventName, out var targetShowEvent))
-                    {
-                        using (targetShowEvent)
-                        {
-                            targetShowEvent.Set();
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Signal error on secondary instance does not crash primary
-            }
-
-            service = null;
-            return false;
-        }
-
         var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
         var toggleEvt = new EventWaitHandle(false, EventResetMode.AutoReset, toggleEventName);
+
+        // Do not swallow exceptions during mutex creation; true failures must not disguise as a secondary instance.
+        Mutex mutex;
+        try
+        {
+            mutex = new Mutex(true, mutexName, out bool createdNew);
+            if (!createdNew)
+            {
+                mutex.Dispose();
+                try
+                {
+                    if (isToggle) toggleEvt.Set();
+                    else showEvt.Set();
+                }
+                catch
+                {
+                    // Signal error on secondary instance does not crash primary
+                }
+                finally
+                {
+                    showEvt.Dispose();
+                    toggleEvt.Dispose();
+                }
+
+                service = null;
+                return false;
+            }
+        }
+        catch
+        {
+            showEvt.Dispose();
+            toggleEvt.Dispose();
+            throw;
+        }
 
         service = new SingleInstanceService(mutex, showEvt, toggleEvt);
         return true;
@@ -94,8 +89,16 @@ public sealed class SingleInstanceService : IDisposable
         var handles = new WaitHandle[] { stopEvent, showEvent, toggleEvent };
         while (true)
         {
-            int index = WaitHandle.WaitAny(handles);
-            if (index == 0)
+            int index;
+            try
+            {
+                index = WaitHandle.WaitAny(handles);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            if (index == 0 || disposed)
             {
                 // stopEvent signaled
                 break;
@@ -123,11 +126,11 @@ public sealed class SingleInstanceService : IDisposable
             listenerThread.Join(2000);
         }
 
+        try { mutex.ReleaseMutex(); } catch { }
+        mutex.Dispose();
+
         stopEvent.Dispose();
         showEvent.Dispose();
         toggleEvent.Dispose();
-
-        try { mutex.ReleaseMutex(); } catch { }
-        mutex.Dispose();
     }
 }

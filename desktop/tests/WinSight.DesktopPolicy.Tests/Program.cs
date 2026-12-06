@@ -235,6 +235,15 @@ await Test("WS-NPU ProbeNpuAsync handles OperationCanceledException without thro
     Check(vm.NpuQualification.Contains("未能及时返回路由状态", StringComparison.Ordinal), "Expected busy-host message, got: " + vm.NpuQualification);
     Check(!vm.NpuBusy && vm.CanProbeNpu, "ProbeNpuAsync left NpuBusy stuck true.");
 });
+await Test("INV-H14-CMDLINE-PARSER rejects invalid args and parses flags cleanly", () =>
+{
+    Check(!CommandLineParser.TryParse(["--data-dir", "relative/path"], out _, out _, out _, out _, out var relErr) && relErr is not null, "Relative --data-dir must be rejected.");
+    Check(!CommandLineParser.TryParse(["--data-dir", @"C:\one", "--data-dir", @"C:\two"], out _, out _, out _, out _, out var dupErr) && dupErr is not null, "Duplicate --data-dir must be rejected.");
+    Check(!CommandLineParser.TryParse([null!], out _, out _, out _, out _, out var nullErr) && nullErr is not null, "Null CLI arg must be rejected.");
+    Check(CommandLineParser.TryParse(["--autostart", "--toggle", "--data-dir", @"C:\valid"], out var d, out var smoke, out var toggle, out var auto, out var okErr)
+        && okErr is null && d == @"C:\valid" && !smoke && toggle && auto, "Valid CLI flags failed to parse.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 

@@ -1,4 +1,5 @@
 using WinSight.Core;
+using WinSight.Infrastructure.Extraction;
 
 namespace WinSight.Infrastructure.Media;
 
@@ -54,21 +55,25 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
 
     internal IAsyncEnumerable<NativeMediaSample> ReadAsync(bool includeImage, bool includeAudio, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(closing, this);
-        if (Interlocked.Exchange(ref readClaimed, 1) != 0)
-            throw new InvalidOperationException("A sampling session supports only one enumeration.");
-        var hasFrames = Metadata.Kind == "video";
-        omitted = (hasFrames && !includeImage) || (Metadata.HasAudio && !includeAudio);
-        if (omitted)
+        lock (lifetime)
         {
-            omissionDetail = $"Existing modality omitted: {(hasFrames && !includeImage ? "image " : "")}{(Metadata.HasAudio && !includeAudio ? "audio" : "")}.";
-            detail = omissionDetail;
+            ObjectDisposedException.ThrowIf(closing, this);
+            if (readClaimed != 0)
+                throw new InvalidOperationException("A sampling session supports only one enumeration.");
+            readClaimed = 1;
+            var hasFrames = Metadata.Kind == "video";
+            omitted = (hasFrames && !includeImage) || (Metadata.HasAudio && !includeAudio);
+            if (omitted)
+            {
+                omissionDetail = $"Existing modality omitted: {(hasFrames && !includeImage ? "image " : "")}{(Metadata.HasAudio && !includeAudio ? "audio" : "")}.";
+                detail = omissionDetail;
+            }
+            framesFinished = !hasFrames || !includeImage;
+            audioFinished = !Metadata.HasAudio || !includeAudio;
+            if (!framesFinished) frameTimes = NativeMediaSamplingPolicy.FrameTimes(Metadata.DurationSeconds).GetEnumerator();
+            if (!audioFinished) audioWindows = NativeMediaSamplingPolicy.AudioWindows(Metadata.DurationSeconds).GetEnumerator();
+            return new Samples(this, cancellationToken);
         }
-        framesFinished = !hasFrames || !includeImage;
-        audioFinished = !Metadata.HasAudio || !includeAudio;
-        if (!framesFinished) frameTimes = NativeMediaSamplingPolicy.FrameTimes(Metadata.DurationSeconds).GetEnumerator();
-        if (!audioFinished) audioWindows = NativeMediaSamplingPolicy.AudioWindows(Metadata.DurationSeconds).GetEnumerator();
-        return new Samples(this, cancellationToken);
     }
 
     private sealed class Samples(NativeMediaSamplingSession session, CancellationToken readToken) : IAsyncEnumerable<NativeMediaSample>
@@ -78,7 +83,11 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
         {
             if (Interlocked.Exchange(ref claimed, 1) != 0)
                 throw new InvalidOperationException("Repeated sampling enumeration is not allowed.");
-            return new Enumerator(session, readToken, cancellationToken);
+            lock (session.lifetime)
+            {
+                ObjectDisposedException.ThrowIf(session.closing, session);
+                return new Enumerator(session, readToken, cancellationToken);
+            }
         }
     }
 
@@ -144,7 +153,7 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
                 try
                 {
                     ulong hash;
-                    using (var stream = OpenArtifact(lease)) hash = NativeMediaFrameHash.Read(stream, token);
+                    using (var safeArtifact = OpenArtifact(lease)) hash = NativeMediaFrameHash.Read(safeArtifact.Stream!, token);
                     if (pendingFrame is not null && NativeMediaSamplingPolicy.Duplicate(pendingHash, hash)) continue;
                     var sample = TakeFrame(start);
                     pendingFrame = lease;
@@ -167,7 +176,7 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
                 try
                 {
                     double rms;
-                    using (var stream = OpenArtifact(lease)) rms = NativeMediaPcm.Rms(stream, token);
+                    using (var safeArtifact = OpenArtifact(lease)) rms = NativeMediaPcm.Rms(safeArtifact.Stream!, token);
                     if (!NativeMediaSamplingPolicy.Audible(rms)) continue;
                     var sample = new NativeMediaSample(lease, window.EndSeconds);
                     lease = null;
@@ -211,8 +220,8 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
         return sample;
     }
 
-    private static FileStream OpenArtifact(NativeMediaArtifactLease lease) =>
-        new(lease.ArtifactPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    private static SafeFile OpenArtifact(NativeMediaArtifactLease lease) =>
+        SafeFile.Open(lease.ArtifactPath);
 
     private async ValueTask ReleasePendingAsync()
     {
@@ -245,6 +254,7 @@ internal sealed class NativeMediaSamplingSession : IAsyncDisposable
             audioWindows?.Dispose();
             source.Dispose();
             operation.Release();
+            operation.Dispose();
             shutdown.Dispose();
         }
     }

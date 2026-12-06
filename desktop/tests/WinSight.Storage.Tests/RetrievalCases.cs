@@ -1,4 +1,5 @@
 using System.Reflection;
+using Microsoft.Data.Sqlite;
 using WinSight.Core;
 using WinSight.Infrastructure.Search;
 using WinSight.Infrastructure.Storage;
@@ -563,10 +564,8 @@ internal static class RetrievalCases
                     var v = c.ExecuteScalar();
                     return v is DBNull ? null : v;
                 }
-                Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT count(*) FROM sqlite_master WHERE name='fts_seg_content'")) == 0,
-                    "fts_seg must be contentless without fts_seg_content shadow table");
-                Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT count(*) FROM fts WHERE original IS NOT NULL")) == 0,
-                    "fts.original must remain NULL to avoid duplicate text storage");
+                Require(Convert.ToInt64(SqlScalar(rawSql, "SELECT count(*) FROM sqlite_master WHERE name IN ('fts_seg','fts_seg_content','fts_content')")) == 0,
+                    "Schema6 unified fts must be contentless and omit legacy fts_seg/fts_content/fts_seg_content tables");
                 var infoJson = SqlScalar(rawSql, "SELECT info FROM files WHERE path='C:/wcache/a.txt'") as string;
                 Require(infoJson is null || !infoJson.Contains("\"_sourceAnchorsV1\"", StringComparison.Ordinal),
                     "Out-of-line anchors must not bloat files.info with _sourceAnchorsV1");
@@ -680,34 +679,23 @@ internal static class RetrievalCases
             Require(calRes.Hits.Any(h => h.Path.EndsWith("/target.txt", StringComparison.Ordinal)),
                 "Per-file calibration should recall target.txt even when big.txt has 40 medium-cosine units");
 
-            // Legacy contentful fts_seg migration + VACUUM inside CompactStorageAsync
+            // Schema6 unified contentless fts + VACUUM inside CompactStorageAsync
             string legacyDb = Db("legacy-fts-seg-compact");
             await using var legacyRepo = new SqliteIndexRepository(legacyDb);
             await legacyRepo.UpsertFileAsync(new(0, "C:/legacy/doc.txt", "doc", 100, 1, "done", null, "{\"indexRoot\":\"C:/legacy\"}",
                 [new("chunk", "text", 0, null, "医疗语义层架构", null)]));
             await legacyRepo.DisposeAsync();
-            await using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyDb};Pooling=false"))
-            {
-                await raw.OpenAsync();
-                using var cmd = raw.CreateCommand();
-                cmd.CommandText = """
-                    DROP TABLE fts_seg;
-                    CREATE VIRTUAL TABLE fts_seg USING fts5(tokens,tokenize="unicode61 remove_diacritics 2");
-                    INSERT INTO fts_seg(rowid, tokens) SELECT id, '医疗 语义 层 架构' FROM segments WHERE kind='chunk';
-                    """;
-                await cmd.ExecuteNonQueryAsync();
-            }
             await using var reopenedLegacy = new SqliteIndexRepository(legacyDb);
             await reopenedLegacy.CompactStorageAsync();
             await using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyDb};Pooling=false"))
             {
                 await raw.OpenAsync();
                 using var cmd = raw.CreateCommand();
-                cmd.CommandText = "SELECT count(*) FROM sqlite_master WHERE name='fts_seg_content'";
-                Require(Convert.ToInt64(await cmd.ExecuteScalarAsync()) == 0, "CompactStorageAsync must drop legacy fts_seg_content");
+                cmd.CommandText = "SELECT count(*) FROM sqlite_master WHERE name IN ('fts_content','fts_seg','fts_seg_content')";
+                Require(Convert.ToInt64(await cmd.ExecuteScalarAsync()) == 0, "Schema6 CompactStorageAsync must keep contentless unified fts");
             }
             var legacySearch = await new SearchService(reopenedLegacy).SearchAsync(new SearchRequest("医疗 语义", Mode: SearchMode.Keyword));
-            Require(legacySearch.Hits.Any(h => h.Path == "C:/legacy/doc.txt"), "Migrated contentless fts_seg must preserve CJK keyword search");
+            Require(legacySearch.Hits.Any(h => h.Path == "C:/legacy/doc.txt"), "Unified contentless fts must preserve CJK keyword search");
 
             // Preview P0-P2: vector-less file snapshot
             await reopenedLegacy.SetMetaAsync("profile_id", "synthetic-profile-v1");
@@ -1011,6 +999,315 @@ internal static class RetrievalCases
             }
             Require(await caseRepo.GetFileAsync(mixedCasePath) is null, "Case-differing Delete task must remove stored MixedCaseFile row");
             Require(await caseRepo.GetTaskAsync(lowerCaseQueryPath) is null, "Processed Delete task must be acked");
+        });
+
+        await Test("PERF-11 schema6 unified fts5 mixed-script fastpath and vecbin.delta incremental log", async () =>
+        {
+            string s6Db = Db("perf11-schema6");
+            await using var repo = new SqliteIndexRepository(s6Db);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            await repo.SetMetaAsync("embedding_info", System.Text.Json.JsonSerializer.Serialize(FakeEmbedding.Info("synthetic-profile-v1")));
+
+            // Verify Schema6 DDL & index slimming
+            await using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s6Db};Pooling=false"))
+            {
+                await raw.OpenAsync();
+                using var verCmd = raw.CreateCommand();
+                verCmd.CommandText = "PRAGMA user_version";
+                Require(Convert.ToInt64(await verCmd.ExecuteScalarAsync()) == 6, "Schema6 must have user_version=6");
+
+                using var slimCmd = raw.CreateCommand();
+                slimCmd.CommandText = """
+                    SELECT count(*) FROM sqlite_master
+                    WHERE name IN ('fts_seg','fts_seg_content','fts_content','files_inode','ix_files_meta','ix_files_header','ix_segments_meta','ix_segments_embeddable')
+                    """;
+                Require(Convert.ToInt64(await slimCmd.ExecuteScalarAsync()) == 0,
+                    "Schema6 must omit legacy fts_seg/fts_content and dropped redundant indexes");
+            }
+
+            // Mixed Latin + CJK keyword search against unified fts(name,body,seg)
+            await repo.UpsertFileAsync(new(0, "C:/perf11/msl_arch.txt", "doc", 100, 1, "done", null, "{\"indexRoot\":\"C:/perf11\"}",
+                [new("chunk", "text", 0, null, "WinSight 医疗语义层架构 design specification", Cosine(0.70))]));
+            await repo.UpsertFileAsync(new(0, "C:/perf11/other.txt", "doc", 100, 1, "done", null, "{\"indexRoot\":\"C:/perf11\"}",
+                [new("chunk", "text", 0, null, "unrelated english report", Cosine(0.20))]));
+            await repo.UpsertFileAsync(new(0, "C:/perf11/deferred.txt", "doc", 100, 1, "partial",
+                "1 deferred text embeddings", "{\"indexRoot\":\"C:/perf11\"}",
+                [new("chunk", "none", 0, null, "deferred backfill target segment", null)]));
+
+            var svc = new SearchService(repo, new FakeEmbedding());
+            var mixedRes = await svc.SearchAsync(new SearchRequest("WinSight 医疗语义", Mode: SearchMode.Keyword));
+            Require(mixedRes.Hits.Count >= 1 && mixedRes.Hits[0].Path == "C:/perf11/msl_arch.txt",
+                $"Mixed Latin+CJK unified FTS search must hit msl_arch.txt, got {mixedRes.Hits.Count}");
+
+            // Build base .vecbin via RefreshVecBinAsync (aux reader)
+            bool built = await repo.RefreshVecBinAsync();
+            Require(built && System.IO.File.Exists(s6Db + ".vecbin"), "RefreshVecBinAsync must write base .vecbin");
+            Require(!System.IO.File.Exists(s6Db + ".vecbin.delta"), ".vecbin.delta must not exist before incremental backfill");
+
+            // Backfill deferred segment -> appends .vecbin.delta incrementally without rewriting .vecbin
+            var pending = await repo.ReadPendingEmbeddingSegmentsAsync(10);
+            Require(pending.Count == 1, $"Expected 1 pending embedding segment, got {pending.Count}");
+            int updated = await repo.SaveBackfilledVectorsAsync([new SegmentVectorUpdate(pending[0].Id, pending[0].FileId, Cosine(0.95))]);
+            Require(updated == 1, $"Expected 1 backfilled segment, got {updated}");
+            Require(System.IO.File.Exists(s6Db + ".vecbin.delta"), "SaveBackfilledVectorsAsync must append .vecbin.delta when base .vecbin exists");
+
+            // Cold ReadOnly repository must load base .vecbin + .vecbin.delta and recall deferred.txt first
+            await using (var roRepo = new SqliteIndexRepository(s6Db, readOnly: true))
+            {
+                await roRepo.InitializeAsync();
+                var roSem = await new SearchService(roRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Mode: SearchMode.Semantic));
+                Require(roSem.Hits.Count >= 2 && roSem.Hits[0].Path == "C:/perf11/deferred.txt",
+                    $"Cold ReadOnly search with .vecbin.delta must rank deferred.txt first, got {(roSem.Hits.Count > 0 ? roSem.Hits[0].Path : "none")}");
+            }
+
+            // Torn tail resilience on .vecbin.delta
+            string deltaPath = s6Db + ".vecbin.delta";
+            byte[] deltaBytes = await System.IO.File.ReadAllBytesAsync(deltaPath);
+            Require(deltaBytes.Length > 32, "Delta file must have header + record");
+            await System.IO.File.WriteAllBytesAsync(deltaPath, deltaBytes[..^10]);
+
+            await using (var tornRoRepo = new SqliteIndexRepository(s6Db, readOnly: true))
+            {
+                await tornRoRepo.InitializeAsync();
+                var tornSem = await new SearchService(tornRoRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Mode: SearchMode.Semantic));
+                Require(tornSem.Hits.Any(h => h.Path == "C:/perf11/msl_arch.txt"),
+                    "Torn .vecbin.delta tail must recover gracefully via base/fallback without losing msl_arch.txt");
+            }
+        });
+
+        await Test("PERF-12 slot-list filtered vector scan, scope cache parity, and empty-excerpt cache invalidation", async () =>
+        {
+            string p12Db = Db("perf12-filtered");
+            await using var repo = new SqliteIndexRepository(p12Db);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            await repo.SetMetaAsync("vector_encoding", "int8");
+
+            // Seed >256 files across scopeA / scopeB and two kinds (doc / pdf) so slot-list path triggers (>256 vectors)
+            var batch = new List<IndexedFile>(280);
+            for (int i = 0; i < 280; i++)
+            {
+                string folder = i < 40 ? "C:/p12/scopeA" : (i < 60 ? "C:/p12/blocked" : "C:/p12/scopeB/sub");
+                string fKind = i % 3 == 0 ? "pdf" : "doc";
+                string lit = i % 10 == 0 ? " INV-2026-991" : "";
+                batch.Add(new IndexedFile(0, $"{folder}/file_{i:D3}.txt", fKind, 100, 1 + i, "done", null, "{\"indexRoot\":\"C:/p12\"}",
+                    [
+                        new("chunk", "text", 1, null, $"topic record alpha_{i}{lit}", Cosine(0.30 + (i % 7) * 0.08)),
+                        new("chunk", "text", 2, null, $"secondary unit beta_{i}", Cosine(0.20 + (i % 5) * 0.05))
+                    ]));
+            }
+            await repo.UpsertFilesBatchAsync(batch);
+            Require(await repo.RefreshVecBinAsync(), "RefreshVecBinAsync must write base .vecbin for PERF-12");
+
+            // Live delta + tombstoned mmap slot (update file 0 and add new file 280)
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p12/scopeA/file_000.txt", "doc", 120, 500, "done", null, "{\"indexRoot\":\"C:/p12\"}",
+                [new("chunk", "text", 1, null, "topic record alpha_0 INV-2026-991 updated", Cosine(0.92))]));
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p12/scopeA/file_new.txt", "doc", 120, 501, "done", null, "{\"indexRoot\":\"C:/p12\"}",
+                [new("chunk", "text", 1, null, "topic new delta INV-2026-991", Cosine(0.88))]));
+
+            // 1. Authorized-scope caching + PathSearchIndex.FilterScope parity
+            Func<string, bool> auth = p => !p.StartsWith("C:/p12/blocked", StringComparison.OrdinalIgnoreCase);
+            var svc = new SearchService(repo, new FakeEmbedding(), auth);
+            var scopeASem = await svc.SearchAsync(new SearchRequest("topic", Kind: "doc", Root: "C:/p12/scopeA", Mode: SearchMode.Semantic, Limit: 20));
+            Require(scopeASem.Hits.Count >= 2 && scopeASem.Hits[0].Path == "C:/p12/scopeA/file_000.txt" && scopeASem.Hits[1].Path == "C:/p12/scopeA/file_new.txt",
+                $"Scoped slot-list semantic search must rank updated delta file_000.txt (#1) and file_new.txt (#2), got {(scopeASem.Hits.Count > 0 ? scopeASem.Hits[0].Path : "none")}");
+            Require(scopeASem.Hits.All(h => h.Path.StartsWith("C:/p12/scopeA/", StringComparison.OrdinalIgnoreCase) && h.Kind == "doc"),
+                "Scoped slot-list semantic search must strictly enforce Root and Kind");
+
+            var scopeARes1 = await svc.SearchAsync(new SearchRequest("topic", Kind: "doc", Root: "C:/p12/scopeA", Mode: SearchMode.Hybrid, Limit: 20));
+            var scopeARes2 = await svc.SearchAsync(new SearchRequest("topic", Kind: "doc", Root: "C:/p12/scopeA", Mode: SearchMode.Hybrid, Limit: 20));
+            Require(scopeARes1.Hits.Count > 0 && scopeARes1.Hits.Any(h => h.Path == "C:/p12/scopeA/file_000.txt"),
+                "Scoped hybrid search must recall updated delta file_000.txt");
+            Require(scopeARes1.Hits.Select(h => (h.FileId, h.Location)).SequenceEqual(scopeARes2.Hits.Select(h => (h.FileId, h.Location))),
+                "Repeated authorized scoped queries must return identical results");
+            Require(scopeARes1.Hits.All(h => h.Path.StartsWith("C:/p12/scopeA/", StringComparison.OrdinalIgnoreCase) && h.Kind == "doc"),
+                "PathSearchIndex.FilterScope must enforce both Root and Kind strictly");
+
+            var fullAuthRes = await svc.SearchAsync(new SearchRequest("INV-2026-991", Mode: SearchMode.Hybrid, Limit: 20));
+            Require(fullAuthRes.Hits.All(h => !h.Path.StartsWith("C:/p12/blocked/", StringComparison.OrdinalIgnoreCase)),
+                "Authorized scope cache must exclude C:/p12/blocked");
+
+            // 2. ScanCompactByFileSlots vs linear ScanCompactChunks exact mathematical parity
+            var allFiles = (await repo.ReadFilesAsync()).ToDictionary(f => f.Id);
+            var vecIdx = new CompactVectorIndex(allFiles);
+            // Build an in-memory index matching repo vectors to verify slot walk == chunk walk across delta & tombstones
+            var allVecFiles = allFiles.Where(kv => !kv.Value.Path.StartsWith("C:/p12/blocked/", StringComparison.OrdinalIgnoreCase)).ToDictionary(kv => kv.Key, kv => kv.Value);
+            long synthSegId = 1;
+            foreach (var f in allFiles.Values)
+            {
+                foreach (var s in f.Segments)
+                {
+                    if (s.Vector is null) continue;
+                    var q = new sbyte[CompactVectorIndex.Dimension];
+                    VectorContract.Validate(s.Vector);
+                    float maxAbs = 0f;
+                    for (int k = 0; k < q.Length; k++) maxAbs = MathF.Max(maxAbs, MathF.Abs(s.Vector[k]));
+                    float scale = maxAbs > 0f ? maxAbs / 127f : 1f;
+                    for (int k = 0; k < q.Length; k++) q[k] = (sbyte)Math.Clamp((int)MathF.Round(s.Vector[k] / scale), -127, 127);
+                    vecIdx.Add(synthSegId++, f.Id, CompactVectorIndex.ComputeUnitHash("file"), vecIdx.InternChannel("text"), q, scale);
+                }
+            }
+            var scopeAFiles = allVecFiles.Where(kv => kv.Value.Path.StartsWith("C:/p12/scopeA/", StringComparison.OrdinalIgnoreCase)).ToDictionary(kv => kv.Key, kv => kv.Value);
+            var qVec = Cosine(1.0);
+            Span<short> qInt16 = stackalloc short[CompactVectorIndex.Dimension];
+            CompactVectorIndex.QuantizeQuery(qVec, qInt16, out float qScale);
+            var linearMap = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>();
+            SearchService.ScanCompactChunks(vecIdx, 0, vecIdx.ChunkCount, scopeAFiles, qInt16, qScale, null, linearMap, CancellationToken.None);
+            var slotMap = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>();
+            SearchService.ScanCompactByFileSlots(vecIdx, scopeAFiles.Keys, null, qInt16, qScale, null, slotMap, CancellationToken.None);
+            Require(linearMap.Count == slotMap.Count && linearMap.Count > 0, $"Slot map count {slotMap.Count} must match linear count {linearMap.Count}");
+            foreach (var kv in linearMap)
+            {
+                Require(slotMap.TryGetValue(kv.Key, out var sv) && sv.SegmentId == kv.Value.SegmentId && Math.Abs(sv.Cosine - kv.Value.Cosine) < 1e-12,
+                    $"Slot walk diverged from linear chunk walk for file {kv.Key.FileId}");
+            }
+
+            // 3. FilterVectorSegmentsAsync empty-excerpt cache invalidation when a vectorized empty-excerpt segment is added
+            var litPlan = new DocumentSearchQuery("EMPTYSEG-2026-001", null);
+            var emptyFilesMap = allVecFiles;
+            var filterBefore = await repo.FilterVectorSegmentsAsync(emptyFilesMap, litPlan, CancellationToken.None);
+            Require(filterBefore.AllowedSegmentIds.Count == 0, "No empty-excerpt anchor segments should match before insert");
+
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p12/scopeA/EMPTYSEG-2026-001.png", "image", 50, 600, "done", null, "{\"indexRoot\":\"C:/p12\"}",
+                [new("image", "image", 1, null, null, Cosine(0.91))]));
+            var allAfterEmpty = (await repo.ReadFileHeadersAsync()).ToDictionary(f => f.Id);
+            var filterAfter = await repo.FilterVectorSegmentsAsync(allAfterEmpty, litPlan, CancellationToken.None);
+            Require(filterAfter.AllowedSegmentIds.Count == 1 && filterAfter.AllowedFileIds.Count == 1,
+                $"FilterVectorSegmentsAsync empty-excerpt cache must invalidate on new image insert, got segs={filterAfter.AllowedSegmentIds.Count}");
+        });
+
+        await Test("PERF-13 GetFilePreviewSnapshotAsync bounds segment read to target location or first 3 units", async () =>
+        {
+            string p13Db = Db("perf13-preview-snap");
+            await using var repo = new SqliteIndexRepository(p13Db);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+            var bigSegs = new IndexSegment[200];
+            for (int i = 0; i < 200; i++)
+            {
+                bigSegs[i] = new IndexSegment("page", "text", i + 1, i + 1, $"page {i + 1} preview body text", Cosine(0.5),
+                    new SourceAnchor(new SourceLocation("pdf-page", Page: i + 1), "body", [new SearchField("page", (i + 1).ToString())]));
+            }
+            string bigPath = "C:/p13/big_200_pages.pdf";
+            await repo.UpsertFileAsync(new IndexedFile(0, bigPath, "pdf", 50000, 123, "done", null, "{\"indexRoot\":\"C:/p13\"}", bigSegs));
+
+            // 1. targetLocation == null returns at most 3 non-name segments with hydrated anchors & no vectors
+            var snapNull = await repo.GetFilePreviewSnapshotAsync(bigPath, null);
+            Require(snapNull is not null && snapNull.Segments.Count == 3 && snapNull.Segments.All(s => s.Kind != "name" && s.Vector is null && s.Source is not null),
+                $"GetFilePreviewSnapshotAsync(null) must return 3 non-name anchored segments without vectors, got {snapNull?.Segments.Count}");
+
+            // 2. targetLocation != null returns only matching-location segment(s)
+            var snapPage150 = await repo.GetFilePreviewSnapshotAsync(bigPath, new SourceLocation("pdf-page", Page: 150));
+            Require(snapPage150 is not null && snapPage150.Segments.Count == 1 && snapPage150.Segments[0].Source?.Location.Page == 150 && snapPage150.Segments[0].Excerpt == "page 150 preview body text",
+                $"GetFilePreviewSnapshotAsync(page 150) must return exact segment, got {snapPage150?.Segments.Count}");
+
+            // 3. absent targetLocation returns empty segment list so Security check rejects stale hit
+            var snapAbsent = await repo.GetFilePreviewSnapshotAsync(bigPath, new SourceLocation("pdf-page", Page: 999));
+            Require(snapAbsent is not null && snapAbsent.Segments.Count == 0,
+                $"GetFilePreviewSnapshotAsync(absent) must return 0 segments, got {snapAbsent?.Segments.Count}");
+        });
+
+        await Test("PERF-14-MIGRATE-SCHEMA5-TO-SCHEMA6 lossless migration preserves vectors and enables writable Schema6", async () =>
+        {
+            string s5Path = Db("perf14-s5");
+            string s6Path = Db("perf14-s6");
+            byte[] vecBytes = VectorContract.QuantizeInt8(Cosine(0.95));
+
+            // Construct a realistic Schema 5 index (user_version=5, fts + fts_seg, int8 vec BLOBs, anchors, index_tasks, usn_checkpoints)
+            using (var s5 = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = s5Path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString()))
+            {
+                s5.Open();
+                using var cmd = s5.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL,
+                        inode INTEGER NOT NULL, device INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'done', detail TEXT, info TEXT, indexed_at REAL);
+                    CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, kind TEXT NOT NULL,
+                        modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB);
+                    CREATE TABLE file_anchors(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, anchors_json TEXT NOT NULL);
+                    CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, content='', contentless_delete=1, tokenize="porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'");
+                    CREATE VIRTUAL TABLE fts_seg USING fts5(tokens, content='', contentless_delete=1, tokenize="unicode61 remove_diacritics 2");
+                    CREATE TABLE index_tasks(path TEXT PRIMARY KEY, root TEXT NOT NULL, code INTEGER NOT NULL, kind TEXT NOT NULL, tombstone TEXT, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due_utc TEXT NOT NULL, seen_utc TEXT NOT NULL, reason TEXT);
+                    CREATE TABLE usn_checkpoints(volume_serial TEXT PRIMARY KEY, journal_id TEXT, next_usn TEXT, reconcile_utc TEXT);
+                    INSERT INTO meta(key, value) VALUES('native_format', 'winsight-native-schema5-fp16-v1');
+                    INSERT INTO meta(key, value) VALUES('profile_id', 'synthetic-profile-v1');
+                    INSERT INTO meta(key, value) VALUES('vector_encoding', 'int8');
+                    INSERT INTO meta(key, value) VALUES('vec_epoch', '42');
+                    INSERT INTO meta(key, value) VALUES('lexicon_schema', '3');
+                    INSERT INTO files(id, path, kind, size, mtime, inode, device, state, detail, info, indexed_at)
+                        VALUES(1, 'C:/mig/医疗数智化架构.md', 'doc', 120, 100.0, 1, 1, 'done', NULL, '{"indexRoot":"C:/mig"}', 100.0);
+                    INSERT INTO files(id, path, kind, size, mtime, inode, device, state, detail, info, indexed_at)
+                        VALUES(2, 'C:/mig/photo.png', 'image', 400, 101.0, 2, 1, 'done', NULL, '{"indexRoot":"C:/mig"}', 101.0);
+                    INSERT INTO file_anchors(file_id, anchors_json) VALUES(1, '{"2":{"Location":{"Type":"text"},"Channel":"body","Fields":[{"Name":"literal","Value":"MIG-2026-889"}]}}');
+                    INSERT INTO index_tasks(path, root, code, kind, state, due_utc, seen_utc) VALUES('C:/mig/pending.txt', 'C:/mig', 0, 'Add', 'Pending', '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z');
+                    INSERT INTO usn_checkpoints(volume_serial, journal_id, next_usn, reconcile_utc) VALUES('VOL-1', 'J-1', '12345', '2026-12-06T00:00:00Z');
+                    INSERT INTO segments(id, file, kind, modality, loc, loc_end, excerpt, vec) VALUES(1, 1, 'name', 'none', NULL, NULL, NULL, NULL);
+                    INSERT INTO segments(id, file, kind, modality, loc, loc_end, excerpt, vec) VALUES(2, 1, 'chunk', 'text', 1, NULL, '医疗数智化架构 MIG-2026-889 验证文本', $vec);
+                    INSERT INTO segments(id, file, kind, modality, loc, loc_end, excerpt, vec) VALUES(3, 2, 'name', 'none', NULL, NULL, NULL, NULL);
+                    INSERT INTO segments(id, file, kind, modality, loc, loc_end, excerpt, vec) VALUES(4, 2, 'image', 'image', 1, NULL, NULL, $vec);
+                    INSERT INTO fts(rowid, name, body, original) VALUES(1, '医疗数智化架构.md', 'c: mig', NULL);
+                    INSERT INTO fts(rowid, name, body, original) VALUES(2, '', '医疗数智化架构 mig-2026-889 验证文本', NULL);
+                    INSERT INTO fts(rowid, name, body, original) VALUES(3, 'photo.png', 'c: mig', NULL);
+                    INSERT INTO fts_seg(rowid, tokens) VALUES(1, '医疗 数智 化 架构 md c mig');
+                    INSERT INTO fts_seg(rowid, tokens) VALUES(2, '医疗 数智 化 架构 mig 2026 889 验证 文本');
+                    INSERT INTO fts_seg(rowid, tokens) VALUES(3, 'photo png c mig');
+                    PRAGMA user_version = 5;
+                    """;
+                cmd.Parameters.AddWithValue("$vec", vecBytes);
+                cmd.ExecuteNonQuery();
+            }
+
+            // Original Schema 5 opens read-only
+            await using (var roRepo = new SqliteIndexRepository(s5Path, readOnly: false))
+            {
+                var st5 = await roRepo.GetStatusAsync();
+                Require(st5.Detail is not null && st5.Detail.Contains("schema5", StringComparison.OrdinalIgnoreCase), $"Expected read-only Schema5 status, got: {st5.Detail}");
+            }
+
+            var migResult = await SqliteIndexRepository.MigrateSchema5ToSchema6Async(s5Path, s6Path);
+            Require(migResult.FilesCount == 2 && migResult.SegmentsCount == 4 && migResult.SegmentsWithVecCount == 2,
+                $"Unexpected migration counts: files={migResult.FilesCount} segs={migResult.SegmentsCount} vecs={migResult.SegmentsWithVecCount}");
+            Require(migResult.VecByteLengthSum == vecBytes.Length * 2L && migResult.FileAnchorsCount == 1 && migResult.IndexTasksCount == 1 && migResult.UsnCheckpointsCount == 1,
+                "Migration sidecar table or vector byte sum mismatch.");
+            Require(migResult.FtsDocCount == 3 && migResult.IntegrityCheck == "ok", $"Unexpected FTS count ({migResult.FtsDocCount}) or integrity ({migResult.IntegrityCheck})");
+
+            // Source remained untouched at user_version=5
+            using (var ro5 = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = s5Path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+            {
+                ro5.Open();
+                using var c = ro5.CreateCommand();
+                c.CommandText = "PRAGMA user_version;";
+                Require(Convert.ToInt64(c.ExecuteScalar()) == 5, "Source DB user_version must stay 5.");
+            }
+
+            // Migrated DB has Schema6 structure, intact int8 vectors, writable UpsertFileAsync, and working FTS6 keyword + Chinese segmented recall
+            using (var ro6 = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = s6Path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+            {
+                ro6.Open();
+                using var c = ro6.CreateCommand();
+                c.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name='fts_seg'";
+                Require(Convert.ToInt64(c.ExecuteScalar()) == 0, "fts_seg must be removed in Schema 6.");
+                c.CommandText = "SELECT vec FROM segments WHERE id=2";
+                var storedVec = (byte[])c.ExecuteScalar()!;
+                Require(storedVec.AsSpan().SequenceEqual(vecBytes), "Segment 2 int8 vector bytes changed during migration.");
+            }
+
+            await using var repo6 = new SqliteIndexRepository(s6Path, readOnly: false);
+            var st6 = await repo6.GetStatusAsync();
+            Require(st6.Detail is null, $"Expected writable Schema 6 DB without read-only warning, got: {st6.Detail}");
+
+            var searchSvc6 = new SearchService(repo6, new FakeEmbedding());
+            var kwLit = await searchSvc6.SearchAsync(new SearchRequest("MIG-2026-889", Limit: 10, Mode: SearchMode.Keyword));
+            Require(kwLit.Hits.Count == 1 && kwLit.Hits[0].FileId == 1, $"Expected literal hit after migration, got {kwLit.Hits.Count}");
+            var kwZh = await searchSvc6.SearchAsync(new SearchRequest("医疗数智化架构", Limit: 10, Mode: SearchMode.Keyword));
+            Require(kwZh.Hits.Count == 1 && kwZh.Hits[0].FileId == 1, $"Expected Chinese segmented hit after migration, got {kwZh.Hits.Count}");
+
+            using var snap6 = await repo6.ReadCompactSearchSnapshotAsync("MIG-2026-889", null, null, vectors: true, words: false, 10, CancellationToken.None);
+            Require(snap6.Vectors is not null && snap6.Vectors.Count == 2, $"Expected 2 compact vectors from migrated DB, got {snap6.Vectors?.Count}");
+
+            await repo6.UpsertFileAsync(new IndexedFile(0, "C:/mig/new_after_mig.txt", "doc", 32, 105, "done", null, "{\"indexRoot\":\"C:/mig\"}",
+                [new("chunk", "text", 1, null, "post migration writable check", Cosine(0.8))]));
+            var kwNew = await searchSvc6.SearchAsync(new SearchRequest("writable", Limit: 10, Mode: SearchMode.Keyword));
+            Require(kwNew.Hits.Count == 1, "Migrated Schema 6 DB must support new writable upserts.");
         });
     }
 

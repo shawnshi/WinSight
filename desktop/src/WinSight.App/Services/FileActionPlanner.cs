@@ -24,19 +24,24 @@ public static class FileActionPlanner
 {
     private static readonly HashSet<string> AllowedDocumentExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".pdf", ".txt", ".md", ".markdown", ".rtf", ".doc", ".docx", ".xls", ".xlsx",
-        ".ppt", ".pptx", ".odt", ".ods", ".odp", ".csv", ".tsv", ".json", ".xml",
-        ".html", ".htm", ".log"
+        ".pdf", ".txt", ".text", ".md", ".markdown", ".rtf", ".doc", ".dot", ".docx",
+        ".xls", ".xlt", ".xlsx", ".ppt", ".pot", ".pps", ".pptx", ".odt", ".ods", ".odp",
+        ".wps", ".et", ".dps", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".log"
     };
 
     private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".avif", ".heic"
+        ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".bmp", ".tif", ".tiff",
+        ".webp", ".heic", ".heif", ".avif", ".psd", ".tga", ".pnm", ".ppm", ".pgm",
+        ".cr2", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2"
     };
 
     private static readonly HashSet<string> AllowedMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".mp4", ".mkv", ".avi", ".mov", ".webm"
+        ".mp3", ".wav", ".wave", ".m4a", ".m4b", ".flac", ".ogg", ".oga", ".opus",
+        ".aac", ".aiff", ".aif", ".wma", ".amr", ".caf", ".mka",
+        ".mp4", ".m4v", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv",
+        ".3gp", ".3g2", ".mpg", ".mpeg", ".m2v", ".ogv", ".mxf", ".m2ts"
     };
 
     private static readonly HashSet<string> BlockedExecutableExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -77,6 +82,8 @@ public static class FileActionPlanner
                 // ONLY if the skip is strictly located inside this chosen root.
                 bool excludedInThisRoot = domainSkips.Any(skip =>
                     !string.IsNullOrWhiteSpace(skip) &&
+                    Path.IsPathFullyQualified(skip) &&
+                    !PathAuthorization.IsDeviceOrExtendedPath(skip) &&
                     IsSameOrChildOf(skip, root) &&
                     !IsSameOrChildOf(root, skip) &&
                     IsSameOrChildOf(path, skip));
@@ -101,14 +108,26 @@ public static class FileActionPlanner
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
             return (false, "Path must be non-empty and absolute.");
 
-        if (path.StartsWith(@"\\.\", StringComparison.Ordinal) || path.StartsWith(@"\\?\GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+        if (PathAuthorization.IsDeviceOrExtendedPath(path))
+            return (false, "Device paths are not permitted.");
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.GetFullPath(PathAuthorization.StripNtfsStream(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return (false, "Path is invalid.");
+        }
+        if (PathAuthorization.IsDeviceOrExtendedPath(normalizedPath))
             return (false, "Device paths are not permitted.");
 
         // NM-UI-06: Data directory and internal index folder are hard-excluded and cannot be overridden
-        if (!string.IsNullOrEmpty(dataDir) && IsSameOrChildOf(path, dataDir))
+        if (!string.IsNullOrEmpty(dataDir) && IsSameOrChildOf(normalizedPath, dataDir))
             return (false, "Access to internal preview data directory is prohibited.");
 
-        if (!string.IsNullOrEmpty(settings.IndexDirectory) && IsSameOrChildOf(path, settings.IndexDirectory))
+        if (!string.IsNullOrEmpty(settings.IndexDirectory) && IsSameOrChildOf(normalizedPath, settings.IndexDirectory))
             return (false, "Access to internal index directory is prohibited.");
 
         bool isCode = string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase);
@@ -118,14 +137,14 @@ public static class FileActionPlanner
         if (isCode)
         {
             // Code roots authorization evaluated per chosen root
-            if (!IsAuthorizedByRoots(path, settings.CodeFolders, settings.CodeSkipped))
+            if (!IsAuthorizedByRoots(normalizedPath, settings.CodeFolders, settings.CodeSkipped))
                 return (false, "File is not under any authorized code folder, or is within an excluded subfolder.");
 
             return (true, null);
         }
         else if (isFolder)
         {
-            if (!IsAuthorizedByRoots(path, settings.Folders, settings.Skipped))
+            if (!IsAuthorizedByRoots(normalizedPath, settings.Folders, settings.Skipped))
                 return (false, "Folder is not under any authorized document folder, or is within an excluded subfolder.");
 
             return (true, null);
@@ -133,10 +152,10 @@ public static class FileActionPlanner
         else
         {
             // Document / media roots authorization evaluated per chosen root
-            if (!IsAuthorizedByRoots(path, settings.Folders, settings.Skipped))
+            if (!IsAuthorizedByRoots(normalizedPath, settings.Folders, settings.Skipped))
                 return (false, "File is not under any authorized document folder, or is within an excluded subfolder.");
 
-            var ext = Path.GetExtension(path);
+            var ext = Path.GetExtension(PathAuthorization.TrimTrailingDotsAndSpaces(Path.GetFileName(normalizedPath)));
             if (SkipTypesPolicy.MatchesPath(path, settings.SkipTypes))
                 return (false, $"File extension '{ext}' is excluded by skip types setting.");
 
@@ -164,19 +183,7 @@ public static class FileActionPlanner
                 NoticeMessage: null);
         }
 
-        if (string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase))
-        {
-            return new ActionPlan(
-                IsAuthorized: true,
-                DenialReason: null,
-                ActionType: ActionPlanType.ShellExecute,
-                Executable: path,
-                Arguments: [],
-                UseShellExecute: true,
-                NoticeMessage: null);
-        }
-
-        var ext = Path.GetExtension(path);
+        var ext = Path.GetExtension(PathAuthorization.TrimTrailingDotsAndSpaces(Path.GetFileName(PathAuthorization.StripNtfsStream(path))));
         if (BlockedExecutableExtensions.Contains(ext))
         {
             return new ActionPlan(
@@ -189,12 +196,37 @@ public static class FileActionPlanner
                 NoticeMessage: null);
         }
 
+        if (string.Equals(kind, "folder", StringComparison.OrdinalIgnoreCase))
+        {
+            if (File.Exists(path))
+            {
+                return new ActionPlan(
+                    IsAuthorized: false,
+                    DenialReason: "Target is a file, not a folder.",
+                    ActionType: ActionPlanType.None,
+                    Executable: string.Empty,
+                    Arguments: [],
+                    UseShellExecute: false,
+                    NoticeMessage: null);
+            }
+            return new ActionPlan(
+                IsAuthorized: true,
+                DenialReason: null,
+                ActionType: ActionPlanType.ShellExecute,
+                Executable: path,
+                Arguments: [],
+                UseShellExecute: true,
+                NoticeMessage: null);
+        }
+
         bool isCode = string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase);
 
         if (isCode)
         {
             // NM-UI-07 & NM-UI-10: Code files use explicit text editor with ArgumentList
-            int line = location.HasValue && location.Value >= 1 ? (int)location.Value : 1;
+            int line = location.HasValue && double.IsFinite(location.Value) && location.Value >= 1
+                ? (int)Math.Clamp(location.Value, 1, 10_000_000)
+                : 1;
             string editor = settings.CodeEditor ?? "default";
 
             if (string.Equals(editor, "vscode", StringComparison.OrdinalIgnoreCase) ||
@@ -287,15 +319,17 @@ public static class FileActionPlanner
 
         // NM-UI-10: Location annotation for PDF / media
         string? notice = null;
-        if (location.HasValue)
+        if (location.HasValue && double.IsFinite(location.Value))
         {
             if (string.Equals(kind, "pdf", StringComparison.OrdinalIgnoreCase) || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
             {
-                notice = $"Opened PDF. (Note: automatic navigation to Page {(int)location.Value} not supported by default Windows viewer; page locator displayed for reference.)";
+                int page = (int)Math.Clamp(location.Value, 1, 1_000_000);
+                notice = $"Opened PDF. (Note: automatic navigation to Page {page} not supported by default Windows viewer; page locator displayed for reference.)";
             }
             else if (string.Equals(kind, "video", StringComparison.OrdinalIgnoreCase) || string.Equals(kind, "audio", StringComparison.OrdinalIgnoreCase))
             {
-                var ts = TimeSpan.FromSeconds(location.Value);
+                double secs = Math.Clamp(location.Value, 0, TimeSpan.FromDays(7).TotalSeconds);
+                var ts = TimeSpan.FromSeconds(secs);
                 string timeStr = ts.Hours > 0 ? $"{ts:hh\\:mm\\:ss}" : $"{ts:mm\\:ss}";
                 notice = $"Opened media. (Note: automatic seek to {timeStr} not supported by default Windows player; time locator displayed for reference.)";
             }

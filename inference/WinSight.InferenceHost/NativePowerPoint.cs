@@ -1,9 +1,10 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Reflection;
-using System.Buffers.Binary;
-using System.IO.Compression;
 using WinSight.Infrastructure.Media;
 
 namespace WinSight.InferenceHost;
@@ -32,24 +33,112 @@ internal static partial class NativeMediaCommand
         if(rgb.Width!=width || rgb.Height!=height)throw new InvalidDataException("PowerPoint pixel dimensions mismatch.");
         WriteCanonicalRgb(rgb,output,token);
     }
-    private static void WriteCanonicalRgb(MediaRgb rgb,string output,CancellationToken token)
+    private static readonly uint[] Crc32Table8 = BuildCrc32Table8();
+
+    private static uint[] BuildCrc32Table8()
     {
-        int width=rgb.Width,height=rgb.Height;
-        using var compressed=new MemoryStream();
-        using(var z=new ZLibStream(compressed,CompressionLevel.Fastest,leaveOpen:true))
-            for(int row=0;row<height;row++){token.ThrowIfCancellationRequested();z.WriteByte(0);z.Write(rgb.Data,row*width*3,width*3);}
-        using var file=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None);
-        file.Write(new byte[]{137,80,78,71,13,10,26,10});
-        void Chunk(string name,byte[] data)
+        var table = new uint[8 * 256];
+        for (uint i = 0; i < 256; i++)
         {
-            var header=new byte[8];BinaryPrimitives.WriteUInt32BigEndian(header,(uint)data.Length);System.Text.Encoding.ASCII.GetBytes(name,header.AsSpan(4));
-            file.Write(header);file.Write(data);uint crc=0xffffffff;
-            foreach(byte b in header.AsSpan(4)){crc^=b;for(int bit=0;bit<8;bit++)crc=(crc>>1)^((crc&1)!=0?0xedb88320u:0);}
-            foreach(byte b in data){crc^=b;for(int bit=0;bit<8;bit++)crc=(crc>>1)^((crc&1)!=0?0xedb88320u:0);}
-            Span<byte> sum=stackalloc byte[4];BinaryPrimitives.WriteUInt32BigEndian(sum,~crc);file.Write(sum);
+            uint c = i;
+            for (int bit = 0; bit < 8; bit++)
+                c = (c & 1) != 0 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
         }
-        var ihdr=new byte[13];BinaryPrimitives.WriteInt32BigEndian(ihdr,width);BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4),height);ihdr[8]=8;ihdr[9]=2;
-        Chunk("IHDR",ihdr);Chunk("IDAT",compressed.ToArray());Chunk("IEND",[]);
+        for (int t = 1; t < 8; t++)
+        {
+            int prevOff = (t - 1) * 256;
+            int curOff = t * 256;
+            for (int i = 0; i < 256; i++)
+            {
+                uint prev = table[prevOff + i];
+                table[curOff + i] = (prev >> 8) ^ table[prev & 0xff];
+            }
+        }
+        return table;
+    }
+
+    private static uint ComputeCrc32Slice8(ReadOnlySpan<byte> hdr4, ReadOnlySpan<byte> data)
+    {
+        uint crc = uint.MaxValue;
+        var table = Crc32Table8;
+        for (int i = 0; i < hdr4.Length; i++)
+            crc = table[(crc ^ hdr4[i]) & 0xff] ^ (crc >> 8);
+        int idx = 0;
+        while (idx <= data.Length - 8)
+        {
+            uint one = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(idx, 4)) ^ crc;
+            uint two = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(idx + 4, 4));
+            crc = table[7 * 256 + (one & 0xff)]
+                ^ table[6 * 256 + ((one >> 8) & 0xff)]
+                ^ table[5 * 256 + ((one >> 16) & 0xff)]
+                ^ table[4 * 256 + (one >> 24)]
+                ^ table[3 * 256 + (two & 0xff)]
+                ^ table[2 * 256 + ((two >> 8) & 0xff)]
+                ^ table[1 * 256 + ((two >> 16) & 0xff)]
+                ^ table[two >> 24];
+            idx += 8;
+        }
+        for (; idx < data.Length; idx++)
+            crc = table[(crc ^ data[idx]) & 0xff] ^ (crc >> 8);
+        return ~crc;
+    }
+
+    private static void WriteCanonicalRgb(MediaRgb rgb, string output, CancellationToken token)
+    {
+        int width = rgb.Width, height = rgb.Height;
+        int rowRgbBytes = width * 3;
+        int rowStride = 1 + rowRgbBytes;
+        using var compressed = new MemoryStream(Math.Min(4 * 1024 * 1024, Math.Max(4096, height * rowStride / 2)));
+        byte[] pack = ArrayPool<byte>.Shared.Rent(Math.Max(65536, rowStride));
+        try
+        {
+            using (var z = new ZLibStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                int pos = 0;
+                int packCap = pack.Length;
+                for (int row = 0; row < height; row++)
+                {
+                    if ((row & 63) == 0) token.ThrowIfCancellationRequested();
+                    if (pos + rowStride > packCap)
+                    {
+                        z.Write(pack, 0, pos);
+                        pos = 0;
+                    }
+                    pack[pos] = 0;
+                    Buffer.BlockCopy(rgb.Data, row * rowRgbBytes, pack, pos + 1, rowRgbBytes);
+                    pos += rowStride;
+                }
+                if (pos > 0) z.Write(pack, 0, pos);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pack);
+        }
+
+        using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536);
+        file.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        static void WriteChunk(FileStream f, ReadOnlySpan<byte> type4, ReadOnlySpan<byte> data)
+        {
+            Span<byte> header = stackalloc byte[8];
+            Span<byte> sum = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(header, (uint)data.Length);
+            type4.CopyTo(header[4..]);
+            f.Write(header);
+            if (!data.IsEmpty) f.Write(data);
+            BinaryPrimitives.WriteUInt32BigEndian(sum, ComputeCrc32Slice8(type4, data));
+            f.Write(sum);
+        }
+        Span<byte> ihdr = stackalloc byte[13];
+        ihdr.Clear();
+        BinaryPrimitives.WriteInt32BigEndian(ihdr, width);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr[4..], height);
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        WriteChunk(file, "IHDR"u8, ihdr);
+        WriteChunk(file, "IDAT"u8, compressed.GetBuffer().AsSpan(0, checked((int)compressed.Length)));
+        WriteChunk(file, "IEND"u8, ReadOnlySpan<byte>.Empty);
     }
     internal sealed class OfficeObject(object value,List<object> references)
     {

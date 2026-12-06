@@ -5,10 +5,31 @@ using WinSight.Core;
 
 namespace WinSight.Infrastructure.Search;
 
-internal sealed class DocumentSearchQuery
+internal sealed partial class DocumentSearchQuery
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(1);
-    private static readonly Regex Tokens = new(@"[A-Za-z0-9]+(?:[-_./:][A-Za-z0-9]+)*", RegexOptions.CultureInvariant, Timeout);
+    [GeneratedRegex(@"[A-Za-z0-9]+(?:[-_./:][A-Za-z0-9]+)*", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex TokensRegex();
+    [GeneratedRegex(@"(?<key>[\p{L}0-9]+):(?:""(?<quoted>[^""]*)""|(?<plain>[^\s]+))", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex FilterSyntaxRegex();
+    [GeneratedRegex(@"\([^)]*\)|\s+|[_:：*]", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex HeaderCleanRegex();
+    [GeneratedRegex(@"(?:项目(?:编码|编号|代码)|project)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex ProjectFieldRegex();
+    [GeneratedRegex(@"(?:金额|合同额|总价|amount)[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币|RMB|CNY|[￥¥$])?[^\S\r\n]*([0-9][0-9,]*(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex AmountFieldRegex();
+    [GeneratedRegex(@"(?:版本|version)[^\S\r\n]*[:：]?[^\S\r\n]*(v?[0-9]+(?:\.[0-9A-Za-z-]+)+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex VersionFieldRegex();
+    [GeneratedRegex(@"(?:型号|model)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex ModelFieldRegex();
+    [GeneratedRegex(@"[12][0-9]{3}(?:-[0-9]{1,2}-[0-9]{1,2}|年[0-9]{1,2}月[0-9]{1,2}日)", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex DateFieldRegex();
+    [GeneratedRegex(@"^-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?$", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex AmountNumberRegex();
+    [GeneratedRegex(@"^([A-Z]{1,3})([1-9][0-9]{0,6})(?::([A-Z]{1,3})([1-9][0-9]{0,6}))?$", RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex CellRangeRegex();
+
+    private static readonly Regex Tokens = TokensRegex();
+    private static readonly string[] CurrencyPrefixes = ["人民币", "RMB", "CNY", "￥", "¥", "$"];
     private static readonly Dictionary<string, string> Aliases = new(StringComparer.OrdinalIgnoreCase)
     {
         ["project"] = "project", ["项目"] = "project", ["项目编号"] = "project", ["项目编码"] = "project",
@@ -36,14 +57,14 @@ internal sealed class DocumentSearchQuery
                 if (field is null || !Aliases.TryGetValue(field.Name, out var name)) throw new ArgumentException("Unknown structured filter.");
                 list.Add(new(name, Canonical(name, field.Value)));
             }
-        Text = Regex.Replace(input, "(?<key>[\\p{L}0-9]+):(?:\"(?<quoted>[^\"]*)\"|(?<plain>[^\\s]+))", match =>
+        Text = FilterSyntaxRegex().Replace(input, match =>
         {
             if (!Aliases.TryGetValue(match.Groups["key"].Value, out var name)) return match.Value;
             var value = match.Groups["quoted"].Success ? match.Groups["quoted"].Value : match.Groups["plain"].Value;
             if (!match.Groups["quoted"].Success && value.StartsWith('"')) throw new ArgumentException("Unterminated quoted filter value.");
             list.Add(new(name, Canonical(name, value)));
             return " ";
-        }, RegexOptions.CultureInvariant, Timeout).Trim();
+        }).Trim();
         if (list.Count > 16) throw new ArgumentException("At most16 structured filters are supported.");
         Filters = list;
         Literals = AllLiteralTokens(Text);
@@ -146,7 +167,7 @@ internal sealed class DocumentSearchQuery
     internal static string? HeaderField(string label)
     {
         var key = SearchText.Normalize(label).Trim().ToLowerInvariant();
-        key = Regex.Replace(key, @"\([^)]*\)|\s+|[_:：*]", "", RegexOptions.CultureInvariant, Timeout);
+        key = HeaderCleanRegex().Replace(key, "");
         return key switch
         {
             "项目编号" or "项目编码" or "项目代码" or "project" or "projectid" or "projectcode" or "projectnumber" => "project",
@@ -161,11 +182,11 @@ internal sealed class DocumentSearchQuery
         var normalized = SearchText.Normalize(text);
         var fields = new List<SearchField>();
         fields.AddRange(LiteralTokens(normalized).Where(t => t.Length <= 256).Select(t => new SearchField("literal", t)));
-        foreach (Match m in Regex.Matches(normalized, @"(?:项目(?:编码|编号|代码)|project)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("project", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:金额|合同额|总价|amount)[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币|RMB|CNY|[￥¥$])?[^\S\r\n]*([0-9][0-9,]*(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("amount", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:版本|version)[^\S\r\n]*[:：]?[^\S\r\n]*(v?[0-9]+(?:\.[0-9A-Za-z-]+)+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("version", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"(?:型号|model)[^\S\r\n]*[:：]?[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9_./-]{1,127})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, Timeout)) fields.Add(new("model", m.Groups[1].Value));
-        foreach (Match m in Regex.Matches(normalized, @"[12][0-9]{3}(?:-[0-9]{1,2}-[0-9]{1,2}|年[0-9]{1,2}月[0-9]{1,2}日)", RegexOptions.CultureInvariant, Timeout))
+        foreach (Match m in ProjectFieldRegex().Matches(normalized)) fields.Add(new("project", m.Groups[1].Value));
+        foreach (Match m in AmountFieldRegex().Matches(normalized)) fields.Add(new("amount", m.Groups[1].Value));
+        foreach (Match m in VersionFieldRegex().Matches(normalized)) fields.Add(new("version", m.Groups[1].Value));
+        foreach (Match m in ModelFieldRegex().Matches(normalized)) fields.Add(new("model", m.Groups[1].Value));
+        foreach (Match m in DateFieldRegex().Matches(normalized))
             if (TryDate(m.Value, out var date)) fields.Add(new("date", date));
         return fields.Distinct().Take(64).ToArray();
     }
@@ -213,10 +234,23 @@ internal sealed class DocumentSearchQuery
     private static bool MatchFolderLevel(string path, string? info, SearchField filter)
     {
         if (info is null) return false;
-        using var doc = JsonDocument.Parse(info);
-        if (!doc.RootElement.TryGetProperty("indexRoot", out var property) || property.GetString() is not { } root) return false;
-        var relative = Path.GetRelativePath(root, Path.GetDirectoryName(path)!);
-        if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return false;
+        string? root;
+        try
+        {
+            using var doc = JsonDocument.Parse(info);
+            if (!doc.RootElement.TryGetProperty("indexRoot", out var property) || property.ValueKind != JsonValueKind.String)
+                return false;
+            root = property.GetString();
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(root)) return false;
+        var dirName = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dirName)) return false;
+        var relative = Path.GetRelativePath(root, dirName);
+        if (relative == "." || relative == ".." || Path.IsPathRooted(relative) || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return false;
         var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         int level = filter.Name[^1] - '1';
         return level < parts.Length && Equal(parts[level], filter.Value);
@@ -240,9 +274,9 @@ internal sealed class DocumentSearchQuery
     private static bool TryAmount(string value, out decimal amount)
     {
         value = SearchText.Normalize(value).Trim();
-        foreach (var prefix in new[] { "人民币", "RMB", "CNY", "￥", "¥", "$" })
+        foreach (var prefix in CurrencyPrefixes)
             if (value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { value = value[prefix.Length..].Trim(); break; }
-        if (!Regex.IsMatch(value, @"^-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?$", RegexOptions.CultureInvariant, Timeout)) { amount = 0; return false; }
+        if (!AmountNumberRegex().IsMatch(value)) { amount = 0; return false; }
         return decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out amount);
     }
     private static bool TryDate(string value, out string canonical)
@@ -254,7 +288,7 @@ internal sealed class DocumentSearchQuery
     private static bool TryRange(string value, out (int X1, int Y1, int X2, int Y2) range)
     {
         range = default;
-        var m = Regex.Match(value.ToUpperInvariant(), @"^([A-Z]{1,3})([1-9][0-9]{0,6})(?::([A-Z]{1,3})([1-9][0-9]{0,6}))?$", RegexOptions.CultureInvariant, Timeout);
+        var m = CellRangeRegex().Match(value.ToUpperInvariant());
         if (!m.Success) return false;
         int Column(string name) => name.Aggregate(0, (n, c) => n * 26 + c - 'A' + 1);
         int x1 = Column(m.Groups[1].Value), y1 = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);

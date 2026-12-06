@@ -3,13 +3,16 @@ using System.Text.RegularExpressions;
 namespace WinSight.App.Services;
 
 /// <summary>
-/// Pulls an inline <c>type:</c> operator out of the query so "预算 type:pdf" filters like the type bar does.
-/// Only operators the backend can honor are interpreted; anything else stays part of the text.
+/// Pulls an inline <c>type:</c> operator out of the query so "预算 type:pdf" filters like the type bar does,
+/// and safely balances/cleans incomplete operator quotes during live as-you-type search.
 /// </summary>
 internal static partial class SearchOperators
 {
     [GeneratedRegex(@"(?<![\w:])type:(?<value>[^\s]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TypeOperator();
+
+    [GeneratedRegex(@"(?:^|\s)([\p{L}0-9]+):""([^""]*)$", RegexOptions.CultureInvariant)]
+    private static partial Regex UnterminatedQuoteAtEnd();
 
     public static (string Query, string? Kind) Parse(string query)
     {
@@ -20,12 +23,45 @@ internal static partial class SearchOperators
         string? kind = null;
         var cleaned = TypeOperator().Replace(query, match =>
         {
+            if (IsInsideQuotes(query, match.Index)) return match.Value;
             var mapped = MapKind(match.Groups["value"].Value);
             if (mapped is null) return match.Value;
             kind = mapped;
             return string.Empty;
         });
-        return kind is null ? (query, null) : (Regex.Replace(cleaned, @"\s{2,}", " ").Trim(), kind);
+
+        cleaned = BalanceTrailingQuote(cleaned);
+        return kind is null
+            ? (cleaned, null)
+            : (Regex.Replace(cleaned, @"\s{2,}", " ").Trim(), kind);
+    }
+
+    public static string StripTypeOperators(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return query;
+        if (query.TrimStart().StartsWith("code:", StringComparison.OrdinalIgnoreCase)) return query;
+        var cleaned = TypeOperator().Replace(query, match =>
+            !IsInsideQuotes(query, match.Index) && MapKind(match.Groups["value"].Value) is not null ? string.Empty : match.Value);
+        return Regex.Replace(cleaned, @"\s{2,}", " ").Trim();
+    }
+
+    private static bool IsInsideQuotes(string text, int index)
+    {
+        bool inside = false;
+        for (int i = 0; i < index; i++)
+        {
+            if (text[i] == '"') inside = !inside;
+        }
+        return inside;
+    }
+
+    private static string BalanceTrailingQuote(string query)
+    {
+        if (string.IsNullOrEmpty(query) || query.IndexOf('"') < 0) return query;
+        int quotes = 0;
+        foreach (var c in query) if (c == '"') quotes++;
+        // Close a trailing unterminated `key:"partial` while typing so backend DocumentSearchQuery never throws mid-keystroke.
+        return (quotes & 1) == 1 && UnterminatedQuoteAtEnd().IsMatch(query) ? query + "\"" : query;
     }
 
     public static string? MapKind(string value) => value.Trim().ToLowerInvariant() switch

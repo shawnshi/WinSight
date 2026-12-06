@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Indexing;
 namespace WinSight.Bridge;
 public sealed class McpToolsHandler
@@ -249,20 +251,50 @@ public sealed class McpToolsHandler
         if (dataDirectory is null)
             throw new McpException(McpErrors.Unauthorized, "Maintenance authorization is unavailable: no data directory is bound.");
         string root = "";
+        string? suppliedGrant = null;
         if (args is { ValueKind: JsonValueKind.Object } value)
         {
             if (value.TryGetProperty("path", out var path) && path.ValueKind == JsonValueKind.String) root = path.GetString() ?? "";
             else if (value.TryGetProperty("root", out var legacy) && legacy.ValueKind == JsonValueKind.String) root = legacy.GetString() ?? "";
+            if (value.TryGetProperty("grant", out var grantProp) && grantProp.ValueKind != JsonValueKind.Null)
+            {
+                if (grantProp.ValueKind != JsonValueKind.String)
+                    throw new McpException(McpErrors.Unauthorized, "Maintenance grant must be a string.");
+                suppliedGrant = grantProp.GetString();
+            }
         }
         if (string.IsNullOrWhiteSpace(root) || root.Length > 4096 || root.IndexOf((char)0) >= 0)
             throw new McpException(McpErrors.ValidationError, "A directory path is required.");
+        string normalizedRoot;
+        try
+        {
+            normalizedRoot = FilePolicy.Normalize(root);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new McpException(McpErrors.ValidationError, "Invalid directory path: " + ex.Message, ex);
+        }
+        reader.EnsureDirectoryAuthorizedForMaintenance(normalizedRoot);
         // The grant is the user-created secret the app checks; a request that cannot present it is refused here rather than
         // queued only to be refused later. It is a same-user guard against casual or confused callers, not isolation from a
         // process that can already read this profile.
         var grant = MaintenanceJobStore.ReadGrant(dataDirectory);
         if (string.IsNullOrWhiteSpace(grant))
             throw new McpException(McpErrors.Unauthorized, "No maintenance grant exists. Create one in the WinSight app (MCP console) before requesting indexing.");
-        var job = await new MaintenanceJobStore(dataDirectory).SubmitAsync(root, grant).ConfigureAwait(false);
+        if (suppliedGrant is not null && !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(suppliedGrant), Encoding.UTF8.GetBytes(grant)))
+        {
+            throw new McpException(McpErrors.Unauthorized, "Maintenance grant does not match.");
+        }
+        MaintenanceJobRequest job;
+        try
+        {
+            job = await new MaintenanceJobStore(dataDirectory).SubmitAsync(normalizedRoot, grant).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new McpException(McpErrors.Busy, ex.Message, ex);
+        }
         return new McpCallToolResult(
             Content: [McpTextContent.Create($"Maintenance request queued for the desktop app: job {job.Id}. It runs only after the app accepts the path.")],
             IsError: false,

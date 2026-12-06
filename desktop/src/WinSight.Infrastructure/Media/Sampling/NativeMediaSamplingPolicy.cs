@@ -18,6 +18,7 @@ internal static class NativeMediaSamplingPolicy
     {
         ValidateDuration(duration);
         var total = checked((long)Math.Floor(duration * SampleRate));
+        while (total > 0 && total / (double)SampleRate > duration) total--;
         const long window = 30L * SampleRate, hop = 25L * SampleRate, minimum = 2L * SampleRate;
         long start = 0;
         var fullWindow = false;

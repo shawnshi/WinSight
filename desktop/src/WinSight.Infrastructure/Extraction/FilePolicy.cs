@@ -1,4 +1,5 @@
 using System.Text.Json;
+using WinSight.Core;
 
 namespace WinSight.Infrastructure.Extraction;
 
@@ -30,8 +31,19 @@ internal static class FilePolicy
     internal static readonly string[] ProjectMarkers = [".git", "package.json", "Package.swift", "pyproject.toml", "setup.py", "requirements.txt", "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "composer.json", "CMakeLists.txt"];
 
     internal static HashSet<string> Set(string words) => new(words.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-    internal static string Extension(string path) => Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-    internal static bool IsSecret(string path) => SecretTypes.Contains(Extension(path)) || SecretPrefixes.Any(p => Path.GetFileName(path).StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    internal static string Extension(string path)
+    {
+        var stripped = SkipTypesPolicy.StripNtfsStream(path);
+        var name = SkipTypesPolicy.TrimTrailingDotsAndSpaces(Path.GetFileName(stripped));
+        return Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
+    }
+    internal static bool IsSecret(string path)
+    {
+        var stripped = SkipTypesPolicy.StripNtfsStream(path);
+        var name = SkipTypesPolicy.TrimTrailingDotsAndSpaces(Path.GetFileName(stripped));
+        return SecretTypes.Contains(Extension(stripped))
+            || SecretPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    }
     internal static string? Kind(string path, bool code)
     {
         if (IsSecret(path)) return null;
@@ -60,9 +72,12 @@ internal static class FilePolicy
     internal static bool Under(string path, string folder) => string.Equals(path, folder, StringComparison.OrdinalIgnoreCase) || Inside(path, folder);
     internal static string Normalize(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || SkipTypesPolicy.IsDeviceOrExtendedPath(path))
             throw new ArgumentException("Only absolute, non-device filesystem paths are allowed.", nameof(path));
-        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var full = Path.GetFullPath(path);
+        if (SkipTypesPolicy.IsDeviceOrExtendedPath(full))
+            throw new ArgumentException("Only absolute, non-device filesystem paths are allowed.", nameof(path));
+        return Path.TrimEndingDirectorySeparator(full);
     }
     internal static bool Unsafe(FileAttributes attributes) => (attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Device | (FileAttributes)0x00440000)) != 0;
 

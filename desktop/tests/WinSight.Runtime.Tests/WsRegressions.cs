@@ -450,10 +450,12 @@ internal static class WsRegressions
 
             // INDX-R2-BLK-02: Pausing during active background batch (IndexingInterruptedException while outer token is uncancelled) resets tasks to Ready
             var loopController = (IndexingController)typeof(DesktopBackend).GetField("indexing", flags)!.GetValue(loopBackend)!;
-            string batchPauseDoc = FilePolicy.Normalize(Path.Combine(loopWatch, "batch-pause.txt"));
+            string pauseWatch = Path.Combine(idxDir, "pause-docs");
+            Directory.CreateDirectory(pauseWatch);
+            string batchPauseDoc = FilePolicy.Normalize(Path.Combine(pauseWatch, "batch-pause.txt"));
             await File.WriteAllTextAsync(batchPauseDoc, "Pause interruption mid-batch check.");
             var batchNow = DateTimeOffset.UtcNow;
-            await loopStores[0].EnqueueIndexTaskAsync(new IndexTask(batchPauseDoc, loopWatch, false, "Add", null, "Ready", 0, batchNow, batchNow));
+            await loopStores[0].EnqueueIndexTaskAsync(new IndexTask(batchPauseDoc, pauseWatch, false, "Add", null, "Ready", 0, batchNow, batchNow));
             var pauseBatchEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using (var pauseBatchQueue = new IncrementalIndexQueue(
                 loopStores[0],

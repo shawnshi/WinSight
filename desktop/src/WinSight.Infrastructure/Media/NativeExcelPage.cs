@@ -31,9 +31,23 @@ public sealed class NativeExcelPageLease : IAsyncDisposable
         using var doc = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 8 });
         var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Invalid Excel page result.");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (!seen.Add(prop.Name)) throw new InvalidDataException("Duplicate Excel page result member.");
+        }
+        if (root.TryGetProperty("protocol", out var protoProp) && protoProp.GetInt32() != 1)
+            throw new InvalidDataException("Unsupported Excel page result protocol.");
+        if (root.TryGetProperty("inputPath", out var inputProp) && !string.Equals(inputProp.GetString(), request.SourcePath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Excel page result inputPath mismatch.");
+        if (root.TryGetProperty("artifact", out var artProp) && !string.Equals(artProp.GetString(), "page.png", StringComparison.Ordinal))
+            throw new InvalidDataException("Excel page result artifact mismatch.");
         int width = root.GetProperty("pixelWidth").GetInt32();
         int height = root.GetProperty("pixelHeight").GetInt32();
+        int pageNumber = root.TryGetProperty("pageNumber", out var pn) ? pn.GetInt32() : request.PageNumber;
         int pageCount = root.TryGetProperty("pageCount", out var pc) ? pc.GetInt32() : 1;
+        if (pageCount is < 1 or > 5000 || pageNumber < 1 || pageNumber > pageCount)
+            throw new InvalidDataException("Invalid Excel page number or page count.");
         files.PinArtifact("page.png");
         NativeMediaPng.ValidateDocumentPage(files.ArtifactStream, width, height, request.MaxEdge, token);
         files.ArtifactStream.Position = 0;

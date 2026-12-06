@@ -55,6 +55,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     private readonly ModelManifest models;
     private readonly string preference;
     private readonly Dictionary<string, Slot> slots;
+    private readonly object routeSnapshotLock = new();
     private readonly BlockingCollection<Probe> probes = new(3);
     private readonly ConcurrentDictionary<string, string> states = new();
     private readonly ConcurrentDictionary<string, EpStatus> epStatuses = new(StringComparer.Ordinal);
@@ -81,12 +82,14 @@ internal sealed class ExecutionProviderManager : IDisposable
             && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase));
     internal bool IsRyzenFp16DynamicTextActive =>
         slots.TryGetValue("model_text_d256_fp16.onnx", out var slot)
-        && slot.Active is not null
+        && (slot.Active is not null || slot.Initializer is not null)
         && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
     internal bool HasDirectMlGraph(string graph) =>
         slots.TryGetValue(graph, out var slot)
         && (slot.Active is not null || slot.Initializer is not null)
         && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
+    private static readonly bool DisableIoBinding =
+        string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_DISABLE_IO_BINDING"), "1", StringComparison.Ordinal);
     private static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     {
         "OpenVINOExecutionProvider", "VitisAIExecutionProvider", "MIGraphXExecutionProvider",
@@ -109,54 +112,6 @@ internal sealed class ExecutionProviderManager : IDisposable
         if (int.TryParse(timeoutEnv, out var ms) && ms > 0)
             ChildTimeoutOverride = TimeSpan.FromMilliseconds(ms);
     }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInformationClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
-    {
-        public long PerProcessUserTimeLimit;
-        public long PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public UIntPtr MinimumWorkingSetSize;
-        public UIntPtr MaximumWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public UIntPtr Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IO_COUNTERS
-    {
-        public ulong ReadOperationCount;
-        public ulong WriteOperationCount;
-        public ulong OtherOperationCount;
-        public ulong ReadTransferCount;
-        public ulong WriteTransferCount;
-        public ulong OtherTransferCount;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    {
-        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-        public IO_COUNTERS IoInfo;
-        public UIntPtr ProcessMemoryLimit;
-        public UIntPtr JobMemoryLimit;
-        public UIntPtr PeakProcessMemoryLimit;
-        public UIntPtr PeakJobMemoryLimit;
-    }
-
-    private const int JobObjectExtendedLimitInformation = 9;
-    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WINTRUST_FILE_INFO
@@ -294,10 +249,10 @@ internal sealed class ExecutionProviderManager : IDisposable
                 if (!File.Exists(candidateDll)) continue;
                 if ((File.GetAttributes(candidateDll) & FileAttributes.ReparsePoint) != 0) continue;
                 using var pinnedRead = new FileStream(candidateDll, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (!VerifyAuthenticodeSignature(candidateDll)) continue;
+                if (!TryVerifyCatalogLibrarySignature(candidateDll, out var verifiedDll, out _, out _)) continue;
                 try
                 {
-                    ort.RegisterExecutionProviderLibrary("VitisAIExecutionProvider", candidateDll);
+                    ort.RegisterExecutionProviderLibrary("VitisAIExecutionProvider", verifiedDll);
                     return;
                 }
                 catch (Exception ex) when (ex.Message.Contains("already registered", StringComparison.OrdinalIgnoreCase))
@@ -1063,7 +1018,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     {
         "cpu" => false,
         "npu" => candidate.Type is "NPU" or "GPU",
-        "gpu" => candidate.Type == "GPU",
+        "gpu" or "dml" => candidate.Type == "GPU",
         "discrete-gpu" => candidate.Type is "GPU",
         "auto" => candidate.Type is "GPU" or "NPU",
         _ => false
@@ -1126,34 +1081,44 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
             }
 
+            long statusEpoch;
+            object[] graphsSnapshot;
+            lock (routeSnapshotLock)
+            {
+                statusEpoch = Epoch;
+                graphsSnapshot = slots.OrderBy(pair => pair.Key).Select(pair => (object)new
+                {
+                    graph = pair.Key,
+                    eligible_candidate = pair.Value.ActiveName,
+                    last_execution = pair.Value.LastRunName,
+                    qualified_input_contract = pair.Value.ActiveSignature,
+                    preference = preference,
+                    candidate_devices = candidates
+                }).ToArray();
+            }
+
             return new
             {
-                epoch = Epoch,
+                epoch = statusEpoch,
                 providers = providersList.ToArray(),
-                graphs = slots.OrderBy(pair => pair.Key).Select(pair =>
-                {
-                    lock (pair.Value.Gate) return new
-                    {
-                        graph = pair.Key,
-                        eligible_candidate = pair.Value.ActiveName,
-                        last_execution = pair.Value.LastRunName,
-                        qualified_input_contract = pair.Value.ActiveSignature,
-                        preference = preference,
-                        candidate_devices = candidates
-                    };
-                }).ToArray()
+                graphs = graphsSnapshot
             };
         }
     }
-    // WML-EP-002: bind both snapshot reads to the caller\'s batch epoch, not just to each other.
+    // WML-EP-002: bind both snapshot reads to the caller's batch epoch, not just to each other.
+    // Lock ordering invariant: slot.Gate is ALWAYS acquired before routeSnapshotLock, never inside routeSnapshotLock.
     internal string? PerformanceIdentity(string embeddingProfile, long? expectedEpoch = null)
     {
-        var before = Epoch;
-        if (expectedEpoch.HasValue && expectedEpoch.Value != before) return null;
-        var names = slots.OrderBy(pair => pair.Key).Select(pair =>
+        long before;
+        string[] names;
+        lock (routeSnapshotLock)
         {
-            lock (pair.Value.Gate) return pair.Key + "=" + pair.Value.LastRunName;
-        });
+            before = Epoch;
+            if (expectedEpoch.HasValue && expectedEpoch.Value != before) return null;
+            names = slots.OrderBy(pair => pair.Key)
+                .Select(pair => pair.Key + "=" + pair.Value.LastRunName)
+                .ToArray();
+        }
         var value = ModelManifest.Hash(System.Text.Encoding.UTF8.GetBytes("performance-v2\n" + embeddingProfile
             + "\nepoch=" + before + "\n" + string.Join("\n", names)));
         return before == Epoch ? value : null;
@@ -1172,11 +1137,18 @@ internal sealed class ExecutionProviderManager : IDisposable
                 try
                 {
                     slot.Active = slot.Initializer();
-                    slot.ActiveSignature = Signature(graph, inputs, null);
+                    lock (routeSnapshotLock)
+                        slot.ActiveSignature = Signature(graph, inputs, null);
                 }
                 catch (Exception ex)
                 {
                     states[graph] = "Lazy initialization fallback to CPU: " + ex.Message;
+                    slot.Active = null;
+                    lock (routeSnapshotLock)
+                    {
+                        slot.ActiveName = "CPUExecutionProvider";
+                        slot.ActiveSignature = null;
+                    }
                 }
                 finally
                 {
@@ -1198,9 +1170,12 @@ internal sealed class ExecutionProviderManager : IDisposable
                     DisposeIoBinding(slot);
                     slot.Active.Dispose();
                     slot.Active = null;
-                    slot.ActiveName = "CPUExecutionProvider";
-                    slot.ActiveSignature = null;
-                    Interlocked.Increment(ref epoch);
+                    lock (routeSnapshotLock)
+                    {
+                        slot.ActiveName = "CPUExecutionProvider";
+                        slot.ActiveSignature = null;
+                        Interlocked.Increment(ref epoch);
+                    }
                 }
             }
 
@@ -1227,7 +1202,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         return map;
     }
 
-    internal GraphResult Run(string graph, NamedOnnxValue[] inputs, string? output = null, int? expectedRows = null)
+    internal GraphResult Run(string graph, NamedOnnxValue[] inputs, string? output = null, int? expectedRows = null, bool allowCpuFallback = true)
     {
         var slot = slots[graph];
         var signature = Signature(graph, inputs, expectedRows);
@@ -1241,11 +1216,20 @@ internal sealed class ExecutionProviderManager : IDisposable
                 try
                 {
                     slot.Active = slot.Initializer();
-                    slot.ActiveSignature = signature;
+                    lock (routeSnapshotLock)
+                        slot.ActiveSignature = signature;
                 }
                 catch (Exception ex)
                 {
                     states[graph] = "Lazy initialization fallback to CPU: " + ex.Message;
+                    slot.Active = null;
+                    lock (routeSnapshotLock)
+                    {
+                        slot.ActiveName = "CPUExecutionProvider";
+                        slot.ActiveSignature = null;
+                    }
+                    if (!allowCpuFallback)
+                        throw new InvalidDataException($"Accelerated execution failed for '{graph}' during initialization.", ex);
                 }
                 finally
                 {
@@ -1260,7 +1244,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 {
                     var activeOutput = output ?? slot.Active.OutputMetadata.Keys.Single();
                     bool useIoBinding = !slot.IoBindingUnsupported
-                        && !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_DISABLE_IO_BINDING"), "1", StringComparison.Ordinal)
+                        && !DisableIoBinding
                         && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
                     var accelerated = useIoBinding
                         ? ExecuteWithBinding(slot, slot.Active, inputs, activeOutput)
@@ -1275,11 +1259,17 @@ internal sealed class ExecutionProviderManager : IDisposable
                     DisposeIoBinding(slot);
                     slot.Active.Dispose();
                     slot.Active = null;
-                    slot.ActiveName = "CPUExecutionProvider";
-                    slot.ActiveSignature = null;
-                    Interlocked.Increment(ref epoch);
+                    lock (routeSnapshotLock)
+                    {
+                        slot.ActiveName = "CPUExecutionProvider";
+                        slot.ActiveSignature = null;
+                        Interlocked.Increment(ref epoch);
+                    }
+                    if (!allowCpuFallback) throw;
                 }
             }
+            if (!allowCpuFallback)
+                throw new InvalidDataException($"Accelerated execution provider is unavailable for '{graph}'.");
             var cpu = slot.Cpu.Value;
             output ??= cpu.OutputMetadata.Keys.Single();
             // WML-EP-003: count the attempted route even when execution/output validation fails.
@@ -1359,6 +1349,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             var cpu = slot.Cpu.Value;
             Volatile.Write(ref slot.CpuReady, 1);
             output ??= cpu.OutputMetadata.Keys.Single();
+            StampRoute(slot, "CPUExecutionProvider");
             var result = Execute(cpu, inputs, output);
             if (!ValidResult(graph, result, expectedRows)) throw new InvalidDataException("CPU output contract failed");
             return result;
@@ -1491,20 +1482,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
             try
             {
-                jobHandle = CreateJobObject(IntPtr.Zero, null);
-                if (jobHandle != IntPtr.Zero)
-                {
-                    var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    var length = (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-                    var ptr = Marshal.AllocHGlobal((int)length);
-                    try
-                    {
-                        Marshal.StructureToPtr(info, ptr, false);
-                        SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, ptr, length);
-                    }
-                    finally { Marshal.FreeHGlobal(ptr); }
-                }
+                jobHandle = JobObjectInterop.TryCreateKillOnCloseJob();
             }
             catch { }
 
@@ -1528,7 +1506,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
             if (jobHandle != IntPtr.Zero)
             {
-                try { AssignProcessToJobObject(jobHandle, process.Handle); } catch { }
+                try { JobObjectInterop.AssignProcess(jobHandle, process.Handle); } catch { }
             }
 
             bool exited = process.WaitForExit((int)timeout.TotalMilliseconds);
@@ -1602,10 +1580,13 @@ internal sealed class ExecutionProviderManager : IDisposable
                         return false;
                     }
                     slot.Active = candidate;
-                    slot.ActiveName = label;
-                    slot.ActiveSignature = probe.Signature;
+                    lock (routeSnapshotLock)
+                    {
+                        slot.ActiveName = label;
+                        slot.ActiveSignature = probe.Signature;
+                        Interlocked.Increment(ref epoch);
+                    }
                     candidate = null;
-                    Interlocked.Increment(ref epoch);
                     states[probe.Graph] = $"eligible {label} for observed input contract; cosine>=0.999; warm median CPU={result.CpuMedianMs:F3}ms EP={result.EpMedianMs:F3}ms";
                 }
                 return true;
@@ -1627,10 +1608,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
         finally
         {
-            if (jobHandle != IntPtr.Zero)
-            {
-                try { CloseHandle(jobHandle); } catch { }
-            }
+            try { JobObjectInterop.Close(jobHandle); } catch { }
             try
             {
                 if (Directory.Exists(tempDir))
@@ -1686,9 +1664,13 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     private void StampRoute(Slot slot, string name)
     {
-        if (slot.LastRunName == name) return;
-        slot.LastRunName = name;
-        Interlocked.Increment(ref epoch);
+        if (Volatile.Read(ref slot.LastRunName) == name) return;
+        lock (routeSnapshotLock)
+        {
+            if (slot.LastRunName == name) return;
+            Volatile.Write(ref slot.LastRunName, name);
+            Interlocked.Increment(ref epoch);
+        }
     }
 
     internal static string Signature(string graph, NamedOnnxValue[] inputs, int? rows)
@@ -1851,7 +1833,8 @@ internal sealed class ExecutionProviderManager : IDisposable
                     DisposeIoBinding(slot);
                     try { slot.Active.Dispose(); } catch { }
                     slot.Active = null;
-                    slot.ActiveSignature = null;
+                    lock (routeSnapshotLock)
+                        slot.ActiveSignature = null;
                     slot.Initializer = slot.ReInitFactory;
                     evicted++;
                 }
@@ -2042,5 +2025,111 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
         probes.Dispose();
         stopping.Dispose();
+    }
+}
+
+internal static class JobObjectInterop
+{
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+
+    internal static void EnsureKillOnCloseJob(ref IntPtr jobHandle)
+    {
+        if (jobHandle != IntPtr.Zero) return;
+        var handle = CreateJobObject(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero) return;
+        if (!SetJobKillOnClose(handle, enabled: true))
+        {
+            CloseHandle(handle);
+            return;
+        }
+        if (Interlocked.CompareExchange(ref jobHandle, handle, IntPtr.Zero) != IntPtr.Zero)
+            CloseHandle(handle);
+    }
+
+    internal static void DetachAndCloseJob(ref IntPtr jobHandle)
+    {
+        var handle = Interlocked.Exchange(ref jobHandle, IntPtr.Zero);
+        if (handle == IntPtr.Zero) return;
+        SetJobKillOnClose(handle, enabled: false);
+        CloseHandle(handle);
+    }
+
+    internal static IntPtr TryCreateKillOnCloseJob()
+    {
+        var handle = CreateJobObject(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero) return IntPtr.Zero;
+        if (!SetJobKillOnClose(handle, enabled: true))
+        {
+            CloseHandle(handle);
+            return IntPtr.Zero;
+        }
+        return handle;
+    }
+
+    internal static bool AssignProcess(IntPtr jobHandle, IntPtr processHandle) =>
+        jobHandle != IntPtr.Zero && AssignProcessToJobObject(jobHandle, processHandle);
+
+    internal static void Close(IntPtr jobHandle)
+    {
+        if (jobHandle != IntPtr.Zero) CloseHandle(jobHandle);
+    }
+
+    private static bool SetJobKillOnClose(IntPtr jobHandle, bool enabled)
+    {
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = enabled ? JobObjectLimitKillOnJobClose : 0u;
+        int size = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+        var ptr = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(info, ptr, false);
+            return SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, ptr, (uint)size);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryLimit, PeakJobMemoryLimit;
     }
 }

@@ -586,6 +586,7 @@ internal sealed partial class Suite
             Check(stored!.Segments.Count == 2 && stored.Segments.All(s => s.Vector is null),
                 "Expected both text segments retained with null vectors for backfill.");
         });
+        await RunInvariantRegressionCasesAsync();
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {
             Console.WriteLine($"RESULT {passed} passed; 0 failed. Synthetic fixtures retained at {fixtures}");

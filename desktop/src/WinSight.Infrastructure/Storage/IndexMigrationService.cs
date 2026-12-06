@@ -60,6 +60,12 @@ public sealed class IndexMigrationService
             }
             return new(MigrationPhase.Switched, source, target, "Exported and validated; the source is kept as the recovery point.");
         }
+        catch (OperationCanceledException)
+        {
+            TryDelete(targetDatabase);
+            TryDelete(targetCodeDatabase);
+            throw;
+        }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or SqliteException)
         {
             TryDelete(targetDatabase);
@@ -134,6 +140,7 @@ public sealed class IndexMigrationService
     {
         try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
         try { if (File.Exists(path + ".vecbin")) File.Delete(path + ".vecbin"); } catch (IOException) { }
+        try { if (File.Exists(path + ".vecbin.delta")) File.Delete(path + ".vecbin.delta"); } catch (IOException) { }
     }
 
     private static bool PathEquals(string left, string right) =>

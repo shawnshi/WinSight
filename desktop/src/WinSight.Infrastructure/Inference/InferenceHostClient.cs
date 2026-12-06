@@ -261,9 +261,18 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             {
                 // Abandon wait while letting the background dual-lane exchange finish and release interactiveGate + ShmInteractiveSlot safely.
                 gateTransferred = true;
+                var abandonedSession = curSession;
                 _ = replyTask.ContinueWith(t =>
                 {
-                    if (t.IsCompletedSuccessfully) t.Result.Dispose();
+                    if (t.IsCompletedSuccessfully)
+                    {
+                        t.Result.Dispose();
+                    }
+                    else
+                    {
+                        _ = t.Exception;
+                        Reset(abandonedSession);
+                    }
                     interactiveGate.Release();
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 throw;
@@ -275,7 +284,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or InvalidDataException)
         {
-            Reset();
+            Reset(curSession);
             throw;
         }
         finally
@@ -367,7 +376,15 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     private sealed class PreWireValidationException(Exception inner) : Exception(inner.Message, inner);
 
     /// <summary>Bulk batches step aside while a user query is queued; the wait is capped so a typing burst cannot starve indexing.</summary>
-    private async Task YieldToInteractiveAsync(CancellationToken token, long yieldDeadlineTick)
+    private Task YieldToInteractiveAsync(CancellationToken token, long yieldDeadlineTick)
+    {
+        if ((Volatile.Read(ref interactiveWaiting) == 0 && Environment.TickCount64 - Interlocked.Read(ref lastInteractiveTick) >= 35)
+            || Environment.TickCount64 >= yieldDeadlineTick)
+            return Task.CompletedTask;
+        return YieldToInteractiveCoreAsync(token, yieldDeadlineTick);
+    }
+
+    private async Task YieldToInteractiveCoreAsync(CancellationToken token, long yieldDeadlineTick)
     {
         while ((Volatile.Read(ref interactiveWaiting) > 0 || Environment.TickCount64 - Interlocked.Read(ref lastInteractiveTick) < 35)
                && Environment.TickCount64 < yieldDeadlineTick)
@@ -428,29 +445,39 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 MemoryMappedViewAccessor? view = null;
                 try
                 {
-                    long totalBytes = (long)ShmSlotCount * ShmSlotBytes;
-                    mmf = MemoryMappedFile.CreateNew(shmName, totalBytes, MemoryMappedFileAccess.ReadWrite);
-                    view = mmf.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.ReadWrite);
-                    var attachId = Interlocked.Increment(ref nextId);
-                    var attachBytes = JsonSerializer.SerializeToUtf8Bytes(new
+                    try
                     {
-                        id = attachId,
-                        op = "shm_attach",
-                        name = shmName,
-                        slots = ShmSlotCount,
-                        slot_bytes = ShmSlotBytes
-                    });
-                    using var attachReply = await ExchangeDirectAsync(session, attachBytes, attachId, deadline.Token);
-                    if (Flag(attachReply.RootElement, "ok"))
-                    {
-                        session.AttachShm(mmf, view);
-                        mmf = null;
-                        view = null;
+                        long totalBytes = (long)ShmSlotCount * ShmSlotBytes;
+                        mmf = MemoryMappedFile.CreateNew(shmName, totalBytes, MemoryMappedFileAccess.ReadWrite);
+                        view = mmf.CreateViewAccessor(0, totalBytes, MemoryMappedFileAccess.ReadWrite);
                     }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
-                {
-                    // Degrade cleanly to Base64 JSONL if shared memory creation or attach is restricted by OS policy.
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+                    {
+                        // Degrade cleanly to Base64 JSONL if OS policy restricts shared memory creation.
+                        view?.Dispose();
+                        mmf?.Dispose();
+                        view = null;
+                        mmf = null;
+                    }
+                    if (mmf is not null && view is not null)
+                    {
+                        var attachId = Interlocked.Increment(ref nextId);
+                        var attachBytes = JsonSerializer.SerializeToUtf8Bytes(new
+                        {
+                            id = attachId,
+                            op = "shm_attach",
+                            name = shmName,
+                            slots = ShmSlotCount,
+                            slot_bytes = ShmSlotBytes
+                        });
+                        using var attachReply = await ExchangeDirectAsync(session, attachBytes, attachId, deadline.Token);
+                        if (Flag(attachReply.RootElement, "ok"))
+                        {
+                            session.AttachShm(mmf, view);
+                            mmf = null;
+                            view = null;
+                        }
+                    }
                 }
                 finally
                 {
@@ -713,13 +740,16 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         if (!condition) throw new InvalidDataException(message);
     }
 
-    private void Reset()
+    private void Reset(Session? expected = null)
     {
+        var old = expected is null
+            ? Interlocked.Exchange(ref session, null)
+            : Interlocked.CompareExchange(ref session, null, expected);
+        if (old is null || (expected is not null && !ReferenceEquals(old, expected)))
+            return;
         verifiedIdentity = null;
         ClearQueryCache();
-        var old = session;
-        session = null;
-        old?.Dispose();
+        old.Dispose();
     }
 
     public async ValueTask DisposeAsync()
@@ -740,7 +770,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                     Require(Flag(reply.RootElement, "ok"), "Host rejected quit.");
                     await session.Process.WaitForExitAsync(quit.Token);
                 }
-                catch (Exception error) when (error is IOException or OperationCanceledException or InvalidDataException or InvalidOperationException)
+                catch (Exception error) when (error is IOException or OperationCanceledException or InvalidDataException or InvalidOperationException or TimeoutException)
                 {
                     // Shutdown is best effort only; Reset still closes the job and kills the entire tree.
                 }
@@ -770,9 +800,12 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         private readonly SemaphoreSlim writeGate = new(1, 1);
         private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonDocument>> inflight = new();
         private readonly CancellationTokenSource readCts = new();
+        private readonly object shmSync = new();
         private MemoryMappedFile? shmFile;
         private MemoryMappedViewAccessor? shmView;
         private bool dualLaneEnabled;
+        private Exception? readLoopFault;
+        private int disposed;
         private Task? readLoop;
 
         private Session(Process process, string accelerator)
@@ -811,14 +844,27 @@ public sealed class InferenceHostClient : IHostEmbeddingService
 
         internal void AttachShm(MemoryMappedFile mmf, MemoryMappedViewAccessor view)
         {
-            shmFile = mmf;
-            shmView = view;
+            lock (shmSync)
+            {
+                if (Volatile.Read(ref disposed) != 0)
+                {
+                    view.Dispose();
+                    mmf.Dispose();
+                    throw new ObjectDisposedException(nameof(Session));
+                }
+                shmFile = mmf;
+                shmView = view;
+            }
         }
 
         internal void ReadShmSlot(int slot, byte[] destination, int byteCount)
         {
-            var view = shmView ?? throw new InvalidOperationException("Shared memory view is not active.");
-            view.ReadArray((long)slot * ShmSlotBytes, destination, 0, byteCount);
+            lock (shmSync)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+                var view = shmView ?? throw new InvalidOperationException("Shared memory view is not active.");
+                view.ReadArray((long)slot * ShmSlotBytes, destination, 0, byteCount);
+            }
         }
 
         internal void EnableDualLane()
@@ -831,6 +877,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         internal async Task<JsonDocument> SendMultiplexedAsync(byte[] request, long id, TimeSpan timeout, CancellationToken token)
         {
             Require(request.Length <= MaxLineBytes, "Request exceeds 1 MiB.");
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+            if (Volatile.Read(ref readLoopFault) is { } loopFault)
+                throw new IOException("Inference host read loop terminated.", loopFault);
             var tcs = new TaskCompletionSource<JsonDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!inflight.TryAdd(id, tcs))
                 throw new InvalidOperationException("Duplicate inflight inference request id.");
@@ -848,11 +897,13 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             catch (OperationCanceledException) when (!token.IsCancellationRequested && !readCts.IsCancellationRequested)
             {
                 if (inflight.TryRemove(id, out _)) tcs.TrySetCanceled();
+                if (tcs.Task.IsCompletedSuccessfully) tcs.Task.Result.Dispose();
                 throw new TimeoutException("Inference request timed out.");
             }
             catch (Exception ex)
             {
                 if (inflight.TryRemove(id, out _)) tcs.TrySetException(ex);
+                if (tcs.Task.IsCompletedSuccessfully) tcs.Task.Result.Dispose();
                 throw;
             }
             finally
@@ -860,23 +911,27 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 if (writeAcquired) writeGate.Release();
             }
 
+            JsonDocument? reply = null;
             try
             {
-                var reply = await tcs.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
+                reply = await tcs.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
                 _ = Flag(reply.RootElement, "ok");
-                return reply;
+                var ownedReply = reply;
+                reply = null;
+                return ownedReply;
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && !readCts.IsCancellationRequested)
             {
+                reply?.Dispose();
                 if (inflight.TryRemove(id, out var removed)) removed.TrySetCanceled();
+                if (tcs.Task.IsCompletedSuccessfully) tcs.Task.Result.Dispose();
                 throw new TimeoutException("Inference request timed out.");
             }
             catch
             {
-                if (inflight.TryRemove(id, out var removed))
-                {
-                    if (removed.Task.IsCompletedSuccessfully) removed.Task.Result.Dispose();
-                }
+                reply?.Dispose();
+                if (inflight.TryRemove(id, out var removed)) removed.TrySetCanceled();
+                if (tcs.Task.IsCompletedSuccessfully) tcs.Task.Result.Dispose();
                 throw;
             }
         }
@@ -896,7 +951,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                     catch (Exception ex)
                     {
                         doc.Dispose();
-                        FailAllInflight(ex);
+                        Volatile.Write(ref readLoopFault, ex);
                         return;
                     }
                     if (inflight.TryRemove(replyId, out var tcs))
@@ -911,7 +966,15 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             }
             catch (Exception ex)
             {
-                FailAllInflight(ex);
+                Volatile.Write(ref readLoopFault, ex);
+            }
+            finally
+            {
+                Volatile.Write(ref dualLaneEnabled, false);
+                var fault = Volatile.Read(ref readLoopFault) ?? new EndOfStreamException("Inference host dual-lane read loop exited.");
+                Volatile.Write(ref readLoopFault, fault);
+                try { readCts.Cancel(); } catch (ObjectDisposedException) { }
+                FailAllInflight(fault);
             }
         }
 
@@ -1002,22 +1065,33 @@ public sealed class InferenceHostClient : IHostEmbeddingService
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            Volatile.Write(ref dualLaneEnabled, false);
             AppDomain.CurrentDomain.ProcessExit -= onExit;
-            readCts.Cancel();
+            try { readCts.Cancel(); } catch (ObjectDisposedException) { }
             Kill();
             FailAllInflight(new EndOfStreamException("Inference host session disposed."));
             try { Process.WaitForExit(1000); }
             catch (InvalidOperationException) { }
-            try { shmView?.Dispose(); } catch { }
-            try { shmFile?.Dispose(); } catch { }
-            shmView = null;
-            shmFile = null;
+            if (readLoop is not null)
+            {
+                try { readLoop.Wait(TimeSpan.FromMilliseconds(200)); } catch { }
+            }
+            lock (shmSync)
+            {
+                try { shmView?.Dispose(); } catch { }
+                try { shmFile?.Dispose(); } catch { }
+                shmView = null;
+                shmFile = null;
+            }
             Process.StandardInput.Dispose();
             Process.StandardOutput.Dispose();
             Process.StandardError.Dispose();
             // The bounded drain owns no writes and terminates on pipe close; observe any unexpected fault.
             _ = stderr.Exception;
             Process.Dispose();
+            try { readCts.Dispose(); } catch { }
+            try { writeGate.Dispose(); } catch { }
         }
     }
 }
