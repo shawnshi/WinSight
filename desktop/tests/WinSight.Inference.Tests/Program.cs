@@ -652,6 +652,83 @@ await Test("P0-C power-of-2 batch bucketing covers 1..32 with strict upper cap",
     Check(EpPlacementPolicy.BucketBatchSize(32, 32) == 32, "BucketBatchSize(32, 32) must stay 32.");
     return Task.CompletedTask;
 });
+await Test("NPU-WS WorkStealingTextQueue partitions concurrently with zero overlap and respects B4x128 / S256 policy", async () =>
+{
+    var jobs = new List<(int JobIndex, int ValidTokens, int SeqBucket)>();
+    for (int i = 0; i < 90; i++)
+    {
+        int tokens = (i % 3) switch
+        {
+            0 => 28 + (i % 30),      // <= 64
+            1 => 70 + (i % 55),      // 65..128
+            _ => 140 + (i % 110)     // 129..256
+        };
+        int bucket = tokens <= 32 ? 32 : tokens <= 64 ? 64 : tokens <= 96 ? 96 : tokens <= 128 ? 128 : tokens <= 192 ? 192 : 256;
+        jobs.Add((i, tokens, bucket));
+    }
+
+    // 1. Concurrent dequeue test
+    var q = new EpPlacementPolicy.WorkStealingTextQueue(jobs);
+    var npuSeen = new List<int>();
+    var gpuSeen = new List<int>();
+    var npuBatched128Sizes = new List<int>();
+    var npuSingle256Sizes = new List<int>();
+
+    var tNpu = Task.Run(() =>
+    {
+        var chunk = new List<int>(4);
+        while (q.TryDequeueForNpu(hasBatched128: true, hasS256: true, allowPartialB4: false, out bool isB4, chunk))
+        {
+            lock (npuSeen) npuSeen.AddRange(chunk);
+            if (isB4) lock (npuBatched128Sizes) npuBatched128Sizes.Add(chunk.Count);
+            else lock (npuSingle256Sizes) npuSingle256Sizes.Add(chunk.Count);
+            Thread.Sleep(1);
+        }
+    });
+    var tGpu = Task.Run(() =>
+    {
+        var chunk = new List<int>(64);
+        while (q.TryDequeueForGpu(out int seqBucket, chunk))
+        {
+            Check(chunk.All(idx => jobs[idx].SeqBucket == seqBucket), "GPU chunk must keep uniform SeqBucket.");
+            Check((chunk.Count & (chunk.Count - 1)) == 0, $"GPU chunk size must be exact power-of-2 to avoid dummy padding, got {chunk.Count}.");
+            lock (gpuSeen) gpuSeen.AddRange(chunk);
+            Thread.Sleep(2);
+        }
+    });
+    await Task.WhenAll(tNpu, tGpu);
+
+    Check(q.RemainingCount == 0, "WorkStealingTextQueue must be empty after draining.");
+    var allSeen = npuSeen.Concat(gpuSeen).ToList();
+    Check(allSeen.Count == 90 && allSeen.Distinct().OrderBy(x => x).SequenceEqual(Enumerable.Range(0, 90)),
+        "Concurrent WorkStealingTextQueue must process all 90 jobs with zero drops or duplicates.");
+    Check(npuBatched128Sizes.All(sz => sz == 4),
+        "NPU co-processor mode must dequeue exact 4-item chunks for B4x128.");
+    Check(npuSingle256Sizes.Count > 0 && npuSingle256Sizes.All(sz => sz == 1),
+        "NPU S256 mode must dequeue 1-item chunks.");
+
+    // 1b. Long-first priority & power-of-2 helper checks
+    Check(EpPlacementPolicy.LargestPowerOfTwoAtMost(48, 64) == 32, "48 capped at 64 must yield 32.");
+    Check(EpPlacementPolicy.LargestPowerOfTwoAtMost(12, 32) == 8, "12 capped at 32 must yield 8.");
+    Check(EpPlacementPolicy.LargestPowerOfTwoAtMost(9, 16) == 8, "9 capped at 16 must yield 8.");
+    Check(EpPlacementPolicy.LargestPowerOfTwoAtMost(1, 16) == 1, "1 capped at 16 must yield 1.");
+    var prioJobs = new[] { (0, 60, 64), (1, 60, 64), (2, 60, 64), (3, 60, 64), (4, 200, 256) };
+    var qPrio = new EpPlacementPolicy.WorkStealingTextQueue(prioJobs);
+    var prioChunk = new List<int>();
+    Check(qPrio.TryDequeueForNpu(hasBatched128: true, hasS256: true, allowPartialB4: false, out bool prioIsB4, prioChunk)
+        && !prioIsB4 && prioChunk.Count == 1 && prioChunk[0] == 4,
+        "NPU Work-Stealing must prioritize S256 long jobs before B4x128 short/medium jobs.");
+
+    // 2. Tail guard: < 4 short items must be left to GPU when allowPartialB4=false
+    var tailJobs = new[] { (0, 80, 96), (1, 90, 96), (2, 100, 128) };
+    var qTail = new EpPlacementPolicy.WorkStealingTextQueue(tailJobs);
+    var tailChunk = new List<int>();
+    Check(!qTail.TryDequeueForNpu(hasBatched128: true, hasS256: false, allowPartialB4: false, out _, tailChunk),
+        "Co-processor NPU must not pad < 4 short items when GPU is active.");
+    Check(qTail.TryDequeueForNpu(hasBatched128: true, hasS256: false, allowPartialB4: true, out bool tailB4, tailChunk)
+        && tailB4 && tailChunk.Count == 3,
+        "Pure-NPU mode with allowPartialB4=true must drain remaining 3 items via B4x128.");
+});
 await Test("P1-B separable SIMD MediaBicubic is bit-exact against 2D scalar reference", () =>
 {
     static byte[] ReferenceScalarResize(byte[] srcData, int srcW, int srcH, int dstW, int dstH)
@@ -832,6 +909,15 @@ await Test("INV-H07-MEDIA-AUDIO-EXTRACT finite padded features", () =>
 {
     var audio = MediaAudio.Extract(new double[1600]);
     Check(audio.FrameCount > 0 && audio.Features.All(float.IsFinite), "MediaAudio.Extract produced non-finite or empty features.");
+    return Task.CompletedTask;
+});
+await Test("NPU-WS ShouldEnableAutoNpuCoProcess gate", () =>
+{
+    Check(!EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(64, 15), "(64, 15) must stay on pure DirectML GPU.");
+    Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(64, 16), "(64, 16) must enable auto NPU Work-Stealing.");
+    Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(96, 0), "(96, 0) must enable auto NPU Work-Stealing.");
+    Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(128, 0), "(128, 0) must enable auto NPU Work-Stealing.");
+    Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(32, 16), "(32, 16) must enable auto NPU Work-Stealing.");
     return Task.CompletedTask;
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");

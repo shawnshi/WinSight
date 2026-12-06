@@ -121,4 +121,157 @@ internal static class EpPlacementPolicy
         };
         return Math.Min(bucket, maxBatchSize);
     }
+
+    internal static int LargestPowerOfTwoAtMost(int count, int maxBatchSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
+        int cap = Math.Min(count, maxBatchSize);
+        int p = 1;
+        while ((p << 1) <= cap) p <<= 1;
+        return p;
+    }
+
+    internal static bool ShouldEnableAutoNpuCoProcess(int totalJobs, int longJobs) =>
+        longJobs >= 16 || totalJobs >= 96;
+
+    internal sealed class WorkStealingTextQueue
+    {
+        private readonly record struct Entry(int JobIndex, int ValidTokens, int SeqBucket);
+        private readonly object gate = new();
+        private readonly List<Entry> shortMedJobs;
+        private readonly List<Entry> longJobs;
+        private int shortHead;
+        private int shortTail;
+        private int longHead;
+        private int longTail;
+
+        internal WorkStealingTextQueue(IEnumerable<(int JobIndex, int ValidTokens, int SeqBucket)> jobs)
+        {
+            var sList = new List<Entry>();
+            var lList = new List<Entry>();
+            foreach (var (jobIndex, validTokens, seqBucket) in jobs)
+            {
+                var entry = new Entry(jobIndex, validTokens, seqBucket);
+                if (validTokens <= 128)
+                    sList.Add(entry);
+                else
+                    lList.Add(entry);
+            }
+
+            static int CompareEntries(Entry a, Entry b)
+            {
+                int cmp = a.SeqBucket.CompareTo(b.SeqBucket);
+                if (cmp != 0) return cmp;
+                cmp = a.ValidTokens.CompareTo(b.ValidTokens);
+                return cmp != 0 ? cmp : a.JobIndex.CompareTo(b.JobIndex);
+            }
+
+            sList.Sort(CompareEntries);
+            lList.Sort(CompareEntries);
+            shortMedJobs = sList;
+            longJobs = lList;
+            shortTail = sList.Count - 1;
+            longTail = lList.Count - 1;
+        }
+
+        internal int RemainingCount
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return Math.Max(0, shortTail - shortHead + 1) + Math.Max(0, longTail - longHead + 1);
+                }
+            }
+        }
+
+        internal bool TryDequeueForNpu(bool hasBatched128, bool hasS256, bool allowPartialB4, out bool isBatched128, List<int> jobIndices)
+        {
+            jobIndices.Clear();
+            isBatched128 = false;
+            lock (gate)
+            {
+                int shortAvail = shortTail - shortHead + 1;
+                int longAvail = longTail - longHead + 1;
+
+                // Prioritize long 256-token windows first where NPU X2 shines vs DirectML, avoiding <=128 bucket contention.
+                if (hasS256 && longAvail > 0)
+                {
+                    jobIndices.Add(longJobs[longTail--].JobIndex);
+                    return true;
+                }
+
+                if (hasBatched128 && shortAvail >= 4)
+                {
+                    int start = shortTail - 3;
+                    for (int i = start; i <= shortTail; i++)
+                        jobIndices.Add(shortMedJobs[i].JobIndex);
+                    shortTail -= 4;
+                    isBatched128 = true;
+                    return true;
+                }
+
+                // In pure-NPU fallback or tail-draining mode, drain remaining <=128 windows on B=4 (padded) or S=256.
+                if (hasBatched128 && allowPartialB4 && shortAvail > 0)
+                {
+                    int take = Math.Min(4, shortAvail);
+                    int start = shortTail - take + 1;
+                    for (int i = start; i <= shortTail; i++)
+                        jobIndices.Add(shortMedJobs[i].JobIndex);
+                    shortTail -= take;
+                    isBatched128 = true;
+                    return true;
+                }
+
+                if (hasS256 && allowPartialB4 && shortAvail > 0)
+                {
+                    jobIndices.Add(shortMedJobs[shortTail--].JobIndex);
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        internal bool TryDequeueForGpu(out int seqBucket, List<int> jobIndices)
+        {
+            jobIndices.Clear();
+            seqBucket = 0;
+            lock (gate)
+            {
+                int shortAvail = shortTail - shortHead + 1;
+                if (shortAvail > 0)
+                {
+                    seqBucket = shortMedJobs[shortHead].SeqBucket;
+                    int maxBatch = seqBucket <= 64 ? 64 : 32;
+                    int sameBucket = 0;
+                    int limit = Math.Min(shortAvail, maxBatch);
+                    while (sameBucket < limit && shortMedJobs[shortHead + sameBucket].SeqBucket == seqBucket)
+                        sameBucket++;
+                    int take = LargestPowerOfTwoAtMost(sameBucket, maxBatch);
+                    for (int i = 0; i < take; i++)
+                        jobIndices.Add(shortMedJobs[shortHead++].JobIndex);
+                    return true;
+                }
+
+                int longAvail = longTail - longHead + 1;
+                if (longAvail > 0)
+                {
+                    seqBucket = longJobs[longHead].SeqBucket;
+                    const int maxBatch = 16;
+                    int sameBucket = 0;
+                    int limit = Math.Min(longAvail, maxBatch);
+                    while (sameBucket < limit && longJobs[longHead + sameBucket].SeqBucket == seqBucket)
+                        sameBucket++;
+                    int take = LargestPowerOfTwoAtMost(sameBucket, maxBatch);
+                    for (int i = 0; i < take; i++)
+                        jobIndices.Add(longJobs[longHead++].JobIndex);
+                    return true;
+                }
+
+                return false;
+            }
+        }
+    }
 }

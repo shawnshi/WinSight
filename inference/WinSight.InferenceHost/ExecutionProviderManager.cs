@@ -40,6 +40,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         internal Lazy<InferenceSession> Cpu = new(create);
         internal int CpuReady;
         internal int CpuWarmStarted;
+        internal int ActiveWarmStarted;
         internal InferenceSession? Active;
         internal OrtIoBinding? IoBinding;
         internal bool IoBindingUnsupported;
@@ -64,7 +65,9 @@ internal sealed class ExecutionProviderManager : IDisposable
     private readonly Timer idleEvictionTimer;
     private bool ryzenNpuTextActive;
     private bool ryzenNpuTextCoProcessorConfigured;
+    private bool ryzenNpuTextBatched128Configured;
     private bool ryzenNpuVisionConfigured;
+    private bool ryzenNpuAudioConfigured;
     private long epoch;
     private int disposed;
     internal long Epoch => Interlocked.Read(ref epoch);
@@ -72,7 +75,14 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal bool HasRyzenNpuTextCoProcessor => ryzenNpuTextCoProcessorConfigured
         && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
         && (slot.Active is not null || slot.Initializer is not null);
+    internal bool HasRyzenNpuTextBatched128 => ryzenNpuTextBatched128Configured
+        && slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var slot)
+        && (slot.Active is not null || slot.Initializer is not null);
+    internal bool HasRyzenNpuTextS256 => (ryzenNpuTextActive || ryzenNpuTextCoProcessorConfigured)
+        && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
+        && (slot.Active is not null || slot.Initializer is not null);
     internal bool IsRyzenNpuVisionConfigured => ryzenNpuVisionConfigured;
+    internal bool IsRyzenNpuAudioConfigured => ryzenNpuAudioConfigured;
     internal bool HasDirectMlDynamicTextSlot =>
         (slots.TryGetValue("model_text_d256_fp16.onnx", out var fp16Slot)
             && (fp16Slot.Active is not null || fp16Slot.Initializer is not null)
@@ -187,9 +197,9 @@ internal sealed class ExecutionProviderManager : IDisposable
         var graphList = models.IsRyzenAI
             ? new[]
             {
-                "model_text_s256.onnx", "model_text_d256_fp16.onnx", "model_text_d256.onnx", "model_text_s256_npu_a16w8.onnx",
+                "model_text_s256.onnx", "model_text_d256_fp16.onnx", "model_text_d256.onnx", "model_text_s256_npu_a16w8.onnx", "model_text_b4_s128_npu_a16w8.onnx",
                 "vision_encoder_static_140.onnx", "vision_pre_140.onnx", "vision_trunk_140_npu_a16w8.onnx", "vision_post_140.onnx",
-                "audio_encoder_10s.onnx", "model_image_s144_fp16.onnx", "model_audio_10s_fp16.onnx", "model_image_s144.onnx", "model_audio_10s.onnx"
+                "audio_encoder_10s.onnx", "audio_encoder_10s_npu_a16w8.onnx", "model_image_s144_fp16.onnx", "model_audio_10s_fp16.onnx", "model_image_s144.onnx", "model_audio_10s.onnx"
             }
                 .Where(g => g == "model_text_s256.onnx" || File.Exists(models.Graph(g))).ToArray()
             : models.IsIntelOpenVINO
@@ -283,24 +293,35 @@ internal sealed class ExecutionProviderManager : IDisposable
 
         bool preferNpu = string.Equals(preference, "npu", StringComparison.OrdinalIgnoreCase);
         bool allowNpu = preferNpu || string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase);
-        bool allowAutoNpuTextCoProc = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_AUTO_NPU_TEXT_COPROC"), "1", StringComparison.Ordinal);
         bool allowOnlineCompile = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_ALLOW_ONLINE_NPU_COMPILE"), "1", StringComparison.Ordinal);
         bool hasTextNpu = vitisDevice != null
             && slots.ContainsKey("model_text_s256_npu_a16w8.onnx")
             && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_s256_x2") || allowOnlineCompile);
+        bool hasTextNpuB4S128 = vitisDevice != null
+            && slots.ContainsKey("model_text_b4_s128_npu_a16w8.onnx")
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_b4_s128_x2") || allowOnlineCompile);
+        var coprocEnv = Environment.GetEnvironmentVariable("WINSIGHT_AUTO_NPU_TEXT_COPROC");
+        bool allowAutoNpuTextCoProc = coprocEnv is null
+            ? hasTextNpuB4S128
+            : string.Equals(coprocEnv, "1", StringComparison.Ordinal);
         bool hasVisionNpu = vitisDevice != null
             && slots.ContainsKey("vision_pre_140.onnx")
             && slots.ContainsKey("vision_trunk_140_npu_a16w8.onnx")
             && slots.ContainsKey("vision_post_140.onnx")
             && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_vis_trunk_140_x2") || allowOnlineCompile);
+        bool hasAudioNpu = vitisDevice != null
+            && slots.ContainsKey("audio_encoder_10s_npu_a16w8.onnx")
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_audio_10s_x2") || allowOnlineCompile);
 
         ryzenNpuTextActive = false;
         ryzenNpuTextCoProcessorConfigured = false;
+        ryzenNpuTextBatched128Configured = false;
         ryzenNpuVisionConfigured = false;
+        ryzenNpuAudioConfigured = false;
 
         // 1A. XDNA 2 NPU (VitisAI X2 A16W8) 文本主干：
-        //     - --device npu 下热加载 146 MatMul DPU 卸载；
-        //     - --device auto 下按需惰性配置为长窗口 (129..256 tokens) 批处理协同处理器，不影响首条查询延迟。
+        //     - --device npu 下热加载 s256 + 惰性配置 B4x128；
+        //     - --device auto 下当 B4x128 X2 缓存就绪（或显式启用协处理）时，惰性配置用于异构 Work-Stealing 批处理。
         if (hasTextNpu && vitisDevice != null && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var npuTextSlot))
         {
             if (preferNpu)
@@ -335,6 +356,21 @@ internal sealed class ExecutionProviderManager : IDisposable
                 states["model_text_s256_npu_a16w8.onnx"] = "eligible " + npuTextSlot.ActiveName + " [Co-Processor XDNA 2 X2 A16W8; Long-Window Batch Offload]";
                 ryzenNpuTextCoProcessorConfigured = true;
             }
+        }
+
+        if (hasTextNpuB4S128 && vitisDevice != null && (preferNpu || (allowNpu && allowAutoNpuTextCoProc))
+            && slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var npuBatched128Slot))
+        {
+            npuBatched128Slot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8 B4x128: " + vitisDevice.HardwareDevice.DeviceId + ")";
+            npuBatched128Slot.ReInitFactory = npuBatched128Slot.Initializer = () =>
+            {
+                using var npuOpts = ModelProbe.CpuOptions();
+                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_b4_s128_x2");
+                npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
+                return new InferenceSession(models.Graph("model_text_b4_s128_npu_a16w8.onnx"), npuOpts);
+            };
+            states["model_text_b4_s128_npu_a16w8.onnx"] = "eligible " + npuBatched128Slot.ActiveName + " [Lazy XDNA 2 X2 A16W8 B4x128 Work-Stealing]";
+            ryzenNpuTextBatched128Configured = true;
         }
 
         // 1B. GPU (DirectML) 承接: auto/gpu 模式优先热加载 FP16 动态分桶文本主干（失败自动回退 FP32），npu 模式保持惰性按需加载
@@ -487,11 +523,22 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
         else if (hasTextNpu)
         {
-            states["eg2_text_s256_npu"] = "standby: auto uses batched DirectML FP16 text (switch Accelerator=npu for A16W8 X2 NPU)";
+            states["eg2_text_s256_npu"] = ryzenNpuTextCoProcessorConfigured
+                ? "standby co-processor: XDNA 2 X2 A16W8 ready for Work-Stealing long-window text offload"
+                : "standby: auto uses batched DirectML FP16 text (switch Accelerator=npu for A16W8 X2 NPU)";
         }
         else if (File.Exists(Path.Combine(models.VaipCacheDir, "eg2_text_s256", "eg2_text_s256.rai")))
         {
             states["eg2_text_s256_npu"] = "legacy BF16 skipped (cos 0.75-0.80 < 0.999); auto keeps batched DirectML text (switch Accelerator=npu for A16W8 X2 NPU)";
+        }
+
+        if (ryzenNpuTextBatched128Configured && vitisDevice != null)
+        {
+            states["eg2_text_b4_s128_npu"] = "active co-processor: VitisAI NPU (XDNA 2 X2 A16W8 B4x128: " + vitisDevice.HardwareDevice.DeviceId + ") Work-Stealing enabled";
+        }
+        else if (hasTextNpuB4S128)
+        {
+            states["eg2_text_b4_s128_npu"] = "standby: precompiled B4x128 X2 cache ready (disabled by preference or WINSIGHT_AUTO_NPU_TEXT_COPROC=0)";
         }
 
         if (allowNpu && hasVisionNpu && vitisDevice != null)
@@ -571,16 +618,37 @@ internal sealed class ExecutionProviderManager : IDisposable
             }
         }
 
+        if (allowNpu && hasAudioNpu && vitisDevice != null && slots.TryGetValue("audio_encoder_10s_npu_a16w8.onnx", out var npuAudioSlot))
+        {
+            var deviceId = vitisDevice.HardwareDevice.DeviceId.ToString();
+            npuAudioSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8 Audio: " + deviceId + ")";
+            npuAudioSlot.ReInitFactory = npuAudioSlot.Initializer = () =>
+            {
+                using var npuOpts = ModelProbe.CpuOptions();
+                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_audio_10s_x2");
+                npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
+                return new InferenceSession(models.Graph("audio_encoder_10s_npu_a16w8.onnx"), npuOpts);
+            };
+            states["audio_encoder_10s_npu_a16w8.onnx"] = "eligible " + npuAudioSlot.ActiveName + " [Lazy XDNA 2 X2 A16W8 DPU]";
+            states["eg2_audio_10s_npu"] = "active: VitisAI NPU (XDNA 2 X2 A16W8 Audio: " + deviceId + ") Conformer encoder ready (123/123 MatMuls, cos >= 0.994)";
+            ryzenNpuAudioConfigured = true;
+        }
+        else if (slots.ContainsKey("audio_encoder_10s_npu_a16w8.onnx"))
+        {
+            states["eg2_audio_10s_npu"] = "standby: audio_encoder_10s_npu_a16w8.onnx present (inactive by preference or missing eg2_audio_10s_x2 cache)";
+        }
+
         if (!states.ContainsKey("ryzenai_npu_gate"))
         {
-            if (vitisDevice != null && (ryzenNpuTextActive || ryzenNpuVisionConfigured))
+            if (vitisDevice != null && (ryzenNpuTextActive || ryzenNpuTextBatched128Configured || ryzenNpuVisionConfigured || ryzenNpuAudioConfigured))
             {
                 var deviceId = vitisDevice.HardwareDevice.DeviceId.ToString();
-                states["ryzenai_npu_gate"] = ryzenNpuTextActive && ryzenNpuVisionConfigured
-                    ? $"VitisAI NPU (XDNA 2 X2 A16W8: {deviceId}) active for text & vision trunk DPU offload (cos >= 0.996); fusion on DirectML GPU"
-                    : ryzenNpuVisionConfigured
-                    ? $"VitisAI NPU (XDNA 2 X2 A16W8: {deviceId}) active for vision trunk DPU offload (112/112 ViT MatMuls, cos >= 0.996); batched text & fusion on DirectML GPU"
-                    : $"VitisAI NPU (XDNA 2 X2 A16W8: {deviceId}) active for text DPU offload (cos >= 0.997); vision/audio encoders on CPU";
+                var parts = new List<string>(4);
+                if (ryzenNpuTextActive) parts.Add("text (s256+B4x128)");
+                else if (ryzenNpuTextBatched128Configured) parts.Add("B4x128 Work-Stealing text");
+                if (ryzenNpuVisionConfigured) parts.Add("vision trunk (112/112 ViT MatMuls)");
+                if (ryzenNpuAudioConfigured) parts.Add("audio Conformer (123/123 MatMuls)");
+                states["ryzenai_npu_gate"] = $"VitisAI NPU (XDNA 2 X2 A16W8: {deviceId}) active for {string.Join(", ", parts)} (cos >= 0.994); batched text & fusion on DirectML GPU";
             }
             else if (vitisDevice != null)
             {
@@ -593,7 +661,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             }
         }
 
-        // 3. CPU 承接: 音频编码器 (audio_encoder_10s.onnx - 按需惰性实例化)
+        // 3. CPU 承接: 音频编码器 (audio_encoder_10s.onnx - 按需惰性实例化，当 XDNA 2 音频编码器就绪时作回退备用)
         if (slots.TryGetValue("audio_encoder_10s.onnx", out var audSlot))
         {
             audSlot.ActiveName = "CPUExecutionProvider (Conformer)";
@@ -602,7 +670,9 @@ internal sealed class ExecutionProviderManager : IDisposable
                 using var cpuOpts = ModelProbe.CpuOptions();
                 return new InferenceSession(models.Graph("audio_encoder_10s.onnx"), cpuOpts);
             };
-            states["audio_encoder_10s.onnx"] = "eligible CPUExecutionProvider [Lazy Strategy B]";
+            states["audio_encoder_10s.onnx"] = ryzenNpuAudioConfigured
+                ? "standby CPUExecutionProvider [Audio encoder routed to XDNA 2 X2 NPU]"
+                : "eligible CPUExecutionProvider [Lazy Strategy B]";
         }
     }
 
@@ -1126,7 +1196,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     internal sealed record MultiTensorOutput(float[]? FloatValues, bool[]? BoolValues, int[] Shape);
 
-    internal Dictionary<string, MultiTensorOutput> RunMultiOutput(string graph, NamedOnnxValue[] inputs, string[] outputs)
+    internal Dictionary<string, MultiTensorOutput> RunMultiOutput(string graph, NamedOnnxValue[] inputs, string[] outputs, bool allowCpuFallback = true)
     {
         var slot = slots[graph];
         lock (slot.Gate)
@@ -1142,13 +1212,16 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    states[graph] = "Lazy initialization fallback to CPU: " + ex.Message;
+                    states[graph] = allowCpuFallback
+                        ? "Lazy initialization fallback to CPU: " + ex.Message
+                        : "Lazy initialization failed: " + ex.Message;
                     slot.Active = null;
                     lock (routeSnapshotLock)
                     {
                         slot.ActiveName = "CPUExecutionProvider";
                         slot.ActiveSignature = null;
                     }
+                    if (!allowCpuFallback) throw;
                 }
                 finally
                 {
@@ -1166,7 +1239,9 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
                 catch (Exception error) when (error is OnnxRuntimeException or InvalidDataException)
                 {
-                    states[graph] = "CPU fallback: " + error.GetType().Name + ": " + error.Message;
+                    states[graph] = allowCpuFallback
+                        ? "CPU fallback: " + error.GetType().Name + ": " + error.Message
+                        : "Accelerator failed: " + error.GetType().Name + ": " + error.Message;
                     DisposeIoBinding(slot);
                     slot.Active.Dispose();
                     slot.Active = null;
@@ -1176,8 +1251,12 @@ internal sealed class ExecutionProviderManager : IDisposable
                         slot.ActiveSignature = null;
                         Interlocked.Increment(ref epoch);
                     }
+                    if (!allowCpuFallback) throw;
                 }
             }
+
+            if (!allowCpuFallback)
+                throw new InvalidDataException($"Accelerator session unavailable for {graph}");
 
             var cpu = slot.Cpu.Value;
             StampRoute(slot, "CPUExecutionProvider");
@@ -1293,6 +1372,71 @@ internal sealed class ExecutionProviderManager : IDisposable
     }
 
     internal bool HasGraphSlot(string graph) => slots.ContainsKey(graph);
+
+    internal bool IsActiveSlotReady(string graph) =>
+        slots.TryGetValue(graph, out var slot) && Volatile.Read(ref slot.Active) is not null;
+
+    internal void BeginWarmActiveSlot(string graph)
+    {
+        if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
+        if (!slots.TryGetValue(graph, out var slot)) return;
+        if (Volatile.Read(ref slot.Active) is not null || slot.Initializer is null) return;
+        if (Interlocked.CompareExchange(ref slot.ActiveWarmStarted, 1, 0) != 0) return;
+
+        _ = Task.Run(() =>
+        {
+            if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
+            lock (slot.Gate)
+            {
+                if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested
+                    || slot.Active is not null || slot.Initializer is null)
+                {
+                    return;
+                }
+                try
+                {
+                    var session = slot.Initializer();
+                    if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested)
+                    {
+                        session.Dispose();
+                        return;
+                    }
+                    // Warm XRT/ORT execution buffers off the critical path before publishing Active.
+                    if (graph is "model_text_s256_npu_a16w8.onnx" or "model_text_b4_s128_npu_a16w8.onnx")
+                    {
+                        int rows = graph == "model_text_b4_s128_npu_a16w8.onnx" ? 4 : 1;
+                        int seq = graph == "model_text_b4_s128_npu_a16w8.onnx" ? 128 : 256;
+                        var wIds = new long[rows * seq];
+                        var wMask = new long[rows * seq];
+                        for (int r = 0; r < rows; r++)
+                        {
+                            wIds[r * seq] = 2;
+                            wIds[r * seq + 1] = 1;
+                            wMask[r * seq] = 1;
+                            wMask[r * seq + 1] = 1;
+                        }
+                        var warmInputs = new[]
+                        {
+                            NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(wIds, new[] { rows, seq })),
+                            NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(wMask, new[] { rows, seq }))
+                        };
+                        using var _ = session.Run(warmInputs, new[] { "sentence_embedding" });
+                    }
+                    Volatile.Write(ref slot.Active, session);
+                    slot.LastUsedUtc = DateTime.UtcNow;
+                }
+                catch (Exception ex)
+                {
+                    states[graph] = "Background NPU warm failed: " + ex.Message;
+                    Volatile.Write(ref slot.Active, null);
+                }
+                finally
+                {
+                    slot.Initializer = null;
+                }
+            }
+        });
+    }
 
     internal bool IsCpuSlotReady(string graph) =>
         slots.TryGetValue(graph, out var slot) && Volatile.Read(ref slot.CpuReady) != 0;
@@ -1637,7 +1781,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal static bool ValidResult(string graph, GraphResult result, int? expectedRows)
     {
         if (!result.Values.All(float.IsFinite)) return false;
-        if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144_fp16.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s_fp16.onnx" or "model_audio_10s.onnx")
+        if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_b4_s128_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144_fp16.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s_fp16.onnx" or "model_audio_10s.onnx")
         {
             int rows = expectedRows ?? 1;
             if (!result.Shape.SequenceEqual(new[] { rows, 768 }) || result.Values.Length != rows * 768)
@@ -1836,6 +1980,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                     lock (routeSnapshotLock)
                         slot.ActiveSignature = null;
                     slot.Initializer = slot.ReInitFactory;
+                    Interlocked.Exchange(ref slot.ActiveWarmStarted, 0);
                     evicted++;
                 }
             }

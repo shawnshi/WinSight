@@ -443,6 +443,66 @@ internal static class IncrementalQueueBehaviourTests
             var headers = await repo.ReadFileHeadersByPathsAsync([normDoc]);
             Require(headers.Count == 1, "Existing file must remain in the index after safe-save Delete recovery.");
         });
+
+        await test("FILEPOLICY-NORMALIZE-ENUMERATED-PATH-CONTRACT", () =>
+        {
+            Require(
+                string.Equals(FilePolicy.NormalizeEnumeratedPath(@"\\?\D:\OneDrive\sub\file.txt"), @"D:\OneDrive\sub\file.txt", StringComparison.OrdinalIgnoreCase),
+                "Drive-letter extended-length prefix must normalize cleanly for enumerated paths.");
+            Require(
+                string.Equals(FilePolicy.NormalizeEnumeratedPath(@"\\?\UNC\server\share\a.txt"), @"\\server\share\a.txt", StringComparison.OrdinalIgnoreCase),
+                "UNC extended-length prefix must normalize cleanly for enumerated paths.");
+
+            foreach (var rejected in new[]
+            {
+                @"\\.\COM1",
+                @"\??\C:\file.txt",
+                @"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\file.txt",
+                @"\\?\GLOBALROOT\Device\Harddisk0\a.txt"
+            })
+            {
+                bool threw = false;
+                try { _ = FilePolicy.NormalizeEnumeratedPath(rejected); }
+                catch (ArgumentException) { threw = true; }
+                Require(threw, $"NormalizeEnumeratedPath must still reject device/volume/NT namespace path: {rejected}");
+            }
+
+            bool strictThrew = false;
+            try { _ = FilePolicy.Normalize(@"\\?\D:\OneDrive\sub\file.txt"); }
+            catch (ArgumentException) { strictThrew = true; }
+            Require(strictThrew, "Strict FilePolicy.Normalize must continue to reject \\\\?\\ extended-length paths.");
+            return Task.CompletedTask;
+        });
+
+        await test("RECONCILE-LONG-PATH-EXCEEDING-MAX-PATH-SUCCEEDS", async () =>
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var sandbox = Sandbox(root);
+            var extSandbox = @"\\?\" + Path.GetFullPath(sandbox);
+            try
+            {
+                await using var repo = new SqliteIndexRepository(Path.Combine(sandbox, "longpath.sqlite"));
+                await repo.InitializeAsync();
+                await using var queue = new IncrementalIndexQueue(repo, null, null);
+                await queue.InitializeAsync();
+
+                var deepExt = Path.Combine(extSandbox, new string('a', 90), new string('b', 90), new string('c', 90));
+                Directory.CreateDirectory(deepExt);
+                var deepFileExt = Path.Combine(deepExt, "long-note.txt");
+                await File.WriteAllTextAsync(deepFileExt, "long path content");
+                var cleanLongPath = deepFileExt[4..];
+                Require(cleanLongPath.Length > 270, $"Expected >270-char path, got {cleanLongPath.Length}.");
+
+                await queue.ReconcileRootsAsync([sandbox], code: false, force: true);
+                var enqueued = await repo.GetTaskAsync(cleanLongPath);
+                Require(enqueued is not null, "Long-path file (>270 chars) must be reconciled and enqueued cleanly.");
+                Require(!enqueued!.Path.StartsWith(@"\\?\", StringComparison.Ordinal), "Enqueued path must not carry \\\\?\\ prefix.");
+            }
+            finally
+            {
+                try { if (Directory.Exists(extSandbox)) Directory.Delete(extSandbox, recursive: true); } catch { }
+            }
+        });
     }
 
 

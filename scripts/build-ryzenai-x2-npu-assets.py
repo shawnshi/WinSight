@@ -60,6 +60,11 @@ def _prune_to_outputs(nodes: list[onnx.NodeProto], output_names: list[str]) -> l
     return [n for n in nodes if id(n) in kept]
 
 
+def _set_static_dim(dim, value: int) -> None:
+    dim.ClearField("dim_param")
+    dim.dim_value = value
+
+
 def _ensure_opset(model: onnx.ModelProto, min_opset: int = 21) -> None:
     found = False
     for imp in model.opset_import:
@@ -220,6 +225,37 @@ def _text_calibration_feeds() -> list[dict[str, np.ndarray]]:
     return feeds
 
 
+def _text_calibration_feeds_shaped(batch_size: int, seq_len: int, num_batches: int = 8) -> list[dict[str, np.ndarray]]:
+    rng = np.random.default_rng(2026)
+    base_seqs = [
+        [2, 236777, 1345, 590, 8821, 14567, 236761, 1],
+        [2, 236777, 1345, 590, 8821, 14567, 236761, 4421, 9012, 1],
+        [2, 4820, 19201, 33112, 9981, 4412, 7710, 1],
+        [2] + rng.integers(500, 120000, size=max(4, min(30, seq_len - 2))).tolist() + [1],
+        [2] + rng.integers(500, 220000, size=max(4, min(62, seq_len - 2))).tolist() + [1],
+        [2] + rng.integers(500, 220000, size=max(4, min(94, seq_len - 2))).tolist() + [1],
+        [2] + rng.integers(500, 250000, size=max(4, seq_len - 2)).tolist() + [1],
+        [2] + rng.integers(230000, 255000, size=max(4, min(94, seq_len - 2))).tolist() + [1],
+        [2] + rng.integers(50, 5000, size=max(4, min(48, seq_len - 2))).tolist() + [1],
+        [2, 108, 650, 2400, 19800, 45120, 189200, 1],
+        [2] + rng.integers(1000, 80000, size=max(4, min(seq_len - 2, 112))).tolist() + [1],
+        [2] + rng.integers(1000, 250000, size=max(4, min(seq_len - 2, 120))).tolist() + [1],
+    ]
+    feeds = []
+    cursor = 0
+    for _ in range(num_batches):
+        ids = np.zeros((batch_size, seq_len), dtype=np.int64)
+        mask = np.zeros((batch_size, seq_len), dtype=np.int64)
+        for r in range(batch_size):
+            seq = base_seqs[cursor % len(base_seqs)]
+            cursor += 1
+            n = min(len(seq), seq_len)
+            ids[r, :n] = seq[:n]
+            mask[r, :n] = 1
+        feeds.append({"input_ids": ids, "attention_mask": mask})
+    return feeds
+
+
 def build_text_a16w8(onnx_dir: Path) -> None:
     src = onnx_dir / "model_text_s256.onnx"
     dst = onnx_dir / "model_text_s256_npu_a16w8.onnx"
@@ -281,6 +317,70 @@ def build_text_a16w8(onnx_dir: Path) -> None:
         raise RuntimeError(f"Text A16W8 cosine parity too low: {cos_list}")
     if q_margin < fp_margin - 0.03:
         raise RuntimeError(f"Text A16W8 margin degraded: {q_margin:.4f} vs fp32 {fp_margin:.4f}")
+
+
+def build_text_batched_a16w8(onnx_dir: Path, batch_size: int = 4, seq_len: int = 128) -> None:
+    src = onnx_dir / "model_text_d256.onnx"
+    dst = onnx_dir / f"model_text_b{batch_size}_s{seq_len}_npu_a16w8.onnx"
+    print(f"[text-b{batch_size}-s{seq_len}] Loading {src} ...")
+    m = onnx.load(str(src))
+    inits_arr = {i.name: numpy_helper.to_array(i) for i in m.graph.initializer}
+
+    for n in m.graph.node:
+        for idx, inp in enumerate(n.input):
+            if inp == "/model/multimodal_merge/Reshape_embeds/output_0":
+                n.input[idx] = "/model/embed_tokens/Gather/output_0"
+
+    for i in m.graph.input:
+        dims = i.type.tensor_type.shape.dim
+        _set_static_dim(dims[0], batch_size)
+        _set_static_dim(dims[1], seq_len)
+
+    for o in m.graph.output:
+        dims = o.type.tensor_type.shape.dim
+        if o.name == "last_hidden_state":
+            _set_static_dim(dims[0], batch_size)
+            _set_static_dim(dims[1], seq_len)
+        elif o.name == "sentence_embedding":
+            _set_static_dim(dims[0], batch_size)
+
+    pruned_nodes = _prune_to_outputs(list(m.graph.node), [o.name for o in m.graph.output])
+    print(f"[text-b{batch_size}-s{seq_len}] Pruned multimodal_merge: {len(m.graph.node)} -> {len(pruned_nodes)} nodes")
+    m.graph.ClearField("node")
+    m.graph.node.extend(pruned_nodes)
+
+    used = {inp for n in pruned_nodes for inp in n.input if inp}
+    inlined = _load_inline_initializers(m, inits_arr, used)
+    m.graph.ClearField("initializer")
+    m.graph.initializer.extend(inlined)
+
+    target_mms = []
+    for idx, n in enumerate(m.graph.node):
+        if n.op_type == "MatMul" and n.input[1] in inits_arr:
+            w = inits_arr[n.input[1]]
+            if w.ndim == 2:
+                target_mms.append((idx, n, w))
+    print(f"[text-b{batch_size}-s{seq_len}] Quantizing {len(target_mms)} 2D MatMul ops to A16W8 ...")
+
+    feeds = _text_calibration_feeds_shaped(batch_size, seq_len, num_batches=8)
+    _calibrate_and_quantize_a16w8(m, inits_arr, target_mms, feeds, prefix="tmm", batch_seq_shape=(batch_size, seq_len))
+
+    onnx.save(m, str(dst))
+    size_mb = dst.stat().st_size / 1e6
+    print(f"[text-b{batch_size}-s{seq_len}] Saved {dst} ({size_mb:.2f} MB)")
+
+    s_fp = ort.InferenceSession(str(src), providers=["CPUExecutionProvider"])
+    s_q = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+    y_fp = s_fp.run(["sentence_embedding"], feeds[0])[0]
+    y_q = s_q.run(["sentence_embedding"], feeds[0])[0]
+    cos_list = [_cosine(y_fp[r], y_q[r]) for r in range(batch_size)]
+    fp_margin = _cosine(y_fp[0], y_fp[1]) - _cosine(y_fp[0], y_fp[2])
+    q_margin = _cosine(y_q[0], y_q[1]) - _cosine(y_q[0], y_q[2])
+    print(f"[text-b{batch_size}-s{seq_len}] CPU parity cos_vs_fp32={[round(c, 6) for c in cos_list]}, margin={q_margin:.4f} (fp32={fp_margin:.4f})")
+    if min(cos_list) < 0.994:
+        raise RuntimeError(f"Batched text A16W8 cosine parity too low: {cos_list}")
+    if q_margin < fp_margin - 0.03:
+        raise RuntimeError(f"Batched text A16W8 margin degraded: {q_margin:.4f} vs fp32 {fp_margin:.4f}")
 
 
 def build_vision_split_a16w8(onnx_dir: Path) -> None:
@@ -463,6 +563,184 @@ def build_vision_split_a16w8(onnx_dir: Path) -> None:
             raise RuntimeError(f"Vision split A16W8 cosine parity too low on {label}: {cos_valid:.6f}")
 
 
+def _mel_extract_numpy(waveform: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Match MediaAudio.Extract exactly and pack into static [1, 999, 128] + [1, 999] buffers."""
+    window_len, hop, n_fft, bins, mels = 320, 160, 512, 257, 128
+    hann = (0.5 - 0.5 * np.cos(np.arange(window_len, dtype=np.float64) * (2.0 * np.pi / window_len)))
+
+    edges = np.linspace(0.0, 2595.0 * np.log10(1.0 + 8000.0 / 700.0), mels + 2)
+    edges = 700.0 * (np.power(10.0, edges / 2595.0) - 1.0)
+    freqs = np.arange(bins, dtype=np.float64) * (8000.0 / (bins - 1))
+    filters = np.zeros((mels, bins), dtype=np.float32)
+    for m in range(mels):
+        down = (freqs - edges[m]) / (edges[m + 1] - edges[m])
+        up = (edges[m + 2] - freqs) / (edges[m + 2] - edges[m + 1])
+        filters[m] = np.maximum(0.0, np.minimum(down, up)).astype(np.float32)
+
+    padded_samples = ((len(waveform) + 127) // 128) * 128
+    n_frames = (padded_samples + 160 - 321) // hop + 1
+
+    static_feats = np.zeros((1, 999, mels), dtype=np.float32)
+    static_mask = np.zeros((1, 999), dtype=np.bool_)
+
+    valid_limit = min(n_frames, 999)
+    for f in range(valid_limit):
+        is_valid = (f * hop + 160) < len(waveform)
+        if not is_valid:
+            continue
+        static_mask[0, f] = True
+        buf = np.zeros(n_fft, dtype=np.float64)
+        start = f * hop - 160
+        for j in range(window_len):
+            s_idx = start + j
+            if 0 <= s_idx < len(waveform):
+                buf[j] = waveform[s_idx] * hann[j]
+        spec = np.fft.rfft(buf, n=n_fft)
+        power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+        mag = np.sqrt(power)
+        mel_e = filters @ mag
+        static_feats[0, f, :] = np.log(mel_e + np.float32(0.001))
+
+    return static_feats, static_mask
+
+
+def _audio_calibration_feeds() -> list[dict[str, np.ndarray]]:
+    rng = np.random.default_rng(2026)
+    sr = 16000
+    specs = [
+        ("speech_10s", 10.0),
+        ("harmonic_10s", 10.0),
+        ("chirp_8s", 8.0),
+        ("bursts_6s", 6.0),
+        ("ambient_4_5s", 4.5),
+        ("noise_3s", 3.0),
+        ("short_1_5s", 1.5),
+        ("mixed_10s", 10.0),
+    ]
+    feeds: list[dict[str, np.ndarray]] = []
+    for kind, dur in specs:
+        n = int(round(sr * dur))
+        t = np.arange(n, dtype=np.float64) / sr
+        if kind.startswith("speech"):
+            env = (0.5 + 0.5 * np.sin(2 * np.pi * 3.2 * t)) * (np.sin(2 * np.pi * 0.45 * t) > -0.2)
+            wf = env * (0.45 * np.sin(2 * np.pi * 165 * t) + 0.28 * np.sin(2 * np.pi * 510 * t) + 0.14 * np.sin(2 * np.pi * 1450 * t))
+            wf += rng.normal(0.0, 0.02, n)
+        elif kind.startswith("harmonic"):
+            wf = 0.35 * np.sin(2 * np.pi * 220 * t) + 0.3 * np.sin(2 * np.pi * 440 * t) + 0.2 * np.sin(2 * np.pi * 880 * t) + 0.1 * np.sin(2 * np.pi * 1760 * t)
+        elif kind.startswith("chirp"):
+            freq = 120.0 + 2800.0 * (t / dur)
+            wf = 0.55 * np.sin(2 * np.pi * freq * t) + 0.05 * rng.normal(0.0, 1.0, n)
+        elif kind.startswith("bursts"):
+            gate = ((np.floor(t * 2.0) % 2) == 0).astype(np.float64)
+            wf = gate * (0.4 * np.sin(2 * np.pi * 330 * t) + 0.25 * rng.normal(0.0, 0.5, n))
+        elif kind.startswith("ambient"):
+            wf = 0.08 * np.sin(2 * np.pi * 95 * t) + 0.03 * rng.normal(0.0, 1.0, n)
+        elif kind.startswith("noise"):
+            wf = np.clip(rng.normal(0.0, 0.22, n), -0.95, 0.95)
+        elif kind.startswith("short"):
+            wf = 0.5 * np.sin(2 * np.pi * 310 * t) * np.exp(-0.4 * t) + 0.08 * np.sin(2 * np.pi * 930 * t)
+        else:
+            wf = 0.3 * np.sin(2 * np.pi * 260 * t + 1.5 * np.sin(2 * np.pi * 2.5 * t)) + 0.1 * rng.normal(0.0, 0.5, n)
+        feats, mask = _mel_extract_numpy(np.clip(wf, -1.0, 1.0))
+        feeds.append({"input_features": feats, "input_features_mask": mask})
+    return feeds
+
+
+def build_audio_a16w8(onnx_dir: Path) -> None:
+    src = onnx_dir / "audio_encoder_10s.onnx"
+    dst = onnx_dir / "audio_encoder_10s_npu_a16w8.onnx"
+    print(f"[audio] Loading {src} ...")
+    m = onnx.load(str(src))
+    inits_arr = {i.name: numpy_helper.to_array(i) for i in m.graph.initializer}
+
+    # Replace dynamic NonZero+GatherND output with static Conformer output + stride-4 bool mask.
+    m.graph.ClearField("output")
+    m.graph.output.extend(
+        [
+            helper.make_tensor_value_info("linear_134", TensorProto.FLOAT, [1, 250, 512]),
+            helper.make_tensor_value_info("slice_8", TensorProto.BOOL, [1, 250]),
+        ]
+    )
+
+    pruned_nodes = _prune_to_outputs(list(m.graph.node), ["linear_134", "slice_8"])
+    print(f"[audio] Stripped NonZero/GatherND tail: {len(m.graph.node)} -> {len(pruned_nodes)} nodes")
+    m.graph.ClearField("node")
+    m.graph.node.extend(pruned_nodes)
+
+    used = {inp for n in pruned_nodes for inp in n.input if inp}
+    inlined = _load_inline_initializers(m, inits_arr, used)
+    m.graph.ClearField("initializer")
+    m.graph.initializer.extend(inlined)
+
+    # Decompose Clip(x, lo, hi) -> Max(x, lo) + Min(tmp, hi) so VAIP X2 cannot absorb Clip and drop MatMuls.
+    decomposed_nodes: list[onnx.NodeProto] = []
+    clip_count = 0
+    for idx, n in enumerate(m.graph.node):
+        if n.op_type != "Clip":
+            decomposed_nodes.append(n)
+            continue
+        clip_count += 1
+        x = n.input[0]
+        lo = n.input[1] if len(n.input) > 1 and n.input[1] else ""
+        hi = n.input[2] if len(n.input) > 2 and n.input[2] else ""
+        out = n.output[0]
+        base_name = n.name or f"clip_{idx}"
+        if lo and hi:
+            tmp = f"{out}_ge_lo_{idx}"
+            decomposed_nodes.append(helper.make_node("Max", [x, lo], [tmp], name=f"{base_name}_max"))
+            decomposed_nodes.append(helper.make_node("Min", [tmp, hi], [out], name=f"{base_name}_min"))
+        elif lo:
+            decomposed_nodes.append(helper.make_node("Max", [x, lo], [out], name=f"{base_name}_max"))
+        elif hi:
+            decomposed_nodes.append(helper.make_node("Min", [x, hi], [out], name=f"{base_name}_min"))
+        else:
+            decomposed_nodes.append(helper.make_node("Identity", [x], [out], name=f"{base_name}_id"))
+    print(f"[audio] Decomposed {clip_count} Clip nodes -> Max+Min ({len(m.graph.node)} -> {len(decomposed_nodes)} nodes)")
+    m.graph.ClearField("node")
+    m.graph.node.extend(decomposed_nodes)
+
+    target_mms = []
+    for idx, n in enumerate(m.graph.node):
+        if n.op_type == "MatMul" and n.input[1] in inits_arr:
+            w = inits_arr[n.input[1]]
+            if w.ndim == 2:
+                target_mms.append((idx, n, w))
+    print(f"[audio] Quantizing {len(target_mms)} 2D MatMul ops to A16W8 ...")
+    if len(target_mms) != 123:
+        raise RuntimeError(f"Expected 123 2D MatMul ops in audio_encoder_10s, got {len(target_mms)}")
+
+    feeds = _audio_calibration_feeds()
+    _calibrate_and_quantize_a16w8(m, inits_arr, target_mms, feeds, prefix="amm", batch_seq_shape=(1, 250))
+
+    onnx.save(m, str(dst))
+    size_mb = dst.stat().st_size / 1e6
+    print(f"[audio] Saved {dst} ({size_mb:.2f} MB)")
+
+    # CPU semantic parity check vs original audio_encoder_10s.onnx on full (10s) and partial (3.5s) audio.
+    s_fp = ort.InferenceSession(str(src), providers=["CPUExecutionProvider"])
+    s_q = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+
+    sr = 16000
+    eval_cases = [
+        ("full-10s", 10.0, 240.0),
+        ("partial-3.5s", 3.5, 415.0),
+    ]
+    for label, dur, freq in eval_cases:
+        n = int(round(sr * dur))
+        t = np.arange(n, dtype=np.float64) / sr
+        wf = 0.42 * np.sin(2 * np.pi * freq * t) + 0.18 * np.sin(2 * np.pi * (freq * 2.1) * t)
+        feats, mask = _mel_extract_numpy(wf)
+        y_fp = s_fp.run(["audio_features"], {"input_features": feats, "input_features_mask": mask})[0]
+        lin_q, sl_q = s_q.run(["linear_134", "slice_8"], {"input_features": feats, "input_features_mask": mask})
+        y_q = lin_q[0][sl_q[0]]
+        if y_q.shape != y_fp.shape:
+            raise RuntimeError(f"Audio {label} output shape mismatch: {y_q.shape} vs {y_fp.shape}")
+        cos = _cosine(y_fp, y_q)
+        print(f"[audio] {label} valid_rows={y_q.shape[0]} cos_vs_fp32={cos:.6f}")
+        if cos < 0.994:
+            raise RuntimeError(f"Audio A16W8 cosine parity too low on {label}: {cos:.6f}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -471,15 +749,28 @@ def main() -> None:
         default=Path(__file__).resolve().parent.parent / "models" / "RyzenAI" / "onnx",
     )
     parser.add_argument("--skip-text", action="store_true")
+    parser.add_argument("--skip-text-b4-s128", action="store_true")
+    parser.add_argument("--only-text-b4-s128", action="store_true")
     parser.add_argument("--skip-vision", action="store_true")
+    parser.add_argument("--skip-audio", action="store_true")
+    parser.add_argument("--only-audio", action="store_true")
     args = parser.parse_args()
 
     if not args.onnx_dir.exists():
         raise FileNotFoundError(f"Missing ONNX directory: {args.onnx_dir}")
-    if not args.skip_text:
-        build_text_a16w8(args.onnx_dir)
-    if not args.skip_vision:
-        build_vision_split_a16w8(args.onnx_dir)
+    if args.only_text_b4_s128:
+        build_text_batched_a16w8(args.onnx_dir, batch_size=4, seq_len=128)
+    elif args.only_audio:
+        build_audio_a16w8(args.onnx_dir)
+    else:
+        if not args.skip_text:
+            build_text_a16w8(args.onnx_dir)
+        if not args.skip_text_b4_s128:
+            build_text_batched_a16w8(args.onnx_dir, batch_size=4, seq_len=128)
+        if not args.skip_vision:
+            build_vision_split_a16w8(args.onnx_dir)
+        if not args.skip_audio:
+            build_audio_a16w8(args.onnx_dir)
     print("DONE: Ryzen AI XDNA 2 A16W8 assets generated and verified.")
 
 

@@ -1201,7 +1201,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 {
                     token.ThrowIfCancellationRequested();
                     if (++count > remainingEntries) throw new IOException($"Walk exceeds {MaxWalkEntries} entries; reconciliation disabled for this root.");
-                    var path = FilePolicy.Normalize(entry.FullPath);
+                    var path = FilePolicy.NormalizeEnumeratedPath(entry.FullPath);
                     if (!FilePolicy.Inside(path, root)) throw new IOException("Enumeration escaped authorized root.");
                     if (skips.Any(s => FilePolicy.Under(path, s))) continue;
                     var attributes = entry.Attributes;

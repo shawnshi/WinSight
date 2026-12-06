@@ -159,8 +159,11 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (IsTemporaryFile(ev.Path) && (ev.OldPath == null || IsTemporaryFile(ev.OldPath))) continue;
 
-            var normRoot = FilePolicy.Normalize(ev.Root);
-            var normPath = FilePolicy.Normalize(ev.Path);
+            if (!FilePolicy.TryNormalizeEnumeratedPath(ev.Root, out var normRoot)
+                || !FilePolicy.TryNormalizeEnumeratedPath(ev.Path, out var normPath))
+            {
+                continue;
+            }
 
             if (ev.ChangeType == WatcherChangeTypes.Deleted)
             {
@@ -182,7 +185,8 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
 
             if (ev.ChangeType == WatcherChangeTypes.Renamed && ev.OldPath != null)
             {
-                var normOld = FilePolicy.Normalize(ev.OldPath);
+                if (!FilePolicy.TryNormalizeEnumeratedPath(ev.OldPath, out var normOld))
+                    continue;
                 bool oldValid = ShouldQueuePath(normOld, normRoot, ev.Code);
                 bool newValid = ShouldQueuePath(normPath, normRoot, ev.Code);
                 if (!oldValid && !newValid)
@@ -1238,11 +1242,12 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 if (entry.IsDirectory || (entry.FileName.Length > 0 && entry.FileName[0] == '.'))
                     return (string.Empty, 0L, 0.0, false);
                 var full = entry.ToFullPath();
-                var norm = FilePolicy.Normalize(full);
+                if (!FilePolicy.TryNormalizeEnumeratedPath(full, out var norm) || !FilePolicy.Inside(norm, normRoot))
+                    return (string.Empty, 0L, 0.0, false);
                 if (!ShouldQueuePath(norm, normRoot, code))
                     return (string.Empty, 0L, 0.0, false);
                 double mtime = (entry.LastWriteTimeUtc - DateTimeOffset.UnixEpoch).TotalSeconds;
-                return (full, entry.Length, mtime, true);
+                return (norm, entry.Length, mtime, true);
             },
             options)
         {
@@ -1251,8 +1256,9 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             {
                 if (entry.FileName.Length > 0 && entry.FileName[0] == '.') return false;
                 var dir = entry.ToFullPath();
-                if (FilePolicy.SkipFolder(dir, code)) return false;
-                var normDir = FilePolicy.Normalize(dir);
+                if (!FilePolicy.TryNormalizeEnumeratedPath(dir, out var normDir) || !FilePolicy.Inside(normDir, normRoot))
+                    return false;
+                if (FilePolicy.SkipFolder(normDir, code)) return false;
                 foreach (var ex in excludedRoots)
                 {
                     if (FilePolicy.Under(normDir, ex) && !FilePolicy.Under(normRoot, ex)) return false;

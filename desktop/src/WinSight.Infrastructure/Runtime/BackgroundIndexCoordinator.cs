@@ -611,7 +611,7 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
                     catch (IndexingInterruptedException) { nextBacklogDrain = false; break; }
                     catch (IndexingPausedException) { nextBacklogDrain = false; break; }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException
-                        or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException
+                        or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception or TimeoutException
                         or System.Data.Common.DbException)
                     {
                         nextBacklogDrain = false;

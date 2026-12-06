@@ -164,6 +164,8 @@ internal sealed class ModelManifest : IDisposable
                     else if (Directory.Exists(systemProgramDataCache)
                         && (File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_trunk_140_x2", "context.json"))
                             || File.Exists(Path.Combine(systemProgramDataCache, "eg2_text_s256_x2", "context.json"))
+                            || File.Exists(Path.Combine(systemProgramDataCache, "eg2_text_b4_s128_x2", "context.json"))
+                            || File.Exists(Path.Combine(systemProgramDataCache, "eg2_audio_10s_x2", "context.json"))
                             || File.Exists(Path.Combine(systemProgramDataCache, "eg2_vis_140", "eg2_vis_140.rai")))
                         && IsTrustedSystemCacheDirectory(systemProgramDataCache))
                     {
@@ -424,9 +426,11 @@ internal sealed class ModelManifest : IDisposable
                 || string.Equals(preference, "npu", StringComparison.OrdinalIgnoreCase))
             {
                 yield return "model_text_s256_npu_a16w8.onnx";
+                yield return "model_text_b4_s128_npu_a16w8.onnx";
                 yield return "vision_pre_140.onnx";
                 yield return "vision_trunk_140_npu_a16w8.onnx";
                 yield return "vision_post_140.onnx";
+                yield return "audio_encoder_10s_npu_a16w8.onnx";
             }
             yield break;
         }
@@ -506,6 +510,8 @@ internal sealed class ModelManifest : IDisposable
             {
                 Path.Combine(dirPath, "eg2_vis_trunk_140_x2", "context.json"),
                 Path.Combine(dirPath, "eg2_text_s256_x2", "context.json"),
+                Path.Combine(dirPath, "eg2_text_b4_s128_x2", "context.json"),
+                Path.Combine(dirPath, "eg2_audio_10s_x2", "context.json"),
                 Path.Combine(dirPath, "eg2_vis_140", "eg2_vis_140.rai")
             })
             {

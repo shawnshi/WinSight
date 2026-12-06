@@ -361,6 +361,10 @@ internal static class StdioServer
             {
                 EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
             }
+            else if (operation == "audio" && count > 1 && engine.IsModernPlatform)
+            {
+                EmbedAudioBatchPipelined(engine, inputs, errors, bytes);
+            }
             else if (operation == "text" && count > 1 && engine.SupportsBatchedText)
             {
                 var rawInputs = new string?[count];
@@ -602,6 +606,196 @@ internal static class StdioServer
             try { decodeTask.GetAwaiter().GetResult(); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             try { visionTask.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }
+    }
+
+    private static void EmbedAudioBatchPipelined(EmbeddingEngine engine, JsonElement inputs, string?[] errors, byte[] bytes)
+    {
+        int count = errors.Length;
+        var rawInputs = new string?[count];
+        int rawIdx = 0;
+        foreach (var item in inputs.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String)
+                rawInputs[rawIdx] = item.GetString()!;
+            else
+                errors[rawIdx] = "ArgumentException: Input must be a string";
+            rawIdx++;
+        }
+
+        var decodedChannel = Channel.CreateBounded<(int Index, AudioInputs? Audio, string? Error)>(new BoundedChannelOptions(2)
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+        var featuresChannel = Channel.CreateBounded<(int Index, List<(float[] Rows, int Weight)>? Slices, string? Error)>(new BoundedChannelOptions(2)
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+        using var cts = new CancellationTokenSource();
+        var ct = cts.Token;
+
+        // Stage 1 (CPU): decode audio & compute log-Mel features
+        var decodeTask = Task.Run(() =>
+        {
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    var path = rawInputs[i];
+                    if (path is null) continue;
+                    try
+                    {
+                        var audio = MediaPreprocessor.LoadAudio(path);
+                        decodedChannel.Writer.WriteAsync((i, audio, null), ct).AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception error) when (IsItemEmbeddingException(error))
+                    {
+                        Console.Error.WriteLine($"Item {i} failed: {error.GetType().Name}");
+                        try { decodedChannel.Writer.WriteAsync((i, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                    }
+                }
+            }
+            finally
+            {
+                decodedChannel.Writer.TryComplete();
+            }
+        });
+
+        // Stage 2 (XDNA 2 NPU / Conformer): encode <=999-frame slices concurrently with Stage 1 & Stage 3
+        var audioEncodeTask = Task.Run(() =>
+        {
+            try
+            {
+                while (decodedChannel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                {
+                    while (decodedChannel.Reader.TryRead(out var entry))
+                    {
+                        if (entry.Error is not null)
+                        {
+                            featuresChannel.Writer.WriteAsync((entry.Index, null, entry.Error), ct).AsTask().GetAwaiter().GetResult();
+                            continue;
+                        }
+                        try
+                        {
+                            var audio = entry.Audio!;
+                            if (audio.FrameCount is <= 0 or > 3000
+                                || audio.Features.Length != audio.FrameCount * 128
+                                || audio.Mask.Length != audio.FrameCount)
+                            {
+                                throw new ArgumentException("Audio requires 1..3000 frames with 128 features and one mask per frame");
+                            }
+
+                            var slices = new List<(float[] Rows, int Weight)>();
+                            if (audio.FrameCount <= 999)
+                            {
+                                var rows = engine.EncodeAudio(audio.Features, audio.Mask, audio.FrameCount);
+                                int validFrames = 0;
+                                for (int f = 0; f < audio.Mask.Length; f++)
+                                    if (audio.Mask[f]) validFrames++;
+                                slices.Add((rows, Math.Max(1, validFrames)));
+                            }
+                            else
+                            {
+                                for (int offset = 0; offset < audio.FrameCount; offset += 999)
+                                {
+                                    int take = Math.Min(999, audio.FrameCount - offset);
+                                    int validSliceFrames = 0;
+                                    for (int f = 0; f < take; f++)
+                                        if (audio.Mask[offset + f]) validSliceFrames++;
+                                    if (validSliceFrames == 0) continue;
+                                    var sliceFeats = new float[take * 128];
+                                    Array.Copy(audio.Features, offset * 128, sliceFeats, 0, take * 128);
+                                    var sliceMask = new bool[take];
+                                    Array.Copy(audio.Mask, offset, sliceMask, 0, take);
+                                    var rows = engine.EncodeAudio(sliceFeats, sliceMask, take);
+                                    slices.Add((rows, validSliceFrames));
+                                }
+                                if (slices.Count == 0)
+                                    throw new ArgumentException("Audio mask is empty");
+                            }
+                            featuresChannel.Writer.WriteAsync((entry.Index, slices, null), ct).AsTask().GetAwaiter().GetResult();
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (Exception error) when (IsItemEmbeddingException(error))
+                        {
+                            Console.Error.WriteLine($"Item {entry.Index} failed: {error.GetType().Name}");
+                            try { featuresChannel.Writer.WriteAsync((entry.Index, null, $"{error.GetType().Name}: {error.Message}"), ct).AsTask().GetAwaiter().GetResult(); }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            finally
+            {
+                featuresChannel.Writer.TryComplete();
+            }
+        });
+
+        // Stage 3 (Caller / DirectML GPU FP16): multimodal fusion & slice aggregation
+        try
+        {
+            while (featuresChannel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            {
+                while (featuresChannel.Reader.TryRead(out var entry))
+                {
+                    if (entry.Error is not null)
+                    {
+                        errors[entry.Index] = entry.Error;
+                        continue;
+                    }
+                    try
+                    {
+                        var slices = entry.Slices!;
+                        float[] vector;
+                        if (slices.Count == 1)
+                        {
+                            vector = engine.EmbedFeatures(slices[0].Rows, "audio");
+                        }
+                        else
+                        {
+                            var accum = new float[EmbeddingEngine.Dimension];
+                            foreach (var (rows, weight) in slices)
+                            {
+                                var sliceVec = engine.EmbedFeatures(rows, "audio");
+                                for (int d = 0; d < EmbeddingEngine.Dimension; d++)
+                                    accum[d] += sliceVec[d] * weight;
+                            }
+                            vector = TextWindowing.NormalizeInPlace(accum);
+                        }
+                        WriteVectorLittleEndian(bytes.AsSpan(entry.Index * EmbeddingEngine.Dimension * sizeof(float), EmbeddingEngine.Dimension * sizeof(float)), vector);
+                    }
+                    catch (Exception error) when (IsItemEmbeddingException(error))
+                    {
+                        errors[entry.Index] = $"{error.GetType().Name}: {error.Message}";
+                        Console.Error.WriteLine($"Item {entry.Index} failed: {error.GetType().Name}");
+                    }
+                }
+            }
+
+            decodeTask.GetAwaiter().GetResult();
+            audioEncodeTask.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            cts.Cancel();
+            decodedChannel.Writer.TryComplete();
+            featuresChannel.Writer.TryComplete();
+            try { decodeTask.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            try { audioEncodeTask.GetAwaiter().GetResult(); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         }
     }

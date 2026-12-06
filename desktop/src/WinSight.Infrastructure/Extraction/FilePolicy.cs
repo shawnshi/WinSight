@@ -79,6 +79,45 @@ internal static class FilePolicy
             throw new ArgumentException("Only absolute, non-device filesystem paths are allowed.", nameof(path));
         return Path.TrimEndingDirectorySeparator(full);
     }
+
+    /// <summary>
+    /// Strips only Windows extended-length filesystem prefixes (<c>\\?\X:\...</c> and <c>\\?\UNC\...</c>)
+    /// emitted by .NET's <c>FileSystemEntry.ToFullPath()</c> / Win32 APIs when recursing past MAX_PATH,
+    /// while still rejecting device, volume-GUID, and NT namespace paths (<c>\\.\</c>, <c>\??\</c>, <c>\\?\Volume{...</c>, <c>\\?\GLOBALROOT\...</c>).
+    /// </summary>
+    internal static string NormalizeEnumeratedPath(string path)
+    {
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) && path.Length > 8)
+            {
+                path = @"\\" + path[8..];
+            }
+            else if (path.StartsWith(@"\\?\", StringComparison.Ordinal)
+                && path.Length >= 7
+                && char.IsAsciiLetter(path[4])
+                && path[5] == ':'
+                && (path[6] == '\\' || path[6] == '/'))
+            {
+                path = path[4..];
+            }
+        }
+        return Normalize(path);
+    }
+
+    internal static bool TryNormalizeEnumeratedPath(string path, out string normalized)
+    {
+        try
+        {
+            normalized = NormalizeEnumeratedPath(path);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            normalized = string.Empty;
+            return false;
+        }
+    }
     internal static bool Unsafe(FileAttributes attributes) => (attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Device | (FileAttributes)0x00440000)) != 0;
 
     internal static bool IsCompatibleProfile(string infoProfile, string indexProfile)
