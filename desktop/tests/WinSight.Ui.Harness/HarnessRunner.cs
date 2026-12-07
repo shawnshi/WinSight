@@ -165,6 +165,51 @@ public static class HarnessRunner
             return "Embedding inspection strictly explicit on-demand (CPU default, 768-dim vector)";
         }, log));
 
+        results.Add(await RunTestAsync("StorageModel_TimerRefresh_ThrottlesHeavyMetrics", async () =>
+        {
+            var backend = new SyntheticDesktopBackend(tempDir);
+            var vm = new StorageModelViewModel(backend);
+
+            await vm.RefreshStatusAsync();
+            if (backend.StorageMetricsCallCount != 1)
+                throw new Exception($"Initial RefreshStatusAsync must fetch metrics once, got {backend.StorageMetricsCallCount}");
+
+            int statusBefore = backend.StatusCallCount;
+            await vm.RefreshStatusAsync(forceMetrics: false);
+            if (backend.StatusCallCount != statusBefore + 1)
+                throw new Exception("Throttled RefreshStatusAsync must still refresh lightweight status.");
+            if (backend.StorageMetricsCallCount != 1)
+                throw new Exception($"Immediate timer RefreshStatusAsync(forceMetrics: false) must throttle GetStorageMetricsAsync, got {backend.StorageMetricsCallCount}");
+
+            await vm.RefreshStatusAsync(forceMetrics: true);
+            if (backend.StorageMetricsCallCount != 2)
+                throw new Exception($"Explicit RefreshStatusAsync(forceMetrics: true) must bypass throttle, got {backend.StorageMetricsCallCount}");
+
+            var backfillEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var backfillRelease = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            backend.BackfillHandler = async (_, _, ct) =>
+            {
+                backfillEntered.TrySetResult();
+                return await backfillRelease.Task.WaitAsync(ct);
+            };
+
+            var backfillTask = vm.StartBackfillAsync();
+            await backfillEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!vm.IsBackfilling)
+                throw new Exception("Expected IsBackfilling == true while RunVectorBackfillAsync is active.");
+
+            await vm.RefreshStatusAsync(forceMetrics: false);
+            if (backend.StorageMetricsCallCount != 2)
+                throw new Exception($"Timer RefreshStatusAsync(forceMetrics: false) during backfill must not call GetStorageMetricsAsync, got {backend.StorageMetricsCallCount}");
+
+            backfillRelease.TrySetResult(0);
+            await backfillTask;
+            if (backend.StorageMetricsCallCount != 3)
+                throw new Exception($"Post-backfill RefreshStatusAsync must refresh final metrics, got {backend.StorageMetricsCallCount}");
+
+            return "Timer RefreshStatusAsync throttles GetStorageMetricsAsync while preserving lightweight status and explicit refresh";
+        }, log));
+
         // 4. QuickSearch ViewModel Stale Result Guard & Cancellation
         results.Add(await RunTestAsync("QuickSearch_StaleResultGuard_And_Virtualization", async () =>
         {
@@ -546,6 +591,86 @@ public static class HarnessRunner
             if (vm.Hits.Count != 2 || vm.SelectedItem is null || vm.SelectedItem.IsSecondary || !vm.SelectedItem.Path.EndsWith("deck.pdf"))
                 throw new Exception("Folding while a child is selected must move the selection to its file row");
             return "One row per file, in-place expansion keeps selection, survives refresh, folds back to the file row";
+        }, log));
+
+        // 4e-pre. HitGroups atomic replacement prevents CollectionChanged re-entrancy across rapid refinement and typing
+        results.Add(await RunTestAsync("QuickSearch_HitGroups_AtomicSwap_NoReentrancy", async () =>
+        {
+            var backend = new SyntheticDesktopBackend(tempDir);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SearchHit MakeHit(long id, string name, string kind, double score) => new(
+                FileId: id, Path: Path.Combine(tempDir, name), Kind: kind, Score: score, MatchType: "keyword",
+                Excerpt: "hit " + name, Location: 1, FileSize: 10, ModifiedTime: 1);
+
+            var kwHits = new[]
+            {
+                MakeHit(1, "nhis-arch.docx", "doc", 0.9),
+                MakeHit(2, "nhis-spec.pdf", "pdf", 0.8),
+                MakeHit(3, "nhis-ui.png", "image", 0.7)
+            };
+            var hybHits = new[]
+            {
+                MakeHit(2, "nhis-spec.pdf", "pdf", 0.95),
+                MakeHit(4, "nhis-deploy.md", "doc", 0.91),
+                MakeHit(1, "nhis-arch.docx", "doc", 0.85),
+                MakeHit(5, "nhis-svc.cs", "code", 0.75)
+            };
+
+            backend.SearchHandler = async (req, ct) =>
+            {
+                if (req.Mode == SearchMode.Keyword)
+                    return new SearchResponse(kwHits, TimeSpan.FromMilliseconds(1), false);
+                if (req.Query == "nhis")
+                    await gate.Task.WaitAsync(ct);
+                return new SearchResponse(hybHits, TimeSpan.FromMilliseconds(2), true);
+            };
+
+            var vm = new QuickSearchViewModel(backend, searchDebounce: TimeSpan.Zero);
+            async Task WaitFor(Func<bool> condition, string what)
+            {
+                for (var i = 0; i < 150 && !condition(); i++) await Task.Delay(20);
+                if (!condition()) throw new Exception("Timed out waiting for: " + what);
+            }
+
+            int hitGroupsPropChanges = 0;
+            int oldGroupCollectionMutations = 0;
+            var initialGroups = vm.HitGroups;
+            initialGroups.CollectionChanged += (_, _) => oldGroupCollectionMutations++;
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(QuickSearchViewModel.HitGroups))
+                    hitGroupsPropChanges++;
+            };
+
+            vm.Query = "nhis";
+            await WaitFor(() => vm.Hits.Count == 3 && vm.HitGroups.Count >= 2, "phase-1 multi-group keyword hits");
+            var phase1Groups = vm.HitGroups;
+            phase1Groups.CollectionChanged += (_, _) => oldGroupCollectionMutations++;
+
+            gate.SetResult();
+            await WaitFor(() => vm.Hits.Count == 4 && !vm.IsLoading, "phase-2 hybrid refinement");
+
+            if (oldGroupCollectionMutations != 0)
+                throw new Exception($"Old HitGroups received {oldGroupCollectionMutations} CollectionChanged events instead of atomic replacement");
+            if (hitGroupsPropChanges < 2)
+                throw new Exception($"Expected atomic PropertyChanged(HitGroups) swaps >= 2, got {hitGroupsPropChanges}");
+            if (ReferenceEquals(phase1Groups, vm.HitGroups))
+                throw new Exception("HitGroups instance should be swapped cleanly between Phase 1 and Phase 2");
+            if (vm.ViewState == SearchViewState.Error)
+                throw new Exception($"Unexpected error state after refinement: {vm.NoticeText}");
+
+            foreach (var q in new[] { "n", "nh", "nhi", "nhis", "", "nhis" })
+            {
+                vm.Query = q;
+                await Task.Delay(5);
+                if (vm.ViewState == SearchViewState.Error)
+                    throw new Exception($"Rapid typing hit error state on '{q}': {vm.NoticeText}");
+            }
+            await WaitFor(() => !vm.IsLoading && vm.Hits.Count == 4, "final query settlement");
+            if (vm.ViewState == SearchViewState.Error)
+                throw new Exception($"Final settled state entered Error: {vm.NoticeText}");
+
+            return $"Atomic HitGroups swap ({hitGroupsPropChanges} notifications, 0 in-place Reset mutations) verified across rapid refinement";
         }, log));
 
         // 4c. Query operators and history (pure logic; the in-memory store never touches user data)

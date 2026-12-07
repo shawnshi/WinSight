@@ -16,23 +16,84 @@ internal static class PreviewServer
 
     private sealed class PdfCacheState : IDisposable
     {
+        private const int MaxEntries = 4;
+        private const long MaxTotalStreamBytes = 128L * 1024 * 1024;
+
+        internal sealed class Entry
+        {
+            internal required PdfDocument Document { get; init; }
+            internal IDisposable? Stream { get; init; }
+            internal long StreamBytes { get; init; }
+            internal required string Path { get; init; }
+            internal long Size { get; init; }
+            internal DateTime Mtime { get; init; }
+            internal long LastAccessTick { get; set; }
+        }
+
         internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal PdfDocument? Document;
-        internal IDisposable? Stream;
-        internal string? Path;
-        internal long Size = -1;
-        internal DateTime Mtime = DateTime.MinValue;
-        internal long LastAccessTick;
+        private readonly LinkedList<Entry> entries = new();
+        private long totalStreamBytes;
+
+        internal int EntryCount => entries.Count;
+
+        internal Entry? TryGet(string path, long size, DateTime mtime)
+        {
+            for (var node = entries.First; node is not null; node = node.Next)
+            {
+                var e = node.Value;
+                if (string.Equals(e.Path, path, StringComparison.OrdinalIgnoreCase) && e.Size == size && e.Mtime == mtime)
+                {
+                    entries.Remove(node);
+                    entries.AddFirst(node);
+                    e.LastAccessTick = Environment.TickCount64;
+                    return e;
+                }
+            }
+            return null;
+        }
+
+        internal void Add(Entry entry)
+        {
+            for (var node = entries.First; node is not null;)
+            {
+                var next = node.Next;
+                if (string.Equals(node.Value.Path, entry.Path, StringComparison.OrdinalIgnoreCase))
+                {
+                    RemoveNode(node);
+                }
+                node = next;
+            }
+            while ((entries.Count >= MaxEntries || (entries.Count > 0 && totalStreamBytes + entry.StreamBytes > MaxTotalStreamBytes))
+                && entries.Last is { } tail)
+            {
+                RemoveNode(tail);
+            }
+            entries.AddFirst(entry);
+            totalStreamBytes += entry.StreamBytes;
+        }
+
+        internal void EvictExpired(long nowTick, long maxIdleMs)
+        {
+            for (var node = entries.First; node is not null;)
+            {
+                var next = node.Next;
+                if (nowTick - node.Value.LastAccessTick >= maxIdleMs)
+                    RemoveNode(node);
+                node = next;
+            }
+        }
 
         internal void ClearCached()
         {
-            Document = null;
-            Path = null;
-            Size = -1;
-            Mtime = DateTime.MinValue;
-            var stream = Stream;
-            Stream = null;
-            try { stream?.Dispose(); } catch { }
+            while (entries.First is { } head)
+                RemoveNode(head);
+        }
+
+        private void RemoveNode(LinkedListNode<Entry> node)
+        {
+            entries.Remove(node);
+            totalStreamBytes = Math.Max(0, totalStreamBytes - node.Value.StreamBytes);
+            try { node.Value.Stream?.Dispose(); } catch { }
         }
 
         public void Dispose()
@@ -56,12 +117,11 @@ internal static class PreviewServer
         using var pdfCache = new PdfCacheState();
         using var pdfIdleTimer = new Timer(_ =>
         {
-            if (pdfCache.Document is null || Environment.TickCount64 - Volatile.Read(ref pdfCache.LastAccessTick) < 120_000) return;
+            if (pdfCache.EntryCount == 0) return;
             if (!pdfCache.Gate.Wait(0)) return;
             try
             {
-                if (pdfCache.Document is not null && Environment.TickCount64 - Volatile.Read(ref pdfCache.LastAccessTick) >= 120_000)
-                    pdfCache.ClearCached();
+                pdfCache.EvictExpired(Environment.TickCount64, 120_000);
             }
             finally { pdfCache.Gate.Release(); }
         }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
@@ -197,25 +257,29 @@ internal static class PreviewServer
                 }
             }
 
-            if (cache.Document is null || !string.Equals(cache.Path, sourcePath, StringComparison.OrdinalIgnoreCase)
-                || cache.Size != fi.Length || cache.Mtime != fi.LastWriteTimeUtc)
+            var cached = cache.TryGet(sourcePath, fi.Length, fi.LastWriteTimeUtc);
+            if (cached is null)
             {
-                cache.ClearCached();
                 var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
-                cache.Document = doc;
-                cache.Stream = stream;
-                cache.Path = sourcePath;
-                cache.Size = fi.Length;
-                cache.Mtime = fi.LastWriteTimeUtc;
+                cached = new PdfCacheState.Entry
+                {
+                    Document = doc,
+                    Stream = stream,
+                    StreamBytes = stream is not null ? fi.Length : 0L,
+                    Path = sourcePath,
+                    Size = fi.Length,
+                    Mtime = fi.LastWriteTimeUtc,
+                    LastAccessTick = Environment.TickCount64
+                };
+                cache.Add(cached);
             }
-            Volatile.Write(ref cache.LastAccessTick, Environment.TickCount64);
 
-            if (number < 1 || number > cache.Document.PageCount)
+            if (number < 1 || number > cached.Document.PageCount)
                 throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
 
-            using var page = cache.Document.GetPage((uint)(number - 1));
+            using var page = cached.Document.GetPage((uint)(number - 1));
             var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(page, edge, outputPath, CancellationToken.None).ConfigureAwait(false);
-            return new(1, sourcePath, number, cache.Document.PageCount, width, height, "winrt-pdf-dip-normalized-v1", "page.png");
+            return new(1, sourcePath, number, cached.Document.PageCount, width, height, "winrt-pdf-dip-normalized-v1", "page.png");
         }
         finally
         {

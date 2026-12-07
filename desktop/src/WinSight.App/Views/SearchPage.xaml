@@ -290,7 +290,7 @@
                 </StackPanel>
 
                 <!-- Master-Detail Dual-Column Split -->
-                <Border Visibility="{x:Bind GetResultsVisibility(ViewModel.Hits.Count), Mode=OneWay}"
+                <Border Visibility="{x:Bind GetResultsVisibility(ViewModel.Hits.Count, ViewModel.IsSearching), Mode=OneWay}"
                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                         BorderThickness="1" CornerRadius="10" Translation="0,0,12"

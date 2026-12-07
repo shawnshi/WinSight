@@ -99,19 +99,30 @@ internal static partial class NativeMediaCommand
         await page.RenderToStreamAsync(rendered, new PdfPageRenderOptions
         {
             DestinationWidth = Math.Max(1u, (uint)Math.Round(width / ratio)),
-            DestinationHeight = Math.Max(1u, (uint)Math.Round(height / ratio)), IsIgnoringHighContrast = true
+            DestinationHeight = Math.Max(1u, (uint)Math.Round(height / ratio)),
+            IsIgnoringHighContrast = true,
+            BitmapEncoderId = BitmapEncoder.PngEncoderId
         }).AsTask(token);
         var decoder = await BitmapDecoder.CreateAsync(rendered).AsTask(token);
         ValidatePdfRaster(rendered, decoder);
-        using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore,
-            new BitmapTransform { ScaledWidth = width, ScaledHeight = height }, ExifOrientationMode.IgnoreExifOrientation,
-            ColorManagementMode.DoNotColorManage).AsTask(token);
         var folder = createDirectory
             ? await CreateOutputAsync(outputPath, token)
             : await StorageFolder.GetFolderFromPathAsync(outputPath).AsTask(token);
         var output = await folder.CreateFileAsync("page.png", CreationCollisionOption.FailIfExists).AsTask(token);
-        using (var stream = await output.OpenAsync(FileAccessMode.ReadWrite).AsTask(token))
+        if (decoder.PixelWidth == width && decoder.PixelHeight == height
+            && decoder.DecoderInformation.CodecId == BitmapDecoder.PngDecoderId)
         {
+            rendered.Seek(0);
+            using var stream = await output.OpenAsync(FileAccessMode.ReadWrite).AsTask(token);
+            await RandomAccessStream.CopyAsync(rendered, stream).AsTask(token);
+            await stream.FlushAsync().AsTask(token);
+        }
+        else
+        {
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore,
+                new BitmapTransform { ScaledWidth = width, ScaledHeight = height }, ExifOrientationMode.IgnoreExifOrientation,
+                ColorManagementMode.DoNotColorManage).AsTask(token);
+            using var stream = await output.OpenAsync(FileAccessMode.ReadWrite).AsTask(token);
             var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream).AsTask(token);
             encoder.SetSoftwareBitmap(bitmap);
             await encoder.FlushAsync().AsTask(token);

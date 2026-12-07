@@ -313,7 +313,7 @@ public sealed partial class DesktopBackend
         VerifiedSourceFingerprints[file.Path] = (file.Size, diskMtime, edgeHash, expected, matched);
         return (matched ? SourceVerification.Verified : SourceVerification.Modified, diskSize, diskMtime);
     }
-    private readonly SemaphoreSlim prefetchGate = new(1, 1);
+    private readonly SemaphoreSlim prefetchGate = new(2, 2);
 
     private static void ResolvePreviewTarget(string path, SourceLocation? location, double? hitLocation, int? overridePage,
         out string extension, out int targetPage, out int? targetParagraph, out string? targetSheet)
@@ -418,42 +418,48 @@ public sealed partial class DesktopBackend
                 return missingSnapshot;
             }
             pin=SafeFile.Open(source.File.Path);
-            var (verification, diskSize, diskMtime) = await VerifySourceAsync(source.File, pin, code, token);
-            bool current = verification == SourceVerification.Verified;
+            string docExt = FilePolicy.Extension(source.File.Path);
+            bool allowLiveDocRaster = docExt is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
+            bool isRasterPreviewType = allowLiveDocRaster || source.File.Kind is "image" or "screenshot";
+            ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
+                out var resolvedExt, out int resolvedTargetPage, out int? resolvedTargetParagraph, out string? resolvedTargetSheet);
+
+            SourceVerification verification = SourceVerification.Modified;
+            long diskSize = 0;
+            double diskMtime = 0;
+            Task<(SourceVerification State, long DiskSize, double DiskMtime)>? pendingVerifyTask = null;
+            bool canOverlapVerify = allowLiveDocRaster && resolvedTargetParagraph is null && pin.Stream is not null;
+            if (canOverlapVerify)
+            {
+                diskSize = pin.Stream!.Length;
+                diskMtime = (File.GetLastWriteTimeUtc(pin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
+                pendingVerifyTask = VerifySourceAsync(source.File, pin, code, token);
+            }
+            else
+            {
+                (verification, diskSize, diskMtime) = await VerifySourceAsync(source.File, pin, code, token);
+            }
+
+            bool earlyCurrent = !canOverlapVerify && verification == SourceVerification.Verified;
+            bool metaMatches = diskSize == source.File.Size && Math.Abs(diskMtime - source.File.ModifiedTime) < 0.002;
             string? raster = null; int width = 0, height = 0; string notice = "已就绪，索引文本预览。";
             string sourceText = source.Text;
             int resolvedPageNumber = overridePage ?? 1;
             int? totalPages = null;
-            string docExt = FilePolicy.Extension(source.File.Path);
-            bool allowLiveDocRaster = docExt is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
             string? staleNotice = null;
-            if (!current)
+            try
             {
-                if (!code) TrySchedulePreviewSelfHeal(source.File.Path);
-                staleNotice = source.File.State == "pending"
-                    ? (allowLiveDocRaster
-                        ? "源文件正在排队更新索引；已为您呈现最新只读页面。"
-                        : "源文件正在排队更新索引；精确导航将在同步后恢复。")
-                    : verification == SourceVerification.MissingFingerprint
-                        ? (allowLiveDocRaster
-                            ? "旧索引缺少指纹，已呈现只读页面；后台正在自动补齐指纹以恢复精确导航。"
-                            : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。")
-                        : (allowLiveDocRaster
-                            ? "源文件已更新，已呈现最新只读页面；精确导航与 OCR 框将在后台同步索引后恢复。"
-                            : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。");
-                notice = staleNotice;
-            }
-            if (current || allowLiveDocRaster)
+            if (allowLiveDocRaster || earlyCurrent)
             {
-                bool isRasterPreviewType = allowLiveDocRaster || source.File.Kind is "image" or "screenshot";
                 if (isRasterPreviewType)
                 {
-                    ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
-                        out var extension, out int targetPage, out int? targetParagraph, out string? targetSheet);
-                    if (!current) targetParagraph = null;
+                    var extension = resolvedExt;
+                    int targetPage = resolvedTargetPage;
+                    int? targetParagraph = (canOverlapVerify || earlyCurrent) ? resolvedTargetParagraph : null;
+                    string? targetSheet = resolvedTargetSheet;
                     resolvedPageNumber = targetPage;
-                    long cacheSize = current ? source.File.Size : diskSize;
-                    double cacheMtime = current ? source.File.ModifiedTime : diskMtime;
+                    long cacheSize = metaMatches ? source.File.Size : diskSize;
+                    double cacheMtime = metaMatches ? source.File.ModifiedTime : diskMtime;
                     string cacheKey = $"{source.File.Path}|{cacheSize}|{cacheMtime:F3}|{targetPage}|{targetParagraph?.ToString() ?? ""}|{targetSheet ?? ""}";
                     bool isFallbackThumbnail = false;
 
@@ -620,8 +626,14 @@ public sealed partial class DesktopBackend
                                     notice = $"光栅视图暂时不可用 ({e.GetType().Name})；已呈现正文内容。";
                             }
 
+                            if (pendingVerifyTask is not null)
+                            {
+                                (verification, diskSize, diskMtime) = await pendingVerifyTask;
+                                pendingVerifyTask = null;
+                            }
+                            bool verifiedCurrent = verification == SourceVerification.Verified;
                             // 缓存渲染成功的单页文档图片及已校验原图到持久缓存目录，并立即释放临时 media-* 目录避免残留。
-                            bool cacheableRaster = allowLiveDocRaster || (current && source.File.Kind is "image" or "screenshot");
+                            bool cacheableRaster = allowLiveDocRaster || (verifiedCurrent && source.File.Kind is "image" or "screenshot");
                             if (cacheableRaster && !isFallbackThumbnail && !string.IsNullOrEmpty(raster) && File.Exists(raster))
                             {
                                 try
@@ -630,16 +642,34 @@ public sealed partial class DesktopBackend
                                     string savedDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_of_{totalPages ?? 0}.png");
                                     if (!File.Exists(savedDiskPath))
                                     {
-                                        string tmpDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_{Guid.NewGuid():N}.tmp");
+                                        bool moved = false;
                                         try
                                         {
-                                            File.Copy(raster, tmpDiskPath, overwrite: true);
-                                            try { File.Move(tmpDiskPath, savedDiskPath, overwrite: false); }
-                                            catch (IOException) when (File.Exists(savedDiskPath)) { /* concurrent writer committed */ }
+                                            File.Move(raster, savedDiskPath, overwrite: false);
+                                            moved = true;
                                         }
-                                        finally
+                                        catch (IOException) when (File.Exists(savedDiskPath))
                                         {
-                                            try { if (File.Exists(tmpDiskPath)) File.Delete(tmpDiskPath); } catch { }
+                                            moved = true;
+                                        }
+                                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                        {
+                                            moved = false;
+                                        }
+
+                                        if (!moved && !File.Exists(savedDiskPath))
+                                        {
+                                            string tmpDiskPath = Path.Combine(cacheDir, $"{cachePrefix}_{Guid.NewGuid():N}.tmp");
+                                            try
+                                            {
+                                                File.Copy(raster, tmpDiskPath, overwrite: true);
+                                                try { File.Move(tmpDiskPath, savedDiskPath, overwrite: false); }
+                                                catch (IOException) when (File.Exists(savedDiskPath)) { /* concurrent writer committed */ }
+                                            }
+                                            finally
+                                            {
+                                                try { if (File.Exists(tmpDiskPath)) File.Delete(tmpDiskPath); } catch { }
+                                            }
                                         }
                                     }
                                     if (File.Exists(savedDiskPath))
@@ -691,11 +721,44 @@ public sealed partial class DesktopBackend
                     if (string.IsNullOrEmpty(notice) || notice == "已就绪，索引文本预览。")
                         notice = "已定位索引上下文片段。点击“打开文件”查看完整内容。";
                 }
-                if (!current && staleNotice is not null && !notice.Contains("加密", StringComparison.Ordinal))
+                if (pendingVerifyTask is not null)
                 {
-                    notice = staleNotice;
+                    (verification, diskSize, diskMtime) = await pendingVerifyTask;
+                    pendingVerifyTask = null;
+                }
+                bool postCurrent = verification == SourceVerification.Verified;
+                if (!postCurrent)
+                {
+                    if (!code) TrySchedulePreviewSelfHeal(source.File.Path);
+                    staleNotice = source.File.State == "pending"
+                        ? (allowLiveDocRaster
+                            ? "源文件正在排队更新索引；已为您呈现最新只读页面。"
+                            : "源文件正在排队更新索引；精确导航将在同步后恢复。")
+                        : verification == SourceVerification.MissingFingerprint
+                            ? (allowLiveDocRaster
+                                ? "旧索引缺少指纹，已呈现只读页面；后台正在自动补齐指纹以恢复精确导航。"
+                                : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。")
+                            : (allowLiveDocRaster
+                                ? "源文件已更新，已呈现最新只读页面；精确导航与 OCR 框将在后台同步索引后恢复。"
+                                : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。");
+                    if (!notice.Contains("加密", StringComparison.Ordinal))
+                        notice = staleNotice;
                 }
             }
+            if (pendingVerifyTask is not null)
+            {
+                (verification, diskSize, diskMtime) = await pendingVerifyTask;
+                pendingVerifyTask = null;
+            }
+            }
+            finally
+            {
+                if (pendingVerifyTask is not null)
+                {
+                    try { await pendingVerifyTask; } catch { }
+                }
+            }
+            bool current = verification == SourceVerification.Verified;
             token.ThrowIfCancellationRequested();
             bool navigate=current&&source.Anchor?.Location is {} target&&NativeOfficeNavigationRequest.SupportsLocation(source.File.Path,target);
             if(navigate&&source.Anchor?.Location.Type=="slide")notice+=" 定位打开需要 PowerPoint 处于空闲状态。";

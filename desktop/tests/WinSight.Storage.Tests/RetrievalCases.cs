@@ -1075,6 +1075,83 @@ internal static class RetrievalCases
             }
         });
 
+        await Test("PERF-11b consecutive backfill batches align vec_epoch in .vecbin.delta and mismatch skips orphan delta", async () =>
+        {
+            string p11bDb = Db("perf11b-delta-epoch");
+            await using var repo = new SqliteIndexRepository(p11bDb);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            await repo.SetMetaAsync("vector_encoding", "int8");
+
+            await repo.UpsertFileAsync(new(0, "C:/perf11b/base.txt", "doc", 100, 1, "done", null, "{\"indexRoot\":\"C:/perf11b\"}",
+                [new("chunk", "text", 0, null, "base anchor segment", Cosine(0.50))]));
+            await repo.UpsertFileAsync(new(0, "C:/perf11b/batch1.txt", "doc", 100, 1, "partial",
+                "1 deferred text embeddings", "{\"indexRoot\":\"C:/perf11b\"}",
+                [new("chunk", "none", 0, null, "first deferred segment", null)]));
+            await repo.UpsertFileAsync(new(0, "C:/perf11b/batch2.txt", "doc", 100, 1, "partial",
+                "1 deferred text embeddings", "{\"indexRoot\":\"C:/perf11b\"}",
+                [new("chunk", "none", 0, null, "second deferred segment", null)]));
+
+            Require(await repo.RefreshVecBinAsync(), "RefreshVecBinAsync must write base .vecbin for PERF-11b");
+
+            var pending1 = await repo.ReadPendingEmbeddingSegmentsAsync(1);
+            Require(pending1.Count == 1, $"Expected 1 pending segment in batch 1, got {pending1.Count}");
+            Require(await repo.SaveBackfilledVectorsAsync([new SegmentVectorUpdate(pending1[0].Id, pending1[0].FileId, Cosine(0.85))]) == 1,
+                "Batch 1 backfill must update 1 segment");
+
+            var pending2 = await repo.ReadPendingEmbeddingSegmentsAsync(1);
+            Require(pending2.Count == 1, $"Expected 1 pending segment in batch 2, got {pending2.Count}");
+            Require(await repo.SaveBackfilledVectorsAsync([new SegmentVectorUpdate(pending2[0].Id, pending2[0].FileId, Cosine(0.96))]) == 1,
+                "Batch 2 backfill must update 1 segment");
+
+            string liveFp;
+            using (var rawConn = new SqliteConnection($"Data Source={p11bDb};Mode=ReadOnly"))
+            {
+                rawConn.Open();
+                using var fpCmd = rawConn.CreateCommand();
+                fpCmd.CommandText = "SELECT (SELECT value FROM meta WHERE key='vector_encoding') || ':' || (SELECT value FROM meta WHERE key='vec_epoch') || ':' || COUNT(*) || ':' || COALESCE(MAX(id),0) || ':' || COALESCE(SUM(id),0) FROM segments WHERE vec IS NOT NULL";
+                liveFp = (string)fpCmd.ExecuteScalar()!;
+            }
+
+            Require(CompactVectorIndex.TryInspectVecBinChain(p11bDb + ".vecbin", "synthetic-profile-v1", out _, out var tailFp, out int chainOps)
+                && chainOps == 2 && string.Equals(tailFp, liveFp, StringComparison.Ordinal),
+                $"Expected .vecbin.delta chain tail '{liveFp}' with 2 ops, got '{tailFp}' (ops={chainOps})");
+
+            var headers = (await repo.ReadFileHeadersAsync()).ToDictionary(f => f.Id);
+            Require(CompactVectorIndex.TryLoadVecBinWithDelta(p11bDb + ".vecbin", headers, liveFp, "synthetic-profile-v1", out var mmapped, out int replayed)
+                && mmapped is not null && replayed == 2,
+                $"TryLoadVecBinWithDelta must match live fingerprint and replay 2 ops (replayed={replayed})");
+            mmapped!.ReleaseMmap();
+
+            await using (var roRepo = new SqliteIndexRepository(p11bDb, readOnly: true))
+            {
+                await roRepo.InitializeAsync();
+                var roSem = await new SearchService(roRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Mode: SearchMode.Semantic));
+                Require(roSem.Hits.Count >= 2 && roSem.Hits[0].Path == "C:/perf11b/batch2.txt" && roSem.Hits[1].Path == "C:/perf11b/batch1.txt",
+                    $"Cold ReadOnly search after 2 backfill batches must rank batch2.txt (#1) and batch1.txt (#2), got {(roSem.Hits.Count > 0 ? roSem.Hits[0].Path : "none")} (count={roSem.Hits.Count})");
+            }
+
+            // Mismatch case: bump vec_epoch after RefreshVecBinAsync so base .vecbin is stale; SaveBackfilledVectorsAsync must not leave a 0-byte .vecbin.delta orphan
+            string mismatchDb = Db("perf11b-delta-mismatch");
+            await using var mismatchRepo = new SqliteIndexRepository(mismatchDb);
+            await mismatchRepo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+            await mismatchRepo.SetMetaAsync("vector_encoding", "int8");
+            await mismatchRepo.UpsertFileAsync(new(0, "C:/perf11b_m/base.txt", "doc", 100, 1, "done", null, "{\"indexRoot\":\"C:/perf11b_m\"}",
+                [new("chunk", "text", 0, null, "base anchor segment", Cosine(0.50))]));
+            Require(await mismatchRepo.RefreshVecBinAsync(), "RefreshVecBinAsync must write base .vecbin for mismatch test");
+            await mismatchRepo.UpsertFileAsync(new(0, "C:/perf11b_m/bump_epoch.txt", "doc", 100, 1, "done",
+                null, "{\"indexRoot\":\"C:/perf11b_m\"}",
+                [new("chunk", "text", 0, null, "bump vec epoch before deferred", Cosine(0.40))]));
+            await mismatchRepo.UpsertFileAsync(new(0, "C:/perf11b_m/deferred.txt", "doc", 100, 1, "partial",
+                "1 deferred text embeddings", "{\"indexRoot\":\"C:/perf11b_m\"}",
+                [new("chunk", "none", 0, null, "deferred after vecbin", null)]));
+            var mPending = await mismatchRepo.ReadPendingEmbeddingSegmentsAsync(1);
+            Require(mPending.Count == 1, "Expected 1 pending segment in mismatch DB");
+            Require(await mismatchRepo.SaveBackfilledVectorsAsync([new SegmentVectorUpdate(mPending[0].Id, mPending[0].FileId, Cosine(0.90))]) == 1,
+                "Backfill in mismatch DB must still persist vector to SQLite");
+            Require(!System.IO.File.Exists(mismatchDb + ".vecbin.delta"),
+                "Stale .vecbin mismatch must not create an orphan 0-byte .vecbin.delta file");
+        });
+
         await Test("PERF-12 slot-list filtered vector scan, scope cache parity, and empty-excerpt cache invalidation", async () =>
         {
             string p12Db = Db("perf12-filtered");
@@ -1308,6 +1385,282 @@ internal static class RetrievalCases
                 [new("chunk", "text", 1, null, "post migration writable check", Cosine(0.8))]));
             var kwNew = await searchSvc6.SearchAsync(new SearchRequest("writable", Limit: 10, Mode: SearchMode.Keyword));
             Require(kwNew.Hits.Count == 1, "Migrated Schema 6 DB must support new writable upserts.");
+        });
+
+        await Test("PERF-15a streaming .vecbin v3 and v2 match legacy TrySaveVecBin with file_anchors and _sourceAnchorsV1", async () =>
+        {
+            foreach (bool useMrl in new[] { false, true })
+            {
+                string p15aDb = Db(useMrl ? "perf15a-v3" : "perf15a-v2");
+                await using var repo = new SqliteIndexRepository(p15aDb);
+                await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+                if (useMrl)
+                {
+                    var embJson = """{"ProfileId":"synthetic-profile-v1","Dimension":768,"Runtime":"ort","Model":"onnx-community/embeddinggemma-2-ONNX","Revision":"rev1","RequestedProvider":"cpu","Validation":"ok","Capabilities":["text"]}""";
+                    await repo.SetMetaAsync("embedding_info", embJson);
+                }
+
+                // Insert legacy _sourceAnchorsV1 row first (FileId = 1) so RRF rank-0 tiebreak puts it deterministically at index 0,
+                // then inject multi-channel file_anchors (table, notes, body) so TryPatchAnchors covers both storage paths.
+                long legacySegId = 0;
+                await repo.UpsertFileAsync(new IndexedFile(0, "C:/p15a/legacy.docx", "doc", 200, 120, "done", null, "{\"indexRoot\":\"C:/p15a\"}",
+                    [
+                        new("chunk", "text", 9, 9, "legacy envelope anchor", Cosine(0.92), null),
+                        new("chunk", "text", 199, null, "legacy body chunk", Cosine(0.95), null)
+                    ]));
+                using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = p15aDb, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString()))
+                {
+                    raw.Open();
+                    using var qCmd = raw.CreateCommand();
+                    qCmd.CommandText = "SELECT s.id, f.id FROM segments s JOIN files f ON f.id=s.file WHERE f.path='C:/p15a/legacy.docx' AND s.kind='chunk' AND s.loc=9";
+                    using var r = qCmd.ExecuteReader();
+                    Require(r.Read(), "Legacy segment not found.");
+                    legacySegId = r.GetInt64(0);
+                    long legacyFileId = r.GetInt64(1);
+                    r.Close();
+                    using var delCmd = raw.CreateCommand();
+                    delCmd.CommandText = $"DELETE FROM file_anchors WHERE file_id={legacyFileId}; UPDATE files SET info='{{\"indexRoot\":\"C:/p15a\",\"_sourceAnchorsV1\":{{\"{legacySegId}\":{{\"Location\":{{\"Type\":\"slide\",\"Page\":9}},\"Channel\":\"notes\"}}}}}}' WHERE id={legacyFileId};";
+                    delCmd.ExecuteNonQuery();
+                }
+
+                for (int i = 0; i < 12; i++)
+                {
+                    double sim = 0.25 + i * 0.05;
+                    var segs = new IndexSegment[]
+                    {
+                        new("chunk", "text", i + 1, i + 1, $"anchored table section {i}", Cosine(sim),
+                            new SourceAnchor(new SourceLocation("paragraph", Paragraph: i + 1), i % 2 == 0 ? "table" : "notes")),
+                        new("chunk", "text", i + 100, null, $"body chunk {i}", Cosine(sim * 0.8), null)
+                    };
+                    await repo.UpsertFileAsync(new IndexedFile(0, $"C:/p15a/doc_{i:D2}.docx", "doc", 256, 100 + i, "done", null, "{\"indexRoot\":\"C:/p15a\"}", segs));
+                }
+
+                string vbPath = p15aDb + ".vecbin";
+                var legacySlots = new Dictionary<long, (long FileId, ulong UnitHash, string Channel)>();
+                List<string> legacyHitPaths;
+                Require(await repo.RefreshVecBinAsync(forceStreaming: false), "RefreshVecBinAsync(forceStreaming: false) must create legacy .vecbin");
+                await using (var roLegacy = new SqliteIndexRepository(p15aDb, readOnly: true))
+                {
+                    using var legacySnap = await roLegacy.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, 10, CancellationToken.None);
+                    Require(legacySnap.Vectors is not null && legacySnap.Vectors.HasMmapBacking && legacySnap.Vectors.Count == 26,
+                        "Fresh read-only repo did not mmap legacy .vecbin.");
+                    var legacyVectors = legacySnap.Vectors!;
+                    for (int idx = 0; idx < legacyVectors.Count; idx++)
+                    {
+                        var meta = legacyVectors.GetMeta(idx);
+                        legacySlots[meta.SegmentId] = (meta.FileId, meta.UnitHash, legacyVectors.Channels[meta.ChannelId]);
+                    }
+                    legacyHitPaths = (await new SearchService(roLegacy, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 5, Mode: SearchMode.Semantic))).Hits.Select(h => h.Path).ToList();
+                }
+
+                Require(await repo.RefreshVecBinAsync(forceStreaming: true), "RefreshVecBinAsync must create streaming .vecbin");
+                Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdr), "Header inspection failed for streaming .vecbin");
+                int expectedVer = useMrl ? 3 : 2;
+                int expectedDim = useMrl ? 256 : 768;
+                Require(hdr.Version == expectedVer && hdr.StoredDimension == expectedDim && hdr.Count == 26,
+                    $"Unexpected streaming .vecbin header: ver={hdr.Version}, dim={hdr.StoredDimension}, count={hdr.Count}");
+
+                // Reopen fresh read-only repo so it loads via TryLoadVecBin from the streamed file and verify semantic top hit & channels.
+                await using var roRepo = new SqliteIndexRepository(p15aDb, readOnly: true);
+                using var snap = await roRepo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, 10, CancellationToken.None);
+                Require(snap.Vectors is not null && snap.Vectors.HasMmapBacking && snap.Vectors.Count == 26,
+                    "Fresh read-only repo did not mmap streaming .vecbin.");
+                var streamedVectors = snap.Vectors!;
+                bool sawLegacyNotes = false;
+                for (int idx = 0; idx < streamedVectors.Count; idx++)
+                {
+                    var meta = streamedVectors.GetMeta(idx);
+                    var chName = streamedVectors.Channels[meta.ChannelId];
+                    Require(legacySlots.TryGetValue(meta.SegmentId, out var legacySlot)
+                        && legacySlot.FileId == meta.FileId
+                        && legacySlot.UnitHash == meta.UnitHash
+                        && string.Equals(legacySlot.Channel, chName, StringComparison.Ordinal),
+                        $"Streamed metadata mismatch on segment {meta.SegmentId}: streamed=({meta.FileId},{meta.UnitHash},{chName}) legacy={legacySlot}");
+                    if (meta.SegmentId == legacySegId)
+                    {
+                        Require(chName == "notes", $"Expected legacy _sourceAnchorsV1 channel 'notes', got '{chName}'");
+                        sawLegacyNotes = true;
+                    }
+                }
+                Require(sawLegacyNotes, "Legacy _sourceAnchorsV1 segment anchor was not patched into streamed .vecbin.");
+
+                var hits = (await new SearchService(roRepo, new FakeEmbedding()).SearchAsync(new SearchRequest("topic", Limit: 5, Mode: SearchMode.Semantic))).Hits;
+                Require(hits.Count > 0 && hits[0].Path == "C:/p15a/legacy.docx",
+                    $"Expected top hit C:/p15a/legacy.docx from streamed .vecbin (mrl={useMrl}), got {hits.FirstOrDefault()?.Path}");
+                Require(hits.Select(h => h.Path).SequenceEqual(legacyHitPaths),
+                    $"Streamed search ranking diverged from legacy TrySaveVecBin (mrl={useMrl}).");
+            }
+        });
+
+        await Test("PERF-15b zero-vector writes preserve vec_epoch and .vecbin validity while vector mutations advance vec_epoch", async () =>
+        {
+            string p15bDb = Db("perf15b-epoch");
+            await using var repo = new SqliteIndexRepository(p15bDb);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+            await repo.UpsertFileAsync(File("C:/p15b/vec_keep.txt", "keep vector", Cosine(0.9)));
+            await repo.UpsertFileAsync(File("C:/p15b/vec_delete_later.txt", "delete vector later", Cosine(0.8)));
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p15b/no_vec_delete.txt", "doc", 10, 1, "failed", "empty", null, []));
+            Require(await repo.RefreshVecBinAsync(), "Initial RefreshVecBinAsync failed.");
+
+            long ReadEpoch()
+            {
+                using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = p15bDb, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+                c.Open();
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COALESCE(CAST(value AS INTEGER), 0) FROM meta WHERE key='vec_epoch'";
+                return Convert.ToInt64(cmd.ExecuteScalar());
+            }
+
+            long epochBaseline = ReadEpoch();
+            Require(CompactVectorIndex.TryInspectVecBinHeader(p15bDb + ".vecbin", out var baseHdr), "Inspect baseline .vecbin failed.");
+
+            // 1. UpsertPendingFilesAsync (0-vector metadata only) -> vec_epoch MUST stay unchanged
+            await repo.UpsertPendingFilesAsync([new IndexedFile(0, "C:/p15b/pending_only.txt", "doc", 12, 2, "pending", null, null, [])]);
+            Require(ReadEpoch() == epochBaseline, "UpsertPendingFilesAsync must not advance vec_epoch.");
+
+            // 2. Zero-vector failed file upsert -> vec_epoch MUST stay unchanged
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p15b/failed_only.txt", "doc", 12, 3, "failed", "parse error", null, []));
+            Require(ReadEpoch() == epochBaseline, "Zero-vector UpsertFileAsync must not advance vec_epoch.");
+
+            // 3. DeleteFileAsync on a file with 0 vectors -> vec_epoch MUST stay unchanged
+            await repo.DeleteFileAsync("C:/p15b/no_vec_delete.txt");
+            Require(ReadEpoch() == epochBaseline, "Deleting a zero-vector file must not advance vec_epoch.");
+
+            // 4. SaveBackfilledVectorsAsync updating 0 rows (already embedded) -> vec_epoch MUST stay unchanged
+            long existingSegId;
+            long existingFileId;
+            using (var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = p15bDb, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+            {
+                c.Open();
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT s.id, s.file FROM segments s JOIN files f ON f.id=s.file WHERE f.path='C:/p15b/vec_keep.txt' AND s.vec IS NOT NULL LIMIT 1";
+                using var r = cmd.ExecuteReader();
+                Require(r.Read(), "vec_keep segment missing.");
+                existingSegId = r.GetInt64(0);
+                existingFileId = r.GetInt64(1);
+            }
+            int zeroSaved = await repo.SaveBackfilledVectorsAsync([new SegmentVectorUpdate(existingSegId, existingFileId, Cosine(0.9))], CancellationToken.None);
+            Require(zeroSaved == 0 && ReadEpoch() == epochBaseline, "0-row SaveBackfilledVectorsAsync must not advance vec_epoch.");
+
+            // Verify fresh read-only repo STILL hits mmap .vecbin without rebuilding!
+            await using (var roStillValid = new SqliteIndexRepository(p15bDb, readOnly: true))
+            {
+                using var snap = await roStillValid.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, 10, CancellationToken.None);
+                Require(snap.Vectors is not null && snap.Vectors.HasMmapBacking && snap.Vectors.Count == baseHdr.Count,
+                    $"ReadOnly repo must still load .vecbin via mmap after zero-vector writes (vectorsNull={snap.Vectors is null}, hasMmap={snap.Vectors?.HasMmapBacking}, snapCount={snap.Vectors?.Count}, baseCount={baseHdr.Count}, baseFp={baseHdr.Fingerprint}, curEpoch={ReadEpoch()}, deltaExists={System.IO.File.Exists(p15bDb + ".vecbin.delta")}).");
+            }
+
+            // 5. Deleting a file that DOES hold vectors MUST advance vec_epoch by +1.
+            await repo.DeleteFileAsync("C:/p15b/vec_delete_later.txt");
+            Require(ReadEpoch() == epochBaseline + 1, $"Deleting a file with vectors must advance vec_epoch from {epochBaseline} to {epochBaseline + 1}.");
+        });
+
+        await Test("PERF-15c writer sets 64 MiB journal_size_limit and CheckpointWalAsync(truncate: true) shrinks WAL", async () =>
+        {
+            string p15cDb = Db("perf15c-wal");
+            await using var repo = new SqliteIndexRepository(p15cDb);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+            var connField = typeof(SqliteIndexRepository).GetField("connection", BindingFlags.NonPublic | BindingFlags.Instance);
+            var writerConn = connField?.GetValue(repo) as SqliteConnection;
+            Require(writerConn is not null, "Writer connection must be initialized.");
+            using (var pCmd = writerConn!.CreateCommand())
+            {
+                pCmd.CommandText = "PRAGMA journal_size_limit;";
+                long limit = Convert.ToInt64(pCmd.ExecuteScalar());
+                Require(limit == 67108864L, $"Expected 64 MiB journal_size_limit (67108864), got {limit}");
+            }
+
+            for (int i = 0; i < 40; i++)
+                await repo.UpsertFileAsync(File($"C:/p15c/{i}.txt", "wal checkpoint verification text", Cosine(0.7)));
+
+            await repo.CheckpointWalAsync(truncate: true, CancellationToken.None);
+            string walPath = p15cDb + "-wal";
+            long walLen = System.IO.File.Exists(walPath) ? new FileInfo(walPath).Length : 0L;
+            Require(walLen == 0L, $"Expected truncated WAL length 0 bytes after CheckpointWalAsync(truncate: true), got {walLen}");
+        });
+
+        await Test("PERF-16 ix_segments_vec_empty_excerpt covering index and FindWords bounded Top-K literal/kind CTEs", async () =>
+        {
+            string p16Db = Db("perf16-io");
+            await using var repo = new SqliteIndexRepository(p16Db);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p16/DRG2.0/diagram.png", "image", 512, 10, "done", null,
+                "{\"indexRoot\":\"C:/p16\"}", [new("image", "image", 1, null, null, Cosine(0.95), new(new("image"), "page-visual"))]));
+            for (int i = 0; i < 8; i++)
+            {
+                string excerpt = i < 4 ? $"report 2025 section {i}" : $"report 2024 archive {i}";
+                await repo.UpsertFileAsync(File($"C:/p16/doc_{i}.txt", excerpt, Cosine(0.3 + i * 0.05)));
+            }
+
+            using (var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = p16Db, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+            {
+                c.Open();
+                using var idxCmd = c.CreateCommand();
+                idxCmd.CommandText = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='ix_segments_vec_empty_excerpt'";
+                Require(Convert.ToInt64(idxCmd.ExecuteScalar()) == 1, "ix_segments_vec_empty_excerpt must exist on Schema 6 DB.");
+
+                using var planCmd = c.CreateCommand();
+                planCmd.CommandText = "EXPLAIN QUERY PLAN SELECT id, file FROM segments INDEXED BY ix_segments_vec_empty_excerpt WHERE vec IS NOT NULL AND (excerpt IS NULL OR length(trim(excerpt)) = 0)";
+                var planLines = new List<string>();
+                using (var pr = planCmd.ExecuteReader())
+                    while (pr.Read()) planLines.Add(pr.GetString(3));
+                Require(planLines.Any(l => l.Contains("ix_segments_vec_empty_excerpt", StringComparison.Ordinal)),
+                    "Empty-excerpt vector scan must use partial index ix_segments_vec_empty_excerpt: " + string.Join(" | ", planLines));
+            }
+
+            var strictHits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(new SearchRequest("DRG2.0", Limit: 5, Mode: SearchMode.Semantic))).Hits;
+            Require(strictHits.Any(h => h.Path == "C:/p16/DRG2.0/diagram.png"),
+                "StrictLiteral semantic search must still recover empty-excerpt segment via covering index.");
+
+            var litHits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(new SearchRequest("2025 report", Limit: 10, Mode: SearchMode.Keyword, Kind: "doc"))).Hits;
+            Require(litHits.Count == 4 && litHits.All(h => h.Path.EndsWith("0.txt") || h.Path.EndsWith("1.txt") || h.Path.EndsWith("2.txt") || h.Path.EndsWith("3.txt")),
+                $"Expected exact 4 docs containing '2025 report', got {litHits.Count}: {string.Join(", ", litHits.Select(h => h.Path))}");
+
+            var unfilteredHits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(new SearchRequest("2025 report", Limit: 10, Mode: SearchMode.Keyword))).Hits;
+            Require(unfilteredHits.Count == 4, $"Expected exact 4 unfiltered hits for '2025 report', got {unfilteredHits.Count}");
+        });
+
+        await Test("PERF-17 hybrid semantic subchannel dedup, FTS name fallback, and MatchType semantics", async () =>
+        {
+            string p17Db = Db("perf17-ranking");
+            await using var repo = new SqliteIndexRepository(p17Db);
+            await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+            // Background calibration units so statistical significance gate works normally.
+            for (int i = 0; i < 8; i++)
+                await repo.UpsertFileAsync(File($"C:/p17/bg_{i}.txt", "unrelated quarterly memo", Cosine(0.05 + i * 0.01)));
+
+            // PPTX slide with BOTH semantic:body and semantic:notes high cosine, but zero overlap with query terms.
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p17/overview.pptx", "doc", 1024, 10, "done", null, "{\"indexRoot\":\"C:/p17\"}",
+            [
+                new("name", "none", null, null, null, null),
+                new("page", "text", 6, 6, "unrelated enterprise history slide body", Cosine(0.95), new(new("slide", Page: 6), "body")),
+                new("page", "text", 6, 6, "unrelated speaker remarks note", Cosine(0.95), new(new("slide", Page: 6), "notes"))
+            ]));
+
+            // Target PDF matching all stemmed query terms in both filename (know->known) and body + semantic:body.
+            await repo.UpsertFileAsync(new IndexedFile(0, "C:/p17/the-end-of-erp-as-we-know-it.pdf", "pdf", 2048, 20, "done", null, "{\"indexRoot\":\"C:/p17\"}",
+            [
+                new("name", "none", null, null, null, null),
+                new("page", "text", 2, null, "The end of erp as we know it in modern architecture", Cosine(0.90), new(new("pdf-page", Page: 2), "body"))
+            ]));
+
+            var hits = (await new SearchService(repo, new FakeEmbedding()).SearchAsync(
+                new SearchRequest("erp as we known", Limit: 10, Mode: SearchMode.Hybrid, MinScore: 0.25))).Hits;
+            Require(hits.Count >= 2, $"Expected at least 2 hits, got {hits.Count}");
+            Require(hits[0].Path == "C:/p17/the-end-of-erp-as-we-know-it.pdf",
+                $"Target PDF must rank #1 over pure-semantic multi-subchannel PPTX, got {hits[0].Path} (score={hits[0].Score:F3})");
+            Require(hits[0].MatchType == "hybrid" && (hits[0].Channels?.Contains("filename") == true) && (hits[0].Channels?.Contains("keyword") == true),
+                $"Target PDF must fuse filename+keyword+semantic, got matchType={hits[0].MatchType}, channels=[{string.Join(",", hits[0].Channels ?? [])}]");
+
+            var pptxHit = hits.Single(h => h.Path == "C:/p17/overview.pptx");
+            Require(pptxHit.MatchType == "semantic",
+                $"Pure semantic multi-subchannel slide without lexical match must report matchType='semantic', got '{pptxHit.MatchType}'");
+            Require(hits[0].Score > pptxHit.Score * 1.5,
+                $"Lexical+semantic PDF ({hits[0].Score:F3}) must strongly outscore pure-semantic PPTX ({pptxHit.Score:F3}).");
         });
     }
 

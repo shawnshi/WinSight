@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using UglyToad.PdfPig.Core;
 using WinSight.Core;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Media;
@@ -134,5 +135,58 @@ internal sealed partial class Suite
                 return Task.CompletedTask;
             });
         });
+
+        await Test("INV-PDF-NO-BACKWARD-SEEK-AMPLIFICATION", async () =>
+        {
+            var bytes = new byte[256 * 1024];
+            Encoding.ASCII.GetBytes("%PDF-1.7\n").CopyTo(bytes, 0);
+            using var counting = new CountingSeekStream(bytes);
+            await Throws<PdfDocumentFormatException>(() =>
+                new ContentExtractor().ExtractAsync(@"C:\test\corrupt.pdf", counting, code: false, new DocumentExtractionOptions(), CancellationToken.None));
+            Check(counting.BackwardSeeks == 0, $"PDF extraction must read sequentially without backward seeks, got {counting.BackwardSeeks}.");
+            Check(counting.TotalBytesRead <= bytes.Length, $"PDF extraction must read at most 1x file length ({bytes.Length}), got {counting.TotalBytesRead}.");
+        });
+    }
+
+    private sealed class CountingSeekStream(byte[] data) : Stream
+    {
+        private long pos;
+        public long BackwardSeeks { get; private set; }
+        public long TotalBytesRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position
+        {
+            get => pos;
+            set
+            {
+                if (value < pos) BackwardSeeks++;
+                pos = value;
+            }
+        }
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            Position = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => pos + offset,
+                _ => data.Length + offset
+            };
+            return pos;
+        }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (pos >= data.Length) return 0;
+            int n = (int)Math.Min(count, data.Length - pos);
+            Buffer.BlockCopy(data, (int)pos, buffer, offset, n);
+            pos += n;
+            TotalBytesRead += n;
+            return n;
+        }
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

@@ -184,9 +184,70 @@ public sealed partial class ContentExtractor : IContentExtractor
         }
     }
 
+    private static byte[] ReadPdfBytes(Stream stream, long maxBytes, CancellationToken token)
+    {
+        if (stream is MemoryStream ms
+            && ms.Position == 0
+            && ms.TryGetBuffer(out var seg)
+            && seg.Offset == 0
+            && seg.Array is not null
+            && seg.Count == seg.Array.Length
+            && seg.Count <= maxBytes)
+        {
+            return seg.Array;
+        }
+
+        const int chunkSize = 65536;
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+            long length = stream.Length;
+            if (length > maxBytes)
+                throw new InvalidDataException($"PDF exceeds extraction byte limit ({maxBytes}).");
+            byte[] bytes = new byte[(int)length];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                token.ThrowIfCancellationRequested();
+                int toRead = Math.Min(chunkSize, bytes.Length - offset);
+                int read = stream.Read(bytes, offset, toRead);
+                if (read <= 0)
+                {
+                    Array.Resize(ref bytes, offset);
+                    break;
+                }
+                offset += read;
+            }
+            return bytes;
+        }
+
+        using var bufferStream = new MemoryStream();
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(chunkSize);
+        try
+        {
+            long total = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                int read = stream.Read(chunk, 0, chunkSize);
+                if (read <= 0) break;
+                total += read;
+                if (total > maxBytes)
+                    throw new InvalidDataException($"PDF exceeds extraction byte limit ({maxBytes}).");
+                bufferStream.Write(chunk, 0, read);
+            }
+            return bufferStream.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
     private static ExtractionResult ReadPdf(Stream stream, string path, CancellationToken token)
     {
-        using var pdf = PdfDocument.Open(stream);
+        byte[] pdfBytes = ReadPdfBytes(stream, MaxBytes, token);
+        using var pdf = PdfDocument.Open(pdfBytes);
         var segments = new List<IndexSegment>();
         var pageLimit = Math.Min(pdf.NumberOfPages, MaxSegments);
         var partial = pdf.NumberOfPages > MaxSegments;

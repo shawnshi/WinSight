@@ -399,6 +399,92 @@ public static class GuiRepairHarness
             return "TrayIconService lifecycle verified: HICON loaded and destroyed; product and ViewModel remain intact and operational";
         }, logger));
 
+        // ====================================================================
+        // Requirement 6: Live WinUI 3 SearchPage Grouped CollectionViewSource Re-entrancy
+        // ====================================================================
+        if (includeLiveWindow)
+        results.Add(await RunTestAsync("REQ-6-SEARCHPAGE-GROUPED-CVS-NO-REENTRANCY", "Req 6: Live SearchPage grouped CollectionViewSource handles Phase 1->2 refinement, filtering, and clear without re-entrant collection exception", async () =>
+        {
+            var dataDir = Path.Combine(tempDir, "req6-searchpage-" + Guid.NewGuid().ToString("N")[..6]);
+            Directory.CreateDirectory(dataDir);
+            await using var backend = new SyntheticDesktopBackend(dataDir);
+            var phase2Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SearchHit MakeHit(long id, string name, string kind, double score) => new(
+                FileId: id, Path: Path.Combine(dataDir, name), Kind: kind, Score: score, MatchType: "keyword",
+                Excerpt: "excerpt for " + name, Location: 1, FileSize: 128, ModifiedTime: 1);
+
+            var phase1Hits = new[]
+            {
+                MakeHit(1, "nhis-overview.docx", "doc", 0.92),
+                MakeHit(2, "nhis-api.pdf", "pdf", 0.88),
+                MakeHit(3, "nhis-arch.png", "image", 0.76)
+            };
+            var phase2Hits = new[]
+            {
+                MakeHit(2, "nhis-api.pdf", "pdf", 0.96),
+                MakeHit(4, "nhis-guide.docx", "doc", 0.91),
+                MakeHit(5, "nhis-service.cs", "code", 0.82),
+                MakeHit(3, "nhis-arch.png", "image", 0.74)
+            };
+
+            backend.SearchHandler = async (req, ct) =>
+            {
+                if (req.Mode == SearchMode.Keyword)
+                    return new SearchResponse(phase1Hits, TimeSpan.FromMilliseconds(2), false);
+                if (req.Query == "nhi")
+                    await phase2Gate.Task.WaitAsync(ct);
+                var filtered = string.IsNullOrEmpty(req.Kind)
+                    ? phase2Hits
+                    : phase2Hits.Where(h => string.Equals(h.Kind, req.Kind, StringComparison.OrdinalIgnoreCase)).ToArray();
+                return new SearchResponse(filtered, TimeSpan.FromMilliseconds(4), true);
+            };
+
+            var page = new SearchPage(backend, null, dataDir) { FirstRunTipEnabled = false };
+            var window = new Window { Title = "Req 6 SearchPage Live CVS Host", Content = page };
+            try
+            {
+                window.Activate();
+                await Task.Delay(120);
+
+                async Task WaitForUi(Func<bool> predicate, string what)
+                {
+                    for (int i = 0; i < 200 && !predicate(); i++)
+                    {
+                        await Task.Delay(25);
+                        if (page.ViewModel.ViewState == SearchViewState.Error)
+                            throw new Exception($"SearchViewState.Error during '{what}': {page.ViewModel.NoticeText}");
+                    }
+                    if (!predicate()) throw new TimeoutException($"Timed out waiting for: {what} (state={page.ViewModel.ViewState}, err={page.ViewModel.NoticeText})");
+                }
+
+                page.ViewModel.Query = "nhi";
+                await WaitForUi(() => page.ViewModel.Hits.Count == 3 && page.ViewModel.HitGroups.Count >= 2 && page.ViewModel.SelectedIndex == 0, "phase-1 grouped CVS bind");
+                await Task.Delay(80);
+
+                phase2Gate.SetResult();
+                await WaitForUi(() => !page.ViewModel.IsLoading && page.ViewModel.Hits.Count == 4 && page.ViewModel.SelectedItem != null, "phase-2 hybrid refinement");
+                await Task.Delay(80);
+
+                page.ViewModel.Query = "nhis";
+                await WaitForUi(() => !page.ViewModel.IsLoading && page.ViewModel.Hits.Count == 4 && page.ViewModel.HitGroups.Count >= 2, "follow-up query nhis");
+
+                page.ViewModel.DrillIntoKind("pdf");
+                await WaitForUi(() => !page.ViewModel.IsLoading && page.ViewModel.Hits.Count == 1 && page.ViewModel.SelectedItem?.Kind == "pdf", "kind drilldown pdf");
+
+                page.ViewModel.GoBack();
+                await WaitForUi(() => !page.ViewModel.IsLoading && page.ViewModel.Hits.Count == 4 && page.ViewModel.HitGroups.Count >= 2, "go back from kind filter");
+
+                page.ViewModel.Query = string.Empty;
+                await WaitForUi(() => !page.ViewModel.IsLoading && page.ViewModel.ViewState == SearchViewState.Idle && page.ViewModel.HitGroups.Count == 0, "clear query to idle");
+
+                return "Live WinUI 3 SearchPage grouped CollectionViewSource survived Phase 1->2 refinement, follow-up query, drill-down, GoBack, and Clear cleanly";
+            }
+            finally
+            {
+                window.Close();
+            }
+        }, logger));
+
         bool allPassed = results.All(r => r.Passed);
         var report = new GuiTestSuiteReport(
             "WinSight GUI Repair Test Suite",

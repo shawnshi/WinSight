@@ -70,6 +70,8 @@ public partial class App : Application
             hotkeyService = new HotkeyService(settings.Hotkey);
             mainWindow = new MainWindow(backend, settings, hotkeyService, customDataDir);
             trayIconService = new TrayIconService(mainWindow.ViewModel);
+            mainWindow.CanHideToTray = () => trayIconService?.IsIconAdded == true;
+            mainWindow.QuitRequested = QuitApp;
             quickSearchWindow = new QuickSearchWindow(backend, settings, customDataDir);
 
             // Wire single instance signals to window activation

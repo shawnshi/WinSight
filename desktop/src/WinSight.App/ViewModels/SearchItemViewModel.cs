@@ -1,4 +1,8 @@
 using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -14,7 +18,28 @@ public sealed class SearchItemViewModel : ObservableObject
 {
     private static readonly Windows.UI.ViewManagement.AccessibilitySettings Accessibility = new();
     private static readonly Windows.UI.ViewManagement.UISettings UiSettings = new();
-    private static readonly SemaphoreSlim ThumbnailGate = new(3);
+    private static readonly SemaphoreSlim FastThumbnailGate = new(8);
+    private static readonly SemaphoreSlim ShellExtractGate = new(4);
+    private static readonly HashSet<string> NonVisualExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".markdown", ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+        ".log", ".csv", ".tsv", ".cs", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".java",
+        ".c", ".cpp", ".h", ".hpp", ".sql", ".ps1", ".sh", ".bat", ".cmd", ".css", ".scss", ".html", ".htm",
+        ".zip", ".7z", ".rar", ".gz", ".tar", ".dll", ".exe", ".pdb", ".sqlite", ".db"
+    };
+    private static readonly HashSet<string> DirectRasterExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"
+    };
+    private static readonly HashSet<string> OoxmlExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pptx", ".docx", ".xlsx"
+    };
+    private static readonly object ThumbnailCacheSync = new();
+    private static readonly Dictionary<string, LinkedListNode<(string Key, byte[]? Bytes)>> ThumbnailCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<(string Key, byte[]? Bytes)> ThumbnailCacheLru = new();
+    private const int MaxThumbnailCacheEntries = 256;
+    private const int MaxCachedThumbnailBytes = 128 * 1024;
     private FrameworkElement? themeAnchor;
     private ImageSource? thumbnail;
     private bool thumbnailRequested;
@@ -222,13 +247,124 @@ public sealed class SearchItemViewModel : ObservableObject
     public Visibility ThumbnailVisibility => thumbnail is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility BadgeVisibility => thumbnail is null ? Visibility.Visible : Visibility.Collapsed;
 
+    private string BuildThumbnailCacheKey() =>
+        string.Create(CultureInfo.InvariantCulture,
+            $"{Path}|{Hit.FileSize ?? -1}|{(Hit.ModifiedTime.HasValue ? Hit.ModifiedTime.Value.ToString("F3", CultureInfo.InvariantCulture) : "")}");
+
+    private static bool TryGetCachedThumbnail(string key, out byte[]? bytes)
+    {
+        lock (ThumbnailCacheSync)
+        {
+            if (ThumbnailCacheMap.TryGetValue(key, out var node))
+            {
+                ThumbnailCacheLru.Remove(node);
+                ThumbnailCacheLru.AddFirst(node);
+                bytes = node.Value.Bytes;
+                return true;
+            }
+        }
+        bytes = null;
+        return false;
+    }
+
+    private static void PutCachedThumbnail(string key, byte[]? bytes)
+    {
+        if (bytes is not null && bytes.Length > MaxCachedThumbnailBytes) return;
+        lock (ThumbnailCacheSync)
+        {
+            if (ThumbnailCacheMap.TryGetValue(key, out var existing))
+            {
+                ThumbnailCacheLru.Remove(existing);
+                existing.Value = (key, bytes);
+                ThumbnailCacheLru.AddFirst(existing);
+                return;
+            }
+            while (ThumbnailCacheLru.Count >= MaxThumbnailCacheEntries && ThumbnailCacheLru.Last is { } tail)
+            {
+                ThumbnailCacheLru.RemoveLast();
+                ThumbnailCacheMap.Remove(tail.Value.Key);
+            }
+            var node = ThumbnailCacheLru.AddFirst((key, bytes));
+            ThumbnailCacheMap[key] = node;
+        }
+    }
+
+    private static byte[]? TryReadDirectRasterBytes(string path, out bool oversizedLocalImage)
+    {
+        oversizedLocalImage = false;
+        const long MaxStreamedRasterBytes = 25L * 1024 * 1024;
+        const long MaxMemoryReadBytes = 4L * 1024 * 1024;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
+        long len = fs.Length;
+        if (len <= 0 || len > MaxStreamedRasterBytes) return null;
+        if (len > MaxMemoryReadBytes)
+        {
+            oversizedLocalImage = true;
+            return null;
+        }
+        var buf = new byte[(int)len];
+        int total = 0;
+        while (total < buf.Length)
+        {
+            int n = fs.Read(buf, total, buf.Length - total);
+            if (n == 0) break;
+            total += n;
+        }
+        return total == buf.Length ? buf : buf[..total];
+    }
+
+    private static byte[]? TryReadOoxmlThumbnailBytes(string path)
+    {
+        const long MaxOoxmlThumbnailBytes = 512 * 1024;
+        try
+        {
+            using var zip = ZipFile.OpenRead(path);
+            var entry = zip.Entries.FirstOrDefault(e =>
+                string.Equals(e.FullName, "docProps/thumbnail.jpeg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.jpg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.png", StringComparison.OrdinalIgnoreCase));
+            if (entry is null || entry.Length is <= 0 or > MaxOoxmlThumbnailBytes) return null;
+            using var s = entry.Open();
+            using var ms = new MemoryStream((int)Math.Min(entry.Length, MaxOoxmlThumbnailBytes));
+            var buffer = new byte[16384];
+            int total = 0;
+            int read;
+            while ((read = s.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                total += read;
+                if (total > MaxOoxmlThumbnailBytes) return null;
+                ms.Write(buffer, 0, read);
+            }
+            return total > 0 ? ms.ToArray() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<byte[]?> TryReadShellThumbnailBytesAsync(StorageFile file, ThumbnailOptions options, CancellationToken token)
+    {
+        const long MaxShellBytes = 2L * 1024 * 1024;
+        using var shell = await file.GetThumbnailAsync(ThumbnailMode.SingleItem, 96, options).AsTask(token);
+        if (shell is null || shell.Type != ThumbnailType.Image || shell.Size == 0 || shell.Size > MaxShellBytes)
+            return null;
+        using var stream = shell.AsStreamForRead();
+        using var ms = new MemoryStream((int)Math.Min(shell.Size, MaxShellBytes));
+        await stream.CopyToAsync(ms, token);
+        return ms.Length > 0 ? ms.ToArray() : null;
+    }
+
     /// <summary>
-    /// Loads the shell thumbnail for a realized row when available (e.g. photos, screenshots, video frames, or documents with embedded covers).
-    /// For formats without visual content previews, falls back to the high-contrast colored file type badge.
+    /// Loads the visual thumbnail for a realized row using in-memory LRU cache, direct raster/OOXML fast paths,
+    /// and a two-phase Windows Shell lookup (cached-only fast check before out-of-proc extraction).
     /// </summary>
     public async Task EnsureThumbnailAsync()
     {
         if (thumbnailRequested || IsSecondary || IsFolder) return;
+        string ext = System.IO.Path.GetExtension(Path);
+        if (NonVisualExtensions.Contains(ext)) return;
+
         thumbnailRequested = true;
         using var cts = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref thumbnailCts, cts);
@@ -237,33 +373,80 @@ public sealed class SearchItemViewModel : ObservableObject
             try { previous.Cancel(); } catch (ObjectDisposedException) { }
         }
         var token = cts.Token;
+        string cacheKey = BuildThumbnailCacheKey();
         try
         {
-            await ThumbnailGate.WaitAsync(token);
-            InMemoryRandomAccessStream? data;
+            if (TryGetCachedThumbnail(cacheKey, out var cachedBytes))
+            {
+                if (cachedBytes is null || token.IsCancellationRequested) return;
+                await SetThumbnailFromBytesAsync(cachedBytes, token);
+                return;
+            }
+
+            byte[]? bytes = null;
+            bool streamOversizedImage = false;
+            StorageFile? shellFile = null;
+
+            await FastThumbnailGate.WaitAsync(token);
             try
             {
-                data = await Task.Run(async () =>
+                bytes = await Task.Run(() =>
                 {
+                    token.ThrowIfCancellationRequested();
                     var attributes = System.IO.File.GetAttributes(Path);
                     const int cloud = 0x1000 | 0x40000 | 0x400000; // FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
-                    if (((int)attributes & cloud) != 0) return null;
-                    var file = await StorageFile.GetFileFromPathAsync(Path);
-                    using var shell = await file.GetThumbnailAsync(ThumbnailMode.SingleItem, 96, ThumbnailOptions.UseCurrentScale);
-                    if (shell is null || shell.Type != ThumbnailType.Image || shell.Size == 0) return null;
-                    var copy = new InMemoryRandomAccessStream();
-                    await RandomAccessStream.CopyAsync(shell, copy);
-                    copy.Seek(0);
-                    return copy;
+                    if (((int)attributes & cloud) != 0) return (byte[]?)null;
+                    if (DirectRasterExtensions.Contains(ext))
+                        return TryReadDirectRasterBytes(Path, out streamOversizedImage);
+                    if (OoxmlExtensions.Contains(ext))
+                    {
+                        var ooxmlBytes = TryReadOoxmlThumbnailBytes(Path);
+                        if (ooxmlBytes is not null) return ooxmlBytes;
+                    }
+                    return null;
                 }, token);
+
+                if (bytes is null && !streamOversizedImage && !DirectRasterExtensions.Contains(ext) && !token.IsCancellationRequested)
+                {
+                    var attributes = System.IO.File.GetAttributes(Path);
+                    const int cloud = 0x1000 | 0x40000 | 0x400000;
+                    if (((int)attributes & cloud) == 0)
+                    {
+                        shellFile = await StorageFile.GetFileFromPathAsync(Path).AsTask(token);
+                        bytes = await TryReadShellThumbnailBytesAsync(shellFile, ThumbnailOptions.ReturnOnlyIfCached, token);
+                    }
+                }
             }
-            finally { ThumbnailGate.Release(); }
+            finally { FastThumbnailGate.Release(); }
 
-            if (data is null || token.IsCancellationRequested) { data?.Dispose(); return; }
+            if (streamOversizedImage && !token.IsCancellationRequested)
+            {
+                var bitmap = new BitmapImage { DecodePixelWidth = 96, DecodePixelType = DecodePixelType.Logical };
+                await using var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
+                using IRandomAccessStream stream = fs.AsRandomAccessStream();
+                await bitmap.SetSourceAsync(stream).AsTask(token);
+                if (!token.IsCancellationRequested) ThumbnailSource = bitmap;
+                return;
+            }
 
-            var bitmap = new BitmapImage { DecodePixelWidth = 96 };
-            using (data) await bitmap.SetSourceAsync(data);
-            if (!token.IsCancellationRequested) ThumbnailSource = bitmap;
+            if (bytes is null && shellFile is not null && !token.IsCancellationRequested)
+            {
+                await ShellExtractGate.WaitAsync(token);
+                try
+                {
+                    bytes = await TryReadShellThumbnailBytesAsync(shellFile, ThumbnailOptions.UseCurrentScale, token);
+                }
+                finally { ShellExtractGate.Release(); }
+                if (bytes is null && !token.IsCancellationRequested)
+                {
+                    PutCachedThumbnail(cacheKey, null);
+                    return;
+                }
+            }
+
+            if (bytes is null || token.IsCancellationRequested) return;
+            PutCachedThumbnail(cacheKey, bytes);
+            await SetThumbnailFromBytesAsync(bytes, token);
         }
         catch (OperationCanceledException) { }
         catch (Exception) { /* a missing or unreadable file simply keeps the type badge */ }
@@ -271,6 +454,17 @@ public sealed class SearchItemViewModel : ObservableObject
         {
             Interlocked.CompareExchange(ref thumbnailCts, null, cts);
         }
+    }
+
+    private async Task SetThumbnailFromBytesAsync(byte[] bytes, CancellationToken token)
+    {
+        using var mem = new InMemoryRandomAccessStream();
+        await mem.WriteAsync(bytes.AsBuffer()).AsTask(token);
+        mem.Seek(0);
+        if (token.IsCancellationRequested) return;
+        var bitmap = new BitmapImage { DecodePixelWidth = 96, DecodePixelType = DecodePixelType.Logical };
+        await bitmap.SetSourceAsync(mem).AsTask(token);
+        if (!token.IsCancellationRequested) ThumbnailSource = bitmap;
     }
 
     /// <summary>Called when the row container is recycled so scrolled-past rows stop queuing shell work.</summary>

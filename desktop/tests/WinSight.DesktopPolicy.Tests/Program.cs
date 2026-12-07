@@ -244,6 +244,40 @@ await Test("INV-H14-CMDLINE-PARSER rejects invalid args and parses flags cleanly
         && okErr is null && d == @"C:\valid" && !smoke && toggle && auto, "Valid CLI flags failed to parse.");
     return Task.CompletedTask;
 });
+await Test("WS-TRAY-01 TrayIconRegistration retries with backoff, clears stale entries, and degrades without throwing", () =>
+{
+    var immediateDeletes = 0;
+    var immediateSleeps = new List<int>();
+    var immediate = TrayIconRegistration.TryAddWithBackoff(
+        () => true,
+        () => immediateDeletes++,
+        () => 999,
+        immediateSleeps.Add);
+    Check(immediate.Succeeded && immediate.Attempts == 1 && immediate.LastWin32Error == 0, "Immediate success mismatch.");
+    Check(immediateDeletes == 0 && immediateSleeps.Count == 0, "Immediate success should not delete or sleep.");
+
+    var transientCalls = 0;
+    var transientDeletes = 0;
+    var transientSleeps = new List<int>();
+    var transient = TrayIconRegistration.TryAddWithBackoff(
+        () => ++transientCalls >= 3,
+        () => transientDeletes++,
+        () => 1460,
+        transientSleeps.Add);
+    Check(transient.Succeeded && transient.Attempts == 3 && transient.LastWin32Error == 0, "Transient recovery mismatch.");
+    Check(transientDeletes == 2 && transientSleeps.SequenceEqual(new[] { 100, 250 }), "Transient backoff or stale delete mismatch.");
+
+    var persistentDeletes = 0;
+    var persistentSleeps = new List<int>();
+    var persistent = TrayIconRegistration.TryAddWithBackoff(
+        () => false,
+        () => persistentDeletes++,
+        () => 1460,
+        persistentSleeps.Add);
+    Check(!persistent.Succeeded && persistent.Attempts == 3 && persistent.LastWin32Error == 1460, "Persistent failure result mismatch.");
+    Check(persistentDeletes == 2 && persistentSleeps.SequenceEqual(new[] { 100, 250 }), "Persistent backoff or stale delete mismatch.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 

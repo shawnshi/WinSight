@@ -491,13 +491,13 @@ public async Task<IndexingQueueStatus> GetIndexingQueueStatusAsync(CancellationT
 
 public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationToken = default)
     {
-        await lifecycle.WaitAsync(cancellationToken);
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             var statuses = new List<EngineStatus>();
-            foreach (var store in await GetRepositoriesAsync(cancellationToken))
-                statuses.Add(await store.GetStatusAsync(cancellationToken));
+            foreach (var store in await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))
+                statuses.Add(await store.GetStatusAsync(cancellationToken).ConfigureAwait(false));
             return new EngineStatus(statuses.Sum(s => s.Files), statuses.Sum(s => s.Done),
                 statuses.Sum(s => s.Pending), statuses.Sum(s => s.Partial), statuses.Sum(s => s.Failed),
                 IndexDirectory, "索引数据库已就绪。"

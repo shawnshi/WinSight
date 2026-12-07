@@ -49,7 +49,12 @@ public sealed class QuickSearchViewModel : ObservableObject
     public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(150);
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
-    public ObservableCollection<SearchHitGroup> HitGroups { get; } = [];
+    private ObservableCollection<SearchHitGroup> hitGroups = [];
+    public ObservableCollection<SearchHitGroup> HitGroups
+    {
+        get => hitGroups;
+        private set => SetProperty(ref hitGroups, value);
+    }
 
     public void SetThemeAnchor(FrameworkElement anchor)
     {
@@ -272,7 +277,7 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             selectedIndex = -1;
             Hits.Clear();
-            HitGroups.Clear();
+            ReplaceHitGroups([]);
             OnPropertyChanged(nameof(SelectedIndex));
             OnPropertyChanged(nameof(SelectedItem));
             IsLoading = false;
@@ -364,11 +369,19 @@ public sealed class QuickSearchViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            AppLog.Warn("QuickSearchViewModel.ExecuteSearchAsync", ex);
             if (!IsStale(seq, ct))
             {
                 selectedIndex = -1;
-                Hits.Clear();
-                HitGroups.Clear();
+                try
+                {
+                    Hits.Clear();
+                    ReplaceHitGroups([]);
+                }
+                catch (Exception clearEx)
+                {
+                    AppLog.Warn("QuickSearchViewModel.ClearOnError", clearEx);
+                }
                 OnPropertyChanged(nameof(SelectedIndex));
                 OnPropertyChanged(nameof(SelectedItem));
                 HasNotice = true;
@@ -622,8 +635,7 @@ public sealed class QuickSearchViewModel : ObservableObject
         selectedIndex = -1;
 
         SyncFlatHits(rows);
-        HitGroups.Clear();
-        foreach (var g in groups) HitGroups.Add(g);
+        ReplaceHitGroups(groups);
 
         var incomingIds = rows.Select(RowIdentityKey).ToArray();
         var index = keep is null ? -1 : Array.IndexOf(incomingIds, keep);
@@ -653,6 +665,17 @@ public sealed class QuickSearchViewModel : ObservableObject
             else Hits.Add(rows[i]);
         }
         while (Hits.Count > rows.Count) Hits.RemoveAt(Hits.Count - 1);
+    }
+
+    private void ReplaceHitGroups(IReadOnlyList<SearchHitGroup> groups)
+    {
+        if (groups.Count == 0)
+        {
+            if (hitGroups.Count > 0)
+                HitGroups = [];
+            return;
+        }
+        HitGroups = new ObservableCollection<SearchHitGroup>(groups);
     }
 
     public void ToggleGroup(SearchItemViewModel? primary)

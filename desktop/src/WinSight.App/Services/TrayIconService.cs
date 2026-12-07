@@ -1,6 +1,8 @@
-using System.Runtime.InteropServices;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.UI.Dispatching;
 using WinSight.App.ViewModels;
+using WinSight.Core.Diagnostics;
 
 namespace WinSight.App.Services;
 
@@ -20,12 +22,17 @@ public sealed class TrayIconService : IDisposable
     private readonly IntPtr hWnd;
     private readonly NativeMethods.WndProc wndProcDelegate;
     private readonly IntPtr hInstance;
+    private readonly DispatcherQueue? dispatcherQueue;
+    private readonly CancellationTokenSource disposeCts = new();
     private bool disposed;
+    private int deferredRetryActive;
     private IntPtr iconHandle;
     private string tooltip = "WinSight (Native Preview)";
     // Explorer broadcasts this after a restart or crash; every notification icon is gone and must be added again.
     private readonly uint taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
     private readonly MainWindowViewModel? indexing;
+
+    public bool IsIconAdded { get; private set; }
 
     public string PauseMenuText => indexing?.PauseActionText ?? "索引状态不可用";
     public bool IsPauseMenuEnabled => !disposed && indexing?.CanToggleIndexingPause == true;
@@ -55,6 +62,7 @@ public sealed class TrayIconService : IDisposable
     public TrayIconService(MainWindowViewModel? indexing = null)
     {
         this.indexing = indexing;
+        dispatcherQueue = DispatcherQueue.GetForCurrentThread();
         hInstance = NativeMethods.GetModuleHandle(null);
         wndProcDelegate = CustomWndProc;
 
@@ -94,6 +102,7 @@ public sealed class TrayIconService : IDisposable
         }
         catch
         {
+            disposeCts.Dispose();
             if (iconHandle != IntPtr.Zero) NativeMethods.DestroyIcon(iconHandle);
             NativeMethods.DestroyWindow(hWnd);
             NativeMethods.UnregisterClass(WindowClassName, hInstance);
@@ -115,10 +124,29 @@ public sealed class TrayIconService : IDisposable
             Path.Combine(AppContext.BaseDirectory, "Assets", "WinSight.ico"), imageIcon, 0, 0, loadFromFile | defaultSize);
         if (iconHandle == IntPtr.Zero)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot load the WinSight tray icon.");
-        AddIcon();
+        TryAddIconOnStartup();
     }
 
-    private void AddIcon()
+    private void TryAddIconOnStartup()
+    {
+        var result = TrayIconRegistration.TryAddWithBackoff(
+            TryShellAddIcon,
+            TryShellDeleteIcon,
+            Marshal.GetLastWin32Error,
+            Thread.Sleep);
+
+        if (result.Succeeded)
+        {
+            IsIconAdded = true;
+            return;
+        }
+
+        IsIconAdded = false;
+        AppLog.Warn($"Tray icon registration failed after {result.Attempts} attempt(s) (win32={result.LastWin32Error}); continuing without tray icon and scheduling background retry.");
+        ScheduleDeferredRetry();
+    }
+
+    private bool TryShellAddIcon()
     {
         var nid = new NativeMethods.NOTIFYICONDATA
         {
@@ -131,20 +159,110 @@ public sealed class TrayIconService : IDisposable
             szTip = tooltip
         };
 
-        if (!NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref nid))
-            throw new InvalidOperationException("Cannot add the WinSight tray icon.");
+        return NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref nid);
     }
 
-    /// <summary>Re-adds the icon after the taskbar was recreated; true when the shell accepted it.</summary>
-    internal bool RestoreIcon()
+    private void TryShellDeleteIcon()
+    {
+        if (hWnd == IntPtr.Zero) return;
+        var nid = new NativeMethods.NOTIFYICONDATA
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
+            hWnd = hWnd,
+            uID = TrayIconId
+        };
+        NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref nid);
+    }
+
+    private void ScheduleDeferredRetry()
+    {
+        if (disposed || IsIconAdded || dispatcherQueue is null) return;
+        if (Interlocked.CompareExchange(ref deferredRetryActive, 1, 0) != 0) return;
+
+        CancellationToken token;
+        try
+        {
+            token = disposeCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref deferredRetryActive, 0);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                foreach (var delayMs in TrayIconRegistration.DefaultDeferredBackoffMs)
+                {
+                    await Task.Delay(delayMs, token).ConfigureAwait(false);
+                    if (disposed || IsIconAdded) break;
+
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (!dispatcherQueue.TryEnqueue(() =>
+                        {
+                            try
+                            {
+                                tcs.TrySetResult(RestoreIcon(fromDeferredRetry: true));
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.TrySetException(ex);
+                            }
+                        }))
+                    {
+                        break;
+                    }
+
+                    if (await tcs.Task.ConfigureAwait(false) || IsIconAdded || disposed) break;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("deferred tray icon retry stopped unexpectedly", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref deferredRetryActive, 0);
+            }
+        });
+    }
+
+    /// <summary>Re-adds the icon after the taskbar was recreated or deferred startup retry; true when the shell accepted it.</summary>
+    internal bool RestoreIcon(bool fromDeferredRetry = false)
     {
         if (disposed || iconHandle == IntPtr.Zero) return false;
-        try { AddIcon(); return true; }
-        catch (InvalidOperationException error)
+        if (IsIconAdded) return true;
+
+        var result = TrayIconRegistration.TryAddWithBackoff(
+            TryShellAddIcon,
+            TryShellDeleteIcon,
+            Marshal.GetLastWin32Error,
+            Thread.Sleep);
+
+        if (result.Succeeded)
         {
-            WinSight.Core.Diagnostics.AppLog.Warn("tray icon could not be restored after the taskbar was recreated", error);
-            return false;
+            IsIconAdded = true;
+            if (fromDeferredRetry)
+            {
+                AppLog.Info($"Tray icon registered on deferred retry (attempts={result.Attempts}).");
+            }
+            return true;
         }
+
+        if (!fromDeferredRetry)
+        {
+            AppLog.Warn($"Tray icon could not be restored after taskbar recreation (attempts={result.Attempts}, win32={result.LastWin32Error}).");
+            ScheduleDeferredRetry();
+        }
+        return false;
     }
 
     public void UpdateTooltip(string tooltip)
@@ -153,6 +271,7 @@ public sealed class TrayIconService : IDisposable
         var next = tooltip.Length > 120 ? tooltip[..120] : tooltip;
         if (string.Equals(this.tooltip, next, StringComparison.Ordinal)) return;
         this.tooltip = next;
+        if (!IsIconAdded) return;
         var nid = new NativeMethods.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
@@ -217,6 +336,7 @@ public sealed class TrayIconService : IDisposable
     {
         if (taskbarCreatedMessage != 0 && msg == taskbarCreatedMessage)
         {
+            IsIconAdded = false;
             RestoreIcon();
             return IntPtr.Zero;
         }
@@ -241,17 +361,17 @@ public sealed class TrayIconService : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        try { disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+        disposeCts.Dispose();
         if (indexing is not null) indexing.PropertyChanged -= OnIndexingChanged;
 
         if (hWnd != IntPtr.Zero)
         {
-            var nid = new NativeMethods.NOTIFYICONDATA
+            if (IsIconAdded)
             {
-                cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
-                hWnd = hWnd,
-                uID = TrayIconId
-            };
-            NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref nid);
+                TryShellDeleteIcon();
+                IsIconAdded = false;
+            }
             NativeMethods.DestroyWindow(hWnd);
         }
         NativeMethods.UnregisterClass(WindowClassName, hInstance);

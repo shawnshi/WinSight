@@ -72,7 +72,6 @@ public sealed partial class QuickSearchWindow : Window
         {
             DispatcherQueue?.TryEnqueue(() =>
             {
-                Bindings.Update();
                 TextHighlightHelper.ApplyTextHighlighters(QuickCanvasExcerptBlock, ViewModel.Query);
                 TextHighlightHelper.ApplyTextHighlighters(QuickCodeExcerptBlock, ViewModel.Query);
                 _ = UiErrorGuard.RunSafeAsync(() => UpdateQuickPreviewAsync(ViewModel.SelectedItem), "QuickSearchWindow.UpdateQuickPreview");
@@ -326,10 +325,12 @@ public sealed partial class QuickSearchWindow : Window
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        Bindings.Update();
-        TextHighlightHelper.ApplyTextHighlighters(QuickCanvasExcerptBlock, ViewModel.Query);
-        TextHighlightHelper.ApplyTextHighlighters(QuickCodeExcerptBlock, ViewModel.Query);
-        _ = UiErrorGuard.RunSafeAsync(() => UpdateQuickPreviewAsync(ViewModel.SelectedItem), "QuickSearchWindow.UpdateQuickPreview");
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            TextHighlightHelper.ApplyTextHighlighters(QuickCanvasExcerptBlock, ViewModel.Query);
+            TextHighlightHelper.ApplyTextHighlighters(QuickCodeExcerptBlock, ViewModel.Query);
+            _ = UiErrorGuard.RunSafeAsync(() => UpdateQuickPreviewAsync(ViewModel.SelectedItem), "QuickSearchWindow.UpdateQuickPreview");
+        });
     }
 
     private async Task UpdateQuickPreviewAsync(SearchItemViewModel? selected)
@@ -458,7 +459,7 @@ public sealed partial class QuickSearchWindow : Window
 
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
     public Visibility VisibleIfAny(int count) => count > 0 ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility SelectedToEmptyVisibility(object? item) => item == null && ViewModel.IsIdle ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility SelectedToEmptyVisibility(object? item, bool isIdle) => item == null && isIdle ? Visibility.Visible : Visibility.Collapsed;
     public Visibility SelectedToDetailVisibility(object? item) => item != null ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnKindPillClick(object sender, RoutedEventArgs e)

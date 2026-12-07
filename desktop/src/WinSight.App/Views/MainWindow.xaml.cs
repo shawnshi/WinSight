@@ -28,6 +28,8 @@ public sealed partial class MainWindow : Window
     private bool isExiting;
 
     public IntPtr WindowHandle => windowHandle;
+    internal Func<bool>? CanHideToTray { get; set; }
+    internal Action? QuitRequested { get; set; }
 
     public MainWindow(IDesktopBackend backend, AppSettings? settings = null, HotkeyService? hotkeyService = null, string? dataDirectory = null)
     {
@@ -193,9 +195,18 @@ public sealed partial class MainWindow : Window
         SaveWindowPlacement();
         if (!isExiting)
         {
-            // Close button hides window to tray instead of quitting
-            args.Cancel = true;
-            appWindow.Hide();
+            if (CanHideToTray?.Invoke() ?? true)
+            {
+                // Close button hides window to tray instead of quitting
+                args.Cancel = true;
+                appWindow.Hide();
+                return;
+            }
+            if (QuitRequested is not null)
+            {
+                args.Cancel = true;
+                QuitRequested();
+            }
         }
     }
 

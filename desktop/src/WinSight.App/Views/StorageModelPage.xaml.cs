@@ -13,6 +13,7 @@ public sealed partial class StorageModelPage : Page
     private readonly DispatcherTimer refreshTimer;
     private readonly IntPtr windowHandle;
     private bool pickerActive;
+    private bool refreshTickInFlight;
 
     public StorageModelPage(IDesktopBackend backend, AppSettings? settings = null, IntPtr hwnd = default)
     {
@@ -22,10 +23,21 @@ public sealed partial class StorageModelPage : Page
         refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         refreshTimer.Tick += async (_, _) => await UiErrorGuard.RunSafeAsync(async () =>
         {
-            await ViewModel.RefreshStatusAsync();
-            refreshTimer.Interval = ViewModel.PendingCount > 0 || ViewModel.IsBackfilling
-                ? TimeSpan.FromSeconds(2)
-                : TimeSpan.FromSeconds(10);
+            if (refreshTickInFlight) return;
+            refreshTickInFlight = true;
+            try
+            {
+                await ViewModel.RefreshStatusAsync(forceMetrics: false);
+                refreshTimer.Interval = ViewModel.PendingCount > 0
+                    ? TimeSpan.FromSeconds(2)
+                    : ViewModel.IsBackfilling
+                        ? TimeSpan.FromSeconds(5)
+                        : TimeSpan.FromSeconds(10);
+            }
+            finally
+            {
+                refreshTickInFlight = false;
+            }
         }, "StorageModelPage.RefreshTick");
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;

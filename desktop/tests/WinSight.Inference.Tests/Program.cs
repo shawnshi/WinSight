@@ -886,7 +886,14 @@ await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurr
     Check(dot >= 0.995, $"Concurrent CPU fast-lane vs DirectML FP16 cosine drift: {dot:F7}.");
     Check(swInteractive.Elapsed.TotalMilliseconds < bulkMs * 0.75,
         $"Dual-lane concurrent interactive ({swInteractive.Elapsed.TotalMilliseconds:F1}ms) did not overtake batch64 ({bulkMs:F1}ms).");
-    Console.WriteLine($"INFO PERF-09 batch64={bulkMs:F1}ms, concurrentInteractive={swInteractive.Elapsed.TotalMilliseconds:F1}ms, cosineParity={dot:F7}");
+    // Also verify live 256-item text batch accepted cleanly via shm_v1 + StdioServer (Path A+B maxTextBatch parity)
+    var batch256 = Enumerable.Range(0, 256)
+        .Select(i => new EmbeddingInput("text", $"title: batch256_{i}.md | text: 256批量文本向量编码一致性与边界回归测试样本 {i}。"))
+        .ToArray();
+    var batch256Res = await client.EmbedAsync(batch256, CancellationToken.None, CancellationToken.None, maxTextBatch: 256);
+    Check(batch256Res.Count == 256 && batch256Res.All(r => r.Error is null && r.Vector is { Length: 768 }),
+        $"Live 256-item text batch failed (errors={batch256Res.Count(r => r.Error is not null)}, first={batch256Res.FirstOrDefault(r => r.Error is not null)?.Error}).");
+    Console.WriteLine($"INFO PERF-09 batch64={bulkMs:F1}ms, concurrentInteractive={swInteractive.Elapsed.TotalMilliseconds:F1}ms, cosineParity={dot:F7}, batch256=OK");
 });
 await Test("INV-H07-VECTOR-ZERO-NORM throws InvalidDataException", () =>
 {
@@ -918,6 +925,56 @@ await Test("NPU-WS ShouldEnableAutoNpuCoProcess gate", () =>
     Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(96, 0), "(96, 0) must enable auto NPU Work-Stealing.");
     Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(128, 0), "(128, 0) must enable auto NPU Work-Stealing.");
     Check(EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(32, 16), "(32, 16) must enable auto NPU Work-Stealing.");
+    return Task.CompletedTask;
+});
+await Test("NPU-WS-MIXED-BATCH-B4X128-WORK-STEALING drains long s256 then short B4x128 with GPU", () =>
+{
+    var jobs = new List<(int JobIndex, int ValidTokens, int SeqBucket)>(64);
+    for (int i = 0; i < 48; i++) jobs.Add((i, 60, 64));
+    for (int i = 48; i < 64; i++) jobs.Add((i, 220, 256));
+
+    var queue = new EpPlacementPolicy.WorkStealingTextQueue(jobs);
+    var npuSeen = new HashSet<int>();
+    var gpuSeen = new HashSet<int>();
+    bool sawNpuS256 = false;
+    bool sawNpuB4 = false;
+
+    var npuChunk = new List<int>(4);
+    while (queue.TryDequeueForNpu(hasBatched128: true, hasS256: true, allowPartialB4: false, out bool isBatched128, npuChunk))
+    {
+        if (isBatched128)
+        {
+            sawNpuB4 = true;
+            Check(npuChunk.Count == 4, $"Mixed-batch B4x128 steal must pull 4 jobs, got {npuChunk.Count}");
+            foreach (int j in npuChunk)
+            {
+                Check(j < 48, $"B4x128 stole a >128 token job index {j}");
+                Check(npuSeen.Add(j), $"Duplicate NPU job {j}");
+            }
+        }
+        else
+        {
+            sawNpuS256 = true;
+            Check(npuChunk.Count == 1 && npuChunk[0] >= 48, "s256 must dequeue long job first");
+            Check(npuSeen.Add(npuChunk[0]), $"Duplicate NPU s256 job {npuChunk[0]}");
+        }
+        if (npuSeen.Count >= 24) break; // Leave remainder for GPU head-drain to simulate dual-engine overlap
+    }
+
+    var gpuChunk = new List<int>(64);
+    while (queue.TryDequeueForGpu(out int seqBucket, gpuChunk))
+    {
+        Check(seqBucket == 64 && gpuChunk.Count > 0, $"Unexpected GPU bucket {seqBucket}");
+        foreach (int j in gpuChunk)
+        {
+            Check(!npuSeen.Contains(j), $"Overlap between NPU and GPU on job {j}");
+            Check(gpuSeen.Add(j), $"Duplicate GPU job {j}");
+        }
+    }
+
+    Check(sawNpuS256 && sawNpuB4, $"Expected both s256 ({sawNpuS256}) and B4x128 ({sawNpuB4}) on mixed batch");
+    Check(npuSeen.Count + gpuSeen.Count == 64 && queue.RemainingCount == 0,
+        $"Expected all 64 jobs covered with 0 remaining, got {npuSeen.Count}+{gpuSeen.Count}, rem={queue.RemainingCount}");
     return Task.CompletedTask;
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");

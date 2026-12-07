@@ -53,11 +53,7 @@ public sealed partial class SearchPage : Page
             DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind));
         if (e.PropertyName == nameof(QuickSearchViewModel.SelectedItem))
         {
-            DispatcherQueue?.TryEnqueue(() =>
-            {
-                Bindings.Update();
-                UpdateHeroStage(ViewModel.SelectedItem);
-            });
+            DispatcherQueue?.TryEnqueue(() => UpdateHeroStage(ViewModel.SelectedItem));
         }
     }
 
@@ -127,15 +123,18 @@ public sealed partial class SearchPage : Page
 
     private void OnResultsSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        Bindings.Update();
-        UpdateHeroStage(ViewModel.SelectedItem);
-        if (previewSessionOpen)
+        DispatcherQueue?.TryEnqueue(() =>
         {
-            if (ViewModel.SelectedItem is { } selected)
-                _ = SourcePreview.ShowAsync(ViewModel, selected);
-            else
-                _ = SourcePreview.ClearAsync();
-        }
+            var selected = ViewModel.SelectedItem;
+            UpdateHeroStage(selected);
+            if (previewSessionOpen)
+            {
+                if (selected is not null)
+                    _ = SourcePreview.ShowAsync(ViewModel, selected);
+                else
+                    _ = SourcePreview.ClearAsync();
+            }
+        });
     }
 
     private static readonly Windows.UI.ViewManagement.UISettings SystemUi = new();
@@ -220,7 +219,7 @@ public sealed partial class SearchPage : Page
             try
             {
                 if (!ViewModel.HasCachedPreview(selected, overridePage))
-                    await Task.Delay(overridePage.HasValue ? 15 : 50, ct);
+                    await Task.Delay(overridePage.HasValue ? 10 : 20, ct);
                 _ = Task.Run(async () =>
                 {
                     try
@@ -235,9 +234,39 @@ public sealed partial class SearchPage : Page
                     catch (OperationCanceledException) { }
                 }, loadingBadgeCts.Token);
 
-                preview = overridePage.HasValue
-                    ? await ViewModel.PreviewPageAsync(selected, overridePage.Value, ct)
-                    : await ViewModel.PreviewAsync(selected, ct);
+                var previewTask = overridePage.HasValue
+                    ? ViewModel.PreviewPageAsync(selected, overridePage.Value, ct)
+                    : ViewModel.PreviewAsync(selected, ct);
+                string selExt = Path.GetExtension(selected.Path);
+                if (!overridePage.HasValue && !ViewModel.HasCachedPreview(selected, null)
+                    && (selExt.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+                        || selExt.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+                        || selExt.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var thumbTask = Task.Run(() => TryExtractOoxmlThumbnailBytes(selected.Path, ct), ct);
+                    var firstDone = await Task.WhenAny(previewTask, thumbTask);
+                    if (firstDone == thumbTask && !previewTask.IsCompleted && !ct.IsCancellationRequested)
+                    {
+                        byte[]? thumbBytes = await thumbTask;
+                        if (thumbBytes is { Length: > 0 } && !previewTask.IsCompleted && !ct.IsCancellationRequested)
+                        {
+                            var placeholderBmp = new BitmapImage();
+                            using var mem = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                            await mem.WriteAsync(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(thumbBytes)).AsTask(ct);
+                            mem.Seek(0);
+                            await placeholderBmp.SetSourceAsync(mem).AsTask(ct);
+                            if (!previewTask.IsCompleted && !ct.IsCancellationRequested)
+                            {
+                                DocumentRasterImage.Source = placeholderBmp;
+                                if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Visible;
+                                else DocumentRasterImage.Visibility = Visibility.Visible;
+                                if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
+                                if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
+                            }
+                        }
+                    }
+                }
+                preview = await previewTask;
                 loadingBadgeCts.Cancel();
                 if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
                 if (ct.IsCancellationRequested) return;
@@ -286,7 +315,7 @@ public sealed partial class SearchPage : Page
                     {
                         foreach (var h in ViewModel.Hits.Where(x => !ReferenceEquals(x, selected)
                             && x.IsDocumentVisibility == Visibility.Visible
-                            && x.Path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).Take(2))
+                            && x.Path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).Take(3))
                             ViewModel.PrefetchPreview(h);
                     }
                 }
@@ -334,6 +363,38 @@ public sealed partial class SearchPage : Page
                     catch (Exception ex) { AppLog.Warn("Hero preview lease release failed", ex); }
                 }
             }
+        }
+    }
+
+    private static byte[]? TryExtractOoxmlThumbnailBytes(string filePath, CancellationToken ct)
+    {
+        const long MaxThumbBytes = 512 * 1024;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var zip = System.IO.Compression.ZipFile.OpenRead(filePath);
+            var entry = zip.Entries.FirstOrDefault(e =>
+                string.Equals(e.FullName, "docProps/thumbnail.jpeg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.jpg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.png", StringComparison.OrdinalIgnoreCase));
+            if (entry is null || entry.Length is <= 0 or > MaxThumbBytes) return null;
+            using var s = entry.Open();
+            using var ms = new MemoryStream((int)Math.Min(entry.Length, MaxThumbBytes));
+            var buf = new byte[16384];
+            int total = 0;
+            int n;
+            while ((n = s.Read(buf, 0, buf.Length)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                total += n;
+                if (total > MaxThumbBytes) return null;
+                ms.Write(buf, 0, n);
+            }
+            return total > 0 ? ms.ToArray() : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -972,7 +1033,7 @@ public sealed partial class SearchPage : Page
     public string NoResultsTitle(string query) =>
         string.IsNullOrWhiteSpace(query) ? "没有结果" : $"没有找到与“{query.Trim()}”相关的结果";
 
-    public Visibility GetResultsVisibility(int count) => count > 0 && !ViewModel.IsSearching ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility GetResultsVisibility(int count, bool isSearching) => count > 0 && !isSearching ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnExampleChipClick(object sender, RoutedEventArgs e)
     {

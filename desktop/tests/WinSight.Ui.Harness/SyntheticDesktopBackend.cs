@@ -12,9 +12,12 @@ public sealed class SyntheticDesktopBackend : IDesktopBackend
 
     public List<bool> RecordedPauseRequests { get; } = [];
     public int StatusCallCount { get; private set; }
+    public int StorageMetricsCallCount { get; private set; }
     public IndexingControlState IndexingState => status.IndexingState;
     public Func<bool, CancellationToken, Task>? PauseControlHandler { get; set; }
     public Func<CancellationToken, Task<EngineStatus>>? StatusHandler { get; set; }
+    public Func<CancellationToken, Task<StorageMetrics?>>? StorageMetricsHandler { get; set; }
+    public Func<int, IProgress<(int Processed, int Remaining)>?, CancellationToken, Task<int>>? BackfillHandler { get; set; }
     public Func<SearchRequest,CancellationToken,Task<SearchResponse>>? SearchHandler { get; set; }
     public int LoadSettingsCount { get; private set; }
     public Func<CancellationToken, Task<AppSettings>>? LoadSettingsHandler { get; set; }
@@ -228,6 +231,20 @@ public sealed class SyntheticDesktopBackend : IDesktopBackend
         cancellationToken.ThrowIfCancellationRequested();
         StatusCallCount++;
         return StatusHandler?.Invoke(cancellationToken) ?? Task.FromResult(status);
+    }
+
+    public Task<StorageMetrics?> GetStorageMetricsAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        StorageMetricsCallCount++;
+        return StorageMetricsHandler?.Invoke(cancellationToken)
+            ?? Task.FromResult<StorageMetrics?>(new StorageMetrics(1024 * 1024, 1000, 500, 0, 0));
+    }
+
+    public Task<int> RunVectorBackfillAsync(int maxSegments = 0, IProgress<(int Processed, int Remaining)>? progress = null, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return BackfillHandler?.Invoke(maxSegments, progress, cancellationToken) ?? Task.FromResult(0);
     }
 
     public Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default)

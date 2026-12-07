@@ -418,7 +418,7 @@
 
                 <!-- Welcome state only when Idle and nothing selected -->
                 <StackPanel Grid.Row="0" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10" Padding="24"
-                            Visibility="{x:Bind SelectedToEmptyVisibility(ViewModel.SelectedItem), Mode=OneWay}">
+                            Visibility="{x:Bind SelectedToEmptyVisibility(ViewModel.SelectedItem, ViewModel.IsIdle), Mode=OneWay}">
                     <FontIcon Glyph="&#xE721;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center"/>
                     <TextBlock Text="即时穿透检索本地知识库" Style="{ThemeResource BodyStrongTextBlockStyle}" HorizontalAlignment="Center"/>
                     <TextBlock Text="继续输入即可实时过滤；↑/↓ 切换预览，Enter 打开，Ctrl+O 在主窗口展开。"

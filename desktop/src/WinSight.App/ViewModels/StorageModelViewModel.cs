@@ -114,6 +114,7 @@ public sealed class StorageModelViewModel : ObservableObject
     private int coverageRefreshInFlight;
     private long lastCoverageRefreshTick;
     private long metricsRefreshVersion;
+    internal const long MetricsRefreshThrottleMs = 30_000;
 
     public string DatabaseSizeText => metrics is null ? "—" : FormatBytes(metrics.DatabaseBytes);
     public string PreviewCacheSizeText => metrics is null ? "—" : $"{metrics.PreviewCacheFiles} 项 · {FormatBytes(metrics.PreviewCacheBytes)}";
@@ -181,7 +182,7 @@ public sealed class StorageModelViewModel : ObservableObject
         this.backend = backend;
     }
 
-    public async Task RefreshStatusAsync()
+    public async Task RefreshStatusAsync(bool forceMetrics = true)
     {
         try
         {
@@ -196,15 +197,22 @@ public sealed class StorageModelViewModel : ObservableObject
             OnPropertyChanged(nameof(FailedCount));
             OnPropertyChanged(nameof(StatusDetail));
             await RefreshQueueStatusAsync();
-            long version = Interlocked.Increment(ref metricsRefreshVersion);
-            var latestMetrics = await backend.GetStorageMetricsAsync();
-            if (Interlocked.Read(ref metricsRefreshVersion) == version)
+            bool shouldFetchMetrics = forceMetrics
+                || metrics is null
+                || (!isBackfilling && Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= MetricsRefreshThrottleMs);
+            if (shouldFetchMetrics)
             {
-                metrics = latestMetrics;
-                OnPropertyChanged(nameof(DatabaseSizeText));
-                OnPropertyChanged(nameof(PreviewCacheSizeText));
-                OnPropertyChanged(nameof(VectorCoverageText));
-                OnPropertyChanged(nameof(VectorCoveragePercent));
+                long version = Interlocked.Increment(ref metricsRefreshVersion);
+                var latestMetrics = await backend.GetStorageMetricsAsync();
+                Volatile.Write(ref lastCoverageRefreshTick, Environment.TickCount64);
+                if (Interlocked.Read(ref metricsRefreshVersion) == version)
+                {
+                    metrics = latestMetrics;
+                    OnPropertyChanged(nameof(DatabaseSizeText));
+                    OnPropertyChanged(nameof(PreviewCacheSizeText));
+                    OnPropertyChanged(nameof(VectorCoverageText));
+                    OnPropertyChanged(nameof(VectorCoveragePercent));
+                }
             }
         }
         catch (ObjectDisposedException) { }
@@ -265,7 +273,7 @@ public sealed class StorageModelViewModel : ObservableObject
                             OnPropertyChanged(nameof(VectorCoveragePercent));
                         }
                     }
-                    if (Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= 30_000)
+                    if (Environment.TickCount64 - Volatile.Read(ref lastCoverageRefreshTick) >= MetricsRefreshThrottleMs)
                         _ = RefreshCoverageCounterOnlyAsync();
                 }
             });

@@ -183,7 +183,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 var maxBatch = !interactive && !dualLane && (Volatile.Read(ref interactiveWaiting) > 0
                     || (Interlocked.Read(ref lastInteractiveTick) is >= 0 and var tick && Environment.TickCount64 - tick < 500))
                     ? 4
-                    : (first.Operation == "text" ? Math.Clamp(maxTextBatch, 1, 192) : 32);
+                    : (first.Operation == "text" ? Math.Clamp(maxTextBatch, 1, 256) : 32);
                 var size = 1;
                 while (size < maxBatch && from + size < snapshot.Length && snapshot[from + size].Operation == first.Operation
                     && snapshot[from + size].Budget == first.Budget) size++;

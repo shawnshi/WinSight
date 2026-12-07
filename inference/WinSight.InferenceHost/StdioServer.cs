@@ -12,6 +12,8 @@ namespace WinSight.InferenceHost;
 
 internal static class StdioServer
 {
+    internal const int MaxTextBatchInputs = 256;
+    internal const int MaxMediaBatchInputs = 32;
     private const int MaxLineBytes = 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly object EmitLock = new();
@@ -336,7 +338,7 @@ internal static class StdioServer
         if (request.TryGetProperty("budget", out var requestedBudget)
             && (requestedBudget.ValueKind != JsonValueKind.Number || !requestedBudget.TryGetInt32(out budget) || budget is < 1 or > 1120))
             throw new ArgumentException("budget must be an integer in 1..1120");
-        int maxInputs = operation == "text" ? 192 : 32;
+        int maxInputs = operation == "text" ? MaxTextBatchInputs : MaxMediaBatchInputs;
         if (!request.TryGetProperty("inputs", out var inputs) || inputs.ValueKind != JsonValueKind.Array || inputs.GetArrayLength() < 1 || inputs.GetArrayLength() > maxInputs)
             throw new ArgumentException($"inputs must be an array with 1..{maxInputs} items");
         var count = inputs.GetArrayLength();

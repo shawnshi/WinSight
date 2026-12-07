@@ -657,31 +657,31 @@ public async ValueTask DisposeAsync()
         var failures = new List<Exception>();
         var stopped = indexing.StopAsync();
         var cancelled = lifetimeStop.CancelAsync();
-        try { await stopped; }
+        try { await stopped.ConfigureAwait(false); }
         catch (Exception error) { failures.Add(error); }
-        try { await cancelled.WaitAsync(TimeSpan.FromSeconds(10)); }
+        try { await cancelled.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
         catch (Exception error) { failures.Add(error); }
         if (maintenanceLoop is not null)
         {
-            try { await maintenanceLoop.WaitAsync(TimeSpan.FromSeconds(10)); }
+            try { await maintenanceLoop.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
             catch (Exception error) when (error is TimeoutException or OperationCanceledException) { failures.Add(error); }
         }
         var activeRebuild = Volatile.Read(ref rebuildTask);
         if (activeRebuild is not null)
         {
-            try { await activeRebuild.WaitAsync(TimeSpan.FromSeconds(10)); }
+            try { await activeRebuild.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
             catch (Exception error) when (error is TimeoutException or OperationCanceledException) { failures.Add(error); }
         }
-        await reconfiguration.WaitAsync();
+        await reconfiguration.WaitAsync().ConfigureAwait(false);
         try
         {
-            try { await StopWatchingAsync(); }
+            try { await StopWatchingAsync().ConfigureAwait(false); }
             catch (Exception error) { failures.Add(error); }
-            await lifecycle.WaitAsync();
+            await lifecycle.WaitAsync().ConfigureAwait(false);
             try
             {
                 Volatile.Write(ref disposed, true);
-                try { await ReleaseResourcesAsync(); }
+                try { await ReleaseResourcesAsync().ConfigureAwait(false); }
                 catch (Exception error) { failures.Add(error); }
             }
             finally { lifecycle.Release(); }

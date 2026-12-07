@@ -293,9 +293,9 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         int lexicalCount = lexicalTokens.Length;
         bool isSentence = lexicalCount >= 4 || (plan.Text.Length >= 10 && lexicalCount >= 3 && SearchText.ContainsCjk(plan.Text)) || plan.Text.IndexOfAny(['?', '？', '!', '！']) >= 0;
         bool isSingleTerm = lexicalCount <= 1 && !isSentence;
-        double semanticWeight = isSentence ? 2.2 : isSingleTerm ? 0.8 : 1.2;
-        double keywordWeight = isSentence ? 1.2 : 2.0;
-        double filenameWeight = isSentence ? 1.0 : isSingleTerm ? 1.8 : 1.5;
+        double semanticWeight = isSentence ? 1.8 : isSingleTerm ? 0.8 : 1.2;
+        double keywordWeight = isSentence ? 1.6 : 2.0;
+        double filenameWeight = isSentence ? 1.3 : isSingleTerm ? 1.8 : 1.5;
         double folderWeight = isSentence ? 0.5 : 0.7;
         double minCoverage = isSentence ? 0.34 : 0.5;
         var normPlanText = string.IsNullOrWhiteSpace(plan.Text) ? "" : SearchText.Normalize(plan.Text);
@@ -371,11 +371,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
         if (request.Mode != SearchMode.Semantic || plan.Text.Length == 0)
         {
-            Channel("keyword", keywordWeight, words.Where(w => files.ContainsKey(w.FileId) && w.Coverage >= minCoverage
+            var eligibleWords = words.Where(w => files.ContainsKey(w.FileId) && w.Coverage >= minCoverage
                     && (!plan.HasFilters && plan.Literals.Length == 0
                         || plan.Matches(files[w.FileId].Path, files[w.FileId].Info, w.Segment.Source, w.Segment.Excerpt, checkLiterals: !w.ExactLiteralsVerified)))
                 .OrderByDescending(w => w.Coverage).ThenByDescending(ProximityBonus).ThenBy(w => w.Rank).ThenBy(w => w.FileId)
-                .Select(w => new Candidate(files[w.FileId], w.Segment)));
+                .ToArray();
+            Channel("keyword", keywordWeight, eligibleWords.Select(w => new Candidate(files[w.FileId], w.Segment)));
             if (plan.Text.Length == 0)
             {
                 var fieldRows = new List<Candidate>();
@@ -484,14 +485,30 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                         return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
                     });
                 }
-                Channel("filename", filenameWeight, filenameMatches.Select(m => new Candidate(m.File, new("name", "none", null, null, m.Name))));
+                Channel("filename", filenameWeight,
+                    filenameMatches.Select(m => new Candidate(m.File, new("name", "none", null, null, m.Name)))
+                        .Concat(eligibleWords.Where(w => w.Segment.Kind == "name").Select(w => new Candidate(files[w.FileId], w.Segment))));
                 Channel("folder", folderWeight, folderMatches.Select(m => new Candidate(m.File, new("name", "none", null, null, null))));
             }
         }
         var fused = new Dictionary<(long File, string Unit), Fused>();
         var bestContentUnitByFile = new Dictionary<long, (string Unit, double Score)>();
         var deferredNameRows = new List<(string ChannelName, double Weight, int RankIndex, Candidate Row)>();
-        double maximum = channels.Sum(c => c.Weight / 61);
+        double maxSemanticCeiling = 0;
+        double lexicalCeilingSum = 0;
+        foreach (var c in channels)
+        {
+            double ceiling = c.Weight / 61.0;
+            if (c.Name.StartsWith("semantic:", StringComparison.Ordinal))
+            {
+                if (ceiling > maxSemanticCeiling) maxSemanticCeiling = ceiling;
+            }
+            else
+            {
+                lexicalCeilingSum += ceiling;
+            }
+        }
+        double maximum = maxSemanticCeiling + lexicalCeilingSum;
         void Accumulate(string channelName, double weight, int rankIndex, Candidate row, bool allowContentRedirect)
         {
             var unit = allowContentRedirect && bestContentUnitByFile.TryGetValue(row.File.Id, out var bestUnit)
@@ -500,7 +517,27 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             var key = (row.File.Id, unit);
             if (!fused.TryGetValue(key, out var hit)) fused.Add(key, hit = new(row));
             else if (hit.Channels.Contains(channelName, StringComparer.Ordinal)) return;
-            hit.Score += weight / (60 + rankIndex + 1);
+            double delta = weight / (60 + rankIndex + 1);
+            if (channelName.StartsWith("semantic:", StringComparison.Ordinal))
+            {
+                if (delta > hit.BestSemanticScore)
+                {
+                    double oldBest = hit.BestSemanticScore;
+                    hit.BestSemanticScore = delta;
+                    if (oldBest > 0)
+                        hit.ExtraSemanticScore = Math.Min(0.20 * (weight / 61.0), hit.ExtraSemanticScore + oldBest * 0.15);
+                }
+                else
+                {
+                    hit.ExtraSemanticScore = Math.Min(0.20 * (weight / 61.0), hit.ExtraSemanticScore + delta * 0.15);
+                }
+                hit.Score = hit.NonSemanticScore + hit.BestSemanticScore + hit.ExtraSemanticScore;
+            }
+            else
+            {
+                hit.NonSemanticScore += delta;
+                hit.Score = hit.NonSemanticScore + hit.BestSemanticScore + hit.ExtraSemanticScore;
+            }
             double singleCeiling = weight / 61.0;
             if (singleCeiling > hit.MaxSingleChannelScore) hit.MaxSingleChannelScore = singleCeiling;
             hit.Channels.Add(channelName);
@@ -568,8 +605,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             .Select(f =>
             {
                 var file = f.Row.File; var segment = f.Row.Segment;
-                string match = f.Channels.Any(c => c.StartsWith("semantic:", StringComparison.Ordinal)) ? f.Channels.Count > 1 ? "hybrid" : "semantic" : "keyword";
-                return new SearchHit(file.Id, file.Path, file.Kind, maximum == 0 ? 0 : f.Score / maximum, match,
+                bool hasSemantic = f.Channels.Any(c => c.StartsWith("semantic:", StringComparison.Ordinal));
+                bool hasLexical = f.Channels.Any(c => !c.StartsWith("semantic:", StringComparison.Ordinal));
+                string match = hasSemantic ? (hasLexical ? "hybrid" : "semantic") : "keyword";
+                double normalizedScore = maximum == 0 ? 0 : Math.Min(1.0, f.Score / maximum);
+                return new SearchHit(file.Id, file.Path, file.Kind, normalizedScore, match,
                     segment.Excerpt, segment.Location, segment.LocationEnd, segment.Kind, segment.Source, f.Channels.ToArray(), file.Size, file.ModifiedTime);
             }).ToArray();
         if (request.Limit > channelLimit) notice = Append(notice, $"Recall capped at{channelLimit} source units per channel before fusion.");
@@ -593,6 +633,9 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     {
         internal Candidate Row = row;
         internal double Score;
+        internal double NonSemanticScore;
+        internal double BestSemanticScore;
+        internal double ExtraSemanticScore;
         internal double MaxSingleChannelScore;
         internal List<string> Channels { get; } = [];
     }
@@ -1223,6 +1266,9 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrlArray, out queryScaleMrl);
             }
             int workerCount = Math.Clamp(Environment.ProcessorCount, 2, Math.Max(2, index.ChunkCount / 8));
+            int estBestCap = allowedSegmentIds is not null
+                ? Math.Min(allowedSegmentIds.Count, Math.Max(64, files.Count * 8))
+                : Math.Min(index.Count, Math.Max(64, files.Count * 8));
             var partials = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>[workerCount];
             int chunksPerWorker = (index.ChunkCount + workerCount - 1) / workerCount;
             Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, workerIdx =>
@@ -1230,11 +1276,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 int startChunk = workerIdx * chunksPerWorker;
                 int endChunk = Math.Min(index.ChunkCount, startChunk + chunksPerWorker);
                 if (startChunk >= endChunk) return;
-                var localBest = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Max(64, files.Count / workerCount));
+                var localBest = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Max(64, estBestCap / workerCount));
                 ScanCompactChunks(index, startChunk, endChunk, files, qArray, queryScale, allowedSegmentIds, localBest, ct, skipScopeCheck, qMrlArray, queryScaleMrl);
                 partials[workerIdx] = localBest;
             });
-            best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Min(index.Count, Math.Max(64, files.Count * 8)));
+            best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(estBestCap);
             foreach (var local in partials)
             {
                 if (local is null) continue;
@@ -1254,7 +1300,10 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             float queryScaleMrl = 0f;
             if (useMrlMmap)
                 CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, qMrlInt16, out queryScaleMrl);
-            best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(Math.Min(index.Count, Math.Max(64, files.Count * 8)));
+            int estBestCap = allowedSegmentIds is not null
+                ? Math.Min(allowedSegmentIds.Count, Math.Max(64, files.Count * 8))
+                : Math.Min(index.Count, Math.Max(64, files.Count * 8));
+            best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(estBestCap);
             ScanCompactChunks(index, 0, index.ChunkCount, files, qInt16, queryScale, allowedSegmentIds, best, ct, skipScopeCheck, qMrlInt16, queryScaleMrl);
         }
 
@@ -1504,10 +1553,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
 
         // Stage 1B: Unbiased strided background sample for statistical calibration
-        const int targetSample = 2048;
+        const int targetSample = 1024;
         int sampleStep = Math.Max(1, index.Count / targetSample);
         var sampleByChannel = new Dictionary<byte, List<(long FileId, double Cosine)>>();
+        var pooledTextSamples = new List<(long FileId, double Cosine)>(targetSample);
         var totalSampleFiles = new HashSet<long>();
+        static bool IsTextModalityChannel(string ch) => ch is not ("page-visual" or "image" or "audio");
         for (int idx = 0; idx < index.Count; idx += sampleStep)
         {
             if (idx < mmapCount && index.IsMmapTombstoned(idx)) continue;
@@ -1521,6 +1572,9 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             if (!sampleByChannel.TryGetValue(m.ChannelId, out var sList))
                 sampleByChannel[m.ChannelId] = sList = [];
             sList.Add((m.FileId, cosine));
+            string chName = m.ChannelId < index.Channels.Count ? index.Channels[m.ChannelId] : "text";
+            if (IsTextModalityChannel(chName))
+                pooledTextSamples.Add((m.FileId, cosine));
         }
 
         var byChannel = new Dictionary<byte, List<(long SegmentId, long FileId, double Cosine)>>();
@@ -1535,6 +1589,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         foreach (var kv in byChannel)
         {
             var list = kv.Value;
+            string channelName = kv.Key < index.Channels.Count ? index.Channels[kv.Key] : "text";
             double center, deviation, threshold;
             bool small;
             if (sampleByChannel.TryGetValue(kv.Key, out var sList) && sList.Count >= MinCalibratedUnits)
@@ -1544,6 +1599,10 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     ? files.Count
                     : Math.Max(sampleUniqueFiles, (int)Math.Round(files.Count * (sampleUniqueFiles / (double)Math.Max(1, totalSampleFiles.Count))));
                 CalibrateCosineStats(sList, sList.Count, out center, out deviation, out threshold, out small, overridePopSize: estPop);
+            }
+            else if (IsTextModalityChannel(channelName) && pooledTextSamples.Count >= MinCalibratedUnits)
+            {
+                CalibrateCosineStats(pooledTextSamples, pooledTextSamples.Count, out center, out deviation, out threshold, out small, overridePopSize: files.Count);
             }
             else
             {
@@ -1565,7 +1624,6 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 return cmp != 0 ? cmp : a.SegmentId.CompareTo(b.SegmentId);
             });
             if (winners.Count > channelLimit) winners.RemoveRange(channelLimit, winners.Count - channelLimit);
-            string channelName = kv.Key < index.Channels.Count ? index.Channels[kv.Key] : "text";
             groups.Add(new CompactChannelGroup(channelName, small, winners));
         }
         return groups;

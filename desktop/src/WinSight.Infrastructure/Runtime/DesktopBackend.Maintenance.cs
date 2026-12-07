@@ -427,6 +427,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         maintenanceLoop = Task.Run(async () =>
         {
             var nextIdleBackfillRetryUtc = DateTimeOffset.MinValue;
+            var nextIdleVacuumRetryUtc = DateTimeOffset.MinValue;
             var nextVecBinUpgradeRetryUtc = DateTimeOffset.MinValue;
             try
             {
@@ -437,7 +438,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         || indexing.State != IndexingControlState.Running) continue;
 
                     // Idle page reclamation: reclaim unused pages from deleted/reindexed files
-                    if (!indexing.HasWork)
+                    if (!indexing.HasWork && DateTimeOffset.UtcNow >= nextIdleVacuumRetryUtc)
                     {
                         try
                         {
@@ -459,13 +460,17 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                                     if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
                                                 }
                                             }
+                                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
                                         }
                                     }
                                 }
                                 finally { reconfiguration.Release(); }
                             }
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException) { }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                        }
                     }
 
                     if (!indexing.HasWork && DateTimeOffset.UtcNow >= nextVecBinUpgradeRetryUtc)
@@ -650,7 +655,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
         ArgumentOutOfRangeException.ThrowIfNegative(maxSegments);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
-        const int batchSize = 128;
+        const int batchSize = 256;
         int totalProcessed = 0;
 
         var backfillRunCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
@@ -715,56 +720,21 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 int batchesRun = 0;
                 int failedItems = 0;
                 int vectorsSinceVecBin = 0;
-                int nextVecBinThreshold = 100_000;
+                int nextVecBinThreshold = 500_000;
+                int vectorsSinceCheckpoint = 0;
+                const int walCheckpointInterval = 32_768;
                 int lastLoggedTotal = 0;
                 int scheduledSegments = 0;
+                long totalModelCalls = 0;
                 var totalWatch = Stopwatch.StartNew();
                 var heartbeatWatch = Stopwatch.StartNew();
                 string? firstFailure = null;
-                const int commitBatchSize = 1024;
-                const int maxPromptCacheEntries = 4096;
+                const int commitBatchSize = 2048;
+                const int maxPromptCacheEntries = 32_768;
                 var promptVecCache = new Dictionary<string, float[]>(StringComparer.Ordinal);
+                var promptCacheOrder = new Queue<string>(maxPromptCacheEntries);
                 var pendingUpdates = new List<SegmentVectorUpdate>(commitBatchSize);
                 Task? inflightFlush = null;
-
-                static List<(string Prompt, PendingEmbeddingSegment[] Segments)> BuildCoalescedGroups(IReadOnlyList<PendingEmbeddingSegment> segments)
-                {
-                    var groups = new List<(string Prompt, PendingEmbeddingSegment[] Segments)>(segments.Count);
-                    int i = 0;
-                    while (i < segments.Count)
-                    {
-                        var first = segments[i];
-                        if (string.Equals(first.Kind, "cells", StringComparison.Ordinal) && first.Excerpt.Length <= 220)
-                        {
-                            var batch = new List<PendingEmbeddingSegment>(10) { first };
-                            var sb = new StringBuilder(first.Excerpt);
-                            int j = i + 1;
-                            while (j < segments.Count && batch.Count < 10)
-                            {
-                                var next = segments[j];
-                                if (next.FileId != first.FileId || !string.Equals(next.Kind, "cells", StringComparison.Ordinal) || next.Excerpt.Length > 220)
-                                    break;
-                                if (sb.Length + 1 + next.Excerpt.Length > 1100)
-                                    break;
-                                sb.Append('\n').Append(next.Excerpt);
-                                batch.Add(next);
-                                j++;
-                            }
-                            string prompt = FilePolicy.FormatTextEmbeddingPrompt(first.Title, sb.ToString(), "cells", maxNonPageChars: FilePolicy.DefaultMaxNonPageEmbeddingChars);
-                            groups.Add((prompt, batch.ToArray()));
-                            i = j;
-                        }
-                        else
-                        {
-                            string prompt = FilePolicy.FormatTextEmbeddingPrompt(first.Title, first.Excerpt, first.Kind, maxNonPageChars: FilePolicy.DefaultMaxNonPageEmbeddingChars);
-                            groups.Add((prompt, [first]));
-                            i++;
-                        }
-                    }
-                    // Length-sort groups so each 64-item IPC batch clusters into 1-2 adjacent DirectML sequence-length buckets while keeping query preemption bounded.
-                    groups.Sort(static (a, b) => a.Prompt.Length.CompareTo(b.Prompt.Length));
-                    return groups;
-                }
 
                 async Task TryRefreshVecBinAsync(IIndexRepository targetRepo, CancellationToken ct)
                 {
@@ -780,7 +750,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         AppLog.Warn("Background .vecbin refresh skipped due to transient error.", ex);
                     }
                     vectorsSinceVecBin = 0;
-                    nextVecBinThreshold = Math.Min(500_000, nextVecBinThreshold * 2);
+                    nextVecBinThreshold = Math.Min(1_000_000, nextVecBinThreshold * 2);
                 }
 
                 async Task FlushSnapshotAsync(IIndexRepository targetRepo, List<SegmentVectorUpdate> snapshot, int batchSegmentCount, bool checkVecBin, CancellationToken ct)
@@ -791,12 +761,20 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     {
                         totalProcessed += saved;
                         vectorsSinceVecBin += saved;
+                        vectorsSinceCheckpoint += saved;
                         progress?.Report((totalProcessed, batchSegmentCount));
+                        if (vectorsSinceCheckpoint >= walCheckpointInterval && targetRepo is SqliteIndexRepository ckRepo)
+                        {
+                            vectorsSinceCheckpoint = 0;
+                            try { await ckRepo.CheckpointWalAsync(truncate: false, ct).ConfigureAwait(false); }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Periodic backfill WAL checkpoint skipped.", ex); }
+                        }
                         if (totalProcessed - lastLoggedTotal >= 5000 || heartbeatWatch.Elapsed >= TimeSpan.FromMinutes(5))
                         {
                             double avgRate = totalProcessed / Math.Max(0.1, totalWatch.Elapsed.TotalSeconds);
                             double intervalRate = (totalProcessed - lastLoggedTotal) / Math.Max(0.1, heartbeatWatch.Elapsed.TotalSeconds);
-                            AppLog.Info($"Vector backfill heartbeat: processed={totalProcessed}, interval_rate={intervalRate:F2} vec/s, avg_rate={avgRate:F2} vec/s");
+                            AppLog.Info($"Vector backfill heartbeat: processed={totalProcessed}, interval_rate={intervalRate:F2} vec/s, avg_rate={avgRate:F2} vec/s, model_calls={totalModelCalls}");
                             lastLoggedTotal = totalProcessed;
                             heartbeatWatch.Restart();
                         }
@@ -826,12 +804,13 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 {
                     long afterId = 0;
                     Task<IReadOnlyList<PendingEmbeddingSegment>>? prefetchTask = null;
+                    bool repoCompletedNormally = false;
                     try
                     {
                         while (!runToken.IsCancellationRequested)
                         {
                             if (maxSegments > 0 && scheduledSegments >= maxSegments) break;
-                            int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 2048;
+                            int defaultBatch = maxSegments == 0 && batchesRun == 0 ? 64 : 4096;
                             int remainingBudget = maxSegments > 0 ? maxSegments - scheduledSegments : defaultBatch;
                             int queryLimit = Math.Min(remainingBudget, defaultBatch);
                             if (queryLimit <= 0) break;
@@ -857,13 +836,13 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
 
                             if (segments.Count == queryLimit)
                             {
-                                int nextRemaining = maxSegments > 0 ? Math.Max(0, maxSegments - scheduledSegments - segments.Count) : 2048;
-                                int nextLimit = Math.Min(nextRemaining, 2048);
+                                int nextRemaining = maxSegments > 0 ? Math.Max(0, maxSegments - scheduledSegments - segments.Count) : 4096;
+                                int nextLimit = Math.Min(nextRemaining, 4096);
                                 if (nextLimit > 0)
                                     prefetchTask = repo.ReadPendingEmbeddingSegmentsAsync(nextLimit, afterId, runToken);
                             }
 
-                            var groups = BuildCoalescedGroups(segments);
+                            var groups = BackfillCoalescer.BuildGroups(segments);
                             foreach (var chunk in groups.Chunk(batchSize))
                             {
                                 runToken.ThrowIfCancellationRequested();
@@ -919,7 +898,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                         {
                                             if (service is InferenceHostClient hostClient)
                                             {
-                                                results = await hostClient.EmbedAsync(inputsArray, runToken, preemptToken, maxTextBatch: 128).ConfigureAwait(false);
+                                                results = await hostClient.EmbedAsync(inputsArray, runToken, preemptToken, maxTextBatch: batchSize).ConfigureAwait(false);
                                             }
                                             else
                                             {
@@ -937,6 +916,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                     }
                                     if (results.Count != inputsArray.Length)
                                         throw new InvalidDataException($"Embedding service returned {results.Count} results for {inputsArray.Length} inputs.");
+                                    totalModelCalls += inputsArray.Length;
                                 }
 
                                 int batchOk = 0;
@@ -954,9 +934,10 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                             vec = freshVec;
                                             if (!promptVecCache.ContainsKey(chunk[i].Prompt))
                                             {
-                                                if (promptVecCache.Count >= maxPromptCacheEntries)
-                                                    promptVecCache.Clear();
+                                                if (promptVecCache.Count >= maxPromptCacheEntries && promptCacheOrder.TryDequeue(out var oldestPrompt))
+                                                    promptVecCache.Remove(oldestPrompt);
                                                 promptVecCache[chunk[i].Prompt] = freshVec;
+                                                promptCacheOrder.Enqueue(chunk[i].Prompt);
                                             }
                                         }
                                     }
@@ -991,6 +972,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                 }
                             }
                             await EnqueueFlushAsync(repo, segments.Count, waitForCompletion: maxSegments > 0, runToken).ConfigureAwait(false);
+                            repoCompletedNormally = !runToken.IsCancellationRequested;
                         }
                     }
                     finally
@@ -1012,10 +994,22 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                             try { await EnqueueFlushAsync(repo, pendingUpdates.Count, waitForCompletion: true, CancellationToken.None).ConfigureAwait(false); }
                             catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing flush failed.", ex); }
                         }
-                        if (vectorsSinceVecBin >= 10_000)
+                        bool needsInitialVecBin = repo is SqliteIndexRepository srCheck
+                            && !string.IsNullOrEmpty(srCheck.DatabasePath)
+                            && !File.Exists(srCheck.DatabasePath + ".vecbin");
+                        bool missingDeltaForTrailing = repoCompletedNormally && vectorsSinceVecBin > 0
+                            && repo is SqliteIndexRepository srDelta
+                            && !string.IsNullOrEmpty(srDelta.DatabasePath)
+                            && !File.Exists(srDelta.DatabasePath + ".vecbin.delta");
+                        if ((needsInitialVecBin && vectorsSinceVecBin > 0) || missingDeltaForTrailing || (repoCompletedNormally && vectorsSinceVecBin >= 250_000))
                         {
                             try { await TryRefreshVecBinAsync(repo, CancellationToken.None).ConfigureAwait(false); }
                             catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing .vecbin refresh failed.", ex); }
+                        }
+                        if (repo is SqliteIndexRepository srFinal && totalProcessed > 0)
+                        {
+                            try { await srFinal.CheckpointWalAsync(truncate: true, CancellationToken.None).ConfigureAwait(false); }
+                            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing WAL checkpoint skipped.", ex); }
                         }
                     }
                 }

@@ -263,6 +263,16 @@ internal static class WsRegressions
                 Require(pptPrev.SourceCurrent && pptPrev.Excerpt == "PPT indexed slide summary",
                     "Legacy binary .ppt preview must keep indexed excerpt and skip StreamReader mojibake");
             }
+            var pptInfoAfter = new FileInfo(pptPath);
+            var pptStamp = pptInfoAfter.LastWriteTimeUtc;
+            var pptBytes = await File.ReadAllBytesAsync(pptPath);
+            pptBytes[^1] ^= 1;
+            await File.WriteAllBytesAsync(pptPath, pptBytes);
+            File.SetLastWriteTimeUtc(pptPath, pptStamp);
+            await using (var pptDrifted = await pvBackend.PreviewSourceAsync(pptHit))
+            {
+                Require(!pptDrifted.SourceCurrent, "Parallel verify for live-doc (.ppt) must still detect tail-byte drift");
+            }
         });
 
         await test("INDEX-P0-P2-UNCHANGED-SHORTCIRCUIT-AND-IDLE-BACKFILL", async () =>

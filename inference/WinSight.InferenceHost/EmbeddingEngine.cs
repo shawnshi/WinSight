@@ -392,8 +392,10 @@ internal sealed class EmbeddingEngine : IDisposable
                     bool readyS256 = hasNpuS256 && providers.IsActiveSlotReady("model_text_s256_npu_a16w8.onnx");
                     bool readyB4S128 = hasNpuB4S128 && providers.IsActiveSlotReady("model_text_b4_s128_npu_a16w8.onnx");
                     bool wantS256 = hasNpuS256 && longJobCount > 0;
-                    // In auto mode, restrict B4x128 to pure <=128 large batches so mixed batches avoid GPU short/med bucket contention.
-                    bool wantB4S128 = hasNpuB4S128 && longJobCount == 0 && allJobs.Count >= 96;
+                    // Allow B4x128 work-stealing in mixed batches as well once enough <=128 windows exist:
+                    // TryDequeueForNpu drains longJobs on s256 first, then steals <=128 from the tail while GPU drains short buckets from the head.
+                    int shortMedJobCount = allJobs.Count - longJobCount;
+                    bool wantB4S128 = hasNpuB4S128 && shortMedJobCount >= 32 && allJobs.Count >= 96;
 
                     if (wantS256 && !readyS256)
                         providers.BeginWarmActiveSlot("model_text_s256_npu_a16w8.onnx");
