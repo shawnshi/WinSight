@@ -1968,7 +1968,17 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
                 continue;
             }
-            if (graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx")
+            // Keep only the active primary retrieval text backbone hot under idle timeouts;
+            // allow secondary lazy co-processor graphs (e.g. NPU B4x128 or standby GPU/NPU slots with ReInitFactory) to evict.
+            string? primaryTextGraph = ryzenNpuTextActive
+                ? "model_text_s256_npu_a16w8.onnx"
+                : IsRyzenFp16DynamicTextActive
+                    ? "model_text_d256_fp16.onnx"
+                    : null;
+            bool isPrimaryTextGraph = string.Equals(graph, primaryTextGraph, StringComparison.Ordinal)
+                || (primaryTextGraph is null && slot.ReInitFactory is null
+                    && graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx");
+            if (isPrimaryTextGraph && idleThreshold > TimeSpan.Zero)
                 continue;
             lock (slot.Gate)
             {

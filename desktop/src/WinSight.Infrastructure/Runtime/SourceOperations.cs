@@ -61,6 +61,18 @@ public sealed partial class DesktopBackend
                     }
                     catch { /* locked by active/unsettled process: skip */ }
                 }
+                if (string.Equals(sub, "source-preview", StringComparison.Ordinal))
+                {
+                    foreach (var thumb in Directory.EnumerateFiles(root, "ooxml-thumb-*"))
+                    {
+                        try
+                        {
+                            if (File.GetLastWriteTimeUtc(thumb) < cutoff)
+                                File.Delete(thumb);
+                        }
+                        catch { }
+                    }
+                }
             }
         }
         catch { }
@@ -118,13 +130,14 @@ public sealed partial class DesktopBackend
 
     private (AppSettings Settings, AppSettings InMemRef, DateTime LastWriteUtc, long Length)? cachedPreviewSettings;
 
-    private async Task<(IndexedFile File,SourceAnchor? Anchor,string Text,AppSettings Settings)> SourceSnapshotAsync(SearchHit hit,bool code,CancellationToken token)
+    private async Task<AppSettings> AuthorizePreviewSettingsAsync(SearchHit hit, bool code, CancellationToken token)
     {
-        ArgumentNullException.ThrowIfNull(hit);MediaTaskFiles.LocalPath(hit.Path);
+        ArgumentNullException.ThrowIfNull(hit);
+        MediaTaskFiles.LocalPath(hit.Path);
         await lifecycle.WaitAsync(token);
         try
         {
-            ObjectDisposedException.ThrowIf(disposed||stopping!=0,this);
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
             string settingsPath = Path.Combine(dataDirectory, "settings.json");
             var settingsFi = new FileInfo(settingsPath);
             DateTime mtime = settingsFi.Exists ? settingsFi.LastWriteTimeUtc : DateTime.MinValue;
@@ -140,37 +153,56 @@ public sealed partial class DesktopBackend
                 fresh = await settingsStore.LoadAsync(token);
                 cachedPreviewSettings = (fresh, currentMemSettings, mtime, len);
             }
-            string freshIndex=fresh.IndexDirectory??Path.Combine(dataDirectory,"index");
-            if(!PathsEqual(freshIndex,IndexDirectory))throw new InvalidOperationException("Index configuration changed; reload settings before preview.");
-            bool allowed=!IsUnder(hit.Path,dataDirectory)&&!IsUnder(hit.Path,freshIndex)
-                &&(code?fresh.CodeFolders:fresh.Folders).Any(root=>IsUnder(hit.Path,root)&&!(code?fresh.CodeSkipped:fresh.Skipped).Any(skip=>IsUnder(skip,root)&&!PathsEqual(skip,root)&&IsUnder(hit.Path,skip)));
+            string freshIndex = fresh.IndexDirectory ?? Path.Combine(dataDirectory, "index");
+            if (!PathsEqual(freshIndex, IndexDirectory)) throw new InvalidOperationException("Index configuration changed; reload settings before preview.");
+            bool allowed = !IsUnder(hit.Path, dataDirectory) && !IsUnder(hit.Path, freshIndex)
+                && (code ? fresh.CodeFolders : fresh.Folders).Any(root => IsUnder(hit.Path, root) && !(code ? fresh.CodeSkipped : fresh.Skipped).Any(skip => IsUnder(skip, root) && !PathsEqual(skip, root) && IsUnder(hit.Path, skip)));
             if (!allowed || (!code && (SkipTypesPolicy.MatchesPath(hit.Path, fresh.SkipTypes)
                 || fresh.SkipTypes.Any(skip => !string.IsNullOrWhiteSpace(skip) && skip.Trim().Equals(hit.Kind, StringComparison.OrdinalIgnoreCase)))))
                 throw new UnauthorizedAccessException("Source is outside the current authorized selection or excluded.");
-            var repository=(await GetRepositoriesAsync(token))[code?1:0];
-            var file=(repository is Storage.SqliteIndexRepository sqliteRepo
-                ? await sqliteRepo.GetFilePreviewSnapshotAsync(hit.Path, hit.Source?.Location, token)
-                : await repository.GetFileAsync(hit.Path,token))
-                ??throw new InvalidOperationException("Source result is no longer indexed.");
-            if(file.Id!=hit.FileId)throw new InvalidOperationException("Source result is stale; search again.");
-            SourceAnchor? anchor=null;IReadOnlyList<IndexSegment> units=[];
-            if(hit.Source is not null)
-            {
-                var match=file.Segments.FirstOrDefault(s=>s.Source?.Location==hit.Source.Location&&s.Source.Channel==hit.Source.Channel);
-                if(match?.Source is null)throw new InvalidOperationException("Source location is no longer present in the index.");
-                units=file.Segments.Where(s=>s.Source?.Location==match.Source.Location).ToArray();
-                var regions=units.SelectMany(s=>s.Source?.Regions??[]).Distinct().OrderBy(r=>r.Line).Take(96).ToArray();
-                anchor=match.Source with{Regions=regions};
-            }
-            else units=file.Segments.Where(s=>s.Kind!="name").Take(3).ToArray();
-            string text=string.Join("\n\n",units.Where(s=>!string.IsNullOrEmpty(s.Excerpt)).Select(s=>s.Excerpt));
-            if(text.Length>12000)text=ContentExtractor.Prefix(text,12000);
-            return(file,anchor,text,fresh);
+            return fresh;
         }
-        finally{lifecycle.Release();}
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task<(IndexedFile File, SourceAnchor? Anchor, string Text, AppSettings Settings)> SourceSnapshotAsync(SearchHit hit, bool code, CancellationToken token, AppSettings? verifiedSettings = null)
+    {
+        AppSettings fresh = verifiedSettings ?? await AuthorizePreviewSettingsAsync(hit, code, token);
+        await lifecycle.WaitAsync(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+            var repository = (await GetRepositoriesAsync(token))[code ? 1 : 0];
+            bool includeAnchors = hit.Source is not null;
+            var file = (repository is Storage.SqliteIndexRepository sqliteRepo
+                ? await sqliteRepo.GetFilePreviewSnapshotAsync(hit.Path, hit.Source?.Location, token, includeAnchors)
+                : await repository.GetFileAsync(hit.Path, token))
+                ?? throw new InvalidOperationException("Source result is no longer indexed.");
+            if (file.Id != hit.FileId) throw new InvalidOperationException("Source result is stale; search again.");
+            SourceAnchor? anchor = null; IReadOnlyList<IndexSegment> units = [];
+            if (hit.Source is not null)
+            {
+                var match = file.Segments.FirstOrDefault(s => s.Source?.Location == hit.Source.Location && s.Source.Channel == hit.Source.Channel);
+                if (match?.Source is null) throw new InvalidOperationException("Source location is no longer present in the index.");
+                units = file.Segments.Where(s => s.Source?.Location == match.Source.Location).ToArray();
+                var regions = units.SelectMany(s => s.Source?.Regions ?? []).Distinct().OrderBy(r => r.Line).Take(96).ToArray();
+                anchor = match.Source with { Regions = regions };
+            }
+            else units = file.Segments.Where(s => s.Kind != "name").Take(3).ToArray();
+            string text = string.Join("\n\n", units.Where(s => !string.IsNullOrEmpty(s.Excerpt)).Select(s => s.Excerpt));
+            if (text.Length > 12000) text = ContentExtractor.Prefix(text, 12000);
+            return (file, anchor, text, fresh);
+        }
+        finally { lifecycle.Release(); }
     }
     private sealed record CachedRasterEntry(string RasterPath, int PixelWidth, int PixelHeight, string Notice, DateTime CachedAt, int PageNumber = 1, int? TotalPages = null);
+    private sealed record FastTextPreviewKey(string Path, bool Code);
+    private sealed record FastTextPreviewEntry(long FileId, long RepoWriteSeq, long Size, double Mtime, ulong EdgeHash, string Text, string Notice, DateTime AccessedUtc);
+    private sealed record FastRasterPreviewKey(string Path, bool Code, int? OverridePage, SourceLocation? Location, string? Channel, double? HitLocation);
+    private sealed record FastRasterPreviewEntry(long FileId, long RepoWriteSeq, long Size, double Mtime, ulong EdgeHash, string Text, SourceAnchor? Anchor, string RasterPath, int PixelWidth, int PixelHeight, string Notice, bool Navigate, int ResolvedPageNumber, int? TotalPages, DateTime AccessedUtc);
     private readonly ConcurrentDictionary<string, CachedRasterEntry> RasterLruCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<FastTextPreviewKey, FastTextPreviewEntry> FastTextPreviewCache = new();
+    private readonly ConcurrentDictionary<FastRasterPreviewKey, FastRasterPreviewEntry> FastRasterPreviewCache = new();
 
     private readonly ConcurrentDictionary<string, (long Size, double Mtime, ulong EdgeHash, string ExpectedSha256, bool Current)> VerifiedSourceFingerprints = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> previewSelfHealTicks = new(StringComparer.OrdinalIgnoreCase);
@@ -189,6 +221,38 @@ public sealed partial class DesktopBackend
                 RasterLruCache.TryRemove(old.Key, out _);
         }
         RasterLruCache[cacheKey] = entry;
+    }
+
+    private void PutFastTextPreviewCache(FastTextPreviewKey key, FastTextPreviewEntry entry)
+    {
+        if (FastTextPreviewCache.Count >= 64 && !FastTextPreviewCache.ContainsKey(key))
+        {
+            foreach (var old in FastTextPreviewCache.ToArray().OrderBy(kv => kv.Value.AccessedUtc).Take(Math.Max(1, FastTextPreviewCache.Count - 63)))
+                FastTextPreviewCache.TryRemove(old.Key, out _);
+        }
+        FastTextPreviewCache[key] = entry;
+    }
+
+    private void PutFastRasterPreviewCache(FastRasterPreviewKey key, FastRasterPreviewEntry entry)
+    {
+        if (FastRasterPreviewCache.Count >= 64 && !FastRasterPreviewCache.ContainsKey(key))
+        {
+            foreach (var old in FastRasterPreviewCache.ToArray().OrderBy(kv => kv.Value.AccessedUtc).Take(Math.Max(1, FastRasterPreviewCache.Count - 63)))
+                FastRasterPreviewCache.TryRemove(old.Key, out _);
+        }
+        FastRasterPreviewCache[key] = entry;
+    }
+
+    private async Task<long> TryGetRepoWriteSeqAsync(bool code, CancellationToken token)
+    {
+        await lifecycle.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+            var repo = (await GetRepositoriesAsync(token).ConfigureAwait(false))[code ? 1 : 0];
+            return repo is Storage.SqliteIndexRepository sqlite ? sqlite.PreviewInvalidationSeq : -1;
+        }
+        finally { lifecycle.Release(); }
     }
 
     private void TrySchedulePreviewSelfHeal(string filePath)
@@ -405,8 +469,82 @@ public sealed partial class DesktopBackend
     {
         using var linked = LinkSourceOperationTokens(cancellationToken);
         var token = linked.Token;
-        var source=await SourceSnapshotAsync(hit,code,token);
+        AppSettings verifiedSettings = await AuthorizePreviewSettingsAsync(hit, code, token);
+        token.ThrowIfCancellationRequested();
+
+        // Fast verified preview cache path: avoids SQLite + full SHA-256 + 24KB text decode when live settings, repo epoch, FileId, size, mtime and edge checksum match.
+        string hitExt = FilePolicy.Extension(hit.Path);
+        bool isFastTextCandidate = hit.Source is null && overridePage is null && (PlainTextPreviewExtensions.Contains(hitExt) || code);
+        FastTextPreviewKey? textCacheKey = isFastTextCandidate ? new FastTextPreviewKey(hit.Path, code) : null;
+        FastRasterPreviewKey? fastRasterKey = !isFastTextCandidate ? new FastRasterPreviewKey(hit.Path, code, overridePage, hit.Source?.Location, hit.Source?.Channel, hit.Location) : null;
+
+        if (textCacheKey is not null && FastTextPreviewCache.TryGetValue(textCacheKey, out var cachedText)
+            && cachedText.FileId == hit.FileId)
+        {
+            long repoSeq = await TryGetRepoWriteSeqAsync(code, token).ConfigureAwait(false);
+            if (repoSeq >= 0 && repoSeq == cachedText.RepoWriteSeq)
+            {
+                try
+                {
+                    using var fastPin = SafeFile.Open(hit.Path);
+                    if (fastPin.Stream is not null)
+                    {
+                        long dSize = fastPin.Stream.Length;
+                        double dMtime = (File.GetLastWriteTimeUtc(fastPin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
+                        if (dSize == cachedText.Size && Math.Abs(dMtime - cachedText.Mtime) < 0.002
+                            && ComputeEdgeChecksum(fastPin.Stream) == cachedText.EdgeHash)
+                        {
+                            PutFastTextPreviewCache(textCacheKey, cachedText with { AccessedUtc = DateTime.UtcNow });
+                            var fastSnap = new PreviewSnapshot(cachedText.Text, null, null, 0, 0, cachedText.Notice, true, false, null, null, sourcePreviews, 1, null);
+                            sourcePreviews[fastSnap.Id] = fastSnap;
+                            return fastSnap;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+                {
+                    FastTextPreviewCache.TryRemove(textCacheKey, out _);
+                }
+            }
+        }
+        else if (fastRasterKey is not null && FastRasterPreviewCache.TryGetValue(fastRasterKey, out var cachedFastRaster)
+            && cachedFastRaster.FileId == hit.FileId
+            && File.Exists(cachedFastRaster.RasterPath))
+        {
+            long repoSeq = await TryGetRepoWriteSeqAsync(code, token).ConfigureAwait(false);
+            if (repoSeq >= 0 && repoSeq == cachedFastRaster.RepoWriteSeq)
+            {
+                try
+                {
+                    using var fastPin = SafeFile.Open(hit.Path);
+                    if (fastPin.Stream is not null)
+                    {
+                        long dSize = fastPin.Stream.Length;
+                        double dMtime = (File.GetLastWriteTimeUtc(fastPin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
+                        if (dSize == cachedFastRaster.Size && Math.Abs(dMtime - cachedFastRaster.Mtime) < 0.002
+                            && ComputeEdgeChecksum(fastPin.Stream) == cachedFastRaster.EdgeHash)
+                        {
+                            PutFastRasterPreviewCache(fastRasterKey, cachedFastRaster with { AccessedUtc = DateTime.UtcNow });
+                            var fastSnap = new PreviewSnapshot(cachedFastRaster.Text, cachedFastRaster.Anchor, cachedFastRaster.RasterPath,
+                                cachedFastRaster.PixelWidth, cachedFastRaster.PixelHeight, cachedFastRaster.Notice,
+                                true, cachedFastRaster.Navigate, null, null, sourcePreviews,
+                                cachedFastRaster.ResolvedPageNumber, cachedFastRaster.TotalPages);
+                            sourcePreviews[fastSnap.Id] = fastSnap;
+                            return fastSnap;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+                {
+                    FastRasterPreviewCache.TryRemove(fastRasterKey, out _);
+                }
+            }
+        }
+
+        var source=await SourceSnapshotAsync(hit,code,token,verifiedSettings);
         SafeFile? pin=null;IAsyncDisposable? artifact=null;
+        bool readPlainTextFromDisk = false;
+        bool hasFallbackRaster = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -555,6 +693,7 @@ public sealed partial class DesktopBackend
                                         if (extension == "pptx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                         {
                                             isFallbackThumbnail = true;
+                                            hasFallbackRaster = true;
                                             artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
                                             notice = $"已呈现演示文稿内置缩略图（因文件结构受限或 PowerPoint 未就绪，第 {targetPage} 页实时渲染已暂缓）。";
                                         }
@@ -579,6 +718,7 @@ public sealed partial class DesktopBackend
                                         if (extension == "docx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                         {
                                             isFallbackThumbnail = true;
+                                            hasFallbackRaster = true;
                                             artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
                                             notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
                                         }
@@ -603,6 +743,7 @@ public sealed partial class DesktopBackend
                                         if (extension == "xlsx" && await TryExtractOoxmlThumbnailAsync(source.File.Path, workspace, client, token) is { } thumb)
                                         {
                                             isFallbackThumbnail = true;
+                                            hasFallbackRaster = true;
                                             artifact = thumb; raster = thumb.ArtifactPath; width = thumb.PixelWidth; height = thumb.PixelHeight;
                                             notice = $"已呈现内置 {extension.ToUpperInvariant()} 文档缩略图。";
                                         }
@@ -714,6 +855,7 @@ public sealed partial class DesktopBackend
                             {
                                 sourceText = new string(textBuf, 0, readChars);
                                 notice = $"文本 / Markdown 即时预览（已载入前 {readChars} 字符）；支持鼠标选中与复制。";
+                                readPlainTextFromDisk = true;
                             }
                         }
                         catch { /* fallback to indexed excerpt */ }
@@ -763,7 +905,33 @@ public sealed partial class DesktopBackend
             bool navigate=current&&source.Anchor?.Location is {} target&&NativeOfficeNavigationRequest.SupportsLocation(source.File.Path,target);
             if(navigate&&source.Anchor?.Location.Type=="slide")notice+=" 定位打开需要 PowerPoint 处于空闲状态。";
             // Pass pin: null so finally disposes SafeFile immediately once raster/text bytes are produced, avoiding blocking FILE_SHARE_DELETE.
-            var snapshot=new PreviewSnapshot(sourceText,current?source.Anchor:source.Anchor is null?null:source.Anchor with{Regions=[]},raster,width,height,notice,current,navigate,null,artifact,sourcePreviews,resolvedPageNumber,totalPages);
+            var resolvedAnchor = current ? source.Anchor : source.Anchor is null ? null : source.Anchor with { Regions = [] };
+            if (current && pin.Stream is not null)
+            {
+                try
+                {
+                    ulong cacheEdgeHash = ComputeEdgeChecksum(pin.Stream);
+                    long currentRepoSeq = await TryGetRepoWriteSeqAsync(code, token).ConfigureAwait(false);
+                    if (currentRepoSeq >= 0)
+                    {
+                        if (textCacheKey is not null && readPlainTextFromDisk && !isRasterPreviewType)
+                        {
+                            PutFastTextPreviewCache(textCacheKey, new FastTextPreviewEntry(
+                                source.File.Id, currentRepoSeq, diskSize, diskMtime, cacheEdgeHash,
+                                sourceText, notice, DateTime.UtcNow));
+                        }
+                        else if (fastRasterKey is not null && isRasterPreviewType && !hasFallbackRaster && !string.IsNullOrEmpty(raster) && File.Exists(raster))
+                        {
+                            PutFastRasterPreviewCache(fastRasterKey, new FastRasterPreviewEntry(
+                                source.File.Id, currentRepoSeq, diskSize, diskMtime, cacheEdgeHash,
+                                sourceText, resolvedAnchor, raster, width, height, notice, navigate,
+                                resolvedPageNumber, totalPages, DateTime.UtcNow));
+                        }
+                    }
+                }
+                catch { /* non-fatal fast preview cache population */ }
+            }
+            var snapshot=new PreviewSnapshot(sourceText,resolvedAnchor,raster,width,height,notice,current,navigate,null,artifact,sourcePreviews,resolvedPageNumber,totalPages);
             sourcePreviews[snapshot.Id]=snapshot;artifact=null;return snapshot;
         }
         finally{try{if(artifact is not null)await artifact.DisposeAsync();}finally{pin?.Dispose();}}
@@ -867,6 +1035,10 @@ public sealed partial class DesktopBackend
         try
         {
             foreach(var preview in sourcePreviews.Values) await preview.DisposeAsync().ConfigureAwait(false);
+            RasterLruCache.Clear();
+            FastTextPreviewCache.Clear();
+            FastRasterPreviewCache.Clear();
+            VerifiedSourceFingerprints.Clear();
             PreviewServerClient? serverToDispose;
             lock (previewServerLock)
             {

@@ -259,8 +259,9 @@ internal static partial class NativeMediaCommand
                         if(singlePage)
                         {
                             using var rawPin=OpenPinnedFile(raw,32L*1024*1024);
-                            var ihdr=new byte[24];
-                            if(rawPin.Read(ihdr)<24 || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(16,4))!=width || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(20,4))!=height)
+                            var ihdr=new byte[29];
+                            int headerRead=rawPin.ReadAtLeast(ihdr,29,throwOnEndOfStream:false);
+                            if(headerRead<29 || !IsCanonicalPngHeader(ihdr,width,height))
                             {
                                 rawPin.Dispose();
                                 CanonicalSlide(raw,path,width,height,token);

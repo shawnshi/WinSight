@@ -305,21 +305,31 @@ internal static class PerfBench
             return (Math.Round(samples[samples.Count / 2], 2), Math.Round(samples[(int)(samples.Count * 0.95)], 2));
         }
 
+        int hybridSeq = 0;
+        int keywordSeq = 0;
         var hybrid = await TimeQueriesAsync(i => new SearchRequest($"临床检索记录 department {i % 12}", Mode: SearchMode.Hybrid, Limit: 60));
+        var hybridUncachedUnique = await TimeQueriesAsync(_ => { int u = Interlocked.Increment(ref hybridSeq); return new SearchRequest($"临床检索记录 department {u % 12} file {100 + u * 17}", Mode: SearchMode.Hybrid, Limit: 60); });
+        var semanticOnlyUnique = await TimeQueriesAsync(_ => { int u = Interlocked.Increment(ref hybridSeq); return new SearchRequest($"临床检索记录 department {u % 12} file {2000 + u * 17}", Mode: SearchMode.Semantic, Limit: 60); });
         var filtered = await TimeQueriesAsync(i => new SearchRequest($"临床检索记录 {i % 5}", Root: rootA, Mode: SearchMode.Hybrid, Limit: 60));
         var literal = await TimeQueriesAsync(i => new SearchRequest($"INV-2026-0042 审计报告", Mode: SearchMode.Hybrid, Limit: 60));
         var keyword = await TimeQueriesAsync(i => new SearchRequest($"临床检索记录 department {i % 12}", Mode: SearchMode.Keyword, Limit: 60));
+        var keywordUncachedUnique = await TimeQueriesAsync(_ => { int u = Interlocked.Increment(ref keywordSeq); return new SearchRequest($"临床检索记录 department {u % 12} file {1000 + u * 17}", Mode: SearchMode.Keyword, Limit: 60); });
 
         return new
         {
             files = 5000,
             vectors = 50000,
+            activeDotKernel = CompactVectorIndex.ActiveDotKernelName,
+            avxVnniSupported = System.Runtime.Intrinsics.X86.AvxVnni.IsSupported,
             coldFirstHybridMs = Math.Round(swCold.Elapsed.TotalMilliseconds, 2),
             coldHits = coldResp.Hits.Count,
             hybridUnfiltered = new { medianMs = hybrid.MedianMs, p95Ms = hybrid.P95Ms },
+            hybridUncachedUnique = new { medianMs = hybridUncachedUnique.MedianMs, p95Ms = hybridUncachedUnique.P95Ms },
+            semanticOnlyUnique = new { medianMs = semanticOnlyUnique.MedianMs, p95Ms = semanticOnlyUnique.P95Ms },
             filtered8PctScope = new { medianMs = filtered.MedianMs, p95Ms = filtered.P95Ms },
             literalStrict = new { medianMs = literal.MedianMs, p95Ms = literal.P95Ms },
-            keywordOnly = new { medianMs = keyword.MedianMs, p95Ms = keyword.P95Ms }
+            keywordOnly = new { medianMs = keyword.MedianMs, p95Ms = keyword.P95Ms },
+            keywordUncachedUnique = new { medianMs = keywordUncachedUnique.MedianMs, p95Ms = keywordUncachedUnique.P95Ms }
         };
     }
 

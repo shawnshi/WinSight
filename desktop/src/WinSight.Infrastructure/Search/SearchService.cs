@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using WinSight.Core;
@@ -15,6 +16,55 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     private readonly IIndexRepository repository = repository ?? throw new ArgumentNullException(nameof(repository));
     private readonly Func<string, bool>? authorize;
     private volatile AuthorizedScopeCache? cachedAuthorizedScope;
+    internal static Action<string>? DiagnosticLog { get; set; }
+    private static readonly ConditionalWeakTable<IEmbeddingService, QueryEmbeddingLruCache> QueryEmbedCaches = new();
+    private sealed class QueryEmbeddingLruCache
+    {
+        private const int MaxEntries = 64;
+        private readonly object gate = new();
+        private readonly LinkedList<(string Key, float[] Vector)> lru = new();
+        private readonly Dictionary<string, LinkedListNode<(string Key, float[] Vector)>> map = new(StringComparer.Ordinal);
+
+        public bool TryGet(string profileId, string prompt, out float[] vector)
+        {
+            string key = string.Concat(profileId, "\n", prompt);
+            lock (gate)
+            {
+                if (map.TryGetValue(key, out var node))
+                {
+                    if (!ReferenceEquals(node, lru.First))
+                    {
+                        lru.Remove(node);
+                        lru.AddFirst(node);
+                    }
+                    vector = node.Value.Vector;
+                    return true;
+                }
+            }
+            vector = [];
+            return false;
+        }
+
+        public void Put(string profileId, string prompt, float[] vector)
+        {
+            string key = string.Concat(profileId, "\n", prompt);
+            lock (gate)
+            {
+                if (map.TryGetValue(key, out var existing))
+                {
+                    lru.Remove(existing);
+                    map.Remove(key);
+                }
+                else if (lru.Count >= MaxEntries && lru.Last is { } tail)
+                {
+                    lru.RemoveLast();
+                    map.Remove(tail.Value.Key);
+                }
+                var node = lru.AddFirst((key, vector));
+                map[key] = node;
+            }
+        }
+    }
     private sealed record AuthorizedScopeCache(
         IReadOnlyDictionary<long, IndexedFile> SourceHeaders,
         IReadOnlyDictionary<long, IndexedFile> AuthorizedFiles,
@@ -104,21 +154,34 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         bool needHeaderInfo = plan.Filters.Any(f => f.Name is "folder1" or "folder2" or "folder3") || (plan.Text.Length == 0 && plan.HasFilters);
         bool needsSourceAnchors = !folderOnly && plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
         string? queryPrompt = wantSemantic ? (code ? "task: code retrieval | query: " : "task: search result | query: ") + plan.Text : null;
+        bool wasWarmVec = repository is SqliteIndexRepository sqliteWarmCheck && preInfoCheck(embeddings, out var earlyPreInfo) && sqliteWarmCheck.HasWarmVectorsForProfile(earlyPreInfo.ProfileId);
         Task<IReadOnlyList<EmbeddingResult>>? earlyEmbedTask = null;
-        if (wantSemantic && queryPrompt is not null && repository is SqliteIndexRepository sqliteCheck
-            && embeddings is IHostEmbeddingService hostEmb && hostEmb.TryGetVerifiedIdentity(out var preInfo)
-            && sqliteCheck.HasWarmVectorsForProfile(preInfo.ProfileId))
+        if (wantSemantic && queryPrompt is not null && embeddings is not null
+            && repository is SqliteIndexRepository sqliteCheck
+            && preInfoCheck(embeddings, out var preInfo)
+            && sqliteCheck.CanStartEarlyEmbedForProfile(preInfo.ProfileId)
+            && !QueryEmbedCaches.GetOrCreateValue(embeddings).TryGet(preInfo.ProfileId, queryPrompt, out _))
         {
             earlyEmbedTask = embeddings.EmbedInteractiveAsync([new("text", queryPrompt)], cancellationToken);
         }
+        static bool preInfoCheck(IEmbeddingService? emb, out EmbeddingInfo info)
+        {
+            if (emb is IHostEmbeddingService hostEmb && hostEmb.TryGetVerifiedIdentity(out info))
+                return true;
+            info = null!;
+            return false;
+        }
+        double snapshotMs = 0, embedMs = 0, annMs = 0, hydrateMs = 0;
         try
         {
+        long tSnap0 = Stopwatch.GetTimestamp();
         using CompactSearchSnapshot? compactSnapshot = repository is SqliteIndexRepository sqlite
             ? await sqlite.ReadCompactSearchSnapshotAsync(keywordQuery, folderOnly ? null : request.Kind, request.Root, wantSemantic,
                 !folderOnly && request.Mode != SearchMode.Semantic && plan.Text.Length != 0, request.Limit, cancellationToken,
                 authorize, plan.HasFilters ? MatchesSource : null, allHeaders: true, includeHeaderInfo: needHeaderInfo, needsSourceAnchors: needsSourceAnchors,
                 filterSignature: (plan.HasFilters || plan.Literals.Length > 0) ? plan.FilterSignature : null).ConfigureAwait(false)
             : null;
+        snapshotMs = Stopwatch.GetElapsedTime(tSnap0).TotalMilliseconds;
         SearchSnapshot? genericSnapshot = null;
         IReadOnlyDictionary<long, IndexedFile> files;
         IReadOnlyList<WordEvidence> words;
@@ -269,17 +332,29 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     ? HasVectorsInScope(compactSnapshot.Vectors, files)
                     : files.Values.Any(f => f.Segments.Any(s => s.Vector is not null));
                 if (!hasVectors) throw new InvalidOperationException("Index has no semantic vectors.");
-                var embedAwait = earlyEmbedTask;
-                earlyEmbedTask = null;
-                var encoded = embedAwait is not null
-                    ? await embedAwait.ConfigureAwait(false)
-                    : await embeddings.EmbedInteractiveAsync([new("text", queryPrompt!)], cancellationToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                if (encoded.Count != 1 || encoded[0].Vector is null || encoded[0].Error is not null)
-                    throw new InvalidDataException(encoded.Count == 1 ? "Query embedding failed: " + (encoded[0].Error ?? "missing vector") : "Query embedding result count is invalid.");
-                queryVector = encoded[0].Vector;
-                VectorContract.Validate(queryVector!);
-                ValidateProfile(await GetRequiredInfoAsync(embeddings, cancellationToken).ConfigureAwait(false), profile);
+                var embCache = QueryEmbedCaches.GetOrCreateValue(embeddings);
+                if (embCache.TryGet(profile, queryPrompt!, out var cachedQueryVector))
+                {
+                    queryVector = cachedQueryVector;
+                    VectorContract.Validate(queryVector);
+                }
+                else
+                {
+                    long tEmbed0 = Stopwatch.GetTimestamp();
+                    var embedAwait = earlyEmbedTask;
+                    earlyEmbedTask = null;
+                    var encoded = embedAwait is not null
+                        ? await embedAwait.ConfigureAwait(false)
+                        : await embeddings.EmbedInteractiveAsync([new("text", queryPrompt!)], cancellationToken).ConfigureAwait(false);
+                    embedMs = Stopwatch.GetElapsedTime(tEmbed0).TotalMilliseconds;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (encoded.Count != 1 || encoded[0].Vector is null || encoded[0].Error is not null)
+                        throw new InvalidDataException(encoded.Count == 1 ? "Query embedding failed: " + (encoded[0].Error ?? "missing vector") : "Query embedding result count is invalid.");
+                    queryVector = encoded[0].Vector;
+                    VectorContract.Validate(queryVector!);
+                    ValidateProfile(await GetRequiredInfoAsync(embeddings, cancellationToken).ConfigureAwait(false), profile);
+                    embCache.Put(profile, queryPrompt!, queryVector!);
+                }
             }
             catch (Exception error) when (request.Mode == SearchMode.Hybrid && error is InvalidDataException or IOException or InvalidOperationException or TimeoutException or NotSupportedException)
             {
@@ -347,9 +422,13 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     allowedFileIds = filterRes.AllowedFileIds;
                 }
 
+                long tAnn0 = Stopwatch.GetTimestamp();
                 var compactGroups = SemanticCompact(compactVectors, semanticFiles, queryVector, channelLimit, cancellationToken, allowedSegmentIds, allowedFileIds: allowedFileIds);
+                annMs = Stopwatch.GetElapsedTime(tAnn0).TotalMilliseconds;
                 var winnerIds = compactGroups.SelectMany(g => g.Winners.Select(w => w.SegmentId)).Distinct().ToArray();
+                long tHyd0 = Stopwatch.GetTimestamp();
                 var hydrated = await sqliteRepo.HydrateSemanticHitsAsync(winnerIds, cancellationToken, compactSnapshot.Headers).ConfigureAwait(false);
+                hydrateMs = Stopwatch.GetElapsedTime(tHyd0).TotalMilliseconds;
                 foreach (var group in compactGroups)
                 {
                     if (group.SmallSample) notice = Append(notice, "Small-sample semantic fallback: fewer than 5 calibration source units in a channel; cosine >= 0.5.");
@@ -616,6 +695,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         // The segmented lexical channel depends on a native library; when it is missing the response says so
         // instead of silently returning weaker results.
         var degraded = !SearchText.SegmentationAvailable;
+        if (clock.ElapsedMilliseconds >= 500)
+        {
+            DiagnosticLog?.Invoke(
+                $"Slow search: mode={request.Mode}; limit={request.Limit}; hits={hits.Length}; vecs={compactSnapshot?.Vectors?.Count ?? 0}; warmVec={wasWarmVec}; snapshotMs={snapshotMs:F0}; embedMs={embedMs:F0}; annMs={annMs:F0}; hydrateMs={hydrateMs:F0}; totalMs={clock.Elapsed.TotalMilliseconds:F0}");
+        }
         return new(hits, clock.Elapsed, queryVector is not null,
             degraded ? (notice is null ? "Chinese segmentation is unavailable; lexical results use the original text index only." : notice + " Chinese segmentation is unavailable; lexical results use the original text index only.") : notice,
             degraded);
@@ -1077,15 +1161,19 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         ReadOnlySpan<short> qMrlSpan = default,
         float queryScaleMrl = 0f)
     {
-        index.EnsureSlotIndex();
+        bool useCsr = index.HasMmapFileIndex;
         int mmapCount = index.MmapCount;
+        bool hasDelta = index.Count > mmapCount;
+        if (!useCsr || hasDelta)
+            index.EnsureSlotIndex();
         bool useMrlMmap = index.MmapVectorDimension == CompactVectorIndex.MrlDimension && qMrlSpan.Length == CompactVectorIndex.MrlDimension;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        void Record(long fileId, ulong unitHash, byte channelId, long segId, double cosine)
+        static void Record(Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> dst,
+            long fileId, ulong unitHash, byte channelId, long segId, double cosine)
         {
             var key = (fileId, unitHash, channelId);
-            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(target, key, out bool exists);
+            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(dst, key, out bool exists);
             if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && segId < slot.SegmentId))
                 slot = (segId, cosine);
         }
@@ -1108,81 +1196,114 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
 
         Span<double> bCos = stackalloc double[4];
 
+        static void EnqueueMmapSlot(
+            CompactVectorIndex idx, int gIdx, HashSet<long>? allowedSegs, bool mrlMmap,
+            ReadOnlySpan<short> qFull, float qScaleFull, ReadOnlySpan<short> qMrl, float qScaleMrl,
+            Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> dst,
+            Span<int> mIdx, Span<float> mScale, Span<long> mFileId, Span<ulong> mUnitHash, Span<byte> mChannelId, Span<long> mSegId,
+            ref int mCount, Span<double> bCos)
+        {
+            if (idx.IsMmapTombstoned(gIdx)) return;
+            var m = idx.GetMeta(gIdx);
+            if (m.FileId < 0 || (allowedSegs is not null && !allowedSegs.Contains(m.SegmentId))) return;
+            mIdx[mCount] = gIdx;
+            mScale[mCount] = m.Scale;
+            mFileId[mCount] = m.FileId;
+            mUnitHash[mCount] = m.UnitHash;
+            mChannelId[mCount] = m.ChannelId;
+            mSegId[mCount] = m.SegmentId;
+            mCount++;
+            if (mCount == 4)
+            {
+                if (mrlMmap)
+                    CompactVectorIndex.DotInt8PreQuantized256_4x(
+                        idx.GetVectorSpan(mIdx[0]), mScale[0],
+                        idx.GetVectorSpan(mIdx[1]), mScale[1],
+                        idx.GetVectorSpan(mIdx[2]), mScale[2],
+                        idx.GetVectorSpan(mIdx[3]), mScale[3],
+                        qMrl, qScaleMrl,
+                        out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                else
+                    CompactVectorIndex.DotInt8PreQuantized4x(
+                        idx.GetVectorSpan(mIdx[0]), mScale[0],
+                        idx.GetVectorSpan(mIdx[1]), mScale[1],
+                        idx.GetVectorSpan(mIdx[2]), mScale[2],
+                        idx.GetVectorSpan(mIdx[3]), mScale[3],
+                        qFull, qScaleFull,
+                        out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                for (int k = 0; k < 4; k++)
+                    Record(dst, mFileId[k], mUnitHash[k], mChannelId[k], mSegId[k], bCos[k]);
+                mCount = 0;
+            }
+        }
+
+        static void EnqueueDeltaSlot(
+            CompactVectorIndex idx, int gIdx, HashSet<long>? allowedSegs,
+            ReadOnlySpan<short> qFull, float qScaleFull,
+            Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> dst,
+            Span<int> dIdx, Span<float> dScale, Span<long> dFileId, Span<ulong> dUnitHash, Span<byte> dChannelId, Span<long> dSegId,
+            ref int dCount, Span<double> bCos)
+        {
+            var m = idx.GetMeta(gIdx);
+            if (m.FileId < 0 || (allowedSegs is not null && !allowedSegs.Contains(m.SegmentId))) return;
+            dIdx[dCount] = gIdx;
+            dScale[dCount] = m.Scale;
+            dFileId[dCount] = m.FileId;
+            dUnitHash[dCount] = m.UnitHash;
+            dChannelId[dCount] = m.ChannelId;
+            dSegId[dCount] = m.SegmentId;
+            dCount++;
+            if (dCount == 4)
+            {
+                CompactVectorIndex.DotInt8PreQuantized4x(
+                    idx.GetVectorSpan(dIdx[0]), dScale[0],
+                    idx.GetVectorSpan(dIdx[1]), dScale[1],
+                    idx.GetVectorSpan(dIdx[2]), dScale[2],
+                    idx.GetVectorSpan(dIdx[3]), dScale[3],
+                    qFull, qScaleFull,
+                    out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                for (int k = 0; k < 4; k++)
+                    Record(dst, dFileId[k], dUnitHash[k], dChannelId[k], dSegId[k], bCos[k]);
+                dCount = 0;
+            }
+        }
+
         foreach (long fileId in targetFileIds)
         {
             ct.ThrowIfCancellationRequested();
             if (verifyScopeFiles is not null && !verifyScopeFiles.ContainsKey(fileId)) continue;
-            int gIdx = index.GetFirstSlotForFile(fileId);
-            while (gIdx >= 0)
+            if (useCsr)
             {
-                int nextIdx = index.GetNextSlot(gIdx);
-                if (gIdx < mmapCount)
+                var mmapSlots = index.GetMmapFileSlots(fileId);
+                for (int i = 0; i < mmapSlots.Length; i++)
+                    EnqueueMmapSlot(index, mmapSlots[i], allowedSegmentIds, useMrlMmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
+                        target, mIdx, mScale, mFileId, mUnitHash, mChannelId, mSegId, ref mCount, bCos);
+                if (hasDelta)
                 {
-                    if (!index.IsMmapTombstoned(gIdx))
+                    int gIdx = index.GetFirstSlotForFile(fileId);
+                    while (gIdx >= 0)
                     {
-                        var m = index.GetMeta(gIdx);
-                        if (m.FileId >= 0 && (allowedSegmentIds is null || allowedSegmentIds.Contains(m.SegmentId)))
-                        {
-                            mIdx[mCount] = gIdx;
-                            mScale[mCount] = m.Scale;
-                            mFileId[mCount] = m.FileId;
-                            mUnitHash[mCount] = m.UnitHash;
-                            mChannelId[mCount] = m.ChannelId;
-                            mSegId[mCount] = m.SegmentId;
-                            mCount++;
-                            if (mCount == 4)
-                            {
-                                if (useMrlMmap)
-                                    CompactVectorIndex.DotInt8PreQuantized256_4x(
-                                        index.GetVectorSpan(mIdx[0]), mScale[0],
-                                        index.GetVectorSpan(mIdx[1]), mScale[1],
-                                        index.GetVectorSpan(mIdx[2]), mScale[2],
-                                        index.GetVectorSpan(mIdx[3]), mScale[3],
-                                        qMrlSpan, queryScaleMrl,
-                                        out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
-                                else
-                                    CompactVectorIndex.DotInt8PreQuantized4x(
-                                        index.GetVectorSpan(mIdx[0]), mScale[0],
-                                        index.GetVectorSpan(mIdx[1]), mScale[1],
-                                        index.GetVectorSpan(mIdx[2]), mScale[2],
-                                        index.GetVectorSpan(mIdx[3]), mScale[3],
-                                        qSpan, queryScale,
-                                        out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
-                                for (int k = 0; k < 4; k++)
-                                    Record(mFileId[k], mUnitHash[k], mChannelId[k], mSegId[k], bCos[k]);
-                                mCount = 0;
-                            }
-                        }
+                        int nextIdx = index.GetNextSlot(gIdx);
+                        EnqueueDeltaSlot(index, gIdx, allowedSegmentIds, qSpan, queryScale,
+                            target, dIdx, dScale, dFileId, dUnitHash, dChannelId, dSegId, ref dCount, bCos);
+                        gIdx = nextIdx;
                     }
                 }
-                else
+            }
+            else
+            {
+                int gIdx = index.GetFirstSlotForFile(fileId);
+                while (gIdx >= 0)
                 {
-                    var m = index.GetMeta(gIdx);
-                    if (m.FileId >= 0 && (allowedSegmentIds is null || allowedSegmentIds.Contains(m.SegmentId)))
-                    {
-                        dIdx[dCount] = gIdx;
-                        dScale[dCount] = m.Scale;
-                        dFileId[dCount] = m.FileId;
-                        dUnitHash[dCount] = m.UnitHash;
-                        dChannelId[dCount] = m.ChannelId;
-                        dSegId[dCount] = m.SegmentId;
-                        dCount++;
-                        if (dCount == 4)
-                        {
-                            CompactVectorIndex.DotInt8PreQuantized4x(
-                                index.GetVectorSpan(dIdx[0]), dScale[0],
-                                index.GetVectorSpan(dIdx[1]), dScale[1],
-                                index.GetVectorSpan(dIdx[2]), dScale[2],
-                                index.GetVectorSpan(dIdx[3]), dScale[3],
-                                qSpan, queryScale,
-                                out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
-                            for (int k = 0; k < 4; k++)
-                                Record(dFileId[k], dUnitHash[k], dChannelId[k], dSegId[k], bCos[k]);
-                            dCount = 0;
-                        }
-                    }
+                    int nextIdx = index.GetNextSlot(gIdx);
+                    if (gIdx < mmapCount)
+                        EnqueueMmapSlot(index, gIdx, allowedSegmentIds, useMrlMmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
+                            target, mIdx, mScale, mFileId, mUnitHash, mChannelId, mSegId, ref mCount, bCos);
+                    else
+                        EnqueueDeltaSlot(index, gIdx, allowedSegmentIds, qSpan, queryScale,
+                            target, dIdx, dScale, dFileId, dUnitHash, dChannelId, dSegId, ref dCount, bCos);
+                    gIdx = nextIdx;
                 }
-                gIdx = nextIdx;
             }
         }
 
@@ -1191,12 +1312,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             double cosine = useMrlMmap
                 ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlSpan, queryScaleMrl)
                 : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(mIdx[k]), mScale[k], qSpan, queryScale);
-            Record(mFileId[k], mUnitHash[k], mChannelId[k], mSegId[k], cosine);
+            Record(target, mFileId[k], mUnitHash[k], mChannelId[k], mSegId[k], cosine);
         }
         for (int k = 0; k < dCount; k++)
         {
             double cosine = CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(dIdx[k]), dScale[k], qSpan, queryScale);
-            Record(dFileId[k], dUnitHash[k], dChannelId[k], dSegId[k], cosine);
+            Record(target, dFileId[k], dUnitHash[k], dChannelId[k], dSegId[k], cosine);
         }
     }
 
@@ -1365,185 +1486,205 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         var qBin = new ulong[CompactVectorIndex.BinaryWords];
         CompactVectorIndex.PackBinaryQuery(query, qBin);
 
-        int topM = Math.Clamp(channelLimit * 32, 4096, 8192);
+        int topM = Math.Clamp(channelLimit * 8, 1024, 2048);
         int workerCount = Math.Clamp(Environment.ProcessorCount, 2, 16);
-        var workerHeaps = new (int Dist, int GlobalIdx)[workerCount][];
+        var workerHeaps = new (int Dist, int GlobalIdx)[]?[workerCount];
         var workerCounts = new int[workerCount];
-
-        if (store.HasIvf)
+        (int Dist, int GlobalIdx)[]? globalHeap = null;
+        int globalCount = 0;
+        var best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(topM + 128);
+        var seenGlobals = new HashSet<int>(topM);
+        try
         {
-            Span<float> mrlCentroidBuf = stackalloc float[useMrlMmap ? CompactVectorIndex.MrlDimension : 0];
-            if (useMrlMmap)
+            if (store.HasIvf)
             {
-                query.AsSpan(0, CompactVectorIndex.MrlDimension).CopyTo(mrlCentroidBuf);
-                double sumSq = VectorMath.Dot(mrlCentroidBuf, mrlCentroidBuf);
-                if (sumSq > 1e-24)
+                Span<float> mrlCentroidBuf = stackalloc float[useMrlMmap ? CompactVectorIndex.MrlDimension : 0];
+                if (useMrlMmap)
                 {
-                    float invNorm = 1f / MathF.Sqrt((float)sumSq);
-                    for (int i = 0; i < mrlCentroidBuf.Length; i++) mrlCentroidBuf[i] *= invNorm;
-                }
-            }
-            scoped ReadOnlySpan<float> centroidQuery = useMrlMmap ? mrlCentroidBuf : query;
-            int k = store.IvfClusterCount;
-            int nProbe = Math.Clamp(k / 4, 32, 128);
-            var centroidScores = new (double Score, int Cluster)[k];
-            for (int c = 0; c < k; c++)
-                centroidScores[c] = (VectorMath.Dot(store.GetIvfCentroidSpan(c), centroidQuery), c);
-            Array.Sort(centroidScores, static (a, b) => b.Score.CompareTo(a.Score));
-
-            var probed = new int[nProbe];
-            for (int i = 0; i < nProbe; i++) probed[i] = centroidScores[i].Cluster;
-
-            int perWorkerClusters = (nProbe + workerCount - 1) / workerCount;
-            Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
-            {
-                int cStart = w * perWorkerClusters;
-                int cEnd = Math.Min(nProbe, cStart + perWorkerClusters);
-                if (cStart >= cEnd) return;
-                var heap = new (int Dist, int GlobalIdx)[topM];
-                int hCount = 0;
-                fixed (ulong* pQueryBin = qBin)
-                {
-                    for (int ci = cStart; ci < cEnd; ci++)
+                    query.AsSpan(0, CompactVectorIndex.MrlDimension).CopyTo(mrlCentroidBuf);
+                    double sumSq = VectorMath.Dot(mrlCentroidBuf, mrlCentroidBuf);
+                    if (sumSq > 1e-24)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        int cl = probed[ci];
-                        int posStart = store.GetIvfClusterStart(cl);
-                        int posEnd = store.GetIvfClusterEnd(cl);
-                        for (int pos = posStart; pos < posEnd; pos++)
+                        float invNorm = 1f / MathF.Sqrt((float)sumSq);
+                        for (int i = 0; i < mrlCentroidBuf.Length; i++) mrlCentroidBuf[i] *= invNorm;
+                    }
+                }
+                scoped ReadOnlySpan<float> centroidQuery = useMrlMmap ? mrlCentroidBuf : query;
+                int k = store.IvfClusterCount;
+                int nProbe = Math.Clamp(k / 4, 32, 128);
+                var centroidScores = new (double Score, int Cluster)[k];
+                for (int c = 0; c < k; c++)
+                    centroidScores[c] = (VectorMath.Dot(store.GetIvfCentroidSpan(c), centroidQuery), c);
+                Array.Sort(centroidScores, static (a, b) => b.Score.CompareTo(a.Score));
+
+                var probed = new int[nProbe];
+                for (int i = 0; i < nProbe; i++) probed[i] = centroidScores[i].Cluster;
+
+                int perWorkerClusters = (nProbe + workerCount - 1) / workerCount;
+                Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
+                {
+                    int cStart = w * perWorkerClusters;
+                    int cEnd = Math.Min(nProbe, cStart + perWorkerClusters);
+                    if (cStart >= cEnd) return;
+                    var heap = ArrayPool<(int Dist, int GlobalIdx)>.Shared.Rent(topM);
+                    workerHeaps[w] = heap;
+                    int hCount = 0;
+                    fixed (ulong* pQueryBin = qBin)
+                    {
+                        for (int ci = cStart; ci < cEnd; ci++)
                         {
-                            int d = CompactVectorIndex.HammingDistance(pQueryBin, store.GetIvfBinaryPtr(pos));
+                            ct.ThrowIfCancellationRequested();
+                            int cl = probed[ci];
+                            int posStart = store.GetIvfClusterStart(cl);
+                            int posEnd = store.GetIvfClusterEnd(cl);
+                            for (int pos = posStart; pos < posEnd; pos++)
+                            {
+                                ulong* ptr = store.GetIvfBinaryPtr(pos);
+                                if (hCount < topM)
+                                {
+                                    int d = CompactVectorIndex.HammingDistance(pQueryBin, ptr);
+                                    HeapPushMax(heap, ref hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                                }
+                                else
+                                {
+                                    int cutoff = heap[0].Dist;
+                                    int d = CompactVectorIndex.HammingDistanceWithCutoff(pQueryBin, ptr, cutoff);
+                                    if (d < cutoff)
+                                        HeapReplaceMax(heap, hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                                }
+                            }
+                        }
+                    }
+                    workerCounts[w] = hCount;
+                });
+            }
+            else
+            {
+                int perWorker = (mmapCount + workerCount - 1) / workerCount;
+                Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
+                {
+                    int start = w * perWorker;
+                    int end = Math.Min(mmapCount, start + perWorker);
+                    if (start >= end) return;
+                    var heap = ArrayPool<(int Dist, int GlobalIdx)>.Shared.Rent(topM);
+                    workerHeaps[w] = heap;
+                    int hCount = 0;
+                    fixed (ulong* pQueryBin = qBin)
+                    {
+                        for (int i = start; i < end; i++)
+                        {
+                            if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                            ulong* ptr = store.GetBinaryPtr(i);
                             if (hCount < topM)
                             {
-                                HeapPushMax(heap, ref hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                                int d = CompactVectorIndex.HammingDistance(pQueryBin, ptr);
+                                HeapPushMax(heap, ref hCount, d, i);
                             }
-                            else if (d < heap[0].Dist)
+                            else
                             {
-                                HeapReplaceMax(heap, hCount, d, store.GetIvfSlotGlobalIndex(pos));
+                                int cutoff = heap[0].Dist;
+                                int d = CompactVectorIndex.HammingDistanceWithCutoff(pQueryBin, ptr, cutoff);
+                                if (d < cutoff)
+                                    HeapReplaceMax(heap, hCount, d, i);
                             }
                         }
                     }
-                }
-                workerHeaps[w] = heap;
-                workerCounts[w] = hCount;
-            });
-        }
-        else
-        {
-            int perWorker = (mmapCount + workerCount - 1) / workerCount;
-            Parallel.For(0, workerCount, new ParallelOptions { CancellationToken = ct }, w =>
+                    workerCounts[w] = hCount;
+                });
+            }
+
+            // Merge worker heaps down to global topM candidates
+            int totalMerged = 0;
+            for (int w = 0; w < workerCount; w++) totalMerged += workerCounts[w];
+            int globalCap = Math.Min(topM, Math.Max(1, totalMerged));
+            globalHeap = ArrayPool<(int Dist, int GlobalIdx)>.Shared.Rent(globalCap);
+            for (int w = 0; w < workerCount; w++)
             {
-                int start = w * perWorker;
-                int end = Math.Min(mmapCount, start + perWorker);
-                if (start >= end) return;
-                var heap = new (int Dist, int GlobalIdx)[topM];
-                int hCount = 0;
-                fixed (ulong* pQueryBin = qBin)
+                var wh = workerHeaps[w];
+                int wc = workerCounts[w];
+                if (wh is null) continue;
+                for (int i = 0; i < wc; i++)
                 {
-                    for (int i = start; i < end; i++)
-                    {
-                        if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-                        int d = CompactVectorIndex.HammingDistance(pQueryBin, store.GetBinaryPtr(i));
-                        if (hCount < topM)
-                        {
-                            HeapPushMax(heap, ref hCount, d, i);
-                        }
-                        else if (d < heap[0].Dist)
-                        {
-                            HeapReplaceMax(heap, hCount, d, i);
-                        }
-                    }
+                    var item = wh[i];
+                    if (globalCount < globalCap)
+                        HeapPushMax(globalHeap, ref globalCount, item.Dist, item.GlobalIdx);
+                    else if (item.Dist < globalHeap[0].Dist)
+                        HeapReplaceMax(globalHeap, globalCount, item.Dist, item.GlobalIdx);
                 }
-                workerHeaps[w] = heap;
-                workerCounts[w] = hCount;
-            });
-        }
+            }
 
-        // Merge worker heaps down to global topM candidates
-        int totalMerged = 0;
-        for (int w = 0; w < workerCount; w++) totalMerged += workerCounts[w];
-        var globalHeap = new (int Dist, int GlobalIdx)[Math.Min(topM, Math.Max(1, totalMerged))];
-        int globalCount = 0;
-        for (int w = 0; w < workerCount; w++)
-        {
-            var wh = workerHeaps[w];
-            int wc = workerCounts[w];
-            if (wh is null) continue;
-            for (int i = 0; i < wc; i++)
+            // Exact Int8 rescoring of global Top-M candidates (4-way SIMD batched)
+            Span<int> rIdx = stackalloc int[4];
+            Span<float> rScale = stackalloc float[4];
+            Span<long> rFileId = stackalloc long[4];
+            Span<ulong> rUnitHash = stackalloc ulong[4];
+            Span<byte> rChannelId = stackalloc byte[4];
+            Span<long> rSegId = stackalloc long[4];
+            Span<double> rCos = stackalloc double[4];
+            int rCount = 0;
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            void RecordAnn(long fileId, ulong unitHash, byte channelId, long segId, double cosine)
             {
-                var item = wh[i];
-                if (globalCount < globalHeap.Length)
-                    HeapPushMax(globalHeap, ref globalCount, item.Dist, item.GlobalIdx);
-                else if (item.Dist < globalHeap[0].Dist)
-                    HeapReplaceMax(globalHeap, globalCount, item.Dist, item.GlobalIdx);
+                var key = (fileId, unitHash, channelId);
+                ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(best, key, out bool exists);
+                if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && segId < slot.SegmentId))
+                    slot = (segId, cosine);
+            }
+
+            for (int i = 0; i < globalCount; i++)
+            {
+                int gIdx = globalHeap[i].GlobalIdx;
+                if (!seenGlobals.Add(gIdx)) continue;
+                if (index.IsMmapTombstoned(gIdx)) continue;
+                var m = index.GetMeta(gIdx);
+                if (m.FileId < 0) continue;
+                if (!skipScopeCheck && !files.ContainsKey(m.FileId)) continue;
+                rIdx[rCount] = gIdx;
+                rScale[rCount] = m.Scale;
+                rFileId[rCount] = m.FileId;
+                rUnitHash[rCount] = m.UnitHash;
+                rChannelId[rCount] = m.ChannelId;
+                rSegId[rCount] = m.SegmentId;
+                rCount++;
+                if (rCount == 4)
+                {
+                    if (useMrlMmap)
+                        CompactVectorIndex.DotInt8PreQuantized256_4x(
+                            store.GetVectorSpan(rIdx[0]), rScale[0],
+                            store.GetVectorSpan(rIdx[1]), rScale[1],
+                            store.GetVectorSpan(rIdx[2]), rScale[2],
+                            store.GetVectorSpan(rIdx[3]), rScale[3],
+                            qMrlInt16, queryScaleMrl,
+                            out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
+                    else
+                        CompactVectorIndex.DotInt8PreQuantized4x(
+                            store.GetVectorSpan(rIdx[0]), rScale[0],
+                            store.GetVectorSpan(rIdx[1]), rScale[1],
+                            store.GetVectorSpan(rIdx[2]), rScale[2],
+                            store.GetVectorSpan(rIdx[3]), rScale[3],
+                            qInt16, queryScale,
+                            out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
+                    for (int k = 0; k < 4; k++)
+                        RecordAnn(rFileId[k], rUnitHash[k], rChannelId[k], rSegId[k], rCos[k]);
+                    rCount = 0;
+                }
+            }
+            for (int k = 0; k < rCount; k++)
+            {
+                double cosine = useMrlMmap
+                    ? CompactVectorIndex.DotInt8PreQuantized256(store.GetVectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
+                    : CompactVectorIndex.DotInt8PreQuantized(store.GetVectorSpan(rIdx[k]), rScale[k], qInt16, queryScale);
+                RecordAnn(rFileId[k], rUnitHash[k], rChannelId[k], rSegId[k], cosine);
             }
         }
-
-        // Exact Int8 rescoring of global Top-M candidates (4-way SIMD batched)
-        var best = new Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)>(globalCount + 128);
-        var seenGlobals = new HashSet<int>(globalCount);
-        Span<int> rIdx = stackalloc int[4];
-        Span<float> rScale = stackalloc float[4];
-        Span<long> rFileId = stackalloc long[4];
-        Span<ulong> rUnitHash = stackalloc ulong[4];
-        Span<byte> rChannelId = stackalloc byte[4];
-        Span<long> rSegId = stackalloc long[4];
-        Span<double> rCos = stackalloc double[4];
-        int rCount = 0;
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        void RecordAnn(long fileId, ulong unitHash, byte channelId, long segId, double cosine)
+        finally
         {
-            var key = (fileId, unitHash, channelId);
-            ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(best, key, out bool exists);
-            if (!exists || cosine > slot.Cosine || (cosine == slot.Cosine && segId < slot.SegmentId))
-                slot = (segId, cosine);
-        }
-
-        for (int i = 0; i < globalCount; i++)
-        {
-            int gIdx = globalHeap[i].GlobalIdx;
-            if (!seenGlobals.Add(gIdx)) continue;
-            if (index.IsMmapTombstoned(gIdx)) continue;
-            var m = index.GetMeta(gIdx);
-            if (m.FileId < 0) continue;
-            if (!skipScopeCheck && !files.ContainsKey(m.FileId)) continue;
-            rIdx[rCount] = gIdx;
-            rScale[rCount] = m.Scale;
-            rFileId[rCount] = m.FileId;
-            rUnitHash[rCount] = m.UnitHash;
-            rChannelId[rCount] = m.ChannelId;
-            rSegId[rCount] = m.SegmentId;
-            rCount++;
-            if (rCount == 4)
-            {
-                if (useMrlMmap)
-                    CompactVectorIndex.DotInt8PreQuantized256_4x(
-                        store.GetVectorSpan(rIdx[0]), rScale[0],
-                        store.GetVectorSpan(rIdx[1]), rScale[1],
-                        store.GetVectorSpan(rIdx[2]), rScale[2],
-                        store.GetVectorSpan(rIdx[3]), rScale[3],
-                        qMrlInt16, queryScaleMrl,
-                        out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
-                else
-                    CompactVectorIndex.DotInt8PreQuantized4x(
-                        store.GetVectorSpan(rIdx[0]), rScale[0],
-                        store.GetVectorSpan(rIdx[1]), rScale[1],
-                        store.GetVectorSpan(rIdx[2]), rScale[2],
-                        store.GetVectorSpan(rIdx[3]), rScale[3],
-                        qInt16, queryScale,
-                        out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
-                for (int k = 0; k < 4; k++)
-                    RecordAnn(rFileId[k], rUnitHash[k], rChannelId[k], rSegId[k], rCos[k]);
-                rCount = 0;
-            }
-        }
-        for (int k = 0; k < rCount; k++)
-        {
-            double cosine = useMrlMmap
-                ? CompactVectorIndex.DotInt8PreQuantized256(store.GetVectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
-                : CompactVectorIndex.DotInt8PreQuantized(store.GetVectorSpan(rIdx[k]), rScale[k], qInt16, queryScale);
-            RecordAnn(rFileId[k], rUnitHash[k], rChannelId[k], rSegId[k], cosine);
+            for (int w = 0; w < workerCount; w++)
+                if (workerHeaps[w] is { } wh)
+                    ArrayPool<(int Dist, int GlobalIdx)>.Shared.Return(wh);
+            if (globalHeap is not null)
+                ArrayPool<(int Dist, int GlobalIdx)>.Shared.Return(globalHeap);
         }
 
         // Always include live delta chunks so freshly updated files are never skipped
@@ -1552,13 +1693,39 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             ScanCompactChunks(index, index.MmapChunkCount, index.ChunkCount, files, qInt16, queryScale, null, best, ct, skipScopeCheck);
         }
 
-        // Stage 1B: Unbiased strided background sample for statistical calibration
+        // Stage 1B: Unbiased strided background sample for statistical calibration (4-way SIMD batched)
         const int targetSample = 1024;
         int sampleStep = Math.Max(1, index.Count / targetSample);
         var sampleByChannel = new Dictionary<byte, List<(long FileId, double Cosine)>>();
         var pooledTextSamples = new List<(long FileId, double Cosine)>(targetSample);
         var totalSampleFiles = new HashSet<long>();
         static bool IsTextModalityChannel(string ch) => ch is not ("page-visual" or "image" or "audio");
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void RecordSample(long fileId, byte channelId, double cosine)
+        {
+            if (!sampleByChannel.TryGetValue(channelId, out var sList))
+                sampleByChannel[channelId] = sList = [];
+            sList.Add((fileId, cosine));
+            string chName = channelId < index.Channels.Count ? index.Channels[channelId] : "text";
+            if (IsTextModalityChannel(chName))
+                pooledTextSamples.Add((fileId, cosine));
+        }
+
+        Span<int> mIdx = stackalloc int[4];
+        Span<float> mScale = stackalloc float[4];
+        Span<long> mFileId = stackalloc long[4];
+        Span<byte> mChannelId = stackalloc byte[4];
+        Span<double> mCos = stackalloc double[4];
+        int mCount = 0;
+
+        Span<int> fIdx = stackalloc int[4];
+        Span<float> fScale = stackalloc float[4];
+        Span<long> fFileId = stackalloc long[4];
+        Span<byte> fChannelId = stackalloc byte[4];
+        Span<double> fCos = stackalloc double[4];
+        int fCount = 0;
+
         for (int idx = 0; idx < index.Count; idx += sampleStep)
         {
             if (idx < mmapCount && index.IsMmapTombstoned(idx)) continue;
@@ -1566,16 +1733,53 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             if (m.FileId < 0) continue;
             if (!skipScopeCheck && !files.ContainsKey(m.FileId)) continue;
             totalSampleFiles.Add(m.FileId);
-            double cosine = (idx < mmapCount && useMrlMmap)
-                ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(idx), m.Scale, qMrlInt16, queryScaleMrl)
-                : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(idx), m.Scale, qInt16, queryScale);
-            if (!sampleByChannel.TryGetValue(m.ChannelId, out var sList))
-                sampleByChannel[m.ChannelId] = sList = [];
-            sList.Add((m.FileId, cosine));
-            string chName = m.ChannelId < index.Channels.Count ? index.Channels[m.ChannelId] : "text";
-            if (IsTextModalityChannel(chName))
-                pooledTextSamples.Add((m.FileId, cosine));
+            if (idx < mmapCount && useMrlMmap)
+            {
+                mIdx[mCount] = idx;
+                mScale[mCount] = m.Scale;
+                mFileId[mCount] = m.FileId;
+                mChannelId[mCount] = m.ChannelId;
+                mCount++;
+                if (mCount == 4)
+                {
+                    CompactVectorIndex.DotInt8PreQuantized256_4x(
+                        index.GetVectorSpan(mIdx[0]), mScale[0],
+                        index.GetVectorSpan(mIdx[1]), mScale[1],
+                        index.GetVectorSpan(mIdx[2]), mScale[2],
+                        index.GetVectorSpan(mIdx[3]), mScale[3],
+                        qMrlInt16, queryScaleMrl,
+                        out mCos[0], out mCos[1], out mCos[2], out mCos[3]);
+                    for (int k = 0; k < 4; k++)
+                        RecordSample(mFileId[k], mChannelId[k], mCos[k]);
+                    mCount = 0;
+                }
+            }
+            else
+            {
+                fIdx[fCount] = idx;
+                fScale[fCount] = m.Scale;
+                fFileId[fCount] = m.FileId;
+                fChannelId[fCount] = m.ChannelId;
+                fCount++;
+                if (fCount == 4)
+                {
+                    CompactVectorIndex.DotInt8PreQuantized4x(
+                        index.GetVectorSpan(fIdx[0]), fScale[0],
+                        index.GetVectorSpan(fIdx[1]), fScale[1],
+                        index.GetVectorSpan(fIdx[2]), fScale[2],
+                        index.GetVectorSpan(fIdx[3]), fScale[3],
+                        qInt16, queryScale,
+                        out fCos[0], out fCos[1], out fCos[2], out fCos[3]);
+                    for (int k = 0; k < 4; k++)
+                        RecordSample(fFileId[k], fChannelId[k], fCos[k]);
+                    fCount = 0;
+                }
+            }
         }
+        for (int k = 0; k < mCount; k++)
+            RecordSample(mFileId[k], mChannelId[k], CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlInt16, queryScaleMrl));
+        for (int k = 0; k < fCount; k++)
+            RecordSample(fFileId[k], fChannelId[k], CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(fIdx[k]), fScale[k], qInt16, queryScale));
 
         var byChannel = new Dictionary<byte, List<(long SegmentId, long FileId, double Cosine)>>();
         foreach (var kv in best)

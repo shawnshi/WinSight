@@ -17,7 +17,6 @@ internal sealed class PathSearchIndex
         string FileName,
         string NormFileNameLower,
         string NormStemLower,
-        string NormPathLower,
         int DirId);
 
     internal readonly record struct DirEntry(
@@ -126,16 +125,8 @@ internal sealed class PathSearchIndex
             return id;
         }
 
-        var normStringCache = new Dictionary<string, string>(StringComparer.Ordinal);
-        string NormalizeLowerCached(string s)
-        {
-            if (s.Length == 0) return "";
-            if (normStringCache.TryGetValue(s, out var v)) return v;
-            v = SearchText.Normalize(s).ToLowerInvariant();
-            if (normStringCache.Count < 16384) normStringCache[s] = v;
-            return v;
-        }
-
+        var rawFiles = new IndexedFile[n];
+        var fileDirIds = new int[n];
         int fIdx = 0;
         foreach (var kv in headers)
         {
@@ -147,72 +138,137 @@ internal sealed class PathSearchIndex
                 dirId = GetOrAddDir(dir, f.ModifiedTime, walkAncestors: true);
                 dirDirectLists[dirId].Add(fIdx);
             }
-            string fileName = Path.GetFileName(f.Path);
-            string stem = Path.GetFileNameWithoutExtension(fileName);
-            string normFileName = fileName.Length == 0 ? "" : SearchText.Normalize(fileName).ToLowerInvariant();
-            string normStem = stem.Length == 0 ? "" : SearchText.Normalize(stem).ToLowerInvariant();
-            string normDir = dirId >= 0 ? NormalizeLowerCached(dir) : "";
-            string normPath = normDir.Length == 0
-                ? normFileName
-                : Path.EndsInDirectorySeparator(normDir)
-                    ? string.Concat(normDir, normFileName)
-                    : string.Concat(normDir, "\\", normFileName);
-            fileEntries[fIdx] = new FileEntry(f, fileName, normFileName, normStem, normPath, dirId);
+            rawFiles[fIdx] = f;
+            fileDirIds[fIdx] = dirId;
             idToIdx[f.Id] = fIdx;
             fIdx++;
         }
 
         int dirCount = dirPaths.Count;
         var dirEntries = new DirEntry[dirCount];
+        var dirOffsets = new int[dirCount];
         int totalDirectRefs = 0;
-        for (int d = 0; d < dirCount; d++) totalDirectRefs += dirDirectLists[d].Count;
-        var flatDirectFiles = new int[totalDirectRefs];
-        int offset = 0;
         for (int d = 0; d < dirCount; d++)
+        {
+            dirOffsets[d] = totalDirectRefs;
+            totalDirectRefs += dirDirectLists[d].Count;
+        }
+        var flatDirectFiles = new int[totalDirectRefs];
+        for (int d = 0; d < dirCount; d++)
+        {
+            dirDirectLists[d].CopyTo(flatDirectFiles, dirOffsets[d]);
+        }
+
+        void BuildDirEntry(int d)
         {
             var dPath = dirPaths[d];
-            var list = dirDirectLists[d];
-            list.CopyTo(flatDirectFiles, offset);
             string leaf = Path.GetFileName(dPath);
-            string normDir = NormalizeLowerCached(dPath);
-            string normLeaf = leaf.Length == 0 ? "" : NormalizeLowerCached(leaf);
-            dirEntries[d] = new DirEntry(dPath, normDir, normLeaf, dirMaxMtime[d], offset, list.Count);
-            offset += list.Count;
+            string normDir = dPath.Length == 0 ? "" : SearchText.Normalize(dPath).ToLowerInvariant();
+            string normLeaf = leaf.Length == 0 ? "" : SearchText.Normalize(leaf).ToLowerInvariant();
+            dirEntries[d] = new DirEntry(dPath, normDir, normLeaf, dirMaxMtime[d], dirOffsets[d], dirDirectLists[d].Count);
         }
+        if (dirCount >= 256)
+            Parallel.For(0, dirCount, BuildDirEntry);
+        else
+            for (int d = 0; d < dirCount; d++) BuildDirEntry(d);
 
-        var fnMap = new Dictionary<ulong, List<int>>(Math.Max(64, n));
-        var dirGramMap = new Dictionary<ulong, List<int>>(Math.Max(64, dirCount * 2));
-        var scratchKeys = new HashSet<ulong>();
-
-        for (int i = 0; i < n; i++)
+        void BuildFileEntry(int i)
         {
-            scratchKeys.Clear();
-            ExtractGramKeys(fileEntries[i].NormFileNameLower, scratchKeys);
-            foreach (ulong k in scratchKeys)
-            {
-                if (!fnMap.TryGetValue(k, out var list))
-                    fnMap[k] = list = new List<int>(4);
-                list.Add(i);
-            }
+            var f = rawFiles[i];
+            int dirId = fileDirIds[i];
+            string fileName = Path.GetFileName(f.Path);
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            string normFileName = fileName.Length == 0 ? "" : SearchText.Normalize(fileName).ToLowerInvariant();
+            string normStem = stem.Length == 0 ? "" : SearchText.Normalize(stem).ToLowerInvariant();
+            fileEntries[i] = new FileEntry(f, fileName, normFileName, normStem, dirId);
         }
+        if (n >= 2048)
+            Parallel.For(0, n, BuildFileEntry);
+        else
+            for (int i = 0; i < n; i++) BuildFileEntry(i);
 
-        for (int d = 0; d < dirCount; d++)
+        static Dictionary<ulong, int[]> BuildPostings(int count, Func<int, string> selector)
         {
-            scratchKeys.Clear();
-            ExtractGramKeys(dirEntries[d].NormDirLower, scratchKeys);
-            foreach (ulong k in scratchKeys)
+            if (count == 0) return new Dictionary<ulong, int[]>();
+            if (count < 2048)
             {
-                if (!dirGramMap.TryGetValue(k, out var list))
-                    dirGramMap[k] = list = new List<int>(4);
-                list.Add(d);
+                var map = new Dictionary<ulong, List<int>>(Math.Max(64, count));
+                var keys = new HashSet<ulong>();
+                for (int i = 0; i < count; i++)
+                {
+                    keys.Clear();
+                    ExtractGramKeys(selector(i), keys);
+                    foreach (ulong k in keys)
+                    {
+                        if (!map.TryGetValue(k, out var list))
+                            map[k] = list = new List<int>(4);
+                        list.Add(i);
+                    }
+                }
+                var seqResult = new Dictionary<ulong, int[]>(map.Count);
+                foreach (var kv in map) seqResult[kv.Key] = kv.Value.ToArray();
+                return seqResult;
             }
+
+            int workers = Math.Clamp(Environment.ProcessorCount, 2, 16);
+            int chunk = (count + workers - 1) / workers;
+            var partials = new Dictionary<ulong, List<int>>[workers];
+            Parallel.For(0, workers, w =>
+            {
+                int start = w * chunk;
+                int end = Math.Min(count, start + chunk);
+                if (start >= end) return;
+                var localMap = new Dictionary<ulong, List<int>>(Math.Max(64, (end - start) * 2));
+                var keys = new HashSet<ulong>();
+                for (int i = start; i < end; i++)
+                {
+                    keys.Clear();
+                    ExtractGramKeys(selector(i), keys);
+                    foreach (ulong k in keys)
+                    {
+                        if (!localMap.TryGetValue(k, out var list))
+                            localMap[k] = list = new List<int>(4);
+                        list.Add(i);
+                    }
+                }
+                partials[w] = localMap;
+            });
+
+            var totalCounts = new Dictionary<ulong, int>(Math.Max(64, count));
+            foreach (var p in partials)
+            {
+                if (p is null) continue;
+                foreach (var kv in p)
+                {
+                    ref int total = ref CollectionsMarshal.GetValueRefOrAddDefault(totalCounts, kv.Key, out _);
+                    total += kv.Value.Count;
+                }
+            }
+
+            var merged = new Dictionary<ulong, int[]>(totalCounts.Count);
+            var writeOffsets = new Dictionary<ulong, int>(totalCounts.Count);
+            foreach (var kv in totalCounts)
+            {
+                merged[kv.Key] = new int[kv.Value];
+                writeOffsets[kv.Key] = 0;
+            }
+
+            foreach (var p in partials)
+            {
+                if (p is null) continue;
+                foreach (var kv in p)
+                {
+                    var arr = merged[kv.Key];
+                    ref int pos = ref CollectionsMarshal.GetValueRefOrAddDefault(writeOffsets, kv.Key, out _);
+                    kv.Value.CopyTo(arr, pos);
+                    pos += kv.Value.Count;
+                }
+            }
+            return merged;
         }
 
-        var fnPostings = new Dictionary<ulong, int[]>(fnMap.Count);
-        foreach (var kv in fnMap) fnPostings[kv.Key] = kv.Value.ToArray();
-
-        var dirPostingsFinal = new Dictionary<ulong, int[]>(dirGramMap.Count);
-        foreach (var kv in dirGramMap) dirPostingsFinal[kv.Key] = kv.Value.ToArray();
+        var fnPostings = BuildPostings(n, i => fileEntries[i].NormFileNameLower);
+        var dirPostingsFinal = BuildPostings(dirCount, d => dirEntries[d].NormDirLower);
 
         return new PathSearchIndex(fileEntries, dirEntries, flatDirectFiles, idToIdx, fnPostings, dirPostingsFinal);
     }
@@ -625,7 +681,11 @@ internal sealed class PathSearchIndex
                         break;
                     }
                 }
-                if (anyInName) nameHit = ContainsTermsLower(fe.NormPathLower);
+                if (anyInName)
+                {
+                    string normPath = SearchText.Normalize(fe.File.Path).ToLowerInvariant();
+                    nameHit = ContainsTermsLower(normPath);
+                }
             }
             if (!nameHit) return;
             if (!plan.PathLiteralsMatch(fe.File.Path)) return;

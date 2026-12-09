@@ -422,8 +422,43 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
     /// Processes bridge requests without a click, but only while the user's maintenance grant exists, indexing is not paused
     /// and nothing else is running. Without a grant the loop does nothing, so an agent cannot start indexing on its own.
     /// </summary>
+    private async Task WarmSearchCachesIdleAsync(CancellationToken ct)
+    {
+        if (stopping != 0 || disposed || readOnlyRepositories || !settings.SetUp) return;
+        if (!TryEnterReader(out var lease)) return;
+        using (lease)
+        {
+            var sw = Stopwatch.StartNew();
+            var stores = await GetRepositoriesAsync(ct).ConfigureAwait(false);
+            if (stores.Count == 0 || stores[0] is not SqliteIndexRepository docRepo) return;
+            bool warmed = await docRepo.WarmSearchCachesIfReadyAsync(ct).ConfigureAwait(false);
+            if (warmed)
+            {
+                var profile = await docRepo.GetMetaAsync("profile_id", ct).ConfigureAwait(false);
+                bool warmVec = !string.IsNullOrWhiteSpace(profile) && docRepo.HasWarmVectorsForProfile(profile);
+                AppLog.Info($"Startup search cache warmup completed in {sw.ElapsedMilliseconds} ms (warmVec={warmVec}).");
+            }
+        }
+    }
+
     private void StartMaintenanceLoop()
     {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                int swept = SqliteIndexRepository.SweepOrphanVecBinScratchFiles(IndexDirectory);
+                if (swept > 0) AppLog.Info($"Startup maintenance cleaned {swept} stale .vecbin scratch file(s).");
+                await Task.Delay(TimeSpan.FromSeconds(2), lifetimeStop.Token).ConfigureAwait(false);
+                await WarmSearchCachesIdleAsync(lifetimeStop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Startup search cache warmup skipped.", ex);
+            }
+        });
+
         maintenanceLoop = Task.Run(async () =>
         {
             var nextIdleBackfillRetryUtc = DateTimeOffset.MinValue;
@@ -437,7 +472,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
                         || indexing.State != IndexingControlState.Running) continue;
 
-                    // Idle page reclamation: reclaim unused pages from deleted/reindexed files
+                    // Idle page reclamation and periodic .vecbin.delta compaction
                     if (!indexing.HasWork && DateTimeOffset.UtcNow >= nextIdleVacuumRetryUtc)
                     {
                         try
@@ -456,11 +491,12 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                             {
                                                 if (repo is SqliteIndexRepository sqliteRepo)
                                                 {
-                                                    var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, lifetimeStop.Token).ConfigureAwait(false);
+                                                    var reclaimed = await sqliteRepo.IncrementalVacuumAsync(500, minFreelistPages: 2048, lifetimeStop.Token).ConfigureAwait(false);
                                                     if (reclaimed > 0) AppLog.Info($"Idle maintenance reclaimed {reclaimed} database pages.");
                                                 }
                                             }
-                                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                                            _ = await RunIdleVecBinMaintenanceCoreAsync(repos, lifetimeStop.Token).ConfigureAwait(false);
+                                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(30);
                                         }
                                     }
                                 }
@@ -469,7 +505,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                            nextIdleVacuumRetryUtc = DateTimeOffset.UtcNow.AddMinutes(30);
                         }
                     }
 
@@ -532,6 +568,71 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 AppLog.Error("maintenance loop stopped", error);
             }
         });
+    }
+
+    internal async Task<int> RunIdleVecBinMaintenanceOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+            || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            return 0;
+
+        await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+                || indexing.State != IndexingControlState.Running || indexing.HasWork)
+                return 0;
+
+            using var runLock = AcquireRunLock();
+            if (runLock is null)
+                return 0;
+
+            var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+            return await RunIdleVecBinMaintenanceCoreAsync(repos, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            reconfiguration.Release();
+        }
+    }
+
+    private async Task<int> RunIdleVecBinMaintenanceCoreAsync(IReadOnlyList<IIndexRepository> repos, CancellationToken cancellationToken)
+    {
+        if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+            || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            return 0;
+        if (DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref nextIdleVecBinRefreshAllowedUtcTicks))
+            return 0;
+
+        int refreshed = 0;
+        foreach (var repo in repos)
+        {
+            if (repo is not SqliteIndexRepository sqliteRepo) continue;
+            var reason = await sqliteRepo.InspectVecBinIdleMaintenanceAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (reason == VecBinIdleMaintenanceReason.None) continue;
+
+            if (reason != VecBinIdleMaintenanceReason.DeltaCompaction
+                && (await sqliteRepo.ReadPendingEmbeddingSegmentsAsync(1, 0, cancellationToken).ConfigureAwait(false)).Count > 0)
+            {
+                continue;
+            }
+
+            if (await sqliteRepo.RefreshVecBinAsync(cancellationToken).ConfigureAwait(false))
+            {
+                Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(IdleVecBinRefreshCooldown).UtcTicks);
+                try { _ = await sqliteRepo.WarmSearchCachesIfReadyAsync(cancellationToken).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { AppLog.Warn("Post-refresh .vecbin cache warmup skipped.", ex); }
+                AppLog.Info($"Idle maintenance refreshed .vecbin ({reason}): {sqliteRepo.DatabasePath}.vecbin");
+                refreshed++;
+            }
+            else
+            {
+                Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(FailedVecBinRefreshBackoff).UtcTicks);
+                AppLog.Warn($"Idle .vecbin maintenance skipped ({reason}, locked or concurrent write); deferring.");
+                break;
+            }
+        }
+        return refreshed;
     }
 
     internal async Task<int> TryUpgradeLegacyVecBinsIdleAsync(CancellationToken cancellationToken = default)
@@ -742,11 +843,20 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     try
                     {
                         if (await sqliteRepo.RefreshVecBinAsync(ct).ConfigureAwait(false))
+                        {
+                            Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(IdleVecBinRefreshCooldown).UtcTicks);
                             AppLog.Info($"Vector backfill refreshed .vecbin snapshot at {totalProcessed} vectors.");
+                        }
+                        else
+                        {
+                            Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(FailedVecBinRefreshBackoff).UtcTicks);
+                            AppLog.Warn("Background .vecbin refresh did not swap snapshot (locked or concurrent write); deferring.");
+                        }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
+                        Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(FailedVecBinRefreshBackoff).UtcTicks);
                         AppLog.Warn("Background .vecbin refresh skipped due to transient error.", ex);
                     }
                     vectorsSinceVecBin = 0;
@@ -805,6 +915,9 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     long afterId = 0;
                     Task<IReadOnlyList<PendingEmbeddingSegment>>? prefetchTask = null;
                     bool repoCompletedNormally = false;
+                    bool repoExhausted = false;
+                    vectorsSinceVecBin = 0;
+                    vectorsSinceCheckpoint = 0;
                     try
                     {
                         while (!runToken.IsCancellationRequested)
@@ -825,7 +938,11 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                             {
                                 segments = await repo.ReadPendingEmbeddingSegmentsAsync(queryLimit, afterId, runToken).ConfigureAwait(false);
                             }
-                            if (segments.Count == 0) break;
+                            if (segments.Count == 0)
+                            {
+                                repoExhausted = true;
+                                break;
+                            }
                             // Advance cursor before grouping/length-sorting so keyset pagination never skips or loops.
                             afterId = segments[^1].Id;
                             if (batchesRun == 0)
@@ -994,17 +1111,23 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                             try { await EnqueueFlushAsync(repo, pendingUpdates.Count, waitForCompletion: true, CancellationToken.None).ConfigureAwait(false); }
                             catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing flush failed.", ex); }
                         }
+                        bool isFullBackfillRun = maxSegments == 0;
+                        bool idleRefreshAllowed = DateTimeOffset.UtcNow.UtcTicks >= Interlocked.Read(ref nextIdleVecBinRefreshAllowedUtcTicks);
                         bool needsInitialVecBin = repo is SqliteIndexRepository srCheck
                             && !string.IsNullOrEmpty(srCheck.DatabasePath)
                             && !File.Exists(srCheck.DatabasePath + ".vecbin");
-                        bool missingDeltaForTrailing = repoCompletedNormally && vectorsSinceVecBin > 0
+                        bool missingDeltaForTrailing = vectorsSinceVecBin > 0
+                            && (isFullBackfillRun || (repoExhausted && idleRefreshAllowed))
+                            && repoCompletedNormally
                             && repo is SqliteIndexRepository srDelta
                             && !string.IsNullOrEmpty(srDelta.DatabasePath)
                             && !File.Exists(srDelta.DatabasePath + ".vecbin.delta");
-                        if ((needsInitialVecBin && vectorsSinceVecBin > 0) || missingDeltaForTrailing || (repoCompletedNormally && vectorsSinceVecBin >= 250_000))
+                        if ((needsInitialVecBin && vectorsSinceVecBin > 0 && (isFullBackfillRun || idleRefreshAllowed))
+                            || missingDeltaForTrailing
+                            || (repoCompletedNormally && vectorsSinceVecBin >= 250_000))
                         {
                             try { await TryRefreshVecBinAsync(repo, CancellationToken.None).ConfigureAwait(false); }
-                            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Warn("Backfill trailing .vecbin refresh failed.", ex); }
+                            catch (Exception ex) when (ex is not OperationCanceledException) { AppLog.Warn("Backfill trailing .vecbin refresh failed.", ex); }
                         }
                         if (repo is SqliteIndexRepository srFinal && totalProcessed > 0)
                         {

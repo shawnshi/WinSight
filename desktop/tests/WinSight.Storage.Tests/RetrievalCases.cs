@@ -1141,6 +1141,9 @@ internal static class RetrievalCases
             await mismatchRepo.UpsertFileAsync(new(0, "C:/perf11b_m/bump_epoch.txt", "doc", 100, 1, "done",
                 null, "{\"indexRoot\":\"C:/perf11b_m\"}",
                 [new("chunk", "text", 0, null, "bump vec epoch before deferred", Cosine(0.40))]));
+            // Simulate missing delta file after epoch advance so base .vecbin is stale without a delta chain.
+            if (System.IO.File.Exists(mismatchDb + ".vecbin.delta"))
+                System.IO.File.Delete(mismatchDb + ".vecbin.delta");
             await mismatchRepo.UpsertFileAsync(new(0, "C:/perf11b_m/deferred.txt", "doc", 100, 1, "partial",
                 "1 deferred text embeddings", "{\"indexRoot\":\"C:/perf11b_m\"}",
                 [new("chunk", "none", 0, null, "deferred after vecbin", null)]));

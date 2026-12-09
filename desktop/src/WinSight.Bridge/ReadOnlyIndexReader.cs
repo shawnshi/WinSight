@@ -6,6 +6,7 @@ using Microsoft.Data.Sqlite;
 using WinSight.Core;
 using WinSight.Infrastructure.Configuration;
 using WinSight.Infrastructure.Extraction;
+using WinSight.Infrastructure.Runtime;
 using WinSight.Infrastructure.Search;
 using WinSight.Infrastructure.Storage;
 
@@ -147,7 +148,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
             if (target.Equals(dbCanon, StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-wal", StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-shm", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(Path.GetFileName(target), "maintenance-grant.json", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(Path.GetFileName(target), "maintenance-grant.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFileName(target), McpSearchIpc.EndpointFileName, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -453,7 +455,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 RebuildGeneration: generationId ?? "initial",
                 MonitoredDirectoryCount: monitoredDirectoryCount,
                 Http: httpStatus,
-                State: stateMachine.CurrentState.ToString()
+                State: stateMachine.CurrentState.ToString(),
+                SemanticHostOnline: HostSearchClient.IsEndpointAvailable(dataDirectory, databasePath)
             );
         }, ct);
     }
@@ -471,37 +474,154 @@ public sealed class ReadOnlyIndexReader : IDisposable
     private static string EscapeLike(string value) =>
         value.Replace("^", "^^", StringComparison.Ordinal).Replace("%", "^%", StringComparison.Ordinal).Replace("_", "^_", StringComparison.Ordinal);
 
-    public Task<IReadOnlyList<FileHit>> SearchFilesAsync(
+    public async Task<IReadOnlyList<FileHit>> SearchFilesAsync(
         string query,
         string? mode = null,
         string? root = null,
         int topK = 8,
         CancellationToken ct = default)
     {
-        return Task.Run<IReadOnlyList<FileHit>>(() =>
+        var outcome = await SearchFilesWithMetadataAsync(query, mode, root, topK, ct).ConfigureAwait(false);
+        return outcome.Hits;
+    }
+
+    public async Task<SearchFilesOutcome> SearchFilesWithMetadataAsync(
+        string query,
+        string? mode = null,
+        string? root = null,
+        int topK = 8,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            throw new McpException(McpErrors.ValidationError, "Query cannot be empty or whitespace.");
+        }
+        if (query.Length > 4096)
+        {
+            throw new McpException(McpErrors.ValidationError, $"Query length ({query.Length}) exceeds maximum 4096 characters.");
+        }
+        if (topK < 1 || topK > 20)
+        {
+            throw new McpException(McpErrors.ValidationError, $"topK ({topK}) must be between 1 and 20.");
+        }
+        if (mode != null && mode != "keyword" && mode != "hybrid")
+        {
+            throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'keyword' or 'hybrid'.");
+        }
+
+        var policySettings = EnsureMcpEnabled();
+        string requestedMode = mode ?? "keyword";
+        string? degradedReason = null;
+
+        if (requestedMode == "hybrid")
+        {
+            var attempt = await HostSearchClient.TrySearchHybridAsync(dataDirectory, databasePath, query.Trim(), root, topK, ct).ConfigureAwait(false);
+            if (attempt.Response is { Ok: true, SemanticAvailable: true, Hits: { } hostHits })
+            {
+                var verifiedHits = await Task.Run(() => VerifyAndRegisterHostHits(hostHits, policySettings, root, topK, ct), ct).ConfigureAwait(false);
+                return new SearchFilesOutcome(verifiedHits, requestedMode, ActualMode: "hybrid", SemanticAvailable: true, DegradedReason: null);
+            }
+            degradedReason = attempt.DegradedReason ?? "desktop_host_offline";
+        }
+
+        var lexicalHits = await Task.Run(() => SearchLexicalInternal(policySettings, query, root, topK, ct), ct).ConfigureAwait(false);
+        return new SearchFilesOutcome(lexicalHits, requestedMode, ActualMode: "keyword", SemanticAvailable: false, DegradedReason: degradedReason);
+    }
+
+    private IReadOnlyList<FileHit> VerifyAndRegisterHostHits(
+        IReadOnlyList<McpHostSearchHit> hostHits,
+        AppSettings? policySettings,
+        string? root,
+        int topK,
+        CancellationToken ct)
+    {
+        if (hostHits.Count == 0) return [];
+
+        string? canonRoot = null;
+        if (!string.IsNullOrWhiteSpace(root))
+        {
+            try { canonRoot = PathAuthorization.Canonical(root); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return []; }
+        }
+
+        double maxRawScore = 0;
+        foreach (var h in hostHits)
+        {
+            if (h.Score > maxRawScore) maxRawScore = h.Score;
+        }
+        double divisor = maxRawScore > 1.0 ? maxRawScore : 1.0;
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(comparer);
+        var results = new List<FileHit>(Math.Min(topK, hostHits.Count));
+
+        using var scope = OpenReadOnlyConnectionScope(ct);
+        using var cmd = scope.Connection.CreateCommand();
+        cmd.CommandText = "SELECT mtime, size, kind FROM files WHERE path = $path";
+        var pathParam = cmd.CreateParameter();
+        pathParam.ParameterName = "$path";
+        cmd.Parameters.Add(pathParam);
+
+        foreach (var hit in hostHits)
         {
             ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(hit.Path)) continue;
+            if (!IsPathAuthorized(hit.Path, policySettings)) continue;
 
-            if (string.IsNullOrWhiteSpace(query))
+            if (canonRoot is not null)
             {
-                throw new McpException(McpErrors.ValidationError, "Query cannot be empty or whitespace.");
-            }
-            if (query.Length > 4096)
-            {
-                throw new McpException(McpErrors.ValidationError, $"Query length ({query.Length}) exceeds maximum 4096 characters.");
-            }
-            if (topK < 1 || topK > 20)
-            {
-                throw new McpException(McpErrors.ValidationError, $"topK ({topK}) must be between 1 and 20.");
-            }
-            if (mode != null && mode != "keyword" && mode != "hybrid")
-            {
-                throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'keyword' or 'hybrid'.");
+                string canonHit;
+                try { canonHit = PathAuthorization.Canonical(hit.Path); }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
+                if (!PathAuthorization.Within(canonHit, canonRoot)) continue;
             }
 
-            var policySettings = EnsureMcpEnabled();
-            using var scope = OpenReadOnlyConnectionScope(ct);
-            var connection = scope.Connection;
+            if (!seen.Add(hit.Path)) continue;
+
+            pathParam.Value = hit.Path;
+            using var dbReader = cmd.ExecuteReader();
+            if (!dbReader.Read()) continue;
+
+            double mtime = dbReader.IsDBNull(0) ? 0 : dbReader.GetDouble(0);
+            long size = dbReader.IsDBNull(1) ? 0 : dbReader.GetInt64(1);
+            string dbKind = dbReader.IsDBNull(2) ? (hit.Kind ?? "file") : dbReader.GetString(2);
+
+            string version = FormattableString.Invariant($"{mtime:F6}:{size}");
+            double normalizedScore = Math.Round(Math.Clamp(hit.Score / divisor, 0.0, 1.0), 4);
+            string excerpt = hit.Excerpt ?? string.Empty;
+            if (excerpt.Length > 200) excerpt = excerpt[..200];
+
+            var fileHit = new FileHit(
+                Path: hit.Path,
+                Kind: string.IsNullOrWhiteSpace(hit.Kind) ? dbKind : hit.Kind,
+                Score: normalizedScore,
+                MatchType: string.IsNullOrWhiteSpace(hit.MatchType) ? "hybrid" : hit.MatchType,
+                Excerpt: excerpt,
+                Page: hit.Page,
+                Paragraph: hit.Paragraph,
+                Version: version
+            );
+
+            results.Add(fileHit);
+            registry.Register(fileHit.Path, fileHit.Version, mtime, size);
+            if (results.Count >= topK) break;
+        }
+
+        return results;
+    }
+
+    private IReadOnlyList<FileHit> SearchLexicalInternal(
+        AppSettings? policySettings,
+        string query,
+        string? root,
+        int topK,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var scope = OpenReadOnlyConnectionScope(ct);
+        var connection = scope.Connection;
 
             // Build FTS query using shared normalization so full-width/accented/case inputs match the indexed FTS5 terms.
             string trimmed = query.Trim();
@@ -675,7 +795,6 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 registry.Register(row.Path, row.Hit.Version, row.Mtime, row.Size);
             }
             return results;
-        }, ct);
     }
 
     public async Task<FileContextResult> ReadFileContextAsync(

@@ -36,6 +36,7 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             if (roots.Length == 0) return new SearchResponse([], TimeSpan.Zero, false, "Choose an authorized folder before searching.");
             readerLease = EnterReader();
             clock = System.Diagnostics.Stopwatch.StartNew();
+            SearchService.DiagnosticLog ??= AppLog.Info;
             var stores = await GetRepositoriesAsync(cancellationToken);
             service = new SearchService(stores[codeQuery ? 1 : 0], request.Mode == SearchMode.Keyword ? null : GetEmbeddings(),
                 CreateAuthorizer(codeQuery));

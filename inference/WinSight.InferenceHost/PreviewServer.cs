@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -111,20 +112,89 @@ internal static class PreviewServer
         }
     }
 
+    private sealed class LazyPreviewContext : IDisposable
+    {
+        private readonly object _gate = new();
+        private object? _officeSta;
+        private object? _pdfCache;
+        private Timer? _pdfIdleTimer;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal WarmOfficeStaWorker GetOfficeSta()
+        {
+            if (_officeSta is WarmOfficeStaWorker existing) return existing;
+            lock (_gate)
+            {
+                return (WarmOfficeStaWorker)(_officeSta ??= new WarmOfficeStaWorker());
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal PdfCacheState GetPdfCache()
+        {
+            if (_pdfCache is PdfCacheState existing) return existing;
+            lock (_gate)
+            {
+                if (_pdfCache is not PdfCacheState cache)
+                {
+                    cache = new PdfCacheState();
+                    _pdfCache = cache;
+                    _pdfIdleTimer = new Timer(_ =>
+                    {
+                        if (cache.EntryCount == 0) return;
+                        if (!cache.Gate.Wait(0)) return;
+                        try
+                        {
+                            cache.EvictExpired(Environment.TickCount64, 120_000);
+                        }
+                        finally { cache.Gate.Release(); }
+                    }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+                }
+                return cache;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void DisposePdf()
+        {
+            _pdfIdleTimer?.Dispose();
+            _pdfIdleTimer = null;
+            if (_pdfCache is PdfCacheState cache)
+            {
+                cache.Dispose();
+                _pdfCache = null;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal void ShutdownOfficeIfCreated()
+        {
+            if (_officeSta is not null)
+                ShutdownOfficeCore();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ShutdownOfficeCore()
+        {
+            if (_officeSta is WarmOfficeStaWorker worker)
+            {
+                worker.Shutdown();
+                worker.Dispose();
+                _officeSta = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_pdfIdleTimer is not null || _pdfCache is not null)
+                DisposePdf();
+            ShutdownOfficeIfCreated();
+        }
+    }
+
     internal static int Run()
     {
-        using var officeSta = new WarmOfficeStaWorker();
-        using var pdfCache = new PdfCacheState();
-        using var pdfIdleTimer = new Timer(_ =>
-        {
-            if (pdfCache.EntryCount == 0) return;
-            if (!pdfCache.Gate.Wait(0)) return;
-            try
-            {
-                pdfCache.EvictExpired(Environment.TickCount64, 120_000);
-            }
-            finally { pdfCache.Gate.Release(); }
-        }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        using var ctx = new LazyPreviewContext();
         var rasterGate = new SemaphoreSlim(4, 4);
         var stdoutLock = new object();
         var inflight = new ConcurrentDictionary<long, Task>();
@@ -164,8 +234,7 @@ internal static class PreviewServer
                 if (op == "quit")
                 {
                     try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(3)); } catch { }
-                    officeSta.Shutdown();
-                    pdfCache.Dispose();
+                    ctx.Dispose();
                     Emit(new { id = hasId ? (object)idClone : null, ok = true });
                     return 0;
                 }
@@ -185,11 +254,11 @@ internal static class PreviewServer
                 {
                     object result = op switch
                     {
-                        "render-pdf-page" => await RenderPdfWarmAsync(requestPath, pdfCache).ConfigureAwait(false),
-                        "render-word-page" => await RenderWordWarmAsync(requestPath, officeSta).ConfigureAwait(false),
-                        "render-excel-page" => await RenderExcelWarmAsync(requestPath, officeSta).ConfigureAwait(false),
-                        "render-presentation-page" => await officeSta.RunAsync("ppt", () => RenderPresentationWarm(requestPath)).ConfigureAwait(false),
-                        "render-raster-preview" => await RenderRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false),
+                        "render-pdf-page" => await DispatchPdfWarmAsync(requestPath, ctx).ConfigureAwait(false),
+                        "render-word-page" => await DispatchWordWarmAsync(requestPath, ctx).ConfigureAwait(false),
+                        "render-excel-page" => await DispatchExcelWarmAsync(requestPath, ctx).ConfigureAwait(false),
+                        "render-presentation-page" => await DispatchPresentationWarmAsync(requestPath, ctx).ConfigureAwait(false),
+                        "render-raster-preview" => await DispatchRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false),
                         _ => throw new ArgumentException($"Unknown preview op: {op}")
                     };
                     var payload = JsonSerializer.Serialize(result, CamelJson);
@@ -205,9 +274,29 @@ internal static class PreviewServer
         }
 
         try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(2)); } catch { }
-        officeSta.Shutdown();
+        ctx.ShutdownOfficeIfCreated();
         return 0;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<object> DispatchPdfWarmAsync(string requestPath, LazyPreviewContext ctx)
+        => await RenderPdfWarmAsync(requestPath, ctx.GetPdfCache()).ConfigureAwait(false);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<object> DispatchWordWarmAsync(string requestPath, LazyPreviewContext ctx)
+        => await RenderWordWarmAsync(requestPath, ctx.GetOfficeSta()).ConfigureAwait(false);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<object> DispatchExcelWarmAsync(string requestPath, LazyPreviewContext ctx)
+        => await RenderExcelWarmAsync(requestPath, ctx.GetOfficeSta()).ConfigureAwait(false);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<object> DispatchPresentationWarmAsync(string requestPath, LazyPreviewContext ctx)
+        => await ctx.GetOfficeSta().RunAsync("ppt", () => RenderPresentationWarm(requestPath)).ConfigureAwait(false);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<object> DispatchRasterBoundedAsync(string requestPath, SemaphoreSlim rasterGate)
+        => await RenderRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false);
 
     private static byte[] ReadValidatedRequestBytes(string requestPath)
     {
@@ -938,10 +1027,11 @@ internal static class PreviewServer
                             string path = Path.Combine(output, "page.png");
                             var raw = Path.Combine(output, "raw.png");
                             slide.Call("Export", raw, "PNG", width, height);
-                            var ihdr = new byte[24];
+                            var ihdr = new byte[29];
                             using (var rawPin = NativeMediaCommand.OpenPinnedFilePublic(raw, 32L * 1024 * 1024))
                             {
-                                if (rawPin.Read(ihdr) < 24 || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(16, 4)) != width || BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(20, 4)) != height)
+                                int headerRead = rawPin.ReadAtLeast(ihdr, 29, throwOnEndOfStream: false);
+                                if (headerRead < 29 || !NativeMediaCommand.IsCanonicalPngHeader(ihdr, width, height))
                                 {
                                     rawPin.Dispose();
                                     NativeMediaCommand.CanonicalSlidePublic(raw, path, width, height);

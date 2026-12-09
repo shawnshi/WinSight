@@ -11,6 +11,7 @@
     <Compile Include="../../src/WinSight.App/Services/HotkeyService.cs" Link="Services/HotkeyService.cs" />
     <Compile Include="../../src/WinSight.App/Services/CommandLineParser.cs" Link="Services/CommandLineParser.cs" />
     <Compile Include="../../src/WinSight.App/Services/TrayIconRegistration.cs" Link="Services/TrayIconRegistration.cs" />
+    <Compile Include="../../src/WinSight.App/Services/ThumbnailDiskCache.cs" Link="Services/ThumbnailDiskCache.cs" />
     <Compile Include="../../src/WinSight.App/ViewModels/SettingsViewModel.cs" Link="ViewModels/SettingsViewModel.cs" />
   </ItemGroup>
 </Project>

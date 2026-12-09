@@ -1,5 +1,9 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace WinSight.InferenceHost;
 
@@ -41,7 +45,7 @@ internal static class MediaBicubic
             }
 
             // Pass 1: Horizontal 4-tap Q12 filter into intermediate [srcH, width, 3] buffer.
-            for (int yy = 0; yy < srcH; ++yy)
+            void ComputeHorizRow(int yy)
             {
                 int srcRowBase = yy * srcW;
                 int dstRowBase = yy * rowStride;
@@ -79,13 +83,21 @@ internal static class MediaBicubic
                 }
             }
 
-            // Pass 2: Vertical 4-tap Q12 filter with Vector<int> SIMD across contiguous row elements.
+            if ((long)srcH * width >= 65_536)
+                Parallel.For(0, srcH, ComputeHorizRow);
+            else
+                for (int yy = 0; yy < srcH; ++yy) ComputeHorizRow(yy);
+
+            // Pass 2: Vertical 4-tap Q12 filter with Avx2/Vector<int> SIMD and parallel row dispatch.
             int vecLen = Vector<int>.Count;
             var v2048 = new Vector<int>(2048);
             var vZero = Vector<int>.Zero;
             var v255 = new Vector<int>(255);
+            var avx2048 = Vector256.Create(2048);
+            var permMask = Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7);
+            bool useAvx2 = Avx2.IsSupported;
 
-            for (int y = 0; y < height; ++y)
+            void ComputeVertRow(int y)
             {
                 double sy = y * stepY + 2;
                 int iy = (int)sy - 2;
@@ -107,12 +119,57 @@ internal static class MediaBicubic
                     int o1 = y1 * rowStride;
                     int o2 = y2 * rowStride;
                     int o3 = y3 * rowStride;
+                    int i = 0;
+
+                    if (useAvx2)
+                    {
+                        var aw0 = Vector256.Create(wy0);
+                        var aw1 = Vector256.Create(wy1);
+                        var aw2 = Vector256.Create(wy2);
+                        var aw3 = Vector256.Create(wy3);
+                        ref int hRef = ref MemoryMarshal.GetArrayDataReference(horizBuf);
+                        ref byte rRef = ref MemoryMarshal.GetArrayDataReference(result);
+
+                        for (; i + 32 <= rowStride; i += 32)
+                        {
+                            nuint p0 = (nuint)(o0 + i);
+                            nuint p1 = (nuint)(o1 + i);
+                            nuint p2 = (nuint)(o2 + i);
+                            nuint p3 = (nuint)(o3 + i);
+
+                            var s0 = Avx2.ShiftRightArithmetic(
+                                Vector256.LoadUnsafe(ref hRef, p0) * aw0
+                              + Vector256.LoadUnsafe(ref hRef, p1) * aw1
+                              + Vector256.LoadUnsafe(ref hRef, p2) * aw2
+                              + Vector256.LoadUnsafe(ref hRef, p3) * aw3 + avx2048, 12);
+                            var s1 = Avx2.ShiftRightArithmetic(
+                                Vector256.LoadUnsafe(ref hRef, p0 + 8) * aw0
+                              + Vector256.LoadUnsafe(ref hRef, p1 + 8) * aw1
+                              + Vector256.LoadUnsafe(ref hRef, p2 + 8) * aw2
+                              + Vector256.LoadUnsafe(ref hRef, p3 + 8) * aw3 + avx2048, 12);
+                            var s2 = Avx2.ShiftRightArithmetic(
+                                Vector256.LoadUnsafe(ref hRef, p0 + 16) * aw0
+                              + Vector256.LoadUnsafe(ref hRef, p1 + 16) * aw1
+                              + Vector256.LoadUnsafe(ref hRef, p2 + 16) * aw2
+                              + Vector256.LoadUnsafe(ref hRef, p3 + 16) * aw3 + avx2048, 12);
+                            var s3 = Avx2.ShiftRightArithmetic(
+                                Vector256.LoadUnsafe(ref hRef, p0 + 24) * aw0
+                              + Vector256.LoadUnsafe(ref hRef, p1 + 24) * aw1
+                              + Vector256.LoadUnsafe(ref hRef, p2 + 24) * aw2
+                              + Vector256.LoadUnsafe(ref hRef, p3 + 24) * aw3 + avx2048, 12);
+
+                            var packed01 = Avx2.PackSignedSaturate(s0, s1);
+                            var packed23 = Avx2.PackSignedSaturate(s2, s3);
+                            var packedBytes = Avx2.PackUnsignedSaturate(packed01, packed23);
+                            var linear = Avx2.PermuteVar8x32(packedBytes.AsInt32(), permMask).AsByte();
+                            linear.StoreUnsafe(ref rRef, (nuint)(dstBase + i));
+                        }
+                    }
+
                     var vw0 = new Vector<int>(wy0);
                     var vw1 = new Vector<int>(wy1);
                     var vw2 = new Vector<int>(wy2);
                     var vw3 = new Vector<int>(wy3);
-
-                    int i = 0;
                     for (; i + vecLen <= rowStride; i += vecLen)
                     {
                         var sum = new Vector<int>(horizBuf, o0 + i) * vw0
@@ -144,6 +201,11 @@ internal static class MediaBicubic
                     }
                 }
             }
+
+            if ((long)height * width >= 65_536)
+                Parallel.For(0, height, ComputeVertRow);
+            else
+                for (int y = 0; y < height; ++y) ComputeVertRow(y);
         }
         finally
         {

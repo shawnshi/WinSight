@@ -158,6 +158,30 @@ internal sealed class NativeMediaSuite(string root, string? host)
         await ReparseCasesAsync();
         if (host is null) Note("cli", "NOT RUN: explicit actual inference-host exe was not supplied; integration gate remains pending.");
         else await CliCasesAsync();
+        await Case("png-canonical-ihdr-guard", () =>
+        {
+            static byte[] MakeIhdr(int w, int h, byte depth = 8, byte colorType = 2, byte comp = 0, byte filter = 0, byte interlace = 0)
+            {
+                var buf = new byte[29];
+                byte[] sig = [137, 80, 78, 71, 13, 10, 26, 10];
+                sig.CopyTo(buf, 0);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(8, 4), 13);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(12, 4), 0x49484452);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(buf.AsSpan(16, 4), w);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(buf.AsSpan(20, 4), h);
+                buf[24] = depth; buf[25] = colorType; buf[26] = comp; buf[27] = filter; buf[28] = interlace;
+                return buf;
+            }
+            Check(NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 2), 1600, 900), "8-bit RGB IHDR must be accepted.");
+            Check(NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 6), 1600, 900), "8-bit RGBA IHDR must be accepted.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 3), 1600, 900), "Palette-indexed PNG (colorType=3) must be rejected so CanonicalSlide normalizes it.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 0), 1600, 900), "Grayscale PNG (colorType=0) must be rejected.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 4), 1600, 900), "Grayscale+Alpha PNG (colorType=4) must be rejected.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 16, 2), 1600, 900), "16-bit PNG must be rejected.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1280, 720, 8, 2), 1600, 900), "Dimension mismatch must be rejected.");
+            Check(!NativeMediaCommand.IsCanonicalPngHeader(MakeIhdr(1600, 900, 8, 2)[..28], 1600, 900), "Short buffer (< 29 bytes) must be rejected.");
+            return Task.CompletedTask;
+        });
         await Case("all-original-sources-unchanged", () =>
         {
             foreach (var (path, before) in originals)

@@ -663,6 +663,168 @@ internal static class WsRegressions
                     $"Code file without sourceSha256V1 must verify via size+mtime and load instant text. Notice={csPrev.Notice}");
             }
         });
+
+        await test("P0-IDLE-BACKFILL-NO-VECBIN-REBUILD-STORM", async () =>
+        {
+            string stormDir = Path.Combine(root, "idle-vecbin-storm");
+            string dataDir = Path.Combine(stormDir, "data");
+            string watchDir = Path.Combine(stormDir, "docs");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(watchDir);
+            await new JsonSettingsStore(Path.Combine(dataDir, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [watchDir],
+                SetUp = true,
+                BackgroundIndexingEnabled = false,
+                ProcessorOnly = false
+            });
+
+            string doneDoc = FilePolicy.Normalize(Path.Combine(watchDir, "done.txt"));
+            await File.WriteAllTextAsync(doneDoc, "Baseline vectorized document.");
+            string dbPath = Path.Combine(dataDir, "index", "index.sqlite");
+            string vbPath = dbPath + ".vecbin";
+            static float[] Vec(int axis) { var v = new float[768]; v[axis] = 1f; return v; }
+
+            await using (var seedRepo = new SqliteIndexRepository(dbPath))
+            {
+                await seedRepo.InitializeAsync();
+                await seedRepo.SetMetaAsync("profile_id", "test-backfill-profile");
+                await seedRepo.UpsertFileAsync(new(0, doneDoc, "doc", 32, 1, "done", null, null,
+                    [new("chunk", "text", 1, null, "Baseline vectorized document.", Vec(0))]));
+                Require(await seedRepo.RefreshVecBinAsync(), "Failed to build initial .vecbin for storm test.");
+
+                // Mutate a vector and remove any auto-appended delta so SaveBackfilledVectorsAsync must treat .vecbin as stale.
+                await seedRepo.UpsertFileAsync(new(0, doneDoc, "doc", 32, 2, "done", null, null,
+                    [new("chunk", "text", 1, null, "Baseline vectorized document updated.", Vec(1))]));
+                if (File.Exists(vbPath + ".delta")) File.Delete(vbPath + ".delta");
+
+                for (int i = 0; i < 6; i++)
+                {
+                    string pDoc = FilePolicy.Normalize(Path.Combine(watchDir, $"p_{i}.txt"));
+                    await File.WriteAllTextAsync(pDoc, $"Deferred storm test doc {i}");
+                    await seedRepo.UpsertFileAsync(new(0, pDoc, "doc", 28, 10 + i, "partial", FilePolicy.SemanticUnavailableDetail, null,
+                        [new("chunk", "none", 1, null, $"Deferred storm test doc {i}", null)]));
+                }
+            }
+
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrBefore) && hdrBefore.Count == 1,
+                $"Expected initial .vecbin Count=1, got {hdrBefore.Count}.");
+
+            var simSignals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(IsAcPower: true, IsBatterySaver: false, BatteryPercent: 100),
+                idleTime: () => TimeSpan.FromMinutes(10),
+                memoryStatus: () => new SystemMemoryInfo(AvailablePhysicalBytes: 8UL * 1024 * 1024 * 1024, CommitPercent: 40.0));
+            await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: false) { IsOnAcPower = () => true });
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var stores = (IReadOnlyList<IIndexRepository>)await (Task<IReadOnlyList<IIndexRepository>>)typeof(DesktopBackend)
+                .GetMethod("GetRepositoriesAsync", flags)!.Invoke(backend, [CancellationToken.None])!;
+            // Keep Folders empty on coord so its constructor does not arm a FileSystemWatcher on watchDir and race p_6/p_7 into index_tasks before tick3.
+            var coord = new BackgroundIndexCoordinator(
+                new AppSettings { Folders = [], SetUp = true, BackgroundIndexingEnabled = false, ProcessorOnly = false },
+                (_, _) => Task.CompletedTask,
+                _ => { },
+                repository: stores[0],
+                indexingAllowed: () => false,
+                hostSignals: simSignals);
+            typeof(DesktopBackend).GetField("background", flags)!.SetValue(backend, coord);
+            typeof(DesktopBackend).GetField("embeddings", flags)!.SetValue(backend, new DeterministicTestEmbeddings("test-backfill-profile"));
+
+            // Micro-batch while queue still has pending items must NOT trigger a full .vecbin rebuild or leak counter to codeRepo.
+            int tick1 = await backend.RunIdleBackfillTickAsync(maxSegments: 2);
+            Require(tick1 == 2, $"Expected tick1=2, got {tick1}");
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrAfterTick1)
+                && hdrAfterTick1.Fingerprint == hdrBefore.Fingerprint && hdrAfterTick1.Count == 1,
+                $"Partial micro-batch must not rebuild .vecbin while backlog remains (count={hdrAfterTick1.Count}).");
+            Require((long)typeof(DesktopBackend).GetField("nextIdleVecBinRefreshAllowedUtcTicks", flags)!.GetValue(backend)! == 0,
+                "Partial micro-batch on docRepo must not trigger empty codeRepo .vecbin refresh or set cooldown/backoff.");
+
+            // Exhausting the remaining 4 segments with cooldown clear refreshes .vecbin cleanly once.
+            int tick2 = await backend.RunIdleBackfillTickAsync(maxSegments: 10);
+            Require(tick2 == 4, $"Expected tick2=4, got {tick2}");
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrAfterDrain)
+                && hdrAfterDrain.Count == 7 && hdrAfterDrain.Fingerprint != hdrBefore.Fingerprint,
+                $"Expected queue exhaustion to refresh .vecbin to Count=7, got Count={hdrAfterDrain.Count}.");
+
+            // Subsequent vectors arriving inside the 30-min cooldown (even with vec_epoch mismatch and missing delta) must not trigger another rebuild.
+            await stores[0].UpsertFileAsync(new(0, doneDoc, "doc", 32, 3, "done", null, null,
+                [new("chunk", "text", 1, null, "Baseline vectorized document epoch bump.", Vec(2))]));
+            if (File.Exists(vbPath + ".delta")) File.Delete(vbPath + ".delta");
+            for (int i = 6; i < 8; i++)
+            {
+                string pDoc = FilePolicy.Normalize(Path.Combine(watchDir, $"p_{i}.txt"));
+                await File.WriteAllTextAsync(pDoc, $"Deferred storm test doc {i}");
+                await stores[0].UpsertFileAsync(new(0, pDoc, "doc", 28, 10 + i, "partial", FilePolicy.SemanticUnavailableDetail, null,
+                    [new("chunk", "none", 1, null, $"Deferred storm test doc {i}", null)]));
+            }
+
+            int tick3 = await backend.RunIdleBackfillTickAsync(maxSegments: 10);
+            Require(tick3 == 2, $"Expected tick3=2, got {tick3}");
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrCooldown)
+                && hdrCooldown.Fingerprint == hdrAfterDrain.Fingerprint && hdrCooldown.Count == 7,
+                $"Idle backfill cooldown must suppress repeat .vecbin rebuild within 30m (count={hdrCooldown.Count}).");
+        });
+
+        await test("P1-IDLE-MAINTENANCE-HEALS-STALE-VECBIN-AND-WARMS-CACHE", async () =>
+        {
+            string healDir = Path.Combine(root, "idle-vecbin-heal");
+            string dataDir = Path.Combine(healDir, "data");
+            string watchDir = Path.Combine(healDir, "docs");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(watchDir);
+            await new JsonSettingsStore(Path.Combine(dataDir, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [watchDir],
+                SetUp = true,
+                BackgroundIndexingEnabled = false,
+                ProcessorOnly = false
+            });
+
+            string doc1 = FilePolicy.Normalize(Path.Combine(watchDir, "doc1.txt"));
+            string doc2 = FilePolicy.Normalize(Path.Combine(watchDir, "doc2.txt"));
+            await File.WriteAllTextAsync(doc1, "Idle heal baseline document one.");
+            await File.WriteAllTextAsync(doc2, "Idle heal updated document two.");
+            string dbPath = Path.Combine(dataDir, "index", "index.sqlite");
+            string vbPath = dbPath + ".vecbin";
+            static float[] Vec(int axis) { var v = new float[768]; v[axis] = 1f; return v; }
+
+            await using (var seedRepo = new SqliteIndexRepository(dbPath))
+            {
+                await seedRepo.InitializeAsync();
+                await seedRepo.SetMetaAsync("profile_id", "test-heal-profile");
+                await seedRepo.UpsertFileAsync(new(0, doc1, "doc", 32, 1, "done", null, null,
+                    [new("chunk", "text", 1, null, "Idle heal baseline document one.", Vec(0))]));
+                Require(await seedRepo.RefreshVecBinAsync(), "Initial RefreshVecBinAsync failed.");
+
+                // Simulate stale .vecbin without delta while pending_vec == 0.
+                await seedRepo.UpsertFileAsync(new(0, doc2, "doc", 32, 2, "done", null, null,
+                    [new("chunk", "text", 1, null, "Idle heal updated document two.", Vec(1))]));
+                if (File.Exists(vbPath + ".delta")) File.Delete(vbPath + ".delta");
+            }
+
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var beforeHdr) && beforeHdr.Count == 1,
+                $"Expected stale .vecbin Count=1, got {beforeHdr.Count}.");
+
+            await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: false) { IsOnAcPower = () => true });
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var stores = (IReadOnlyList<IIndexRepository>)await (Task<IReadOnlyList<IIndexRepository>>)typeof(DesktopBackend)
+                .GetMethod("GetRepositoriesAsync", flags)!.Invoke(backend, [CancellationToken.None])!;
+            var docRepo = (SqliteIndexRepository)stores[0];
+
+            int refreshed = await backend.RunIdleVecBinMaintenanceOnceAsync();
+            Require(refreshed == 1, $"Expected RunIdleVecBinMaintenanceOnceAsync() == 1, got {refreshed}.");
+            Require(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var afterHdr)
+                && afterHdr.Count == 2 && afterHdr.Fingerprint != beforeHdr.Fingerprint,
+                $"Expected healed .vecbin Count=2 and updated fingerprint, got Count={afterHdr.Count}.");
+            Require(docRepo.HasWarmVectorsForProfile("test-heal-profile"),
+                "Idle maintenance refresh must warm vector cache immediately for profile.");
+            long cooldownTicks = (long)typeof(DesktopBackend).GetField("nextIdleVecBinRefreshAllowedUtcTicks", flags)!.GetValue(backend)!;
+            Require(cooldownTicks > DateTimeOffset.UtcNow.UtcTicks,
+                "Idle maintenance refresh must arm 30-min cooldown.");
+
+            // Immediate repeat call within cooldown must return 0.
+            int second = await backend.RunIdleVecBinMaintenanceOnceAsync();
+            Require(second == 0, $"Cooldown must suppress immediate repeat idle refresh, got {second}.");
+        });
     }
 
     private sealed class BlockingFirstCallEmbeddings(string profileId) : IEmbeddingService

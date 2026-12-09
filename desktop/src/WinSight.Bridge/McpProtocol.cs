@@ -45,7 +45,10 @@ public sealed record McpCallToolResult(
     [property: JsonPropertyName("hits")] object? Hits = null,
     [property: JsonPropertyName("file")] object? File = null,
     [property: JsonPropertyName("status")] object? Status = null,
-    [property: JsonPropertyName("jobId")] string? JobId = null);
+    [property: JsonPropertyName("jobId")] string? JobId = null,
+    [property: JsonPropertyName("actualMode")] string? ActualMode = null,
+    [property: JsonPropertyName("semanticAvailable")] bool? SemanticAvailable = null,
+    [property: JsonPropertyName("degradedReason")] string? DegradedReason = null);
 
 public sealed record McpToolDefinition(
     [property: JsonPropertyName("name")] string Name,
@@ -86,6 +89,13 @@ public sealed record FileContextResult(
     bool TotalLinesExact = true,
     bool IndexStale = false);
 
+public sealed record SearchFilesOutcome(
+    IReadOnlyList<FileHit> Hits,
+    string RequestedMode,
+    string ActualMode,
+    bool SemanticAvailable,
+    string? DegradedReason = null);
+
 public sealed record IndexStatusResult(
     IReadOnlyList<string> Modalities,
     int FileCount,
@@ -95,4 +105,5 @@ public sealed record IndexStatusResult(
     string RebuildGeneration,
     int MonitoredDirectoryCount,
     string Http,
-    string State);
+    string State,
+    bool SemanticHostOnline = false);

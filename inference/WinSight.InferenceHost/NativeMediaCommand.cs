@@ -340,4 +340,21 @@ internal static partial class NativeMediaCommand
     [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+
+    /// <summary>
+    /// Checks whether the first 29 bytes of a PNG match a canonical 8-bit RGB/RGBA IHDR at expected dimensions.
+    /// Rejects indexed-palette (colorType=3) or grayscale PNGs so PowerPoint exports get normalized before validation.
+    /// </summary>
+    internal static bool IsCanonicalPngHeader(ReadOnlySpan<byte> header, int expectedWidth, int expectedHeight)
+    {
+        if (header.Length < 29) return false;
+        if (header[0] != 137 || header[1] != 80 || header[2] != 78 || header[3] != 71 ||
+            header[4] != 13 || header[5] != 10 || header[6] != 26 || header[7] != 10)
+            return false;
+        if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header.Slice(8, 4)) != 13) return false;
+        if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header.Slice(12, 4)) != 0x49484452) return false;
+        if (System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header.Slice(16, 4)) != expectedWidth) return false;
+        if (System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header.Slice(20, 4)) != expectedHeight) return false;
+        return header[24] == 8 && header[25] is 2 or 6 && header[26] == 0 && header[27] == 0 && header[28] <= 1;
+    }
 }

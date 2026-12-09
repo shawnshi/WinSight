@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -1451,6 +1453,52 @@ await Test("PERF-03 SIMD DotInt8PreQuantized & DotInt8PreQuantized4x match scala
     return Task.CompletedTask;
 });
 
+await Test("PERF-18 AvxVnni SIMD kernels match scalar reference across 768d, 256d, and extreme saturation bounds", () =>
+{
+    Check(!string.IsNullOrWhiteSpace(CompactVectorIndex.ActiveDotKernelName), "ActiveDotKernelName must not be empty.");
+    if (!(AvxVnni.IsSupported && Vector256.IsHardwareAccelerated))
+        return Task.CompletedTask;
+
+    double ScalarDotN(sbyte[] v, float vs, short[] q, float qs, int dim)
+    {
+        long acc = 0;
+        for (int i = 0; i < dim; i++) acc += (long)v[i] * q[i];
+        return acc * ((double)vs * qs);
+    }
+
+    var rng = new Random(20261209);
+    foreach (int dim in new[] { CompactVectorIndex.Dimension, CompactVectorIndex.MrlDimension })
+    {
+        var q = new short[dim];
+        var vecs = new sbyte[4][];
+        var scales = new float[4];
+        for (int i = 0; i < dim; i++)
+            q[i] = i < 16 ? (short)(i % 2 == 0 ? 16384 : -16384) : (short)rng.Next(-16384, 16385);
+        for (int k = 0; k < 4; k++)
+        {
+            vecs[k] = new sbyte[dim];
+            for (int i = 0; i < dim; i++)
+                vecs[k][i] = i < 16 ? (sbyte)(k % 2 == 0 ? 127 : -128) : (sbyte)rng.Next(-128, 128);
+            scales[k] = 0.01f * (k + 1);
+        }
+        float qScale = 0.005f;
+
+        double single = CompactVectorIndex.DotInt8PreQuantizedAvxVnni(vecs[0], scales[0], q, qScale, (nuint)dim);
+        double expected0 = ScalarDotN(vecs[0], scales[0], q, qScale, dim);
+        Check(Math.Abs(single - expected0) < 1e-6, $"AvxVnni 1x dim={dim} mismatch: got={single}, exp={expected0}");
+
+        CompactVectorIndex.DotInt8PreQuantized4xAvxVnni(
+            vecs[0], scales[0], vecs[1], scales[1], vecs[2], scales[2], vecs[3], scales[3],
+            q, qScale, (nuint)dim, out var d0, out var d1, out var d2, out var d3);
+        Check(Math.Abs(d0 - expected0) < 1e-6 &&
+              Math.Abs(d1 - ScalarDotN(vecs[1], scales[1], q, qScale, dim)) < 1e-6 &&
+              Math.Abs(d2 - ScalarDotN(vecs[2], scales[2], q, qScale, dim)) < 1e-6 &&
+              Math.Abs(d3 - ScalarDotN(vecs[3], scales[3], q, qScale, dim)) < 1e-6,
+            $"AvxVnni 4x dim={dim} mismatch vs scalar.");
+    }
+    return Task.CompletedTask;
+});
+
 await Test("PERF-04 Quickselect MedianInPlace matches sorted median on odd/even/duplicate inputs", () =>
 {
     var rng = new Random(99);
@@ -1887,6 +1935,537 @@ await Test("PERF-10 .vecbin v1/v2 streaming upgrade to v3 byte parity, missing e
         }
         Check(!await repo2.TryUpgradeVecBinToV3Async(), "Non-MRL model must stay 768d v2.");
     }
+});
+
+await Test("P0-VACUUM-VECBIN-AND-EARLY-EMBED vacuum keeps warm cache and TrimMemory preserves early-embed readiness", async () =>
+{
+    var dbPath = Db("p0_vac_early");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    const string prof = "synthetic-profile-v1";
+    await repo.SetMetaAsync("profile_id", prof);
+
+    var keep1 = Path.Combine(root, "p0-keep1.txt");
+    var keep2 = Path.Combine(root, "p0-keep2.txt");
+    var doomed = Path.Combine(root, "p0-doomed.txt");
+    await repo.UpsertFileAsync(SampleFile(keep1, "semantic laboratory keep", Unit(0)));
+    await repo.UpsertFileAsync(SampleFile(keep2, "unrelated axis", Unit(1)));
+
+    // Add a multi-segment payload and delete it so PRAGMA freelist_count > 0 for IncrementalVacuumAsync
+    var doomedSegs = Enumerable.Range(1, 20)
+        .Select(i => new IndexSegment("chunk", "text", i, null, new string('x', 400) + " doomed " + i, Unit(2)))
+        .ToArray();
+    await repo.UpsertFileAsync(new IndexedFile(0, doomed, "doc", 8000, 1, "done", null, null, doomedSegs));
+    await repo.DeleteFileAsync(doomed);
+
+    var fake = new FakeEmbedding { Profile = prof, Vector = Unit(0) };
+    var service = new SearchService(repo, fake);
+    var first = await service.SearchAsync(new SearchRequest("laboratory vacuum", Mode: SearchMode.Semantic, Limit: 5));
+    Check(first.Hits.Any(h => h.Path == keep1), "Initial semantic search did not return planted hit.");
+    Check(repo.HasWarmVectorsForProfile(prof), "Expected warm vectors after initial search.");
+    Check(repo.CanStartEarlyEmbedForProfile(prof), "Expected early-embed readiness after initial search.");
+
+    int reclaimed = await repo.IncrementalVacuumAsync(500);
+    Check(reclaimed > 0, $"Expected IncrementalVacuumAsync to reclaim freelist pages, got {reclaimed}.");
+
+    using (var snapAfterVacuum = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, 10, CancellationToken.None))
+    {
+        Check(snapAfterVacuum.Vectors is { Count: 2 }, "Vector snapshot after incremental_vacuum must retain active vectors.");
+    }
+    Check(repo.HasWarmVectorsForProfile(prof), "Expected warm vectors to survive IncrementalVacuumAsync.");
+    Check(repo.CanStartEarlyEmbedForProfile(prof), "Expected early-embed readiness after IncrementalVacuumAsync.");
+
+    repo.TrimMemory();
+    Check(!repo.HasWarmVectorsForProfile(prof), "TrimMemory must release cached vector index.");
+    Check(repo.CanStartEarlyEmbedForProfile(prof), "TrimMemory must preserve lastKnown profile so early-embed overlaps .vecbin reload.");
+
+    var second = await service.SearchAsync(new SearchRequest("laboratory vacuum after trim", Mode: SearchMode.Semantic, Limit: 5));
+    Check(second.Hits.Any(h => h.Path == keep1), "Semantic search after TrimMemory failed to reload .vecbin.");
+});
+
+await Test("P1-HYDRATE-TWO-STEP-FILE-ANCHORS hydrates file_anchors multi-segment hits and legacy _sourceAnchorsV1 fallback", async () =>
+{
+    var dbPath = Db("p1_hydrate_two_step");
+    var f1Path = Path.Combine(root, "hydrate-fa.pdf");
+    var f2Path = Path.Combine(root, "hydrate-legacy.docx");
+    var a1 = new SourceAnchor(new SourceLocation("pdf-page", Page: 3), "body");
+    var a2 = new SourceAnchor(new SourceLocation("pdf-page", Page: 7), "table");
+    var a3 = new SourceAnchor(new SourceLocation("paragraph", Paragraph: 12), "body");
+
+    await using (var setup = new SqliteIndexRepository(dbPath))
+    {
+        await setup.InitializeAsync();
+        await setup.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        await setup.UpsertFileAsync(new IndexedFile(0, f1Path, "pdf", 100, 1, "done", null, null,
+        [
+            new IndexSegment("chunk", "text", 3, null, "multi segment one", Unit(0), a1),
+            new IndexSegment("chunk", "text", 7, null, "multi segment two", Unit(1), a2)
+        ]));
+        await setup.UpsertFileAsync(new IndexedFile(0, f2Path, "doc", 200, 2, "done", null, null,
+        [
+            new IndexSegment("chunk", "text", 12, null, "legacy info anchor", Unit(2), a3)
+        ]));
+    }
+    SqliteConnection.ClearAllPools();
+
+    var segIds = new List<long>();
+    using (var rawDb = Open(dbPath))
+    {
+        using (var cmd = rawDb.CreateCommand())
+        {
+            cmd.CommandText = "SELECT s.id, f.id, fa.anchors_json FROM segments s JOIN files f ON f.id = s.file LEFT JOIN file_anchors fa ON fa.file_id = f.id WHERE s.vec IS NOT NULL ORDER BY s.id";
+            using var r = cmd.ExecuteReader();
+            long legacyFid = -1;
+            string? legacyAnchorsJson = null;
+            while (r.Read())
+            {
+                segIds.Add(r.GetInt64(0));
+                long fid = r.GetInt64(1);
+                if (segIds.Count == 3)
+                {
+                    legacyFid = fid;
+                    legacyAnchorsJson = r.IsDBNull(2) ? null : r.GetString(2);
+                }
+            }
+            r.Close();
+            Check(segIds.Count == 3 && legacyFid > 0 && !string.IsNullOrEmpty(legacyAnchorsJson), "Failed to stage mixed anchor test rows.");
+            using var upd = rawDb.CreateCommand();
+            upd.CommandText = "UPDATE files SET info = $info WHERE id = $fid; DELETE FROM file_anchors WHERE file_id = $fid;";
+            upd.Parameters.AddWithValue("$info", $"{{\"_sourceAnchorsV1\":{legacyAnchorsJson}}}");
+            upd.Parameters.AddWithValue("$fid", legacyFid);
+            upd.ExecuteNonQuery();
+        }
+    }
+
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var headers = (await repo.ReadFileHeadersAsync()).ToDictionary(h => h.Id);
+    var hydrated = await repo.HydrateSemanticHitsAsync(segIds, CancellationToken.None, headers);
+    Check(hydrated.Count == 3, $"Expected 3 hydrated segments, got {hydrated.Count}.");
+    Check(hydrated[segIds[0]].Segment.Source?.Location.Page == 3 && hydrated[segIds[0]].Segment.Source?.Channel == "body", "Missing anchor 1 from file_anchors.");
+    Check(hydrated[segIds[1]].Segment.Source?.Location.Page == 7 && hydrated[segIds[1]].Segment.Source?.Channel == "table", "Missing anchor 2 from same file in file_anchors.");
+    Check(hydrated[segIds[2]].Segment.Source?.Location.Paragraph == 12 && hydrated[segIds[2]].File.Path == f2Path, "Missing legacy _sourceAnchorsV1 fallback anchor.");
+});
+
+await Test("P0-SETMETA-PRESERVES-VEC-EPOCH non-vector metadata and idempotent writes never invalidate vecbin", async () =>
+{
+    var dbPath = Db("p0_setmeta_vecepoch");
+    var vecBinPath = dbPath + ".vecbin";
+    const string prof = "synthetic-profile-v1";
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", prof);
+        await repo.SetMetaAsync("vector_encoding", "int8");
+        await repo.UpsertFileAsync(SampleFile(Path.Combine(root, "meta-vec-1.txt"), "key laboratory vector", Unit(0)));
+        await repo.UpsertFileAsync(SampleFile(Path.Combine(root, "meta-vec-2.txt"), "other topic vector", Unit(1)));
+
+        var service = new SearchService(repo, new FakeEmbedding { Profile = prof, Vector = Unit(0) });
+        var initial = await service.SearchAsync(new SearchRequest("laboratory", Mode: SearchMode.Semantic, Limit: 5));
+        Check(initial.Hits.Count >= 1 && File.Exists(vecBinPath), "Initial semantic search must materialize .vecbin.");
+        Check(repo.HasWarmVectorsForProfile(prof), "Expected warm vectors after initial search.");
+
+        string? epochBefore;
+        using (var raw = Open(dbPath))
+            epochBefore = Scalar(raw, "SELECT value FROM meta WHERE key='vec_epoch'") as string;
+
+        await repo.SetMetaAsync("usn_scope_fingerprint", "fp-1");
+        await repo.SetMetaAsync("usn_scope_fingerprint", "fp-2");
+        await repo.SetMetaAsync("indexing_fingerprint", "idx-v2");
+        await repo.SetMetaAsync("dictionary_fingerprint", "dict-v2");
+        await repo.SetMetaAsync("lexicon_schema", "3");
+        await repo.SetMetaAsync("embedding_info", JsonSerializer.Serialize(FakeEmbedding.Info(prof)));
+        await repo.SetMetaAsync("profile_id", prof);
+        await repo.SetMetaAsync("vector_encoding", "int8");
+
+        string? epochAfter;
+        using (var raw = Open(dbPath))
+            epochAfter = Scalar(raw, "SELECT value FROM meta WHERE key='vec_epoch'") as string;
+
+        Check(epochBefore == epochAfter, $"Non-vector/idempotent SetMetaAsync bumped vec_epoch from {epochBefore} to {epochAfter}.");
+        Check(repo.HasWarmVectorsForProfile(prof), "Non-vector/idempotent SetMetaAsync evicted warm vector cache.");
+
+        await Throws<InvalidOperationException>(() => repo.SetMetaAsync("profile_id", "incompatible-profile-other"));
+        await Throws<InvalidDataException>(() => repo.SetMetaAsync("embedding_info", JsonSerializer.Serialize(FakeEmbedding.Info("incompatible-profile-other"))));
+    }
+
+    var mtimeBefore = File.GetLastWriteTimeUtc(vecBinPath);
+    await Task.Delay(50);
+    await using var reopened = new SqliteIndexRepository(dbPath);
+    await reopened.InitializeAsync();
+    Check(await reopened.WarmSearchCachesIfReadyAsync(), "WarmSearchCachesIfReadyAsync should warm existing .vecbin on reopen.");
+    Check(reopened.HasWarmVectorsForProfile(prof), "Expected warm vectors immediately after WarmSearchCachesIfReadyAsync.");
+    Check(File.GetLastWriteTimeUtc(vecBinPath) == mtimeBefore, "WarmSearchCachesIfReadyAsync unexpectedly rewrote existing .vecbin.");
+});
+
+await Test("P1-PATH-SEARCH-INDEX-PARALLEL-PARITY-AND-WARMUP builds deterministically >2048 files and warms without rewriting vecbin", async () =>
+{
+    var headers = new Dictionary<long, IndexedFile>(3000);
+    for (int i = 0; i < 3000; i++)
+    {
+        long id = i + 1;
+        string p = (i % 3) switch
+        {
+            0 => $@"D:\Corpus\重点实验室\年度评估_{i:D4}\重点实验室方案_{i}.docx",
+            1 => $@"D:\Corpus\临床研究\Project_{i % 25}\AlphaReport_{i}.pdf",
+            _ => $@"D:\Corpus\通用资料\Archive_{i % 40}\notes_{i}.txt"
+        };
+        headers[id] = new IndexedFile(id, p, i % 3 == 1 ? "pdf" : "doc", 1024 + i, 1700000000.0 + i, "done", null, null, []);
+    }
+
+    var psi = PathSearchIndex.Build(headers);
+    Check(psi.FileCount == 3000, $"Expected 3000 indexed files, got {psi.FileCount}.");
+
+    var docQueryPlan = new DocumentSearchQuery("重点实验室", null);
+    var terms = SearchText.Terms(docQueryPlan.Text);
+    var fnMatches = new List<(IndexedFile File, string Name, int Tier, int Length)>();
+    var folderMatches = new List<(IndexedFile File, int Tier, int DirLength)>();
+    psi.QueryFilenamesAndFolders(headers, isFullScope: true, terms, SearchText.Normalize(docQueryPlan.Text), docQueryPlan, fnMatches, folderMatches, CancellationToken.None);
+    var indexedDirs = psi.QueryFolders(headers, isFullScope: true, terms, SearchText.Normalize(docQueryPlan.Text), docQueryPlan, null, null, CancellationToken.None);
+
+    Check(fnMatches.Count == 1000 && fnMatches.All(m => m.File.Path.Contains("重点实验室方案", StringComparison.Ordinal)),
+        $"Unexpected filename match count {fnMatches.Count} across parallel partitions.");
+    Check(folderMatches.Count == 1000, $"Expected 1000 CJK folder file matches, got {folderMatches.Count}.");
+    Check(indexedDirs.Any(d => d.Dir.EndsWith("重点实验室", StringComparison.Ordinal)) && indexedDirs.Count >= 1001,
+        $"Expected parent and 1000 nested matching dirs, got {indexedDirs.Count}.");
+
+    var scopedPdf = psi.FilterScope(headers, allAuthorized: true, "pdf", @"D:\Corpus\临床研究");
+    Check(scopedPdf.Count == 1000 && scopedPdf.Values.All(f => f.Kind == "pdf"),
+        $"FilterScope parity failed: count={scopedPdf.Count}.");
+
+    // Verify WarmSearchCachesIfReadyAsync populates headerCache without creating .vecbin when absent
+    var warmDb = Db("p1_warmup_headers_only");
+    await using var warmRepo = new SqliteIndexRepository(warmDb);
+    await warmRepo.InitializeAsync();
+    await warmRepo.UpsertFileAsync(SampleFile(Path.Combine(root, "重点实验室_warmup.txt"), "plain keyword content without vector"));
+    Check(await warmRepo.WarmSearchCachesIfReadyAsync(), "WarmSearchCachesIfReadyAsync should succeed for keyword-only corpus.");
+    Check(!File.Exists(warmDb + ".vecbin"), "WarmSearchCachesIfReadyAsync must never synthesize a new .vecbin.");
+});
+
+await Test("P0-REFRESH-VECBIN-EVICTS-ACTIVE-MMAP-AND-NEVER-LIES", async () =>
+{
+    var dbPath = Db("p0_refresh_vecbin_evicts_mmap");
+    var vbPath = dbPath + ".vecbin";
+    var deltaPath = vbPath + ".delta";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.UpsertFileAsync(SampleFile("C:/p0vec/doc_0.txt", "alpha base document", Unit(0)));
+    await repo.UpsertFileAsync(SampleFile("C:/p0vec/doc_1.txt", "beta base document", Unit(1)));
+
+    Check(await repo.RefreshVecBinAsync(forceStreaming: false), "Initial RefreshVecBinAsync must succeed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdr1) && hdr1.Count == 2,
+        $"Expected initial .vecbin Count=2, got {hdr1.Count}.");
+
+    // Append a backfilled vector via .vecbin.delta so WarmSearchCachesIfReadyAsync pins an active mmap handle on .vecbin.
+    await repo.UpsertFileAsync(new(0, "C:/p0vec/doc_2.txt", "doc", 10, 1, "partial",
+        WinSight.Infrastructure.Extraction.FilePolicy.DeferredBackfillOnlyDetail, null,
+        [new("chunk", "none", 1, null, "gamma backfilled document", null)]));
+    var pending = await repo.ReadPendingEmbeddingSegmentsAsync(10, 0, CancellationToken.None);
+    Check(pending.Count == 1, "Expected 1 pending segment for delta append.");
+    Check(await repo.SaveBackfilledVectorsAsync([new(pending[0].Id, pending[0].FileId, Unit(2))], CancellationToken.None) == 1,
+        "Expected SaveBackfilledVectorsAsync to append 1 vector.");
+    Check(File.Exists(deltaPath), "Expected .vecbin.delta to exist before warmup.");
+
+    Check(await repo.WarmSearchCachesIfReadyAsync(), "WarmSearchCachesIfReadyAsync must pin active mmap handle in vectorCache.");
+
+    // P0-1: RefreshVecBinAsync(forceStreaming: true) must evict the in-process active mmap handle,
+    // swap .vecbin cleanly, clear .vecbin.delta, and return true with updated header count.
+    Check(await repo.RefreshVecBinAsync(forceStreaming: true),
+        "RefreshVecBinAsync(forceStreaming: true) must evict active in-process mmap handle and succeed.");
+    Check(!File.Exists(deltaPath), "RefreshVecBinAsync must remove stale .vecbin.delta after swapping.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdr2) && hdr2.Count == 3 && hdr2.Fingerprint != hdr1.Fingerprint,
+        $"Expected refreshed .vecbin Count=3 and updated fingerprint, got Count={hdr2.Count}.");
+
+    using (var snap = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 5, CancellationToken.None))
+    {
+        Check(snap.Vectors is not null && snap.Vectors.HasMmapBacking && snap.Vectors.Count == 3,
+            $"Expected post-refresh snapshot with HasMmapBacking=true and Count=3, got Count={snap.Vectors?.Count}.");
+    }
+
+    // Add one more vector so vec_epoch advances and .vecbin becomes stale; keep vectorCache warm again,
+    // then hold an external OS mmap lock on .vecbin to verify failure returns false cleanly with zero temp residue.
+    await repo.UpsertFileAsync(SampleFile("C:/p0vec/doc_3.txt", "delta locked document", Unit(3)));
+    var dir = Path.GetDirectoryName(vbPath)!;
+    using (var extFs = new FileStream(vbPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+    using (var extMmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+        extFs, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true))
+    using (var extView = extMmf.CreateViewAccessor(0, 64, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
+    {
+        _ = extView.ReadByte(0);
+        bool lockedResult = await repo.RefreshVecBinAsync(forceStreaming: true);
+        Check(!lockedResult, "RefreshVecBinAsync must return false (never lie true) when an external mmap handle locks .vecbin.");
+    }
+
+    Check(!Directory.EnumerateFiles(dir, "*.tmp.*").Any(),
+        "Failed RefreshVecBinAsync must clean up all .tmp.* staging files.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrLocked) && hdrLocked.Count == 3,
+        "External lock failure must preserve intact prior .vecbin.");
+
+    // Once external lock is released, RefreshVecBinAsync succeeds and advances Count to 4.
+    Check(await repo.RefreshVecBinAsync(forceStreaming: true),
+        "RefreshVecBinAsync must recover and swap once external mmap lock is released.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdr3) && hdr3.Count == 4,
+        $"Expected Count=4 after lock release, got Count={hdr3.Count}.");
+});
+
+await Test("P1A-FILE-UPSERT-DELETE-APPENDS-VECBIN-DELTA", async () =>
+{
+    var dbPath = Db("p1a_auto_delta");
+    var vbPath = dbPath + ".vecbin";
+    var deltaPath = vbPath + ".delta";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_keep.txt", "keep document", Unit(0)));
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_replace.txt", "old replace document", Unit(1)));
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_delete.txt", "delete document", Unit(2)));
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_dup.txt", "ack delete document", Unit(3)));
+
+    Check(await repo.RefreshVecBinAsync(), "Initial RefreshVecBinAsync failed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var baseHdr) && baseHdr.Count == 4,
+        $"Expected base .vecbin Count=4, got {baseHdr.Count}.");
+    Check(!File.Exists(deltaPath), ".vecbin.delta should not exist right after RefreshVecBinAsync.");
+
+    // 1. New file upsert appends to .vecbin.delta without rewriting base .vecbin.
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_new.txt", "brand new document", Unit(4)));
+    Check(File.Exists(deltaPath), "UpsertFileAsync must auto-append .vecbin.delta.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var hdrStill4) && hdrStill4.Count == 4,
+        "UpsertFileAsync must preserve base .vecbin instead of rewriting it.");
+    Check(CompactVectorIndex.TryInspectVecBinChain(vbPath, "synthetic-profile-v1", out _, out var fp1, out int ops1)
+        && fp1.Contains(":5:", StringComparison.Ordinal) && ops1 == 1,
+        $"Expected delta chain count=5, ops=1, got fp={fp1}, ops={ops1}.");
+
+    // 2. Overwriting existing file replaces old vector via deletedFileIds + upsert in .vecbin.delta.
+    await repo.UpsertFileAsync(SampleFile("C:/p1a/doc_replace.txt", "updated replacement content", Unit(5)));
+    Check(CompactVectorIndex.TryInspectVecBinChain(vbPath, "synthetic-profile-v1", out _, out var fp2, out int ops2)
+        && fp2.Contains(":5:", StringComparison.Ordinal) && ops2 == 3,
+        $"Replacing file must keep net count=5 and ops=3 (1 delete + 1 upsert on top of initial 1), got fp={fp2}, ops={ops2}.");
+
+    // 3. DeleteFileAsync removes old file's vectors from delta chain.
+    await repo.DeleteFileAsync("C:/p1a/doc_delete.txt");
+    Check(CompactVectorIndex.TryInspectVecBinChain(vbPath, "synthetic-profile-v1", out _, out var fp3, out _)
+        && fp3.Contains(":4:", StringComparison.Ordinal),
+        $"Deleting file must drop net count to 4, got fp={fp3}.");
+
+    // 4. AckTaskWithUpsertAsync & AckTaskWithDeleteAsync keep .vecbin.delta synchronized.
+    await repo.EnqueueIndexTaskAsync(new IndexTask("C:/p1a/doc_ack.txt", "C:/p1a", false, "doc", null, "Pending", 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null));
+    await repo.EnqueueIndexTaskAsync(new IndexTask("C:/p1a/doc_dup.txt", "C:/p1a", false, "doc", null, "Pending", 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null));
+    await repo.AckTaskWithUpsertAsync(SampleFile("C:/p1a/doc_ack.txt", "ack upserted doc", Unit(6)), "C:/p1a/doc_ack.txt");
+    await repo.AckTaskWithDeleteAsync("C:/p1a/doc_dup.txt", "C:/p1a/doc_dup.txt");
+    Check(!repo.NeedsVecBinDeltaCompaction(), "Tiny delta must not trigger default 24 MiB / 32k ops compaction.");
+    Check(repo.NeedsVecBinDeltaCompaction(maxDeltaBytes: 1L, maxDeltaOps: 1), "Small threshold override must report NeedsVecBinDeltaCompaction=true.");
+
+    // Cold ReadOnly repository must mmap base .vecbin + replay .vecbin.delta accurately with zero SQLite rebuild!
+    await using (var ro = new SqliteIndexRepository(dbPath, readOnly: true))
+    {
+        await ro.InitializeAsync();
+        using var snap = await ro.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+        Check(snap.Vectors is not null && snap.Vectors.HasMmapBacking, "Cold ReadOnly repo must mmap base .vecbin + .vecbin.delta.");
+
+        var svc = new SearchService(ro, new FakeEmbedding { Vector = Unit(5) });
+        var repHits = await svc.SearchAsync(new SearchRequest("replacement", Mode: SearchMode.Semantic, Limit: 5));
+        Check(repHits.Hits.Count >= 1 && repHits.Hits[0].Path == "C:/p1a/doc_replace.txt",
+            $"Expected doc_replace.txt ranked #1 for Unit(5), got {(repHits.Hits.Count > 0 ? repHits.Hits[0].Path : "none")}.");
+
+        var delSvc = new SearchService(ro, new FakeEmbedding { Vector = Unit(2) });
+        var delHits = await delSvc.SearchAsync(new SearchRequest("deleted", Mode: SearchMode.Semantic, Limit: 5));
+        Check(!delHits.Hits.Any(h => h.Path == "C:/p1a/doc_delete.txt" || h.Path == "C:/p1a/doc_dup.txt"),
+            "Deleted files must not appear in semantic hits loaded from .vecbin + .vecbin.delta.");
+
+        var ackSvc = new SearchService(ro, new FakeEmbedding { Vector = Unit(6) });
+        var ackHits = await ackSvc.SearchAsync(new SearchRequest("ack", Mode: SearchMode.Semantic, Limit: 5));
+        Check(ackHits.Hits.Count >= 1 && ackHits.Hits[0].Path == "C:/p1a/doc_ack.txt",
+            $"Expected doc_ack.txt ranked #1 for Unit(6), got {(ackHits.Hits.Count > 0 ? ackHits.Hits[0].Path : "none")}.");
+    }
+});
+
+await Test("P1B-VECBIN-V4-COMPACT-IVF-AND-CSR-FILE-INDEX", async () =>
+{
+    var dbPath = Db("p1b_vecbin_v4");
+    var vbPath = dbPath + ".vecbin";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+
+    await repo.UpsertFileAsync(new(0, "C:/p1b/scopeA/f1.txt", "doc", 10, 1, "done", null, null,
+        [new("chunk", "text", 1, 1, "scopeA first seg", Unit(0)), new("chunk", "text", 2, 2, "scopeA second seg", Unit(1))]));
+    await repo.UpsertFileAsync(new(0, "C:/p1b/scopeA/f2.txt", "doc", 10, 2, "done", null, null,
+        [new("chunk", "text", 1, 1, "scopeA second doc", Unit(2))]));
+    await repo.UpsertFileAsync(new(0, "C:/p1b/scopeB/f3.txt", "doc", 10, 3, "done", null, null,
+        [new("chunk", "text", 1, 1, "scopeB outside scope", Unit(0))]));
+
+    // 1. Streaming writer v4 + cold CSR file index verification
+    Check(await repo.RefreshVecBinAsync(forceStreaming: true, forceV4: true), "Streaming RefreshVecBinAsync(forceV4: true) must succeed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var v4StreamHdr)
+        && v4StreamHdr.Version == CompactVectorIndex.VecBinVersionV4 && v4StreamHdr.Count == 4,
+        $"Expected v4 header with Count=4, got ver={v4StreamHdr.Version}, count={v4StreamHdr.Count}.");
+
+    await using (var ro = new SqliteIndexRepository(dbPath, readOnly: true))
+    {
+        await ro.InitializeAsync();
+        using var snap = await ro.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+        Check(snap.Vectors is not null && snap.Vectors.HasMmapBacking && snap.Vectors.HasMmapFileIndex,
+            "v4 .vecbin must load with HasMmapBacking=true and HasMmapFileIndex=true.");
+        var f1 = await ro.GetFileAsync("C:/p1b/scopeA/f1.txt");
+        Check(f1 is not null && snap.Vectors!.GetMmapFileSlots(f1.Id).Length == 2,
+            $"Expected 2 CSR slots for f1.txt, got {snap.Vectors?.GetMmapFileSlots(f1?.Id ?? -1).Length}.");
+        Check(snap.Vectors!.GetMmapFileSlots(999999999L).Length == 0, "Unknown fileId must return empty CSR span.");
+
+        var svc = new SearchService(ro, new FakeEmbedding { Vector = Unit(0) });
+        var scoped = await svc.SearchAsync(new SearchRequest("topic", Root: "C:/p1b/scopeA", Mode: SearchMode.Semantic, Limit: 5));
+        Check(scoped.Hits.Count >= 1 && scoped.Hits[0].Path == "C:/p1b/scopeA/f1.txt" && scoped.Hits.All(h => h.Path.StartsWith("C:/p1b/scopeA", StringComparison.OrdinalIgnoreCase)),
+            $"CSR-backed filtered scan must return scopeA hits only and rank f1.txt #1, got {(scoped.Hits.Count > 0 ? scoped.Hits[0].Path : "none")}.");
+    }
+
+    // 2. Non-streaming (TryStageVecBin) v4 path + compact IVF omission of redundant binaryOffset + zero scratch leak
+    var ivfPath = Path.Combine(Path.GetDirectoryName(vbPath)!, "p1b_compact_ivf.vecbin");
+    var fMap = new Dictionary<long, IndexedFile>();
+    var compactIdx = new CompactVectorIndex(fMap);
+    byte ch = compactIdx.InternChannel("text");
+    for (int i = 0; i < 256; i++)
+    {
+        long fid = 1000L + (i / 2);
+        if (!fMap.ContainsKey(fid))
+        {
+            var header = new IndexedFile(fid, $"C:/p1b_ivf/doc_{fid}.txt", "doc", 10, 1, "done", null, null, []);
+            fMap[fid] = header;
+            compactIdx.UpsertHeader(header);
+        }
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        q[i % 16] = 127;
+        compactIdx.Add(2000L + i, fid, (ulong)i, ch, q, 1f / 127f);
+    }
+    Check(CompactVectorIndex.TrySaveVecBin(ivfPath, compactIdx, "int8:1:256:2255:543872", "synthetic-profile-v1", storedDim: CompactVectorIndex.MrlDimension, forceV4: true, ivfThreshold: 128),
+        "v4 compact IVF TrySaveVecBin must succeed.");
+    using (var fs = new FileStream(ivfPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+    using (var br = new BinaryReader(fs))
+    {
+        _ = br.ReadUInt32();
+        int ver = br.ReadInt32();
+        int dim = br.ReadInt32();
+        int cnt = br.ReadInt32();
+        int chCnt = br.ReadInt32();
+        _ = br.ReadInt64(); // metaOffset
+        _ = br.ReadInt64(); // vectorsOffset
+        int plen = br.ReadInt32(); _ = br.ReadBytes(plen);
+        int flen = br.ReadInt32(); _ = br.ReadBytes(flen);
+        for (int c = 0; c < chCnt; c++) { int cl = br.ReadInt32(); _ = br.ReadBytes(cl); }
+        long binOff = br.ReadInt64();
+        long ivfOff = br.ReadInt64();
+        int ivfClusters = br.ReadInt32();
+        long fiOff = br.ReadInt64();
+        int fiCnt = br.ReadInt32();
+        Check(ver == CompactVectorIndex.VecBinVersionV4 && dim == CompactVectorIndex.MrlDimension && cnt == 256
+            && binOff == 0 && ivfOff > 0 && ivfClusters >= 8 && fiOff > ivfOff && fiCnt == 128,
+            $"v4 compact IVF header invariant failed: ver={ver}, dim={dim}, cnt={cnt}, binOff={binOff}, ivfClusters={ivfClusters}, fiCnt={fiCnt}.");
+    }
+    Check(CompactVectorIndex.TryLoadVecBin(ivfPath, fMap, "int8:1:256:2255:543872", "synthetic-profile-v1", out var loadedIvf)
+        && loadedIvf is not null && loadedIvf.HasIvf && loadedIvf.HasBinaryBacking && loadedIvf.HasMmapFileIndex,
+        "v4 compact IVF file must load with HasIvf=true, HasBinaryBacking=true, and HasMmapFileIndex=true.");
+    var ivfHits = SearchService.SemanticCompact(loadedIvf!, fMap, Unit(0), 5, CancellationToken.None);
+    Check(ivfHits.Count > 0 && ivfHits[0].Winners.Count > 0 && loadedIvf!.GetMmapFileSlots(ivfHits[0].Winners[0].FileId).Length == 2,
+        "v4 compact IVF SemanticCompact must recall hits using ivfClusterBinOffset without binaryOffset.");
+    loadedIvf?.ReleaseMmap();
+
+    // Streaming writer compact IVF path + binscratch cleanup check
+    var streamIvfPath = Path.Combine(Path.GetDirectoryName(vbPath)!, "p1b_stream_ivf.vecbin");
+    Check(CompactVectorIndex.StreamingVecBinWriter.TryCreate(streamIvfPath, 256, CompactVectorIndex.Dimension, "int8:1:256:2255:543872", "synthetic-profile-v1", out var sw, forceV4: true, ivfThreshold: 128) && sw is not null,
+        "StreamingVecBinWriter.TryCreate(v4+IVF) failed.");
+    using (sw!)
+    {
+        var writer = sw!;
+        byte sCh = writer.InternChannel("text");
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        for (int i = 0; i < 256; i++)
+        {
+            Array.Clear(q);
+            q[i % 16] = 127;
+            writer.Add(2000L + i, 1000L + (i / 2), (ulong)i, sCh, q, 1f / 127f);
+        }
+        Check(writer.TryFinalizeAndCommit(CancellationToken.None), "StreamingVecBinWriter v4+IVF commit failed.");
+    }
+    Check(!Directory.EnumerateFiles(Path.GetDirectoryName(streamIvfPath)!, "*.binscratch").Any(),
+        "StreamingVecBinWriter must delete temporary .binscratch files after commit.");
+    Check(CompactVectorIndex.TryLoadVecBin(streamIvfPath, fMap, "int8:1:256:2255:543872", "synthetic-profile-v1", out var loadedStreamIvf)
+        && loadedStreamIvf is not null && loadedStreamIvf.HasIvf && loadedStreamIvf.HasBinaryBacking && loadedStreamIvf.HasMmapFileIndex,
+        "Streaming v4 compact IVF file must load cleanly.");
+    var streamIvfHits = SearchService.SemanticCompact(loadedStreamIvf!, fMap, Unit(0), 5, CancellationToken.None);
+    Check(streamIvfHits.Count > 0 && streamIvfHits[0].Winners.Count > 0 && loadedStreamIvf!.GetMmapFileSlots(streamIvfHits[0].Winners[0].FileId).Length == 2,
+        "Streaming v4 compact IVF SemanticCompact must recall hits accurately.");
+    loadedStreamIvf?.ReleaseMmap();
+
+    // 3. Delta overlay (CSR tombstone + new file) on top of v4 base .vecbin
+    await repo.DeleteFileAsync("C:/p1b/scopeA/f2.txt");
+    await repo.UpsertFileAsync(SampleFile("C:/p1b/scopeA/f4.txt", "scopeA added after v4", Unit(7)));
+    await using (var roDelta = new SqliteIndexRepository(dbPath, readOnly: true))
+    {
+        await roDelta.InitializeAsync();
+        var svc7 = new SearchService(roDelta, new FakeEmbedding { Vector = Unit(7) });
+        var hits = await svc7.SearchAsync(new SearchRequest("added", Root: "C:/p1b/scopeA", Mode: SearchMode.Semantic, Limit: 5));
+        Check(hits.Hits.Count >= 1 && hits.Hits[0].Path == "C:/p1b/scopeA/f4.txt" && !hits.Hits.Any(h => h.Path == "C:/p1b/scopeA/f2.txt"),
+            $"v4+delta scoped search must rank f4.txt #1 and exclude deleted f2.txt, got {(hits.Hits.Count > 0 ? hits.Hits[0].Path : "none")}.");
+    }
+});
+
+await Test("P1-VECBIN-IDLE-MAINTENANCE-AND-ORPHAN-SWEEP", async () =>
+{
+    var dbPath = Db("p1_idle_maint_sweep");
+    var vbPath = dbPath + ".vecbin";
+    var dir = Path.GetDirectoryName(dbPath)!;
+
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.None,
+        "Empty DB must return VecBinIdleMaintenanceReason.None.");
+
+    await repo.UpsertFileAsync(SampleFile("C:/p1m/a.txt", "first idle maint doc", Unit(0)));
+    await repo.UpsertFileAsync(SampleFile("C:/p1m/b.txt", "second idle maint doc", Unit(1)));
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.StaleOrMissing,
+        "DB with vectors and missing .vecbin must return StaleOrMissing.");
+
+    Check(await repo.RefreshVecBinAsync(), "Initial RefreshVecBinAsync failed.");
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.None,
+        "Synced DB + .vecbin must return None.");
+
+    // Epoch bump + deleting .delta triggers StaleOrMissing.
+    await repo.UpsertFileAsync(SampleFile("C:/p1m/b.txt", "updated second idle maint doc", Unit(2)));
+    Check(await repo.InspectVecBinIdleMaintenanceAsync(maxDeltaBytes: 1L, maxDeltaOps: 1) == VecBinIdleMaintenanceReason.DeltaCompaction,
+        "Small threshold override with live delta must return DeltaCompaction.");
+    if (File.Exists(vbPath + ".delta")) File.Delete(vbPath + ".delta");
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.StaleOrMissing,
+        "Stale .vecbin without delta must return StaleOrMissing.");
+
+    Check(await repo.RefreshVecBinAsync(), "Recovery RefreshVecBinAsync failed.");
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.None,
+        "Recovered DB + .vecbin must return None.");
+
+    File.Delete(vbPath);
+    Check(await repo.InspectVecBinIdleMaintenanceAsync() == VecBinIdleMaintenanceReason.StaleOrMissing,
+        "Deleted .vecbin with DB vectors must return StaleOrMissing.");
+    Check(await repo.RefreshVecBinAsync(), "Rebuild RefreshVecBinAsync failed.");
+
+    // SweepOrphanVecBinScratchFiles removes only stale (>minAge) *.vecbin.tmp.* files.
+    string staleTmp = vbPath + ".tmp.old1";
+    string staleScratch = staleTmp + ".binscratch";
+    string freshTmp = vbPath + ".tmp.fresh1";
+    await File.WriteAllTextAsync(staleTmp, "stale");
+    await File.WriteAllTextAsync(staleScratch, "stale scratch");
+    await File.WriteAllTextAsync(freshTmp, "fresh");
+    DateTime staleUtc = DateTime.UtcNow.AddHours(-2);
+    File.SetLastWriteTimeUtc(staleTmp, staleUtc);
+    File.SetLastWriteTimeUtc(staleScratch, staleUtc);
+
+    int swept = SqliteIndexRepository.SweepOrphanVecBinScratchFiles(dir, TimeSpan.FromHours(1));
+    Check(swept == 2, $"Expected 2 stale scratch files deleted, got {swept}.");
+    Check(!File.Exists(staleTmp) && !File.Exists(staleScratch), "Stale .vecbin.tmp.* files must be deleted.");
+    Check(File.Exists(freshTmp) && File.Exists(vbPath), "Fresh staging file and active .vecbin must remain intact.");
 });
 
 await InvariantRegressionCases.RunAsync(root, Test);

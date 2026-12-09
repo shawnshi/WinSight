@@ -1028,6 +1028,82 @@ try
         }
     });
 
+    await Test("PERF-ADLER32-AVX2-PARITY", () =>
+    {
+        static void ScalarAdler32(ReadOnlySpan<byte> data, ref uint a, ref uint b, ref int nmaxRemaining)
+        {
+            foreach (byte d in data)
+            {
+                a += d;
+                b += a;
+                if (--nmaxRemaining == 0)
+                {
+                    a %= 65521;
+                    b %= 65521;
+                    nmaxRemaining = 5552;
+                }
+            }
+        }
+        var rng = new Random(42);
+        int[] lengths = [0, 1, 7, 8, 31, 32, 33, 63, 64, 5551, 5552, 5553, 65536];
+        foreach (int len in lengths)
+        {
+            var buf = new byte[len];
+            rng.NextBytes(buf);
+            uint sa = 1, sb = 0, va = 1, vb = 0;
+            int sn = 5552, vn = 5552;
+            ScalarAdler32(buf, ref sa, ref sb, ref sn);
+            WinSight.Infrastructure.Media.NativeMediaPng.UpdateAdler32(buf, ref va, ref vb, ref vn);
+            sa %= 65521; sb %= 65521; va %= 65521; vb %= 65521;
+            Check(sa == va && sb == vb && sn == vn, $"Adler32 single-call mismatch at len={len}: scalar=({sa},{sb},{sn}) vs simd=({va},{vb},{vn}).");
+
+            // Also test chunked streaming across NMAX boundaries
+            if (len >= 128)
+            {
+                uint ca = 1, cb = 0;
+                int cn = 5552;
+                int pos = 0;
+                while (pos < len)
+                {
+                    int take = Math.Min(len - pos, 137);
+                    WinSight.Infrastructure.Media.NativeMediaPng.UpdateAdler32(buf.AsSpan(pos, take), ref ca, ref cb, ref cn);
+                    pos += take;
+                }
+                ca %= 65521; cb %= 65521;
+                Check(sa == ca && sb == cb && sn == cn, $"Adler32 chunked mismatch at len={len}.");
+            }
+        }
+        return Task.CompletedTask;
+    });
+
+    await Test("PERF-HAMMING-CUTOFF-PARITY", () =>
+    {
+        var rng = new Random(1337);
+        var a = new ulong[CompactVectorIndex.BinaryWords];
+        var b = new ulong[CompactVectorIndex.BinaryWords];
+        int[] cutoffs = [0, 100, 384, 768];
+        for (int trial = 0; trial < 200; trial++)
+        {
+            for (int w = 0; w < CompactVectorIndex.BinaryWords; w++)
+            {
+                a[w] = unchecked((ulong)rng.NextInt64());
+                b[w] = unchecked((ulong)rng.NextInt64());
+            }
+            int exact = 0;
+            for (int w = 0; w < CompactVectorIndex.BinaryWords; w++)
+                exact += System.Numerics.BitOperations.PopCount(a[w] ^ b[w]);
+            foreach (int cutoff in cutoffs)
+            {
+                int approx = CompactVectorIndex.HammingDistanceWithCutoff(a, b, cutoff);
+                if (exact < cutoff)
+                    Check(approx == exact, $"HammingDistanceWithCutoff missed exact < cutoff ({exact} vs {approx}, cutoff={cutoff}).");
+                else
+                    Check(approx >= cutoff, $"HammingDistanceWithCutoff returned < cutoff ({approx} < {cutoff}) when exact={exact}.");
+            }
+        }
+        return Task.CompletedTask;
+    });
+
     await InvariantRegressionCases.RunAsync(root, Test);
 }
 finally

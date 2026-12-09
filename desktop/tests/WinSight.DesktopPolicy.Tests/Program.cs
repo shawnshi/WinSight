@@ -278,6 +278,44 @@ await Test("WS-TRAY-01 TrayIconRegistration retries with backoff, clears stale e
     Check(persistentDeletes == 2 && persistentSleeps.SequenceEqual(new[] { 100, 250 }), "Persistent backoff or stale delete mismatch.");
     return Task.CompletedTask;
 });
+await Test("P1-THUMBNAIL-DISK-CACHE round-trips, enforces maxBytes, skips empty/null, and prunes oldest entries", () =>
+{
+    var cacheDir = Path.Combine(Path.GetTempPath(), "winsight-thumb-cache-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var cache = new ThumbnailDiskCache(cacheDir, maxBytes: 1024, maxEntries: 4, pruneTargetEntries: 2, pruneInterval: 5);
+        byte[] sample = [137, 80, 78, 71, 1, 2, 3, 4];
+        Check(!cache.TryGet("missing-key", out _), "Missing key should not hit.");
+        cache.TryPut("empty-key", Array.Empty<byte>());
+        cache.TryPut("null-key", null);
+        cache.TryPut("oversized-key", new byte[1025]);
+        Check(!cache.TryGet("empty-key", out _) && !cache.TryGet("null-key", out _) && !cache.TryGet("oversized-key", out _),
+            "Empty, null, or oversized payloads must not persist.");
+
+        cache.TryPut("k1", sample);
+        Check(cache.TryGet("k1", out var loaded) && loaded.AsSpan().SequenceEqual(sample), "Disk cache round-trip mismatch.");
+
+        // Add more entries with distinct timestamps to exercise deterministic LRU/oldest-first pruning
+        var oldTime = DateTime.UtcNow.AddMinutes(-10);
+        File.SetLastWriteTimeUtc(Path.Combine(cacheDir, ThumbnailDiskCache.ComputeFileName("k1")), oldTime);
+        for (int i = 2; i <= 5; i++)
+        {
+            string key = "k" + i;
+            cache.TryPut(key, sample);
+            File.SetLastWriteTimeUtc(Path.Combine(cacheDir, ThumbnailDiskCache.ComputeFileName(key)), oldTime.AddMinutes(i));
+        }
+        cache.PruneIfNeeded();
+        int remaining = Directory.GetFiles(cacheDir, "*.bin").Length;
+        Check(remaining == 2, $"Expected pruning down to 2 entries, got {remaining}.");
+        Check(!cache.TryGet("k1", out _) && !cache.TryGet("k2", out _), "Oldest entries should have been pruned.");
+        Check(cache.TryGet("k4", out _) && cache.TryGet("k5", out _), "Newest entries should survive pruning.");
+        return Task.CompletedTask;
+    }
+    finally
+    {
+        try { if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, recursive: true); } catch { }
+    }
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 

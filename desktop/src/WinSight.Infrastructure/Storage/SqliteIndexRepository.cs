@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -13,10 +14,13 @@ using WinSight.Infrastructure.Search;
 
 namespace WinSight.Infrastructure.Storage;
 
+internal enum VecBinIdleMaintenanceReason { None, DeltaCompaction, StaleOrMissing, UpgradeToV4 }
+
 /// <summary>Schema6 reader/writer with unified FTS5; also supports read-only inspection of legacy Schema5 indexes.</summary>
 public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepository
 {
     public const string NativeFormat = "winsight-native-schema6-v1";
+    internal static Action<string, Exception?>? OnWarning { get; set; }
     private const string LegacySchema5Format = "winsight-native-schema5-fp16-v1";
     private const string MarkerKey = "native_format";
     private static readonly JsonSerializerOptions MetadataJson = new() { PropertyNameCaseInsensitive = true };
@@ -35,10 +39,58 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private SqliteConnection? auxReadConnection;
     private (long ReadVersion, long ConnVersion, CompactVectorIndex Index)? vectorCache;
     private (long ReadVersion, long ConnVersion, long VectorSeq, IReadOnlyDictionary<long, IndexedFile> Headers, Lazy<PathSearchIndex> PathIndex)? headerCache;
+    private const int WordEvidenceLruCapacity = 64;
+    private readonly record struct WordEvidenceCacheKey(
+        string Query,
+        string? Kind,
+        string? Root,
+        int WordLimit,
+        bool NeedsSourceAnchors,
+        Func<string, bool>? Authorize,
+        string? FilterSignature);
+    private sealed class WordEvidenceKeyComparer : IEqualityComparer<WordEvidenceCacheKey>
+    {
+        public static readonly WordEvidenceKeyComparer Instance = new();
+        public bool Equals(WordEvidenceCacheKey x, WordEvidenceCacheKey y) =>
+            x.WordLimit == y.WordLimit
+            && x.NeedsSourceAnchors == y.NeedsSourceAnchors
+            && ReferenceEquals(x.Authorize, y.Authorize)
+            && string.Equals(x.Query, y.Query, StringComparison.Ordinal)
+            && string.Equals(x.Kind, y.Kind, StringComparison.Ordinal)
+            && string.Equals(x.Root, y.Root, StringComparison.Ordinal)
+            && string.Equals(x.FilterSignature, y.FilterSignature, StringComparison.Ordinal);
+
+        public int GetHashCode(WordEvidenceCacheKey obj) =>
+            HashCode.Combine(
+                obj.Query,
+                obj.Kind,
+                obj.Root,
+                obj.WordLimit,
+                obj.NeedsSourceAnchors,
+                obj.Authorize is null ? 0 : RuntimeHelpers.GetHashCode(obj.Authorize),
+                obj.FilterSignature);
+    }
+    private sealed record WordEvidenceCacheEntry(
+        WordEvidenceCacheKey Key,
+        long ReadVersion,
+        long ConnVersion,
+        long LexicalSeq,
+        IReadOnlyList<WordEvidence> Matches);
+    private sealed record SchemaFlags(
+        bool HasFileAnchorsTable,
+        bool HasFileAnchorsRows,
+        bool HasLegacyInfoAnchors,
+        bool UnifiedFts,
+        bool HasCoveringIndexes);
+
     private string? cachedVectorProfileId;
+    private string? lastKnownVectorProfileId;
+    private bool lastKnownHasVectors;
     private (long ReadVersion, long ConnVersion, long LexicalSeq, string Query, string? Kind, string? Root, int WordLimit, bool NeedsSourceAnchors, Func<string, bool>? Authorize, IReadOnlyList<WordEvidence> Matches, string? FilterSignature)? lastWordEvidence;
+    private readonly LinkedList<WordEvidenceCacheEntry> wordEvidenceLru = new();
+    private readonly Dictionary<WordEvidenceCacheKey, LinkedListNode<WordEvidenceCacheEntry>> wordEvidenceByKey = new(WordEvidenceKeyComparer.Instance);
     private (long ReadVersion, long ConnVersion, long VectorSeq, (long SegId, long FileId, string? Excerpt)[] Rows)? emptyExcerptVecCache;
-    private (long ReadVersion, long ConnVersion, long VectorSeq, long LexicalSeq, bool HasFileAnchors, bool HasLegacyInfoAnchors)? anchorFlagsCache;
+    private (long ReadVersion, long ConnVersion, long VectorSeq, long LexicalSeq, SchemaFlags Flags)? schemaFlagsCache;
     private readonly HashSet<string> dirtyVectorPaths = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> dirtyVectorSeqs = new(StringComparer.Ordinal);
     private long vectorWriteSeq;
@@ -51,11 +103,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private long lastWriteTxConnDataVersion = -1;
     private WriterVecFpCache? cachedWriterVecFp;
     private DeltaChainTailCache? cachedDeltaChainTail;
+    private VecBinDeltaCollector? activeDeltaCollector;
     private int inLocalWriteTx;
     private int schemaVersion;
     private PreparedUpsertStatements? cachedUpsertStmts;
     private bool writable;
     private bool disposed;
+    private long previewInvalidationSeq;
+    internal long PreviewInvalidationSeq => Interlocked.Read(ref previewInvalidationSeq);
+
     public string DatabasePath { get; }
     public bool UseInt8Quantization { get; set; }
 
@@ -142,7 +198,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             ct.ThrowIfCancellationRequested();
             readDb = Open(DatabasePath, SqliteOpenMode.ReadOnly);
-            auxReadDb = Open(DatabasePath, SqliteOpenMode.ReadOnly);
+            auxReadDb = Open(DatabasePath, SqliteOpenMode.ReadOnly, isAuxRead: true);
             readConnection = readDb;
             auxReadConnection = auxReadDb;
             Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(db, null, "PRAGMA data_version")));
@@ -213,7 +269,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             throw new InvalidDataException("Orphan SQLite sidecars exist; refusing to create an index over them.");
     }
 
-    private static SqliteConnection Open(string path, SqliteOpenMode mode)
+    private static long ComputeWriterMmapBytes(string path)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(path) && !path.StartsWith(':') && File.Exists(path))
+            {
+                long len = new FileInfo(path).Length;
+                if (len >= 16L * 1024 * 1024)
+                    return Math.Min(268435456L, len);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return 0L;
+    }
+
+    private static SqliteConnection Open(string path, SqliteOpenMode mode, bool isAuxRead = false)
     {
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
@@ -225,9 +297,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             try
             {
                 if (mode != SqliteOpenMode.ReadOnly)
-                    Execute(db, null, "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA journal_size_limit=67108864;");
+                {
+                    long mmapBytes = ComputeWriterMmapBytes(path);
+                    Execute(db, null, $"PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size={mmapBytes}; PRAGMA journal_size_limit=67108864;");
+                }
                 else
-                    Execute(db, null, "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768; PRAGMA mmap_size=0;");
+                {
+                    int readCacheKb = isAuxRead ? -4096 : -32768;
+                    Execute(db, null, $"PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size={readCacheKb}; PRAGMA mmap_size=0;");
+                }
             }
             catch (SqliteException) { }
             // Query-only collation: Windows ordinal path casing without changing the on-disk tokenizer or indexes.
@@ -438,10 +516,166 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private void Write(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, IReadOnlyCollection<string?>> action, VectorEffect effect, bool invalidatesLexical = true)
         => WriteCore(ct, (db, tx) => (action(db, tx), effect is VectorEffect.All or VectorEffect.Files), effect, invalidatesLexical);
 
-    private void WriteWithMutationFlag(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, (IReadOnlyCollection<string?> TouchedPaths, bool VectorsMutated)> action, VectorEffect effect, bool invalidatesLexical = true)
-        => WriteCore(ct, action, effect, invalidatesLexical);
+    private void WriteWithMutationFlag(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, (IReadOnlyCollection<string?> TouchedPaths, bool VectorsMutated)> action, VectorEffect effect, bool invalidatesLexical = true, bool autoAppendDelta = true)
+        => WriteCore(ct, action, effect, invalidatesLexical, autoAppendDelta);
 
-    private void WriteCore(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, (IReadOnlyCollection<string?> TouchedPaths, bool VectorsMutated)> action, VectorEffect effect, bool invalidatesLexical = true)
+    private sealed class VecBinDeltaCollector(
+        string vecBinPath,
+        string profileId,
+        string baseFingerprint,
+        string prevFingerprint,
+        string encoding,
+        long currentEpoch,
+        long prevCount,
+        long prevMaxId,
+        long prevSumId)
+    {
+        private readonly HashSet<long> removedFileIds = [];
+        private readonly Dictionary<long, List<CompactVectorIndex.DeltaVectorRecord>> addedByFile = [];
+        private readonly float[] scratch = new float[CompactVectorIndex.Dimension];
+        private long removedCount;
+        private long removedSumId;
+        private long removedMaxId;
+        private long addedCount;
+        private long addedSumId;
+
+        internal bool HasChanges => removedFileIds.Count > 0 || addedCount > 0;
+        internal string VecBinPath => vecBinPath;
+        internal string ProfileId => profileId;
+        internal string BaseFingerprint => baseFingerprint;
+        internal string PrevFingerprint => prevFingerprint;
+
+        internal bool RecordRemovedFileVectors(SqliteConnection db, SqliteTransaction tx, long fileId)
+        {
+            bool hadPendingAdded = false;
+            if (addedByFile.Remove(fileId, out var pendingAdded))
+            {
+                hadPendingAdded = pendingAdded.Count > 0;
+                addedCount -= pendingAdded.Count;
+                foreach (var rec in pendingAdded)
+                    addedSumId -= rec.SegmentId;
+            }
+            if (!removedFileIds.Add(fileId))
+                return hadPendingAdded;
+
+            bool hadOldDbVecs = false;
+            using var cmd = Command(db, tx, "SELECT id FROM segments WHERE file=$id AND vec IS NOT NULL", ("$id", fileId));
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                hadOldDbVecs = true;
+                long segId = r.GetInt64(0);
+                removedCount++;
+                removedSumId += segId;
+                if (segId > removedMaxId) removedMaxId = segId;
+            }
+            if (!hadOldDbVecs)
+                removedFileIds.Remove(fileId);
+            return hadOldDbVecs || hadPendingAdded;
+        }
+
+        internal void RecordInsertedVector(long fileId, long segId, IndexSegment seg, byte[] encodedBlob)
+        {
+            var q = new sbyte[CompactVectorIndex.Dimension];
+            CompactVectorIndex.QuantizeFromBlob(encodedBlob, scratch, q, out float scale);
+            string ch;
+            ulong uh;
+            if (seg.Source is { } src)
+            {
+                ch = string.IsNullOrWhiteSpace(src.Channel) ? "body" : src.Channel;
+                uh = CompactVectorIndex.ComputeUnitHash(ComputeUnitString(src, seg.Kind, seg.Location, seg.LocationEnd));
+            }
+            else
+            {
+                ch = seg.Modality == "image" ? "page-visual" : seg.Modality;
+                uh = seg.Kind is "name" or "chunk"
+                    ? FileUnitHash
+                    : CompactVectorIndex.ComputeUnitHash($"{seg.Kind}:{seg.Location}:{seg.LocationEnd}");
+            }
+            var rec = new CompactVectorIndex.DeltaVectorRecord(segId, fileId, uh, scale, ch, q);
+            if (!addedByFile.TryGetValue(fileId, out var list))
+            {
+                list = [];
+                addedByFile[fileId] = list;
+            }
+            list.Add(rec);
+            addedCount++;
+            addedSumId += segId;
+        }
+
+        internal (long NewEpoch, long NewCount, long NewMaxId, long NewSumId, string NewFingerprint, long[] DeletedFileIds, CompactVectorIndex.DeltaVectorRecord[] Records) BuildCommitPayload(
+            SqliteConnection db, SqliteTransaction tx)
+        {
+            long newEpoch = currentEpoch + 1;
+            long newCount = prevCount - removedCount + addedCount;
+            long newSumId = prevSumId - removedSumId + addedSumId;
+            var records = addedCount > 0 ? new CompactVectorIndex.DeltaVectorRecord[addedCount] : [];
+            int pos = 0;
+            long addedMaxId = 0;
+            foreach (var list in addedByFile.Values)
+            {
+                foreach (var rec in list)
+                {
+                    records[pos++] = rec;
+                    if (rec.SegmentId > addedMaxId) addedMaxId = rec.SegmentId;
+                }
+            }
+            long newMaxId;
+            if (newCount == 0)
+            {
+                newMaxId = 0;
+            }
+            else if (removedMaxId < prevMaxId)
+            {
+                newMaxId = Math.Max(prevMaxId, addedMaxId);
+            }
+            else
+            {
+                long dbMaxId = Convert.ToInt64(Scalar(db, tx, "SELECT COALESCE(MAX(id),0) FROM segments WHERE vec IS NOT NULL") ?? 0L);
+                newMaxId = Math.Max(addedMaxId, dbMaxId);
+            }
+            string newFp = FormatVecFingerprint(encoding, newEpoch, newCount, newMaxId, newSumId);
+            var delIds = removedFileIds.Count > 0 ? removedFileIds.ToArray() : [];
+            return (newEpoch, newCount, newMaxId, newSumId, newFp, delIds, records);
+        }
+    }
+
+    private VecBinDeltaCollector? TryBeginAutoDeltaCollector(SqliteConnection db, SqliteTransaction tx, long connVerBeforeTx)
+    {
+        if (string.IsNullOrEmpty(DatabasePath)) return null;
+        string vecBinPath = DatabasePath + ".vecbin";
+        if (!TryResolveDeltaChainTail(vecBinPath, out var baseHdr, out var expectedChainFp)
+            || expectedChainFp is null)
+        {
+            return null;
+        }
+        if (!TryParseVecFingerprint(expectedChainFp, out var chainEnc, out long chainEpoch, out long fpCount, out long fpMaxId, out long fpSumId))
+            return null;
+
+        string? profileId = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+        if (string.IsNullOrWhiteSpace(profileId) || !string.Equals(baseHdr.ProfileId, profileId, StringComparison.Ordinal))
+            return null;
+        string dbEnc = Scalar(db, tx, "SELECT value FROM meta WHERE key='vector_encoding'") as string ?? string.Empty;
+        if (!string.Equals(dbEnc, chainEnc, StringComparison.Ordinal))
+            return null;
+        long dbEpoch = ReadVecEpoch(db, tx);
+        if (dbEpoch != chainEpoch)
+            return null;
+
+        var fpCache = Volatile.Read(ref cachedWriterVecFp);
+        if (fpCache is not null
+            && fpCache.DataVersion == connVerBeforeTx
+            && string.Equals(fpCache.Encoding, dbEnc, StringComparison.Ordinal)
+            && fpCache.Epoch == dbEpoch)
+        {
+            fpCount = fpCache.Count;
+            fpMaxId = fpCache.MaxId;
+            fpSumId = fpCache.SumId;
+        }
+        return new VecBinDeltaCollector(vecBinPath, profileId, baseHdr.Fingerprint, expectedChainFp, dbEnc, dbEpoch, fpCount, fpMaxId, fpSumId);
+    }
+
+    private void WriteCore(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, (IReadOnlyCollection<string?> TouchedPaths, bool VectorsMutated)> action, VectorEffect effect, bool invalidatesLexical = true, bool autoAppendDelta = true)
     {
         InitializeCore(ct);
         if (!writable) throw new InvalidOperationException("Legacy schema5 index is read-only. Reindex into a new native scratch database; never overwrite the original.");
@@ -461,11 +695,14 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 vectorCache = null;
                 headerCache = null;
                 cachedVectorProfileId = null;
-                lastWordEvidence = null;
+                lastKnownVectorProfileId = null;
+                lastKnownHasVectors = false;
+                ClearWordEvidenceCacheLocked();
                 emptyExcerptVecCache = null;
-                anchorFlagsCache = null;
+                schemaFlagsCache = null;
                 vectorWriteSeq++;
                 lexicalWriteSeq++;
+                Interlocked.Increment(ref previewInvalidationSeq);
                 vectorCacheSeq = vectorWriteSeq;
                 dirtyVectorPaths.Clear();
                 dirtyVectorSeqs.Clear();
@@ -473,6 +710,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             extEvicted?.ReleaseMmap();
         }
         Volatile.Write(ref inLocalWriteTx, 1);
+        activeDeltaCollector = autoAppendDelta && effect == VectorEffect.Files
+            ? TryBeginAutoDeltaCollector(connection, tx, connVerBeforeTx)
+            : null;
         try
         {
             if (!Equals(Scalar(connection, tx, "SELECT value FROM meta WHERE key=$key", ("$key", MarkerKey)), NativeFormat))
@@ -494,6 +734,11 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 Execute(connection, tx, "INSERT INTO meta(key,value) VALUES('vec_epoch','1') ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(NULLIF(meta.value,''),'0') AS INTEGER)+1");
             }
+            (long NewEpoch, long NewCount, long NewMaxId, long NewSumId, string NewFingerprint, long[] DeletedFileIds, CompactVectorIndex.DeltaVectorRecord[] Records)? pendingDeltaPayload = null;
+            if (bumpsVecEpoch && activeDeltaCollector is { HasChanges: true } collector)
+            {
+                pendingDeltaPayload = collector.BuildCommitPayload(connection, tx);
+            }
             if (updatesInMemoryCaches)
             {
                 lock (vectorCacheSync)
@@ -503,8 +748,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     if (effectiveInvalidatesLexical)
                     {
                         lexicalWriteSeq++;
-                        lastWordEvidence = null;
+                        ClearWordEvidenceCacheLocked();
                     }
+                    Interlocked.Increment(ref previewInvalidationSeq);
                 }
             }
             bool committed = false;
@@ -513,7 +759,44 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 tx.Commit();
                 committed = true;
-                Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version")));
+                long postCommitVer = Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version"));
+                Volatile.Write(ref lastObservedConnDataVersion, postCommitVer);
+                if (pendingDeltaPayload is { } dp && activeDeltaCollector is { } committedCollector)
+                {
+                    if (dp.NewCount == 0)
+                    {
+                        Volatile.Write(ref cachedWriterVecFp, null);
+                        Volatile.Write(ref cachedDeltaChainTail, null);
+                        try { if (File.Exists(committedCollector.VecBinPath + ".delta")) File.Delete(committedCollector.VecBinPath + ".delta"); } catch { }
+                        try { if (File.Exists(committedCollector.VecBinPath)) File.Delete(committedCollector.VecBinPath); } catch { }
+                    }
+                    else
+                    {
+                        string dbEnc = dp.NewFingerprint[..dp.NewFingerprint.IndexOf(':')];
+                        Volatile.Write(ref cachedWriterVecFp, new WriterVecFpCache(postCommitVer, dbEnc, dp.NewEpoch, dp.NewCount, dp.NewMaxId, dp.NewSumId));
+                        if (CompactVectorIndex.TryAppendVecBinDelta(
+                            committedCollector.VecBinPath, committedCollector.ProfileId,
+                            committedCollector.PrevFingerprint, dp.NewFingerprint,
+                            dp.DeletedFileIds, dp.Records))
+                        {
+                            try
+                            {
+                                var updatedDeltaInfo = new FileInfo(committedCollector.VecBinPath + ".delta");
+                                Volatile.Write(ref cachedDeltaChainTail, updatedDeltaInfo.Exists
+                                    ? new DeltaChainTailCache(committedCollector.BaseFingerprint, updatedDeltaInfo.Length, dp.NewFingerprint)
+                                    : null);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                Volatile.Write(ref cachedDeltaChainTail, null);
+                            }
+                        }
+                        else
+                        {
+                            Volatile.Write(ref cachedDeltaChainTail, null);
+                        }
+                    }
+                }
             }
             finally
             {
@@ -528,7 +811,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         if (effectiveInvalidatesLexical)
                         {
                             lexicalWriteSeq++;
-                            lastWordEvidence = null;
+                            ClearWordEvidenceCacheLocked();
                         }
                         if (!committed || effectiveEffect == VectorEffect.All)
                         {
@@ -536,8 +819,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                             vectorCache = null;
                             headerCache = null;
                             cachedVectorProfileId = null;
+                            lastKnownVectorProfileId = null;
+                            lastKnownHasVectors = false;
                             emptyExcerptVecCache = null;
-                            anchorFlagsCache = null;
+                            schemaFlagsCache = null;
                             vectorCacheSeq = vectorWriteSeq;
                             dirtyVectorPaths.Clear();
                             dirtyVectorSeqs.Clear();
@@ -546,7 +831,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         {
                             headerCache = null;
                             emptyExcerptVecCache = null;
-                            anchorFlagsCache = null;
+                            schemaFlagsCache = null;
                             if (vectorCache is not null)
                             {
                                 foreach (var path in touchedPaths)
@@ -568,6 +853,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         finally
         {
+            activeDeltaCollector = null;
             Volatile.Write(ref inLocalWriteTx, 0);
         }
     }
@@ -627,7 +913,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) => ReadFiles(db, tx, false, cancellationToken, path).SingleOrDefault()), cancellationToken);
     }
 
-    internal Task<IndexedFile?> GetFilePreviewSnapshotAsync(string path, SourceLocation? targetLocation, CancellationToken cancellationToken = default)
+    internal Task<IndexedFile?> GetFilePreviewSnapshotAsync(string path, SourceLocation? targetLocation, CancellationToken cancellationToken = default, bool includeAnchors = true)
     {
         ValidatePath(path);
         return RunReadAsync(() => ReadOnReader(cancellationToken, (db, tx) =>
@@ -635,7 +921,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             var file = ReadHeaders(db, tx, cancellationToken, path).SingleOrDefault();
             if (file is null) return null;
 
-            bool hasFa = HasTable(db, tx, "file_anchors");
+            bool needAnchorLookup = includeAnchors || targetLocation is not null;
+            bool hasFa = needAnchorLookup && GetSchemaFlags(db, tx).HasFileAnchorsTable;
             if (targetLocation is not null)
             {
                 string? anchorsJson = hasFa
@@ -680,6 +967,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             if (rawSegs.Count == 0)
                 return file;
+
+            if (!includeAnchors)
+            {
+                foreach (var (_, seg) in rawSegs)
+                    ((List<IndexSegment>)file.Segments).Add(seg);
+                return file;
+            }
 
             var segIds = new HashSet<long>(rawSegs.Count);
             foreach (var s in rawSegs) segIds.Add(s.SegId);
@@ -846,7 +1140,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 WriteWithMutationFlag(cancellationToken, (db, tx) =>
                 {
-                    var (deletedDuplicates, vectorsMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx));
+                    var (deletedDuplicates, vectorsMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx), deltaCollector: activeDeltaCollector);
                     if (deletedDuplicates.Count == 0) return ([file.Path], vectorsMutated);
                     deletedDuplicates.Add(file.Path);
                     return (deletedDuplicates, vectorsMutated);
@@ -881,7 +1175,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 foreach (var file in snapshots)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var (dups, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, stmts: stmts);
+                    var (dups, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, stmts: stmts, deltaCollector: activeDeltaCollector);
                     if (fileMutated) vectorsMutated = true;
                     if (dups.Count > 0) touched.AddRange(dups);
                     touched.Add(file.Path);
@@ -936,7 +1230,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         var file = snapshots[i];
-                        var (dups, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, preparedSegments[i], hasProfile, int8, stmts);
+                        var (dups, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, preparedSegments[i], hasProfile, int8, stmts, deltaCollector: activeDeltaCollector);
                         if (fileMutated) vectorsMutated = true;
                         foreach (var dup in dups) touched.Add(dup);
                         touched.Add(file.Path);
@@ -1358,7 +1652,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             deleteOldSegsCmd.ExecuteNonQuery();
         }
 
-        internal long InsertSegment(long fileId, PreparedSegmentRow row, bool int8Quantized)
+        internal long InsertSegment(long fileId, PreparedSegmentRow row, bool int8Quantized, out byte[]? encodedVector)
         {
             var segment = row.Segment;
             pSegFile.Value = fileId;
@@ -1367,7 +1661,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             pSegLoc.Value = (object?)segment.Location ?? DBNull.Value;
             pSegEnd.Value = (object?)segment.LocationEnd ?? DBNull.Value;
             pSegExcerpt.Value = (object?)segment.Excerpt ?? DBNull.Value;
-            pSegVec.Value = segment.Vector == null ? DBNull.Value : Encode(segment.Vector, int8Quantized);
+            encodedVector = segment.Vector == null ? null : Encode(segment.Vector, int8Quantized);
+            pSegVec.Value = (object?)encodedVector ?? DBNull.Value;
             long segmentId = Convert.ToInt64(segCmd.ExecuteScalar());
             if (row.NormName.Length == 0 && row.NormBody.Length == 0) return segmentId;
             pFtsId.Value = segmentId;
@@ -1417,7 +1712,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private static (List<string> DeletedDuplicates, bool VectorsMutated) UpsertFileInternal(SqliteConnection db, SqliteTransaction tx, IndexedFile file, CancellationToken ct,
         (PreparedSegmentRow Name, PreparedSegmentRow[] Bodies)? precomputedSegments = null,
         bool? cachedHasProfileId = null, bool? cachedInt8 = null,
-        PreparedUpsertStatements? stmts = null)
+        PreparedUpsertStatements? stmts = null,
+        VecBinDeltaCollector? deltaCollector = null)
     {
         bool hasVectors = file.Segments.Any(s => s.Vector != null);
         if (hasVectors)
@@ -1453,7 +1749,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 }
             }
             foreach (var dupPath in deletedCaseDuplicates)
-                if (DeleteFileInternal(db, tx, dupPath)) dupHadVectors = true;
+                if (DeleteFileInternal(db, tx, dupPath, deltaCollector)) dupHadVectors = true;
         }
         string? cleanInfo = file.Info;
         if (cleanInfo?.Contains("_sourceAnchorsV1", StringComparison.Ordinal) == true)
@@ -1477,8 +1773,14 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             return (deletedCaseDuplicates, dupHadVectors);
         }
-        bool oldHadVectors = existing is not null
-            && Scalar(db, tx, "SELECT 1 FROM segments WHERE file=$id AND vec IS NOT NULL LIMIT 1", ("$id", Convert.ToInt64(existing))) is not null;
+        bool oldHadVectors = false;
+        if (existing is not null)
+        {
+            long existingFileId = Convert.ToInt64(existing);
+            oldHadVectors = deltaCollector is not null
+                ? deltaCollector.RecordRemovedFileVectors(db, tx, existingFileId)
+                : Scalar(db, tx, "SELECT 1 FROM segments WHERE file=$id AND vec IS NOT NULL LIMIT 1", ("$id", existingFileId)) is not null;
+        }
         long id;
         if (stmts is not null)
         {
@@ -1508,14 +1810,16 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         try
         {
             var (nameRow, bodyRows) = precomputedSegments ?? PrepareFileSegments(file);
-            activeStmts.InsertSegment(id, nameRow, false);
+            activeStmts.InsertSegment(id, nameRow, false, out _);
             var anchors = new Dictionary<long, SourceAnchor>();
             bool int8 = cachedInt8 ?? string.Equals(Scalar(db, tx, "SELECT value FROM meta WHERE key='vector_encoding'") as string, "int8", StringComparison.OrdinalIgnoreCase);
             foreach (var bodyRow in bodyRows)
             {
                 ct.ThrowIfCancellationRequested();
-                var segmentId = activeStmts.InsertSegment(id, bodyRow, int8);
+                var segmentId = activeStmts.InsertSegment(id, bodyRow, int8, out var encodedVec);
                 if (bodyRow.Segment.Source is { } source) anchors.Add(segmentId, source);
+                if (deltaCollector is not null && encodedVec is not null)
+                    deltaCollector.RecordInsertedVector(id, segmentId, bodyRow.Segment, encodedVec);
             }
             if (anchors.Count != 0)
             {
@@ -1539,7 +1843,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         ValidatePath(path);
         return RunAsync(() =>
         {
-            WriteWithMutationFlag(cancellationToken, (db, tx) => ([path], DeleteFileInternal(db, tx, path)), VectorEffect.Files);
+            WriteWithMutationFlag(cancellationToken, (db, tx) => ([path], DeleteFileInternal(db, tx, path, activeDeltaCollector)), VectorEffect.Files);
             return 0;
         }, cancellationToken);
     }
@@ -1569,7 +1873,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 foreach (var path in deletedFilePaths)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (DeleteFileInternal(db, tx, path)) anyHadVectors = true;
+                    if (DeleteFileInternal(db, tx, path, activeDeltaCollector)) anyHadVectors = true;
                 }
 
                 var deletedTaskPaths = new List<string>();
@@ -1601,14 +1905,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
                 deletedCount = deletedFilePaths.Count;
                 return (deletedFilePaths, anyHadVectors);
-            }, VectorEffect.None, invalidatesLexical: false);
+            }, VectorEffect.Files, invalidatesLexical: true);
             return deletedCount;
         }, cancellationToken);
     }
 
-    private static bool DeleteFileInternal(SqliteConnection db, SqliteTransaction tx, string path)
+    private static bool DeleteFileInternal(SqliteConnection db, SqliteTransaction tx, string path, VecBinDeltaCollector? deltaCollector = null)
     {
-        bool hadVectors = Scalar(db, tx, "SELECT 1 FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path AND s.vec IS NOT NULL LIMIT 1", ("$path", path)) is not null;
+        bool hadVectors;
+        if (deltaCollector is not null)
+        {
+            var delIdObj = Scalar(db, tx, "SELECT id FROM files WHERE path=$path", ("$path", path));
+            hadVectors = delIdObj is not null && deltaCollector.RecordRemovedFileVectors(db, tx, Convert.ToInt64(delIdObj));
+        }
+        else
+        {
+            hadVectors = Scalar(db, tx, "SELECT 1 FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path AND s.vec IS NOT NULL LIMIT 1", ("$path", path)) is not null;
+        }
         if (HasTable(db, tx, "fts_seg"))
             Execute(db, tx, "DELETE FROM fts WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path); DELETE FROM fts_seg WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON f.id=s.file WHERE f.path=$path); DELETE FROM files WHERE path=$path;", ("$path", path));
         else
@@ -2133,10 +2446,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     bool vectorsMutated = false;
                     if (!string.IsNullOrEmpty(tombstone) && !string.Equals(tombstone, file.Path, StringComparison.Ordinal))
                     {
-                        if (DeleteFileInternal(db, tx, tombstone)) vectorsMutated = true;
+                        if (DeleteFileInternal(db, tx, tombstone, activeDeltaCollector)) vectorsMutated = true;
                         Execute(db, tx, "DELETE FROM index_tasks WHERE path=$tombstone", ("$tombstone", tombstone));
                     }
-                    var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx));
+                    var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx), deltaCollector: activeDeltaCollector);
                     if (fileMutated) vectorsMutated = true;
                     Execute(db, tx,
                         "DELETE FROM index_tasks WHERE path=$taskPath AND state=$expectedState AND due_utc=$expectedDue AND attempts=$expectedAttempts",
@@ -2170,10 +2483,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     bool vectorsMutated = false;
                     if (!string.IsNullOrEmpty(tombstone) && !string.Equals(tombstone, file.Path, StringComparison.Ordinal))
                     {
-                        if (DeleteFileInternal(db, tx, tombstone)) vectorsMutated = true;
+                        if (DeleteFileInternal(db, tx, tombstone, activeDeltaCollector)) vectorsMutated = true;
                         Execute(db, tx, "DELETE FROM index_tasks WHERE path=$tombstone", ("$tombstone", tombstone));
                     }
-                    var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx));
+                    var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, precomputed, stmts: GetOrCreateUpsertStatements(db, tx), deltaCollector: activeDeltaCollector);
                     if (fileMutated) vectorsMutated = true;
                     Execute(db, tx, "DELETE FROM index_tasks WHERE path=$taskPath", ("$taskPath", taskPath));
                     if (deletedDuplicates.Count == 0) return ([file.Path, tombstone], vectorsMutated);
@@ -2262,13 +2575,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         var tombstone = tombstones[i];
                         if (!string.IsNullOrEmpty(tombstone) && !string.Equals(tombstone, file.Path, StringComparison.Ordinal))
                         {
-                            if (DeleteFileInternal(db, tx, tombstone)) vectorsMutated = true;
+                            if (DeleteFileInternal(db, tx, tombstone, activeDeltaCollector)) vectorsMutated = true;
                             pDelPath.Value = tombstone;
                             deleteTaskCmd.ExecuteNonQuery();
                             touched.Add(tombstone);
                         }
 
-                        var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, preparedSegments[i], hasProfile, int8, stmts);
+                        var (deletedDuplicates, fileMutated) = UpsertFileInternal(db, tx, file, cancellationToken, preparedSegments[i], hasProfile, int8, stmts, deltaCollector: activeDeltaCollector);
                         if (fileMutated) vectorsMutated = true;
                         foreach (var dup in deletedDuplicates) touched.Add(dup);
                         touched.Add(file.Path);
@@ -2303,7 +2616,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             WriteWithMutationFlag(cancellationToken, (db, tx) =>
             {
-                bool hadVec = DeleteFileInternal(db, tx, filePath);
+                bool hadVec = DeleteFileInternal(db, tx, filePath, activeDeltaCollector);
                 Execute(db, tx, "DELETE FROM index_tasks WHERE path=$taskPath", ("$taskPath", taskPath));
                 return ([filePath], hadVec);
             }, VectorEffect.Files);
@@ -2334,7 +2647,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 foreach (var (filePath, taskPath) in deletes)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (DeleteFileInternal(db, tx, filePath)) anyHadVec = true;
+                    if (DeleteFileInternal(db, tx, filePath, activeDeltaCollector)) anyHadVec = true;
                     pTaskPath.Value = taskPath;
                     delTaskCmd.ExecuteNonQuery();
                     touched.Add(filePath);
@@ -2493,9 +2806,36 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             var info = JsonSerializer.Deserialize<EmbeddingInfo>(value, MetadataJson) ?? throw new InvalidDataException("Missing embedding info.");
             if (info.Dimension != VectorContract.Dimension || string.IsNullOrWhiteSpace(info.ProfileId)) throw new InvalidDataException("Invalid embedding info.");
         }
+        bool isVectorContractKey = key is "profile_id" or "vector_encoding" or "embedding_dimension";
+        bool invalidatesLexical = key is "dictionary_fingerprint" or "lexicon_schema" or "indexing_fingerprint";
         return RunAsync(() =>
         {
-            Write(cancellationToken, (db, tx) =>
+            InitializeCore(cancellationToken);
+            string? existingValue = Scalar(connection!, null, "SELECT value FROM meta WHERE key=$key", ("$key", key)) as string;
+            string? preProfile = Scalar(connection!, null, "SELECT value FROM meta WHERE key='profile_id'") as string;
+            string? preInfoJson = Scalar(connection!, null, "SELECT value FROM meta WHERE key='embedding_info'") as string;
+            if (key == "profile_id")
+            {
+                if (preProfile != null && preProfile != value && !FilePolicy.IsCompatibleProfile(value, preProfile)
+                    && Convert.ToInt64(Scalar(connection!, null, "SELECT count(*) FROM segments WHERE vec IS NOT NULL")) > 0)
+                    throw new InvalidOperationException("Cannot change profile while vectors exist; create a separate new index.");
+                if (preInfoJson != null)
+                {
+                    var existing = JsonSerializer.Deserialize<EmbeddingInfo>(preInfoJson, MetadataJson);
+                    if (existing != null && existing.ProfileId != value && !FilePolicy.IsCompatibleProfile(value, existing.ProfileId))
+                        throw new InvalidDataException("Profile conflicts with embedding_info.");
+                }
+            }
+            if (key == "embedding_info" && preProfile != null)
+            {
+                var incoming = JsonSerializer.Deserialize<EmbeddingInfo>(value, MetadataJson);
+                if (incoming != null && incoming.ProfileId != preProfile && !FilePolicy.IsCompatibleProfile(incoming.ProfileId, preProfile))
+                    throw new InvalidDataException("embedding_info conflicts with profile_id.");
+            }
+            if (string.Equals(existingValue, value, StringComparison.Ordinal))
+                return 0;
+
+            WriteCore(cancellationToken, (db, tx) =>
             {
                 string? profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
                 string? infoJson = Scalar(db, tx, "SELECT value FROM meta WHERE key='embedding_info'") as string;
@@ -2517,7 +2857,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         throw new InvalidDataException("embedding_info conflicts with profile_id.");
                 }
                 Execute(db, tx, "INSERT INTO meta(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("$key", key), ("$value", value));
-            }, VectorEffect.All);
+                return (Array.Empty<string?>(), false);
+            }, isVectorContractKey ? VectorEffect.All : VectorEffect.None, invalidatesLexical: invalidatesLexical);
             return 0;
         }, cancellationToken);
     }
@@ -2588,14 +2929,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             vectorWriteSeq++;
             lexicalWriteSeq++;
+            Interlocked.Increment(ref previewInvalidationSeq);
             evicted = vectorCache?.Index;
             vectorCache = null;
             headerCache = null;
             cachedVectorProfileId = null;
             vectorCacheSeq = vectorWriteSeq;
-            lastWordEvidence = null;
+            ClearWordEvidenceCacheLocked();
             emptyExcerptVecCache = null;
-            anchorFlagsCache = null;
+            schemaFlagsCache = null;
             dirtyVectorPaths.Clear();
             dirtyVectorSeqs.Clear();
         }
@@ -2686,6 +3028,65 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             out epoch);
     }
 
+    private static bool TryParseVecFingerprint(string? fingerprint, out string encoding, out long epoch, out long count, out long maxId, out long sumId)
+    {
+        encoding = string.Empty;
+        epoch = count = maxId = sumId = 0;
+        if (string.IsNullOrEmpty(fingerprint)) return false;
+        int c1 = fingerprint.IndexOf(':');
+        if (c1 < 0) return false;
+        int c2 = fingerprint.IndexOf(':', c1 + 1);
+        int c3 = c2 > c1 ? fingerprint.IndexOf(':', c2 + 1) : -1;
+        int c4 = c3 > c2 ? fingerprint.IndexOf(':', c3 + 1) : -1;
+        if (c2 <= c1 + 1 || c3 <= c2 + 1 || c4 <= c3 + 1 || c4 + 1 >= fingerprint.Length)
+            return false;
+        encoding = fingerprint[..c1];
+        var span = fingerprint.AsSpan();
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        const System.Globalization.NumberStyles style = System.Globalization.NumberStyles.Integer;
+        return long.TryParse(span.Slice(c1 + 1, c2 - c1 - 1), style, inv, out epoch)
+            && long.TryParse(span.Slice(c2 + 1, c3 - c2 - 1), style, inv, out count)
+            && long.TryParse(span.Slice(c3 + 1, c4 - c3 - 1), style, inv, out maxId)
+            && long.TryParse(span.Slice(c4 + 1), style, inv, out sumId);
+    }
+
+    private bool TryResolveDeltaChainTail(string vecBinPath, out CompactVectorIndex.VecBinHeaderInfo baseHdr, out string? expectedChainFp)
+    {
+        baseHdr = default;
+        expectedChainFp = null;
+        if (!CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out baseHdr) || string.IsNullOrEmpty(baseHdr.ProfileId))
+            return false;
+        string deltaPath = vecBinPath + ".delta";
+        try
+        {
+            var deltaInfo = new FileInfo(deltaPath);
+            if (!deltaInfo.Exists || deltaInfo.Length == 0)
+            {
+                expectedChainFp = baseHdr.Fingerprint;
+                return true;
+            }
+            var tailCache = Volatile.Read(ref cachedDeltaChainTail);
+            if (tailCache is not null
+                && string.Equals(tailCache.BaseFingerprint, baseHdr.Fingerprint, StringComparison.Ordinal)
+                && tailCache.DeltaLength == deltaInfo.Length)
+            {
+                expectedChainFp = tailCache.TailFingerprint;
+                return true;
+            }
+            if (CompactVectorIndex.TryInspectVecBinChain(vecBinPath, baseHdr.ProfileId, out var bFp, out var tFp, out _))
+            {
+                expectedChainFp = tFp;
+                Volatile.Write(ref cachedDeltaChainTail, new DeltaChainTailCache(bFp, deltaInfo.Length, tFp));
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            expectedChainFp = null;
+        }
+        return false;
+    }
+
     private static (string Encoding, long Epoch, long Count, long MaxId, long SumId) ReadVecFingerprintParts(SqliteConnection db, SqliteTransaction tx)
     {
         string encoding = Scalar(db, tx, "SELECT value FROM meta WHERE key='vector_encoding'") as string ?? "";
@@ -2724,7 +3125,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
     internal const int StreamingVecBinThreshold = 65_536;
 
-    private static CompactVectorIndex BuildCompactVectorIndex(SqliteConnection db, SqliteTransaction tx, CancellationToken ct, IReadOnlyCollection<string>? onlyPaths = null, string? vecBinPath = null, string? profileId = null, bool writable = false, bool allowLoadVecBin = true, bool forceStreaming = false)
+    private static CompactVectorIndex? BuildCompactVectorIndex(SqliteConnection db, SqliteTransaction tx, CancellationToken ct, IReadOnlyCollection<string>? onlyPaths = null, string? vecBinPath = null, string? profileId = null, bool writable = false, bool allowLoadVecBin = true, bool forceStreaming = false)
     {
         var headerList = ReadHeaders(db, tx, ct, includeInfo: false, paths: onlyPaths);
         var headerDict = new Dictionary<long, IndexedFile>(headerList.Count);
@@ -2742,16 +3143,26 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 return new CompactVectorIndex(headerDict);
         }
 
-        if (onlyPaths is null && writable && vecFingerprint is not null && expectedVecCount > 0 && expectedVecCount <= int.MaxValue
-            && (forceStreaming || expectedVecCount >= StreamingVecBinThreshold))
+        bool requiresStreaming = onlyPaths is null && vecFingerprint is not null && expectedVecCount > 0 && expectedVecCount <= int.MaxValue
+            && (forceStreaming || expectedVecCount >= StreamingVecBinThreshold);
+        if (requiresStreaming)
         {
-            int storedDim = ResolveVecBinStoredDimension(db, tx);
-            if (TryStreamBuildAndSaveVecBin(db, tx, ct, vecBinPath!, vecFingerprint, profileId!, storedDim, (int)expectedVecCount)
-                && CompactVectorIndex.TryLoadVecBin(vecBinPath!, headerDict, vecFingerprint, profileId!, out var streamedLoaded)
-                && streamedLoaded is not null)
+            if (writable)
             {
-                return streamedLoaded;
+                int storedDim = ResolveVecBinStoredDimension(db, tx);
+                if (TryStreamBuildAndSaveVecBin(db, tx, ct, vecBinPath!, vecFingerprint!, profileId!, storedDim, (int)expectedVecCount)
+                    && CompactVectorIndex.TryLoadVecBin(vecBinPath!, headerDict, vecFingerprint!, profileId!, out var streamedLoaded)
+                    && streamedLoaded is not null)
+                {
+                    return streamedLoaded;
+                }
+                OnWarning?.Invoke($"Skipped in-memory vector fallback after streaming .vecbin build failed (vectors={expectedVecCount}).", null);
             }
+            else
+            {
+                OnWarning?.Invoke($"Skipped in-memory vector fallback on read-only store for large index (vectors={expectedVecCount}).", null);
+            }
+            return null;
         }
 
         var index = new CompactVectorIndex(headerDict);
@@ -2777,7 +3188,56 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         int storedDim,
         int expectedCount)
     {
-        if (!CompactVectorIndex.StreamingVecBinWriter.TryCreate(vecBinPath, expectedCount, storedDim, vecFingerprint, profileId, out var writer)
+        if (!TryStreamStageVecBin(db, tx, ct, vecBinPath, vecFingerprint, profileId, storedDim, expectedCount, out var stagedPath)
+            || stagedPath is null)
+        {
+            return false;
+        }
+        string? tmpPath = stagedPath;
+        try
+        {
+            int[] retryDelaysMs = [50, 100, 200];
+            for (int attempt = 0; ; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    File.Move(stagedPath, vecBinPath, overwrite: true);
+                    tmpPath = null;
+                    try { if (File.Exists(vecBinPath + ".delta")) File.Delete(vecBinPath + ".delta"); } catch { }
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt >= retryDelaysMs.Length)
+                        return false;
+                }
+                Thread.Sleep(retryDelaysMs[attempt]);
+            }
+        }
+        finally
+        {
+            if (tmpPath is not null)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
+        }
+    }
+
+    private static bool TryStreamStageVecBin(
+        SqliteConnection db,
+        SqliteTransaction tx,
+        CancellationToken ct,
+        string vecBinPath,
+        string vecFingerprint,
+        string profileId,
+        int storedDim,
+        int expectedCount,
+        out string? stagedPath,
+        bool forceV4 = false)
+    {
+        stagedPath = null;
+        if (!CompactVectorIndex.StreamingVecBinWriter.TryCreate(vecBinPath, expectedCount, storedDim, vecFingerprint, profileId, out var writer, forceV4)
             || writer is null)
         {
             return false;
@@ -2818,7 +3278,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     var handledFiles = new HashSet<long>();
                     if (HasTable(db, tx, "file_anchors"))
                     {
-                        using var faCmd = Command(db, tx, "SELECT fa.file_id, fa.anchors_json FROM file_anchors fa WHERE fa.file_id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)");
+                        using var faCmd = Command(db, tx, "SELECT fa.file_id, fa.anchors_json FROM file_anchors fa");
                         using var faRows = faCmd.ExecuteReader();
                         while (faRows.Read())
                         {
@@ -2837,7 +3297,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
                     if (handledFiles.Count < vecFiles.Count)
                     {
-                        using var infoCmd = Command(db, tx, "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 AND id IN (SELECT DISTINCT file FROM segments WHERE vec IS NOT NULL)");
+                        using var infoCmd = Command(db, tx, "SELECT id, info FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0");
                         using var infoRows = infoCmd.ExecuteReader();
                         while (infoRows.Read())
                         {
@@ -2856,7 +3316,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (!patched) return false;
             }
 
-            return writer.TryFinalizeAndCommit(ct);
+            return writer.TryFinalizeToTemp(ct, out stagedPath);
         }
     }
 
@@ -3238,11 +3698,51 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
+    private static (long ReadVersion, long ConnVersion, long LexicalSeq, string Query, string? Kind, string? Root, int WordLimit, bool NeedsSourceAnchors, Func<string, bool>? Authorize, IReadOnlyList<WordEvidence> Matches, string? FilterSignature) ToLegacyWordTuple(WordEvidenceCacheEntry entry) =>
+        (entry.ReadVersion, entry.ConnVersion, entry.LexicalSeq, entry.Key.Query, entry.Key.Kind, entry.Key.Root, entry.Key.WordLimit, entry.Key.NeedsSourceAnchors, entry.Key.Authorize, entry.Matches, entry.Key.FilterSignature);
+
+    private void ClearWordEvidenceCacheLocked()
+    {
+        wordEvidenceLru.Clear();
+        wordEvidenceByKey.Clear();
+        lastWordEvidence = null;
+    }
+
+    private WordEvidenceCacheEntry? TryGetWordEvidenceLocked(WordEvidenceCacheKey key)
+    {
+        if (!wordEvidenceByKey.TryGetValue(key, out var node))
+            return null;
+        if (!ReferenceEquals(node, wordEvidenceLru.First))
+        {
+            wordEvidenceLru.Remove(node);
+            wordEvidenceLru.AddFirst(node);
+        }
+        lastWordEvidence = ToLegacyWordTuple(node.Value);
+        return node.Value;
+    }
+
+    private void PutWordEvidenceLocked(WordEvidenceCacheEntry entry)
+    {
+        if (wordEvidenceByKey.TryGetValue(entry.Key, out var existing))
+        {
+            wordEvidenceLru.Remove(existing);
+            wordEvidenceByKey.Remove(entry.Key);
+        }
+        else if (wordEvidenceLru.Count >= WordEvidenceLruCapacity && wordEvidenceLru.Last is { } tail)
+        {
+            wordEvidenceLru.RemoveLast();
+            wordEvidenceByKey.Remove(tail.Value.Key);
+        }
+        var node = wordEvidenceLru.AddFirst(entry);
+        wordEvidenceByKey[entry.Key] = node;
+        lastWordEvidence = ToLegacyWordTuple(entry);
+    }
+
     private bool IsLexicalSeqUnchanged(long lexSeqBefore)
     {
         lock (vectorCacheSync)
         {
-            return lexicalWriteSeq == lexSeqBefore && lastWordEvidence is not null;
+            return lexicalWriteSeq == lexSeqBefore && wordEvidenceLru.Count > 0;
         }
     }
 
@@ -3274,6 +3774,102 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
+    internal bool CanStartEarlyEmbedForProfile(string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId)) return false;
+        lock (vectorCacheSync)
+        {
+            if (inflightVectorWrites != 0) return false;
+            if (vectorCache is { Index.Count: > 0 }
+                && string.Equals(cachedVectorProfileId, profileId, StringComparison.Ordinal))
+                return true;
+            return lastKnownHasVectors
+                && string.Equals(lastKnownVectorProfileId, profileId, StringComparison.Ordinal);
+        }
+    }
+
+    internal Task<bool> WarmSearchCachesIfReadyAsync(CancellationToken ct = default) => RunReadAsync(() => ReadOnReader(ct, (db, tx) =>
+    {
+        CompactVectorIndex? existingVec = null;
+        bool hasWarmHeaders = false;
+        long seqBefore;
+        bool writeInFlightAtStart;
+        lock (vectorCacheSync)
+        {
+            seqBefore = vectorWriteSeq;
+            writeInFlightAtStart = inflightVectorWrites > 0;
+            existingVec = vectorCache?.Index;
+            hasWarmHeaders = headerCache is not null;
+        }
+        if (writeInFlightAtStart) return false;
+        if (existingVec is not null)
+        {
+            _ = existingVec.GetLazyPathIndex().Value;
+            return existingVec.Files.Count > 0;
+        }
+
+        long connVersionBefore = TryGetConnDataVersion();
+        long before = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
+        var profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+        long version = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
+        long connVersionAtPin = TryGetConnDataVersion();
+        long pinnedConnVersion = connVersionBefore >= 0 && connVersionAtPin == connVersionBefore ? connVersionBefore : -1;
+
+        var headerList = ReadHeaders(db, tx, ct, includeInfo: false);
+        if (headerList.Count == 0) return false;
+        var headerDict = new Dictionary<long, IndexedFile>(headerList.Count);
+        foreach (var h in headerList) headerDict[h.Id] = h;
+
+        string? vecBinPath = string.IsNullOrEmpty(DatabasePath) ? null : DatabasePath + ".vecbin";
+        if (!string.IsNullOrWhiteSpace(profile) && vecBinPath is not null && File.Exists(vecBinPath))
+        {
+            var fpParts = ReadVecFingerprintParts(db, tx);
+            var vecFingerprint = FormatVecFingerprint(fpParts.Encoding, fpParts.Epoch, fpParts.Count, fpParts.MaxId, fpParts.SumId);
+            if (fpParts.Count > 0
+                && CompactVectorIndex.TryLoadVecBinWithDelta(vecBinPath, headerDict, vecFingerprint, profile, out var mmapped, out _)
+                && mmapped is not null)
+            {
+                _ = mmapped.GetLazyPathIndex().Value;
+                bool published = false;
+                CompactVectorIndex? replacedMmap = null;
+                lock (vectorCacheSync)
+                {
+                    if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
+                    {
+                        if (vectorCache is { } prev && !ReferenceEquals(prev.Index, mmapped))
+                            replacedMmap = prev.Index;
+                        vectorCache = (version, pinnedConnVersion, mmapped);
+                        cachedVectorProfileId = profile;
+                        lastKnownVectorProfileId = profile;
+                        lastKnownHasVectors = mmapped.Count > 0;
+                        vectorCacheSeq = seqBefore;
+                        dirtyVectorPaths.Clear();
+                        dirtyVectorSeqs.Clear();
+                        published = true;
+                    }
+                }
+                replacedMmap?.ReleaseMmap();
+                if (!published) mmapped.ReleaseMmap();
+                return published;
+            }
+        }
+
+        if (!hasWarmHeaders && before == version)
+        {
+            var builtPath = PathSearchIndex.Build(headerDict);
+            var lazyPath = new Lazy<PathSearchIndex>(() => builtPath, LazyThreadSafetyMode.ExecutionAndPublication);
+            lock (vectorCacheSync)
+            {
+                if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore && headerCache is null)
+                {
+                    headerCache = (version, pinnedConnVersion, seqBefore, headerDict, lazyPath);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }), ct);
+
     internal Task<CompactSearchSnapshot> ReadCompactSearchSnapshotAsync(string query, string? kind, string? root, bool vectors, bool words, int limit, CancellationToken ct,
         Func<string, bool>? authorize = null, Func<string, string?, long, bool>? matchesSource = null,
         bool allHeaders = false, bool includeHeaderInfo = false, bool needsSourceAnchors = true, string? filterSignature = null) => RunReadAsync(() => ReadOnReader(ct, (db, tx) =>
@@ -3283,7 +3879,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         (long ReadVersion, long ConnVersion, CompactVectorIndex Index)? cachedSnapshot = null;
         CompactVectorIndex.MmapLease? cachedSnapshotLease = null;
         (long ReadVersion, long ConnVersion, long VectorSeq, IReadOnlyDictionary<long, IndexedFile> Headers, Lazy<PathSearchIndex> PathIndex)? cachedHeaders = null;
-        (long ReadVersion, long ConnVersion, long LexicalSeq, string Query, string? Kind, string? Root, int WordLimit, bool NeedsSourceAnchors, Func<string, bool>? Authorize, IReadOnlyList<WordEvidence> Matches, string? FilterSignature)? cachedWord = null;
+        WordEvidenceCacheEntry? cachedWord = null;
+        int wordLimit = Math.Max(100, limit);
+        bool canCacheWords = matchesSource is null || filterSignature is not null;
+        WordEvidenceCacheKey wordCacheKey = words && canCacheWords
+            ? new WordEvidenceCacheKey(query, kind, root, wordLimit, needsSourceAnchors, authorize, filterSignature)
+            : default;
         string[] dirtySnapshot = [];
         long seqBefore = 0;
         long lexSeqBefore = 0;
@@ -3311,7 +3912,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     cachedSnapshotLease = lease;
                 }
                 cachedHeaders = headerCache;
-                cachedWord = lastWordEvidence;
+                if (words && canCacheWords)
+                    cachedWord = TryGetWordEvidenceLocked(wordCacheKey);
                 dirtyCountSnapshot = dirtyVectorPaths.Count;
                 if (vectors)
                 {
@@ -3331,21 +3933,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         long version = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
         long connVersionAtPin = (vectors || allHeaders) ? TryGetConnDataVersion() : -1;
         long pinnedConnVersion = connVersionBefore >= 0 && connVersionAtPin == connVersionBefore ? connVersionBefore : -1;
-        int wordLimit = Math.Max(100, limit);
-        bool canCacheWords = matchesSource is null || filterSignature is not null;
         IReadOnlyList<WordEvidence> matches;
         if (!words)
         {
             matches = [];
         }
         else if (canCacheWords && cachedWord is { } w
-            && w.WordLimit == wordLimit
-            && w.NeedsSourceAnchors == needsSourceAnchors
-            && string.Equals(w.FilterSignature, filterSignature, StringComparison.Ordinal)
-            && ReferenceEquals(w.Authorize, authorize)
-            && string.Equals(w.Query, query, StringComparison.Ordinal)
-            && string.Equals(w.Kind, kind, StringComparison.Ordinal)
-            && string.Equals(w.Root, root, StringComparison.Ordinal)
             && ((before == version && w.ReadVersion == version)
                 || (!writeInFlightAtStart && w.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == w.ConnVersion
                     && w.LexicalSeq == lexSeqBefore && IsLexicalSeqUnchanged(lexSeqBefore))))
@@ -3368,21 +3961,21 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     warmFilesForWords = chSnap.Headers;
                 }
             }
-            var anchorFlags = GetAnchorFlags(db, tx, version, pinnedConnVersion, seqBefore, lexSeqBefore);
-            matches = FindWords(db, tx, query, kind, root, wordLimit, ct, authorize, matchesSource, needsSourceAnchors: needsSourceAnchors, cachedFiles: warmFilesForWords, anchorFlags: anchorFlags);
+            var schemaFlags = GetSchemaFlags(db, tx, version, pinnedConnVersion, seqBefore, lexSeqBefore);
+            matches = FindWords(db, tx, query, kind, root, wordLimit, ct, authorize, matchesSource, needsSourceAnchors: needsSourceAnchors, cachedFiles: warmFilesForWords, schemaFlags: schemaFlags);
             if (canCacheWords && before == version && !writeInFlightAtStart)
             {
                 lock (vectorCacheSync)
                 {
                     if (inflightVectorWrites == 0 && lexicalWriteSeq == lexSeqBefore)
                     {
-                        lastWordEvidence = (version, pinnedConnVersion, lexSeqBefore, query, kind, root, wordLimit, needsSourceAnchors, authorize, matches, filterSignature);
+                        PutWordEvidenceLocked(new WordEvidenceCacheEntry(wordCacheKey, version, pinnedConnVersion, lexSeqBefore, matches));
                     }
                 }
             }
         }
         CompactVectorIndex? compactIndex = null;
-        IReadOnlyDictionary<long, IndexedFile> headers;
+        IReadOnlyDictionary<long, IndexedFile>? headers = null;
         Lazy<PathSearchIndex>? pathIndex = null;
         if (vectors)
         {
@@ -3429,107 +4022,137 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     staleEvicted?.ReleaseMmap();
                 }
                 string? vecBinPath = string.IsNullOrEmpty(DatabasePath) ? null : DatabasePath + ".vecbin";
-                compactIndex = BuildCompactVectorIndex(db, tx, ct, vecBinPath: vecBinPath, profileId: profile, writable: writable, allowLoadVecBin: cachedSnapshot is null);
+                // Preserve WS-04: if an external writer mutated SQLite (connDataVersion changed), do not load a
+                // potentially stale .vecbin. Only allow reload when cold (cachedSnapshot is null) or when connDataVersion
+                // only became unavailable due to local lock contention (-2) without an observed external write.
+                bool allowLoadVecBin = cachedSnapshot is null
+                    || (cachedSnapshot.Value.ConnVersion >= 0
+                        && !(connVersionBefore >= 0 && connVersionBefore != cachedSnapshot.Value.ConnVersion)
+                        && !(connVersionAtPin >= 0 && connVersionAtPin != cachedSnapshot.Value.ConnVersion));
+                compactIndex = BuildCompactVectorIndex(db, tx, ct, vecBinPath: vecBinPath, profileId: profile, writable: writable, allowLoadVecBin: allowLoadVecBin);
             }
 
-            bool reusedCachedIndex = cachedSnapshot is { } cs && ReferenceEquals(compactIndex, cs.Index);
-            if (reusedCachedIndex)
+            if (compactIndex is not null)
             {
-                snapshotLease = cachedSnapshotLease;
-                cachedSnapshotLease = null;
-            }
-            else
-            {
-                snapshotLease = compactIndex.PinMmap();
-            }
-
-            bool publishedToCache = false;
-            if (!writeInFlightAtStart)
-            {
-                CompactVectorIndex? replacedMmap = null;
-                lock (vectorCacheSync)
+                bool reusedCachedIndex = cachedSnapshot is { } cs && ReferenceEquals(compactIndex, cs.Index);
+                if (reusedCachedIndex)
                 {
-                    if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
+                    snapshotLease = cachedSnapshotLease;
+                    cachedSnapshotLease = null;
+                }
+                else
+                {
+                    snapshotLease = compactIndex.PinMmap();
+                }
+
+                if (!string.IsNullOrWhiteSpace(profile))
+                {
+                    lock (vectorCacheSync)
                     {
-                        if (vectorCache is { } prev && !ReferenceEquals(prev.Index, compactIndex))
-                            replacedMmap = prev.Index;
-                        vectorCache = (version, connVersion, compactIndex);
-                        cachedVectorProfileId = profile;
-                        vectorCacheSeq = seqBefore;
-                        dirtyVectorPaths.Clear();
-                        dirtyVectorSeqs.Clear();
-                        publishedToCache = true;
-                    }
-                    else if (vectorCache is not null && seqBefore >= vectorCacheSeq)
-                    {
-                        foreach (var p in dirtySnapshot)
+                        if (compactIndex.Count > 0)
                         {
-                            if (dirtyVectorSeqs.TryGetValue(p, out var pSeq) && pSeq <= seqBefore)
-                            {
-                                dirtyVectorPaths.Remove(p);
-                                dirtyVectorSeqs.Remove(p);
-                            }
+                            lastKnownVectorProfileId = profile;
+                            lastKnownHasVectors = true;
                         }
-                        if (!ReferenceEquals(vectorCache.Value.Index, compactIndex))
-                            replacedMmap = vectorCache.Value.Index;
-                        // Invalidate read-version pin while preserving snapshot-pinned connVersion so external writes stay visible.
-                        vectorCache = (-1, connVersion, compactIndex);
-                        cachedVectorProfileId = profile;
-                        vectorCacheSeq = seqBefore;
-                        publishedToCache = true;
+                        else
+                        {
+                            lastKnownVectorProfileId = profile;
+                            lastKnownHasVectors = false;
+                        }
                     }
                 }
-                replacedMmap?.ReleaseMmap();
+
+                bool publishedToCache = false;
+                if (!writeInFlightAtStart)
+                {
+                    CompactVectorIndex? replacedMmap = null;
+                    lock (vectorCacheSync)
+                    {
+                        if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
+                        {
+                            if (vectorCache is { } prev && !ReferenceEquals(prev.Index, compactIndex))
+                                replacedMmap = prev.Index;
+                            vectorCache = (version, connVersion, compactIndex);
+                            cachedVectorProfileId = profile;
+                            vectorCacheSeq = seqBefore;
+                            dirtyVectorPaths.Clear();
+                            dirtyVectorSeqs.Clear();
+                            publishedToCache = true;
+                        }
+                        else if (vectorCache is not null && seqBefore >= vectorCacheSeq)
+                        {
+                            foreach (var p in dirtySnapshot)
+                            {
+                                if (dirtyVectorSeqs.TryGetValue(p, out var pSeq) && pSeq <= seqBefore)
+                                {
+                                    dirtyVectorPaths.Remove(p);
+                                    dirtyVectorSeqs.Remove(p);
+                                }
+                            }
+                            if (!ReferenceEquals(vectorCache.Value.Index, compactIndex))
+                                replacedMmap = vectorCache.Value.Index;
+                            // Invalidate read-version pin while preserving snapshot-pinned connVersion so external writes stay visible.
+                            vectorCache = (-1, connVersion, compactIndex);
+                            cachedVectorProfileId = profile;
+                            vectorCacheSeq = seqBefore;
+                            publishedToCache = true;
+                        }
+                    }
+                    replacedMmap?.ReleaseMmap();
+                }
+                if (!publishedToCache && !reusedCachedIndex)
+                {
+                    compactIndex.ReleaseMmap();
+                }
+                if (!includeHeaderInfo)
+                {
+                    headers = compactIndex.Files;
+                    pathIndex = compactIndex.GetLazyPathIndex();
+                }
+                else
+                {
+                    var infoList = ReadHeadersWithRootInfo(db, tx, ct);
+                    var infoDict = new Dictionary<long, IndexedFile>(infoList.Count);
+                    foreach (var f in infoList) infoDict[f.Id] = f;
+                    headers = infoDict;
+                }
             }
-            if (!publishedToCache && !reusedCachedIndex)
+        }
+        if (headers is null)
+        {
+            if (allHeaders && !includeHeaderInfo && matchesSource == null && cachedSnapshot is { } vCached && dirtyCountSnapshot == 0
+                && ((before == version && vCached.ReadVersion == version)
+                    || (!writeInFlightAtStart && vCached.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == vCached.ConnVersion && IsVectorSeqUnchanged(seqBefore))))
             {
-                compactIndex.ReleaseMmap();
+                headers = vCached.Index.Files;
+                pathIndex = vCached.Index.GetLazyPathIndex();
             }
-            if (!includeHeaderInfo)
+            else if (allHeaders && !includeHeaderInfo && !(matchesSource != null && needsSourceAnchors) && cachedHeaders is { } hCached && dirtyCountSnapshot == 0
+                && ((before == version && hCached.ReadVersion == version)
+                    || (!writeInFlightAtStart && hCached.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == hCached.ConnVersion
+                        && hCached.VectorSeq == seqBefore && IsHeaderSeqUnchanged(seqBefore))))
             {
-                headers = compactIndex.Files;
-                pathIndex = compactIndex.GetLazyPathIndex();
+                headers = hCached.Headers;
+                pathIndex = hCached.PathIndex;
             }
             else
             {
-                var infoList = ReadHeadersWithRootInfo(db, tx, ct);
-                var infoDict = new Dictionary<long, IndexedFile>(infoList.Count);
-                foreach (var f in infoList) infoDict[f.Id] = f;
-                headers = infoDict;
-            }
-        }
-        else if (allHeaders && !includeHeaderInfo && matchesSource == null && cachedSnapshot is { } vCached && dirtyCountSnapshot == 0
-            && ((before == version && vCached.ReadVersion == version)
-                || (!writeInFlightAtStart && vCached.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == vCached.ConnVersion && IsVectorSeqUnchanged(seqBefore))))
-        {
-            headers = vCached.Index.Files;
-            pathIndex = vCached.Index.GetLazyPathIndex();
-        }
-        else if (allHeaders && !includeHeaderInfo && !(matchesSource != null && needsSourceAnchors) && cachedHeaders is { } hCached && dirtyCountSnapshot == 0
-            && ((before == version && hCached.ReadVersion == version)
-                || (!writeInFlightAtStart && hCached.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == hCached.ConnVersion
-                    && hCached.VectorSeq == seqBefore && IsHeaderSeqUnchanged(seqBefore))))
-        {
-            headers = hCached.Headers;
-            pathIndex = hCached.PathIndex;
-        }
-        else
-        {
-            var list = includeHeaderInfo && !needsSourceAnchors
-                ? ReadHeadersWithRootInfo(db, tx, ct)
-                : ReadHeaders(db, tx, ct, ids: allHeaders ? null : matches.Select(w => w.FileId).ToArray(), includeInfo: includeHeaderInfo || (matchesSource != null && needsSourceAnchors));
-            var dict = new Dictionary<long, IndexedFile>(list.Count);
-            foreach (var f in list) dict[f.Id] = f;
-            headers = dict;
-            if (allHeaders && !includeHeaderInfo && !(matchesSource != null && needsSourceAnchors) && before == version && !writeInFlightAtStart)
-            {
-                var lazyPath = new Lazy<PathSearchIndex>(() => PathSearchIndex.Build(dict), LazyThreadSafetyMode.ExecutionAndPublication);
-                pathIndex = lazyPath;
-                lock (vectorCacheSync)
+                var list = includeHeaderInfo && !needsSourceAnchors
+                    ? ReadHeadersWithRootInfo(db, tx, ct)
+                    : ReadHeaders(db, tx, ct, ids: allHeaders ? null : matches.Select(w => w.FileId).ToArray(), includeInfo: includeHeaderInfo || (matchesSource != null && needsSourceAnchors));
+                var dict = new Dictionary<long, IndexedFile>(list.Count);
+                foreach (var f in list) dict[f.Id] = f;
+                headers = dict;
+                if (allHeaders && !includeHeaderInfo && !(matchesSource != null && needsSourceAnchors) && before == version && !writeInFlightAtStart)
                 {
-                    if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
+                    var lazyPath = new Lazy<PathSearchIndex>(() => PathSearchIndex.Build(dict), LazyThreadSafetyMode.ExecutionAndPublication);
+                    pathIndex = lazyPath;
+                    lock (vectorCacheSync)
                     {
-                        headerCache = (version, pinnedConnVersion, seqBefore, dict, lazyPath);
+                        if (inflightVectorWrites == 0 && vectorWriteSeq == seqBefore)
+                        {
+                            headerCache = (version, pinnedConnVersion, seqBefore, dict, lazyPath);
+                        }
                     }
                 }
             }
@@ -3630,6 +4253,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
     private (bool HasFileAnchors, bool HasLegacyInfoAnchors) GetAnchorFlags(SqliteConnection db, SqliteTransaction tx)
     {
+        var flags = GetSchemaFlags(db, tx);
+        return (flags.HasFileAnchorsRows, flags.HasLegacyInfoAnchors);
+    }
+
+    private SchemaFlags GetSchemaFlags(SqliteConnection db, SqliteTransaction tx)
+    {
         _ = Scalar(db, tx, "SELECT 1 FROM meta LIMIT 1");
         long ver = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
         long connVer = TryGetConnDataVersion();
@@ -3639,10 +4268,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             vSeq = vectorWriteSeq;
             lSeq = lexicalWriteSeq;
         }
-        return GetAnchorFlags(db, tx, ver, connVer, vSeq, lSeq);
+        return GetSchemaFlags(db, tx, ver, connVer, vSeq, lSeq);
     }
 
-    private (bool HasFileAnchors, bool HasLegacyInfoAnchors) GetAnchorFlags(
+    private SchemaFlags GetSchemaFlags(
         SqliteConnection db,
         SqliteTransaction tx,
         long ver,
@@ -3652,22 +4281,45 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     {
         lock (vectorCacheSync)
         {
-            if (inflightVectorWrites == 0 && anchorFlagsCache is { } c
+            if (inflightVectorWrites == 0 && schemaFlagsCache is { } c
                 && vSeq == c.VectorSeq && lSeq == c.LexicalSeq
                 && (ver == c.ReadVersion || (connVer >= 0 && c.ConnVersion >= 0 && connVer == c.ConnVersion)))
             {
-                return (c.HasFileAnchors, c.HasLegacyInfoAnchors);
+                return c.Flags;
             }
         }
-        bool hasFa = HasTable(db, tx, "file_anchors")
+        bool hasFileAnchorsTable = false;
+        bool hasFtsSeg = false;
+        int coveringCount = 0;
+        using (var masterCmd = Command(db, tx,
+            "SELECT type, name FROM sqlite_master WHERE (type='table' AND name IN ('file_anchors','fts_seg')) OR (type='index' AND name IN ('ix_segments_meta','ix_files_meta'))"))
+        using (var rows = masterCmd.ExecuteReader())
+        {
+            while (rows.Read())
+            {
+                string type = rows.GetString(0);
+                string name = rows.GetString(1);
+                if (type == "table")
+                {
+                    if (name == "file_anchors") hasFileAnchorsTable = true;
+                    else if (name == "fts_seg") hasFtsSeg = true;
+                }
+                else if (type == "index")
+                {
+                    coveringCount++;
+                }
+            }
+        }
+        bool hasFaRows = hasFileAnchorsTable
             && Convert.ToInt64(Scalar(db, tx, "SELECT EXISTS(SELECT 1 FROM file_anchors LIMIT 1)")) == 1;
         bool hasLegacy = Convert.ToInt64(Scalar(db, tx, "SELECT EXISTS(SELECT 1 FROM files WHERE info IS NOT NULL AND instr(info, '_sourceAnchorsV1') > 0 LIMIT 1)")) == 1;
+        var flags = new SchemaFlags(hasFileAnchorsTable, hasFaRows, hasLegacy, UnifiedFts: !hasFtsSeg, HasCoveringIndexes: coveringCount == 2);
         lock (vectorCacheSync)
         {
             if (inflightVectorWrites == 0 && vectorWriteSeq == vSeq && lexicalWriteSeq == lSeq)
-                anchorFlagsCache = (ver, connVer, vSeq, lSeq, hasFa, hasLegacy);
+                schemaFlagsCache = (ver, connVer, vSeq, lSeq, flags);
         }
-        return (hasFa, hasLegacy);
+        return flags;
     }
 
     private (long SegId, long FileId, string? Excerpt)[] GetEmptyExcerptVecSegments(SqliteConnection db, SqliteTransaction tx, CancellationToken ct)
@@ -3760,6 +4412,87 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         }
                     }
                     return fastResult;
+                }
+
+                if (hasFa)
+                {
+                    var segRowsData = new List<(long SegId, long FileId, IndexSegment Segment)>(segmentIds.Count);
+                    var faIdsByFile = new Dictionary<long, HashSet<long>>();
+                    using (var segCmd = Command(db, tx,
+                        "SELECT id, file, kind, modality, loc, loc_end, excerpt FROM segments WHERE id IN (SELECT value FROM json_each($ids))",
+                        ("$ids", idsJson)))
+                    using (var segRows = segCmd.ExecuteReader())
+                    {
+                        while (segRows.Read())
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            long segId = segRows.GetInt64(0);
+                            long fileId = segRows.GetInt64(1);
+                            var seg = new IndexSegment(segRows.GetString(2), segRows.GetString(3), Number(segRows, 4), Number(segRows, 5), Text(segRows, 6));
+                            segRowsData.Add((segId, fileId, seg));
+                            if (!faIdsByFile.TryGetValue(fileId, out var set))
+                                faIdsByFile[fileId] = set = [];
+                            set.Add(segId);
+                        }
+                    }
+                    if (segRowsData.Count == 0)
+                        return new Dictionary<long, (IndexedFile, IndexSegment)>();
+
+                    var anchorsByFile = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>(faIdsByFile.Count);
+                    var fidsJson = JsonSerializer.Serialize(faIdsByFile.Keys);
+                    using (var faCmd = Command(db, tx,
+                        "SELECT file_id, anchors_json FROM file_anchors WHERE file_id IN (SELECT value FROM json_each($fids))",
+                        ("$fids", fidsJson)))
+                    using (var faRows = faCmd.ExecuteReader())
+                    {
+                        while (faRows.Read())
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            long fileId = faRows.GetInt64(0);
+                            string anchorsJson = faRows.GetString(1);
+                            if (faIdsByFile.TryGetValue(fileId, out var neededSegs))
+                                anchorsByFile[fileId] = ReadAnchorsFromTable(anchorsJson, neededSegs);
+                        }
+                    }
+
+                    List<long>? fallbackFileIds = null;
+                    bool needInfoFallback = false;
+                    foreach (var fid in faIdsByFile.Keys)
+                    {
+                        bool missingHeader = !cachedHeaders.ContainsKey(fid);
+                        bool missingLegacyAnchor = hasLegacyAnchors && !anchorsByFile.ContainsKey(fid);
+                        if (missingHeader || missingLegacyAnchor)
+                        {
+                            fallbackFileIds ??= [];
+                            fallbackFileIds.Add(fid);
+                            if (missingLegacyAnchor) needInfoFallback = true;
+                        }
+                    }
+
+                    Dictionary<long, IndexedFile>? fallbackFiles = null;
+                    if (fallbackFileIds is { Count: > 0 })
+                    {
+                        var list = ReadHeaders(db, tx, ct, ids: fallbackFileIds, includeInfo: needInfoFallback);
+                        fallbackFiles = new Dictionary<long, IndexedFile>(list.Count);
+                        foreach (var f in list)
+                        {
+                            fallbackFiles[f.Id] = f;
+                            if (hasLegacyAnchors && !anchorsByFile.ContainsKey(f.Id) && !string.IsNullOrEmpty(f.Info) && faIdsByFile.TryGetValue(f.Id, out var neededSegs))
+                                anchorsByFile[f.Id] = ReadAnchors(f.Info, neededSegs);
+                        }
+                    }
+
+                    var twoStepResult = new Dictionary<long, (IndexedFile, IndexSegment)>(segRowsData.Count);
+                    foreach (var (segId, fileId, baseSeg) in segRowsData)
+                    {
+                        IndexedFile? file = null;
+                        if (!cachedHeaders.TryGetValue(fileId, out file) && fallbackFiles is not null)
+                            fallbackFiles.TryGetValue(fileId, out file);
+                        if (file is null) continue;
+                        var anchor = anchorsByFile.TryGetValue(fileId, out var aMap) ? aMap.GetValueOrDefault(segId) : null;
+                        twoStepResult[segId] = (file, anchor is null ? baseSeg : baseSeg with { Source = anchor });
+                    }
+                    return twoStepResult;
                 }
             }
 
@@ -4100,7 +4833,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private static IReadOnlyList<WordEvidence> FindWords(SqliteConnection db, SqliteTransaction tx, string query, string? kind, string? root, int limit, CancellationToken ct,
         Func<string, bool>? authorize = null, Func<string, string?, long, bool>? matchesSource = null, bool fileResults = false, bool needsSourceAnchors = true,
         IReadOnlyDictionary<long, IndexedFile>? cachedFiles = null,
-        (bool HasFileAnchors, bool HasLegacyInfoAnchors)? anchorFlags = null)
+        SchemaFlags? schemaFlags = null)
     {
         bool code = query.StartsWith("code:", StringComparison.OrdinalIgnoreCase);
         if (code) query = query[5..].Trim();
@@ -4112,7 +4845,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         var literals = DocumentSearchQuery.LiteralTokens(query);
         var literalJson = JsonSerializer.Serialize(literals);
         long requiredMask = (1L << literals.Length) - 1;
-        bool unifiedFts = !HasTable(db, tx, "fts_seg");
+        bool unifiedFts = schemaFlags?.UnifiedFts ?? !HasTable(db, tx, "fts_seg");
         var patterns = identifier != null ? new[] { SearchText.Quote(string.Join(' ', identifier)) } : latinTerms.Select(t => SearchText.Quote(t) + (SearchText.Inflects(t) ? "*" : "")).ToArray();
         var segPatterns = lexical.Cjk.Select(SearchText.Quote).ToArray();
         if (patterns.Length == 0 && segPatterns.Length == 0) return [];
@@ -4173,8 +4906,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         var sources = new Dictionary<long, IReadOnlyDictionary<long, SourceAnchor>>();
         bool needInfo = matchesSource != null;
         bool needAnchors = needInfo && needsSourceAnchors;
-        bool hasFileAnchorsTable = anchorFlags?.HasFileAnchors ?? HasTable(db, tx, "file_anchors");
-        bool hasLegacyAnchors = anchorFlags?.HasLegacyInfoAnchors ?? true;
+        bool hasFileAnchorsTable = schemaFlags?.HasFileAnchorsTable ?? HasTable(db, tx, "file_anchors");
+        bool hasLegacyAnchors = schemaFlags?.HasLegacyInfoAnchors ?? true;
         bool joinFileAnchors = needAnchors && hasFileAnchorsTable;
 
         string? scopedFidsJson = null;
@@ -4200,7 +4933,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             ? "CASE WHEN fa.anchors_json IS NOT NULL THEN json_set(coalesce(f.info,'{}'), '$._sourceAnchorsV1', json(fa.anchors_json)) ELSE f.info END"
             : needAnchors ? "f.info" : needInfo ? "json_extract(f.info,'$.indexRoot')" : "NULL";
         var rootJsonCache = needInfo && !needAnchors ? new Dictionary<string, string>(StringComparer.Ordinal) : null;
-        bool hasCovering = !needInfo && Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('ix_segments_meta','ix_files_meta')")) == 2;
+        bool hasCovering = !needInfo && (schemaFlags?.HasCoveringIndexes ?? Convert.ToInt64(Scalar(db, tx, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('ix_segments_meta','ix_files_meta')")) == 2);
         string segJoinHint = hasCovering && literals.Length == 0 ? " INDEXED BY ix_segments_meta" : "";
         string fileJoinHint = hasCovering ? " INDEXED BY ix_files_meta" : "";
         string fileJoinClause = needFileJoin
@@ -4288,7 +5021,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
         }
         int candCap = Math.Clamp(limit * 20, 2000, 15000);
-        int andCap = (!needFileJoin && literals.Length == 0 && scopedFidsJson is null) ? Math.Clamp(limit * 8, 600, 6000) : candCap;
+        int andCap = (!needFileJoin && literals.Length == 0 && scopedFidsJson is null) ? Math.Clamp(limit * 11, 1100, 6000) : candCap;
         bool usedAndFastPath = false;
         int EligibleCandidateCount()
         {
@@ -5121,6 +5854,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 {
                     Volatile.Write(ref cachedWriterVecFp, null);
                     Volatile.Write(ref cachedDeltaChainTail, null);
+                    try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
                     try { if (File.Exists(DatabasePath + ".vecbin")) File.Delete(DatabasePath + ".vecbin"); } catch { }
                     try { if (File.Exists(DatabasePath + ".vecbin.delta")) File.Delete(DatabasePath + ".vecbin.delta"); } catch { }
                 }
@@ -5136,7 +5870,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 if (!disposed && connection != null)
                 {
-                    try { Execute(connection, null, "PRAGMA mmap_size=268435456;"); } catch (SqliteException) { }
+                    try { Execute(connection, null, $"PRAGMA mmap_size={ComputeWriterMmapBytes(DatabasePath)};"); } catch (SqliteException) { }
                 }
                 if (auxAcquired) auxReadGate.Release();
                 if (readAcquired) readGate.Release();
@@ -5151,16 +5885,30 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
     /// <summary>Reclaims unused database pages created by deleted segments or files during idle periods.</summary>
     public Task<int> IncrementalVacuumAsync(int maxPages = 500, CancellationToken cancellationToken = default) =>
+        IncrementalVacuumAsync(maxPages, minFreelistPages: 1, cancellationToken);
+
+    internal Task<int> IncrementalVacuumAsync(int maxPages, int minFreelistPages, CancellationToken cancellationToken = default) =>
         RunAsync(() =>
         {
             if (!writable || connection == null) return 0;
             var autoVacuum = Convert.ToInt64(Scalar(connection, null, "PRAGMA auto_vacuum"));
             if (autoVacuum != 2) return 0; // 2 = INCREMENTAL
             var freelistCount = Convert.ToInt64(Scalar(connection, null, "PRAGMA freelist_count"));
-            if (freelistCount <= 0) return 0;
-            Execute(connection, null, $"PRAGMA incremental_vacuum({Math.Clamp(maxPages, 1, 5000)});");
-            var after = Convert.ToInt64(Scalar(connection, null, "PRAGMA freelist_count"));
-            return (int)(freelistCount - after);
+            if (freelistCount <= 0 || freelistCount < minFreelistPages) return 0;
+            if (Volatile.Read(ref lastObservedConnDataVersion) < 0)
+                Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version")));
+            Volatile.Write(ref inLocalWriteTx, 1);
+            try
+            {
+                Execute(connection, null, $"PRAGMA incremental_vacuum({Math.Clamp(maxPages, 1, 5000)});");
+                Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version")));
+                var after = Convert.ToInt64(Scalar(connection, null, "PRAGMA freelist_count"));
+                return (int)(freelistCount - after);
+            }
+            finally
+            {
+                Volatile.Write(ref inLocalWriteTx, 0);
+            }
         }, cancellationToken);
 
     private static IndexSegment Segment(SqliteDataReader row, int start, bool vector) => new(row.GetString(start), row.GetString(start + 1),
@@ -5274,40 +6022,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             string? expectedChainFp = null;
             string expectedChainEnc = string.Empty;
             long expectedChainEpoch = 0;
-            bool canInspectVecBin = vecBinPath is not null
-                && CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out baseHdr)
-                && !string.IsNullOrEmpty(baseHdr.ProfileId);
-            if (canInspectVecBin)
-            {
-                string deltaPath = vecBinPath! + ".delta";
-                try
-                {
-                    var deltaInfo = new FileInfo(deltaPath);
-                    if (!deltaInfo.Exists || deltaInfo.Length == 0)
-                    {
-                        expectedChainFp = baseHdr.Fingerprint;
-                    }
-                    else
-                    {
-                        var tailCache = Volatile.Read(ref cachedDeltaChainTail);
-                        if (tailCache is not null
-                            && string.Equals(tailCache.BaseFingerprint, baseHdr.Fingerprint, StringComparison.Ordinal)
-                            && tailCache.DeltaLength == deltaInfo.Length)
-                        {
-                            expectedChainFp = tailCache.TailFingerprint;
-                        }
-                        else if (CompactVectorIndex.TryInspectVecBinChain(vecBinPath!, baseHdr.ProfileId, out var bFp, out var tFp, out _))
-                        {
-                            expectedChainFp = tFp;
-                            Volatile.Write(ref cachedDeltaChainTail, new DeltaChainTailCache(bFp, deltaInfo.Length, tFp));
-                        }
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    expectedChainFp = null;
-                }
-            }
+            if (vecBinPath is not null)
+                _ = TryResolveDeltaChainTail(vecBinPath, out baseHdr, out expectedChainFp);
             bool canAppendDelta = expectedChainFp is not null && TryParseVecFingerprintPrefix(expectedChainFp, out expectedChainEnc, out expectedChainEpoch);
 
             WriteWithMutationFlag(cancellationToken, (db, tx) =>
@@ -5538,7 +6254,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         affectedPaths.Add(pathRows.GetString(0));
                 }
                 return (affectedPaths, actualUpdated > 0);
-            }, VectorEffect.Files, invalidatesLexical: false);
+            }, VectorEffect.Files, invalidatesLexical: false, autoAppendDelta: false);
 
             if (canAppendDelta && deltaVecs is { Count: > 0 } && vecBinPath is not null && !string.IsNullOrEmpty(prevFingerprint) && !string.IsNullOrEmpty(newFingerprint))
             {
@@ -5599,29 +6315,277 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }, cancellationToken);
     }
 
-    public Task<bool> RefreshVecBinAsync(CancellationToken cancellationToken = default)
-        => RefreshVecBinAsync(forceStreaming: false, cancellationToken);
+    internal bool NeedsVecBinDeltaCompaction(long maxDeltaBytes = 24L * 1024 * 1024, int maxDeltaOps = 32_768)
+    {
+        if (readOnlyMode || string.IsNullOrEmpty(DatabasePath)) return false;
+        string vecBinPath = DatabasePath + ".vecbin";
+        string deltaPath = vecBinPath + ".delta";
+        try
+        {
+            var fi = new FileInfo(deltaPath);
+            if (!fi.Exists || fi.Length == 0) return false;
+            if (fi.Length >= maxDeltaBytes) return true;
+            if (fi.Length < 4L * 1024 * 1024) return false;
+            if (CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out var hdr)
+                && !string.IsNullOrEmpty(hdr.ProfileId)
+                && CompactVectorIndex.TryInspectVecBinChain(vecBinPath, hdr.ProfileId, out _, out _, out int ops))
+            {
+                return ops >= maxDeltaOps;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return false;
+    }
 
-    internal async Task<bool> RefreshVecBinAsync(bool forceStreaming, CancellationToken cancellationToken = default)
+    internal Task<VecBinIdleMaintenanceReason> InspectVecBinIdleMaintenanceAsync(long maxDeltaBytes = 24L * 1024 * 1024, int maxDeltaOps = 32_768, CancellationToken cancellationToken = default)
+    {
+        if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
+            return Task.FromResult(VecBinIdleMaintenanceReason.None);
+        if (NeedsVecBinDeltaCompaction(maxDeltaBytes, maxDeltaOps))
+            return Task.FromResult(VecBinIdleMaintenanceReason.DeltaCompaction);
+
+        string vecBinPath = DatabasePath + ".vecbin";
+        return RunAuxReadAsync((db, tx) =>
+        {
+            if (!writable || string.IsNullOrEmpty(DatabasePath))
+                return VecBinIdleMaintenanceReason.None;
+            string? profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
+            if (string.IsNullOrWhiteSpace(profile))
+                return VecBinIdleMaintenanceReason.None;
+
+            bool hasAnyVec = Scalar(db, tx, "SELECT 1 FROM segments WHERE vec IS NOT NULL LIMIT 1") is not null;
+            if (!hasAnyVec)
+                return VecBinIdleMaintenanceReason.None;
+
+            if (!CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out var hdr)
+                || !string.Equals(hdr.ProfileId, profile, StringComparison.Ordinal)
+                || hdr.StoredDimension != ResolveVecBinStoredDimension(db, tx))
+            {
+                return VecBinIdleMaintenanceReason.StaleOrMissing;
+            }
+
+            if (hdr.Version < CompactVectorIndex.VecBinVersionV4 && hdr.Count >= CompactVectorIndex.IvfVectorThreshold)
+                return VecBinIdleMaintenanceReason.UpgradeToV4;
+
+            string dbEnc = Scalar(db, tx, "SELECT value FROM meta WHERE key='vector_encoding'") as string ?? string.Empty;
+            long dbEpoch = ReadVecEpoch(db, tx);
+            if (!TryResolveDeltaChainTail(vecBinPath, out _, out var tailFp)
+                || tailFp is null
+                || !TryParseVecFingerprint(tailFp, out var chainEnc, out long chainEpoch, out _, out _, out _)
+                || !string.Equals(chainEnc, dbEnc, StringComparison.Ordinal)
+                || chainEpoch != dbEpoch)
+            {
+                return VecBinIdleMaintenanceReason.StaleOrMissing;
+            }
+
+            return VecBinIdleMaintenanceReason.None;
+        }, cancellationToken);
+    }
+
+    internal static int SweepOrphanVecBinScratchFiles(string? indexDirectory, TimeSpan? minAge = null)
+    {
+        if (string.IsNullOrWhiteSpace(indexDirectory) || !Directory.Exists(indexDirectory))
+            return 0;
+        DateTime cutoffUtc = DateTime.UtcNow - (minAge ?? TimeSpan.FromHours(1));
+        int deleted = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(indexDirectory, "*.vecbin.tmp.*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    if (fi.Exists && fi.LastWriteTimeUtc <= cutoffUtc)
+                    {
+                        fi.Delete();
+                        deleted++;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return deleted;
+    }
+
+    public Task<bool> RefreshVecBinAsync(CancellationToken cancellationToken = default)
+        => RefreshVecBinAsync(forceStreaming: false, forceV4: false, cancellationToken);
+
+    internal Task<bool> RefreshVecBinAsync(bool forceStreaming, CancellationToken cancellationToken = default)
+        => RefreshVecBinAsync(forceStreaming, forceV4: false, cancellationToken);
+
+    internal async Task<bool> RefreshVecBinAsync(bool forceStreaming, bool forceV4, CancellationToken cancellationToken = default)
     {
         if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
             return false;
-        bool refreshed = await RunAuxReadAsync((db, tx) =>
+
+        string vecBinPath = DatabasePath + ".vecbin";
+        // Phase 1: stage to a temporary file under auxReadGate without blocking search or eviction prematurely.
+        var stage = await RunAuxReadAsync<(bool AlreadyCurrent, bool Ready, string? StagedPath, string? ProfileId, string? VecFingerprint, int StoredDim)>((db, tx) =>
         {
             if (!writable || string.IsNullOrEmpty(DatabasePath))
-                return false;
-            Volatile.Write(ref cachedWriterVecFp, null);
-            Volatile.Write(ref cachedDeltaChainTail, null);
-            string vecBinPath = DatabasePath + ".vecbin";
+                return default;
             string? profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
             if (string.IsNullOrWhiteSpace(profile))
-                return false;
-            var built = BuildCompactVectorIndex(db, tx, cancellationToken, vecBinPath: vecBinPath, profileId: profile, writable: true, allowLoadVecBin: false, forceStreaming: forceStreaming);
-            built.ReleaseMmap();
-            return File.Exists(vecBinPath);
+                return default;
+
+            var fpParts = ReadVecFingerprintParts(db, tx);
+            if (fpParts.Count <= 0 || fpParts.Count > int.MaxValue)
+                return default;
+
+            string vecFingerprint = FormatVecFingerprint(fpParts.Encoding, fpParts.Epoch, fpParts.Count, fpParts.MaxId, fpParts.SumId);
+            int storedDim = ResolveVecBinStoredDimension(db, tx);
+
+            if (!forceStreaming
+                && !forceV4
+                && CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out var existingHdr)
+                && existingHdr.StoredDimension == storedDim
+                && string.Equals(existingHdr.ProfileId, profile, StringComparison.Ordinal)
+                && string.Equals(existingHdr.Fingerprint, vecFingerprint, StringComparison.Ordinal)
+                && (fpParts.Count < CompactVectorIndex.IvfVectorThreshold || existingHdr.Version >= CompactVectorIndex.VecBinVersionV4)
+                && !File.Exists(vecBinPath + ".delta"))
+            {
+                return (true, false, null, profile, vecFingerprint, storedDim);
+            }
+
+            if (forceStreaming || fpParts.Count >= StreamingVecBinThreshold)
+            {
+                if (!TryStreamStageVecBin(db, tx, cancellationToken, vecBinPath, vecFingerprint, profile, storedDim, (int)fpParts.Count, out var stagedPath, forceV4)
+                    || stagedPath is null)
+                {
+                    OnWarning?.Invoke($"Streaming .vecbin staging failed (vectors={fpParts.Count}).", null);
+                    return default;
+                }
+                return (false, true, stagedPath, profile, vecFingerprint, storedDim);
+            }
+
+            var headerList = ReadHeaders(db, tx, cancellationToken, includeInfo: false);
+            var headerDict = new Dictionary<long, IndexedFile>(headerList.Count);
+            foreach (var h in headerList) headerDict[h.Id] = h;
+            var index = new CompactVectorIndex(headerDict);
+            AppendCompactVectors(db, tx, index, cancellationToken);
+            if (index.Count <= 0)
+                return default;
+
+            if (!CompactVectorIndex.TryStageVecBin(vecBinPath, index, vecFingerprint, profile, out var smallStagedPath, storedDim, forceV4)
+                || smallStagedPath is null)
+            {
+                OnWarning?.Invoke($"In-memory .vecbin staging failed (vectors={index.Count}, dim={storedDim}).", null);
+                return default;
+            }
+            return (false, true, smallStagedPath, profile, vecFingerprint, storedDim);
         }, cancellationToken).ConfigureAwait(false);
+
+        if (stage.AlreadyCurrent)
+            return true;
+        if (!stage.Ready || string.IsNullOrEmpty(stage.StagedPath))
+            return false;
+
+        string? tmpPath = stage.StagedPath;
+        bool swapped = false;
+        try
+        {
+            // Phase 2: acquire gates in canonical lock order (gate -> readGate -> auxReadGate),
+            // verify fingerprint currency, evict active mmap handles, and atomically replace .vecbin.
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                bool readAcquired = false;
+                bool auxAcquired = false;
+                try
+                {
+                    await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    readAcquired = true;
+                    await auxReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    auxAcquired = true;
+
+                    if (disposed || !writable || connection is null)
+                    {
+                        OnWarning?.Invoke("Staged .vecbin swap skipped because repository is closed or read-only.", null);
+                        return false;
+                    }
+
+                    bool stillValid;
+                    using (var tx = connection.BeginTransaction(deferred: true))
+                    {
+                        stillValid = string.Equals(Scalar(connection, tx, "SELECT value FROM meta WHERE key='profile_id'") as string, stage.ProfileId, StringComparison.Ordinal)
+                            && string.Equals(ReadVecFingerprint(connection, tx), stage.VecFingerprint, StringComparison.Ordinal)
+                            && ResolveVecBinStoredDimension(connection, tx) == stage.StoredDim;
+                        tx.Commit();
+                    }
+                    if (!stillValid)
+                    {
+                        OnWarning?.Invoke("Staged .vecbin swap skipped due to concurrent vector fingerprint change.", null);
+                        return false;
+                    }
+
+                    Volatile.Write(ref cachedWriterVecFp, null);
+                    Volatile.Write(ref cachedDeltaChainTail, null);
+                    try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+
+                    CompactVectorIndex? evicted = null;
+                    lock (vectorCacheSync)
+                    {
+                        if (inflightVectorWrites != 0)
+                        {
+                            OnWarning?.Invoke("Staged .vecbin swap skipped due to inflight vector writes.", null);
+                            return false;
+                        }
+                        if (vectorCache is { } cur)
+                        {
+                            evicted = cur.Index;
+                            vectorCache = null;
+                        }
+                    }
+                    evicted?.ReleaseMmap();
+
+                    int[] retryDelaysMs = [50, 100, 200, 500];
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            File.Move(stage.StagedPath!, vecBinPath, overwrite: true);
+                            tmpPath = null;
+                            swapped = true;
+                            try { if (File.Exists(vecBinPath + ".delta")) File.Delete(vecBinPath + ".delta"); } catch { }
+                            break;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            if (attempt >= retryDelaysMs.Length)
+                            {
+                                OnWarning?.Invoke("Failed to swap staged .vecbin snapshot (file locked); old snapshot retained.", ex);
+                                break;
+                            }
+                        }
+                        await Task.Delay(retryDelaysMs[attempt], cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    if (auxAcquired) auxReadGate.Release();
+                    if (readAcquired) readGate.Release();
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(tmpPath) && File.Exists(tmpPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        if (!swapped)
+            return false;
+
         await CheckpointWalAsync(truncate: false, cancellationToken).ConfigureAwait(false);
-        return refreshed;
+        return true;
     }
 
     internal bool TryInspectVecBin(out CompactVectorIndex.VecBinHeaderInfo info)
@@ -5802,9 +6766,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 evicted = vectorCache?.Index;
                 vectorCache = null;
-                lastWordEvidence = null;
+                ClearWordEvidenceCacheLocked();
                 emptyExcerptVecCache = null;
-                anchorFlagsCache = null;
+                schemaFlagsCache = null;
                 dirtyVectorPaths.Clear();
                 dirtyVectorSeqs.Clear();
             }

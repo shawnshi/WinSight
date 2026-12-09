@@ -19,6 +19,10 @@ internal Func<bool>? IsOnAcPower { get; init; }
 /// <summary>How often the app looks for maintenance requests when the user granted maintenance (default 20 s).</summary>
     internal TimeSpan? MaintenancePollInterval { get; init; }
 
+    internal bool? EnableMcpSearchHost { get; init; }
+
+    internal Func<IEmbeddingService>? EmbeddingFactory { get; init; }
+
 }
 
 public sealed partial class DesktopBackend : IDesktopBackend
@@ -67,6 +71,16 @@ private readonly bool enableBackgroundIndexing;
 
 private readonly bool readOnlyRepositories;
 
+private readonly bool enableMcpSearchHost;
+
+private readonly Func<IEmbeddingService>? embeddingFactory;
+
+private readonly SemaphoreSlim mcpHostGate = new(1, 1);
+
+private McpSearchHost? mcpSearchHost;
+
+private string? mcpSearchHostIndexDir;
+
 private int activeNewFileIndexWaiting;
 
 private readonly Func<bool> isOnAcPower;
@@ -87,6 +101,9 @@ private readonly TimeSpan maintenancePoll;
 
 private Task? maintenanceLoop;
 private Task? rebuildTask;
+private long nextIdleVecBinRefreshAllowedUtcTicks;
+private static readonly TimeSpan IdleVecBinRefreshCooldown = TimeSpan.FromMinutes(30);
+private static readonly TimeSpan FailedVecBinRefreshBackoff = TimeSpan.FromMinutes(10);
 private int backgroundEmbeddingUnavailable;
 private static readonly TimeSpan BackgroundMediaIdleTimeout = TimeSpan.FromSeconds(30);
 private readonly object backgroundMediaGate = new();
@@ -105,6 +122,8 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
         settingsStore = store;
         enableBackgroundIndexing = options.EnableBackgroundIndexing;
         readOnlyRepositories = options.ReadOnly;
+        enableMcpSearchHost = options.EnableMcpSearchHost ?? (options.EnableBackgroundIndexing && !options.ReadOnly);
+        embeddingFactory = options.EmbeddingFactory;
         isOnAcPower = options.IsOnAcPower ?? PowerSource.IsOnAcPower;
         maintenancePoll = options.MaintenancePollInterval ?? TimeSpan.FromSeconds(20);
         this.settings = settings;
@@ -113,11 +132,13 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
 public static async Task<DesktopBackend> CreateAsync(DesktopOptions options, CancellationToken cancellationToken = default)
     {
         MaintenanceJobStore.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
+        SqliteIndexRepository.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
         if (!Path.IsPathFullyQualified(options.DataDirectory)) throw new ArgumentException("Data directory must be absolute.");
         var store = new JsonSettingsStore(Path.Combine(options.DataDirectory, "settings.json"));
         var settings = await store.LoadAsync(cancellationToken);
         var backend = new DesktopBackend(options, store, settings);
         await backend.ConfigureWatchingAsync().ConfigureAwait(false);
+        await backend.ConfigureMcpSearchHostAsync(cancellationToken).ConfigureAwait(false);
         if (options.EnableBackgroundIndexing) backend.StartMaintenanceLoop();
         return backend;
     }
@@ -130,6 +151,9 @@ public Task<AppSettings> LoadSettingsAsync(CancellationToken cancellationToken =
 
 /// <summary>Raised after settings were persisted and applied; the app uses it for side effects such as the login item.</summary>
     public event Action<AppSettings>? SettingsSaved;
+
+    /// <summary>Raised when internal caches were cleared under system memory pressure so UI caches can shed too.</summary>
+    public event Action? MemoryPressureReleased;
 
 public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cancellationToken = default)
     {
@@ -185,6 +209,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
 
             await settingsStore.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
             settings = await settingsStore.LoadAsync(CancellationToken.None).ConfigureAwait(false);
+            await ConfigureMcpSearchHostAsync(CancellationToken.None).ConfigureAwait(false);
             if (requiresEngineReset)
             {
                 try { await ReleaseResourcesAsync().ConfigureAwait(false); }
@@ -278,7 +303,10 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
 
         // Release heavy I/O and IPC caches outside lifecycle without tearing down active UI preview sessions.
         RasterLruCache.Clear();
+        FastTextPreviewCache.Clear();
+        FastRasterPreviewCache.Clear();
         VerifiedSourceFingerprints.Clear();
+        try { MemoryPressureReleased?.Invoke(); } catch { }
         foreach (var store in openStores)
         {
             if (store is SqliteIndexRepository sqlite)
@@ -677,6 +705,8 @@ public async ValueTask DisposeAsync()
         {
             try { await StopWatchingAsync().ConfigureAwait(false); }
             catch (Exception error) { failures.Add(error); }
+            try { await DisposeMcpSearchHostAsync().ConfigureAwait(false); }
+            catch (Exception error) { failures.Add(error); }
             await lifecycle.WaitAsync().ConfigureAwait(false);
             try
             {
@@ -866,6 +896,61 @@ public async ValueTask DisposeAsync()
         {
             ResumeReadersIfAlive();
             lifecycle.Release();
+        }
+    }
+
+    private async Task ConfigureMcpSearchHostAsync(CancellationToken cancellationToken)
+    {
+        await mcpHostGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            bool desired = enableMcpSearchHost && !readOnlyRepositories && stopping == 0 && !Volatile.Read(ref disposed) && settings.EnableMcpServer;
+            string currentIdxDir = PathAuthorization.Canonical(IndexDirectory);
+            if (desired && mcpSearchHost is not null && !string.Equals(mcpSearchHostIndexDir, currentIdxDir, StringComparison.OrdinalIgnoreCase))
+            {
+                await mcpSearchHost.DisposeAsync().ConfigureAwait(false);
+                mcpSearchHost = null;
+                mcpSearchHostIndexDir = null;
+            }
+            if (desired && mcpSearchHost is null)
+            {
+                var host = new McpSearchHost(
+                    dataDirectory,
+                    () => IndexDirectory,
+                    () => Volatile.Read(ref stopping) == 0 && !Volatile.Read(ref disposed) && settings.EnableMcpServer,
+                    SearchAsync);
+                await host.StartAsync(cancellationToken).ConfigureAwait(false);
+                mcpSearchHost = host;
+                mcpSearchHostIndexDir = currentIdxDir;
+            }
+            else if (!desired && mcpSearchHost is not null)
+            {
+                var old = mcpSearchHost;
+                mcpSearchHost = null;
+                mcpSearchHostIndexDir = null;
+                await old.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            mcpHostGate.Release();
+        }
+    }
+
+    private async Task DisposeMcpSearchHostAsync()
+    {
+        await mcpHostGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var old = mcpSearchHost;
+            mcpSearchHost = null;
+            mcpSearchHostIndexDir = null;
+            if (old is not null)
+                await old.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            mcpHostGate.Release();
         }
     }
 

@@ -6,8 +6,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using WinSight.Core;
+using WinSight.Infrastructure.Configuration;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Indexing;
+using WinSight.Infrastructure.Runtime;
 using WinSight.Infrastructure.Storage;
 
 if (args.Length != 1 || !Path.IsPathFullyQualified(args[0])) throw new ArgumentException("Use a fresh absolute task directory.");
@@ -460,6 +462,107 @@ await using (var p3Bridge = new StdioBridge(bridge, database, explicitStdio: tru
     Check("INV-B03-STALE-VERSION", Code(staleReply) == "stale_reference", staleReply.GetRawText());
 }
 
+// --- P1: true hybrid semantic+lexical IPC with running DesktopBackend host & offline lexical fallback ---
+var hybridData = Path.Combine(root, "hybrid-data");
+var hybridDocs = Path.Combine(root, "hybrid-docs");
+var hybridIndexDir = Path.Combine(hybridData, "index");
+Directory.CreateDirectory(hybridDocs);
+Directory.CreateDirectory(hybridIndexDir);
+var semanticOnlyFile = Path.Combine(hybridDocs, "semantic-only.txt");
+var distractorFile = Path.Combine(hybridDocs, "distractor.txt");
+await File.WriteAllTextAsync(semanticOnlyFile, "alpha_body_only_marker completely different vocabulary", new UTF8Encoding(false));
+await File.WriteAllTextAsync(distractorFile, "unrelated_distractor_body", new UTF8Encoding(false));
+var hybridDb = Path.Combine(hybridIndexDir, "index.sqlite");
+await using (var hybridRepo = new SqliteIndexRepository(hybridDb))
+{
+    await hybridRepo.InitializeAsync();
+    await hybridRepo.SetMetaAsync("profile_id", "bridge-hybrid-profile");
+    await hybridRepo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+    await using var pairEmb = new SemanticPairEmbeddings();
+    await new IndexingService(hybridRepo, new ContentExtractor(), pairEmb).IndexAsync(new IndexRequest([hybridDocs]));
+}
+var hybridSettingsPath = Path.Combine(hybridData, "settings.json");
+var hybridSettings = new AppSettings
+{
+    EnableMcpServer = true,
+    Folders = [hybridDocs],
+    IndexDirectory = hybridIndexDir,
+    SetUp = true,
+    BackgroundIndexingEnabled = false
+};
+await File.WriteAllTextAsync(hybridSettingsPath, JsonSerializer.Serialize(hybridSettings, camelJson), new UTF8Encoding(false));
+
+await using (var offlineHybridBridge = new StdioBridge(bridge, hybridDb, hybridData, explicitStdio: true))
+{
+    await offlineHybridBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "hybrid-offline", version = "1" } });
+    var offStatus = (await offlineHybridBridge.Tool("get_index_status", new { })).GetProperty("result").GetProperty("status");
+    Check("P1 offline status reports semanticHostOnline=false", !offStatus.GetProperty("semanticHostOnline").GetBoolean());
+    var offReply = await offlineHybridBridge.Tool("search_files", new { query = "unrelated_concept_probe", mode = "hybrid", topK = 5 });
+    var offResult = offReply.GetProperty("result");
+    Check("P1 offline hybrid has 0 hits for semantic-only query and reports lexical fallback",
+        Hits(offReply).Length == 0
+        && offResult.GetProperty("actualMode").GetString() == "keyword"
+        && !offResult.GetProperty("semanticAvailable").GetBoolean()
+        && offResult.GetProperty("degradedReason").GetString() == "desktop_host_offline",
+        offResult.GetRawText());
+}
+
+var endpointFile = Path.Combine(hybridData, "mcp-search-endpoint.json");
+await using (var hostBackend = await DesktopBackend.CreateAsync(new DesktopOptions(hybridData, EnableBackgroundIndexing: false)
+{
+    EnableMcpSearchHost = true,
+    EmbeddingFactory = () => new SemanticPairEmbeddings()
+}))
+{
+    Check("P1 DesktopBackend creates protected mcp-search-endpoint.json", File.Exists(endpointFile));
+    await using (var onlineBridge = new StdioBridge(bridge, hybridDb, hybridData, explicitStdio: true))
+    {
+        await onlineBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "hybrid-online", version = "1" } });
+        var onStatus = (await onlineBridge.Tool("get_index_status", new { })).GetProperty("result").GetProperty("status");
+        Check("P1 online status reports semanticHostOnline=true without leaking endpoint token",
+            onStatus.GetProperty("semanticHostOnline").GetBoolean()
+            && !onStatus.ToString().Contains("winsight-search-", StringComparison.OrdinalIgnoreCase));
+
+        var onReply = await onlineBridge.Tool("search_files", new { query = "unrelated_concept_probe", mode = "hybrid", topK = 5 });
+        var onResult = onReply.GetProperty("result");
+        var onHits = Hits(onReply);
+        Check("P1 online hybrid recalls semantic-only document",
+            onHits.Length == 1
+            && string.Equals(Path.GetFileName(onHits[0].GetProperty("path").GetString()!), "semantic-only.txt", StringComparison.OrdinalIgnoreCase)
+            && onResult.GetProperty("actualMode").GetString() == "hybrid"
+            && onResult.GetProperty("semanticAvailable").GetBoolean()
+            && !onResult.TryGetProperty("degradedReason", out _)
+            && onHits[0].GetProperty("matchType").GetString() is "semantic" or "hybrid",
+            onResult.GetRawText());
+
+        var hitPath = onHits[0].GetProperty("path").GetString()!;
+        var hitContext = await onlineBridge.Tool("read_file_context", new { path = hitPath, startLine = 1, lineCount = 5 });
+        Check("P1 read_file_context succeeds for semantic-only hit",
+            Code(hitContext) is null && hitContext.GetProperty("result").GetProperty("file").GetProperty("content").GetString()!.Contains("alpha_body_only_marker", StringComparison.Ordinal),
+            hitContext.GetRawText());
+
+        var disabledSettings = await hostBackend.LoadSettingsAsync();
+        disabledSettings.EnableMcpServer = false;
+        await hostBackend.SaveSettingsAsync(disabledSettings);
+        Check("P1 disabling EnableMcpServer removes endpoint descriptor", !File.Exists(endpointFile));
+        Check("P1 disabled MCP setting rejects search_files with unauthorized",
+            Code(await onlineBridge.Tool("search_files", new { query = "unrelated_concept_probe", mode = "hybrid", topK = 5 })) == "unauthorized");
+
+        var reenabledSettings = await hostBackend.LoadSettingsAsync();
+        reenabledSettings.EnableMcpServer = true;
+        await hostBackend.SaveSettingsAsync(reenabledSettings);
+        Check("P1 re-enabling EnableMcpServer restores endpoint descriptor", File.Exists(endpointFile));
+    }
+}
+Check("P1 DesktopBackend DisposeAsync removes mcp-search-endpoint.json", !File.Exists(endpointFile));
+await using (var postDisposeBridge = new StdioBridge(bridge, hybridDb, hybridData, explicitStdio: true))
+{
+    await postDisposeBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "hybrid-post-dispose", version = "1" } });
+    var postReply = await postDisposeBridge.Tool("search_files", new { query = "unrelated_concept_probe", mode = "hybrid", topK = 5 });
+    Check("P1 bridge falls back cleanly to lexical after host dispose",
+        Hits(postReply).Length == 0 && postReply.GetProperty("result").GetProperty("actualMode").GetString() == "keyword");
+}
+
 var failed = checks.Count(c => !c.Pass);
 var result = new { scope = "synthetic corpus; both transports end to end", passed = checks.Count - failed, failed, checks = checks.Select(c => new { name = c.Name, pass = c.Pass, detail = c.Detail }) };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -631,6 +734,33 @@ internal sealed class FixtureEmbeddings : IEmbeddingService
             for (var i = 0; i < vector.Length; i++) vector[i] = hash[i % hash.Length] / 255f - 0.5f;
             var norm = MathF.Sqrt(vector.Sum(v => v * v));
             for (var i = 0; i < vector.Length; i++) vector[i] /= norm;
+            results.Add(new EmbeddingResult(vector));
+        }
+        return Task.FromResult<IReadOnlyList<EmbeddingResult>>(results);
+    }
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+internal sealed class SemanticPairEmbeddings : IEmbeddingService
+{
+    private static readonly EmbeddingInfo Info = new("bridge-hybrid-profile", 768, "synthetic", "fixture", "fixture", "cpu", "synthetic", ["text"]);
+    public Task<EmbeddingInfo> GetInfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(Info);
+    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default)
+    {
+        var results = new List<EmbeddingResult>(inputs.Count);
+        foreach (var input in inputs)
+        {
+            var vector = new float[768];
+            var text = input.Value ?? string.Empty;
+            if (text.Contains("alpha_body_only_marker", StringComparison.Ordinal)
+                || text.Contains("unrelated_concept_probe", StringComparison.Ordinal))
+            {
+                vector[0] = 1f;
+            }
+            else
+            {
+                vector[1] = 1f;
+            }
             results.Add(new EmbeddingResult(vector));
         }
         return Task.FromResult<IReadOnlyList<EmbeddingResult>>(results);

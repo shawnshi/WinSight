@@ -2,6 +2,9 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace WinSight.Infrastructure.Media;
 
@@ -30,7 +33,9 @@ internal static class NativeMediaPng
             }
             if (!png.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
                 throw new InvalidDataException("N1 artifact is not a PNG.");
-            using var compressed = new MemoryStream(totalLen);
+            MemoryStream? compressed = null;
+            int singleIdatOffset = -1;
+            int singleIdatLength = 0;
             var channels = 0;
             var interlace = 0;
             var dataSeen = false;
@@ -38,64 +43,89 @@ internal static class NativeMediaPng
             var paletteSeen = false;
             var transparencySeen = false;
             var endSeen = false;
-            for (var offset = 8; offset < totalLen;)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (totalLen - offset < 12) throw new InvalidDataException("Truncated N1 PNG chunk.");
-                var length = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset, 4));
-                if (length > totalLen - offset - 12) throw new InvalidDataException("Truncated N1 PNG chunk payload.");
-                var type = png.AsSpan(offset + 4, 4);
-                foreach (var value in type)
-                    if (value is not (>= (byte)'A' and <= (byte)'Z') and not (>= (byte)'a' and <= (byte)'z'))
-                        throw new InvalidDataException("Invalid N1 PNG chunk type.");
-                if ((type[2] & 32) != 0) throw new InvalidDataException("Reserved N1 PNG chunk type bit.");
-                var data = png.AsSpan(offset + 8, (int)length);
-                if (Crc32(png.AsSpan(offset + 4, (int)length + 4), cancellationToken) !=
-                    BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset + 8 + (int)length, 4)))
-                    throw new InvalidDataException("N1 PNG chunk CRC mismatch.");
-                var id = BinaryPrimitives.ReadUInt32BigEndian(type);
-                if (offset == 8 && id != 0x49484452) throw new InvalidDataException("N1 PNG must begin with IHDR.");
-                if (dataSeen && id != 0x49444154) dataClosed = true;
-                switch (id)
+                for (var offset = 8; offset < totalLen;)
                 {
-                    case 0x49484452: // IHDR
-                        if (offset != 8 || data.Length != 13 ||
-                            BinaryPrimitives.ReadUInt32BigEndian(data[..4]) != width ||
-                            BinaryPrimitives.ReadUInt32BigEndian(data[4..8]) != height ||
-                            data[8] != 8 || data[9] is not (2 or 6) || data[10] != 0 || data[11] != 0 || data[12] > 1)
-                            throw new InvalidDataException("N1 PNG header does not match the frame response.");
-                        channels = data[9] == 2 ? 3 : 4;
-                        interlace = data[12];
-                        break;
-                    case 0x504c5445: // PLTE is optional for truecolour, but must precede image data/tRNS.
-                        if (paletteSeen || dataSeen || transparencySeen || data.Length is < 3 or > 768 || data.Length % 3 != 0)
-                            throw new InvalidDataException("Invalid N1 PNG palette order or size.");
-                        paletteSeen = true;
-                        break;
-                    case 0x74524e53: // tRNS
-                        if (transparencySeen || dataSeen || channels != 3 || data.Length != 6 ||
-                            data[0] != 0 || data[2] != 0 || data[4] != 0)
-                            throw new InvalidDataException("Invalid N1 PNG transparency.");
-                        transparencySeen = true;
-                        break;
-                    case 0x49444154: // IDAT
-                        if (dataClosed) throw new InvalidDataException("N1 PNG image data must be consecutive.");
-                        dataSeen = true;
-                        compressed.Write(data);
-                        break;
-                    case 0x49454e44: // IEND
-                        if (!dataSeen || compressed.Length == 0 || data.Length != 0 || offset + 12 != totalLen)
-                            throw new InvalidDataException("Invalid N1 PNG termination.");
-                        endSeen = true;
-                        break;
-                    default:
-                        if ((type[0] & 32) == 0) throw new InvalidDataException("Unknown critical N1 PNG chunk.");
-                        break;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (totalLen - offset < 12) throw new InvalidDataException("Truncated N1 PNG chunk.");
+                    var length = BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset, 4));
+                    if (length > totalLen - offset - 12) throw new InvalidDataException("Truncated N1 PNG chunk payload.");
+                    var type = png.AsSpan(offset + 4, 4);
+                    foreach (var value in type)
+                        if (value is not (>= (byte)'A' and <= (byte)'Z') and not (>= (byte)'a' and <= (byte)'z'))
+                            throw new InvalidDataException("Invalid N1 PNG chunk type.");
+                    if ((type[2] & 32) != 0) throw new InvalidDataException("Reserved N1 PNG chunk type bit.");
+                    var data = png.AsSpan(offset + 8, (int)length);
+                    if (Crc32(png.AsSpan(offset + 4, (int)length + 4), cancellationToken) !=
+                        BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset + 8 + (int)length, 4)))
+                        throw new InvalidDataException("N1 PNG chunk CRC mismatch.");
+                    var id = BinaryPrimitives.ReadUInt32BigEndian(type);
+                    if (offset == 8 && id != 0x49484452) throw new InvalidDataException("N1 PNG must begin with IHDR.");
+                    if (dataSeen && id != 0x49444154) dataClosed = true;
+                    switch (id)
+                    {
+                        case 0x49484452: // IHDR
+                            if (offset != 8 || data.Length != 13 ||
+                                BinaryPrimitives.ReadUInt32BigEndian(data[..4]) != width ||
+                                BinaryPrimitives.ReadUInt32BigEndian(data[4..8]) != height ||
+                                data[8] != 8 || data[9] is not (2 or 6) || data[10] != 0 || data[11] != 0 || data[12] > 1)
+                                throw new InvalidDataException("N1 PNG header does not match the frame response.");
+                            channels = data[9] == 2 ? 3 : 4;
+                            interlace = data[12];
+                            break;
+                        case 0x504c5445: // PLTE is optional for truecolour, but must precede image data/tRNS.
+                            if (paletteSeen || dataSeen || transparencySeen || data.Length is < 3 or > 768 || data.Length % 3 != 0)
+                                throw new InvalidDataException("Invalid N1 PNG palette order or size.");
+                            paletteSeen = true;
+                            break;
+                        case 0x74524e53: // tRNS
+                            if (transparencySeen || dataSeen || channels != 3 || data.Length != 6 ||
+                                data[0] != 0 || data[2] != 0 || data[4] != 0)
+                                throw new InvalidDataException("Invalid N1 PNG transparency.");
+                            transparencySeen = true;
+                            break;
+                        case 0x49444154: // IDAT
+                            if (dataClosed) throw new InvalidDataException("N1 PNG image data must be consecutive.");
+                            dataSeen = true;
+                            if (compressed is null && singleIdatOffset < 0)
+                            {
+                                singleIdatOffset = offset + 8;
+                                singleIdatLength = (int)length;
+                            }
+                            else
+                            {
+                                if (compressed is null)
+                                {
+                                    compressed = new MemoryStream(Math.Max(singleIdatLength + (int)length, 4096));
+                                    if (singleIdatLength > 0)
+                                        compressed.Write(png.AsSpan(singleIdatOffset, singleIdatLength));
+                                }
+                                compressed.Write(data);
+                            }
+                            break;
+                        case 0x49454e44: // IEND
+                            var totalCompressedLength = compressed is not null ? compressed.Length : singleIdatLength;
+                            if (!dataSeen || totalCompressedLength == 0 || data.Length != 0 || offset + 12 != totalLen)
+                                throw new InvalidDataException("Invalid N1 PNG termination.");
+                            endSeen = true;
+                            break;
+                        default:
+                            if ((type[0] & 32) == 0) throw new InvalidDataException("Unknown critical N1 PNG chunk.");
+                            break;
+                    }
+                    offset += (int)length + 12;
                 }
-                offset += (int)length + 12;
+                if (!endSeen) throw new InvalidDataException("N1 PNG is missing IEND.");
+                byte[] zlibBytes = compressed is not null ? compressed.GetBuffer() : png;
+                int zlibOffset = compressed is not null ? 0 : singleIdatOffset;
+                int zlibLength = compressed is not null ? checked((int)compressed.Length) : singleIdatLength;
+                ValidateScanlines(zlibBytes, zlibOffset, zlibLength, width, height, channels, interlace, cancellationToken);
             }
-            if (!endSeen) throw new InvalidDataException("N1 PNG is missing IEND.");
-            ValidateScanlines(compressed.GetBuffer(), checked((int)compressed.Length), width, height, channels, interlace, cancellationToken);
+            finally
+            {
+                compressed?.Dispose();
+            }
         }
         finally
         {
@@ -157,15 +187,45 @@ internal static class NativeMediaPng
         return ~crc;
     }
 
+    private static readonly Vector256<sbyte> Adler32ByteWeights = Vector256.Create(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void UpdateAdler32(ReadOnlySpan<byte> data, ref uint a, ref uint b, ref int nmaxRemaining)
+    internal static void UpdateAdler32(ReadOnlySpan<byte> data, ref uint a, ref uint b, ref int nmaxRemaining)
     {
         int pos = 0;
+        bool useAvx2 = Avx2.IsSupported;
         while (pos < data.Length)
         {
             int take = Math.Min(data.Length - pos, nmaxRemaining);
             var slice = data.Slice(pos, take);
             int i = 0;
+            if (useAvx2 && slice.Length >= 32)
+            {
+                var vAccA = Vector256<int>.Zero;
+                var vSumAccA = Vector256<int>.Zero;
+                var vWeighted = Vector256<int>.Zero;
+                var vWeights = Adler32ByteWeights;
+                ref byte baseRef = ref MemoryMarshal.GetReference(slice);
+                int limit = slice.Length - 31;
+                for (; i < limit; i += 32)
+                {
+                    var v = Vector256.LoadUnsafe(ref baseRef, (nuint)i);
+                    vSumAccA = Avx2.Add(vSumAccA, vAccA);
+                    var sad = Avx2.SumAbsoluteDifferences(v, Vector256<byte>.Zero).AsInt32();
+                    vAccA = Avx2.Add(vAccA, sad);
+                    var prod16 = Avx2.MultiplyAddAdjacent(v, vWeights);
+                    var prod32 = Avx2.MultiplyAddAdjacent(prod16, Vector256<short>.One);
+                    vWeighted = Avx2.Add(vWeighted, prod32);
+                }
+
+                uint deltaA = (uint)Vector256.Sum(vAccA);
+                uint sumPrevA = (uint)Vector256.Sum(vSumAccA);
+                uint weightedSum = (uint)Vector256.Sum(vWeighted);
+                b += (uint)i * a + sumPrevA * 32u + weightedSum;
+                a += deltaA;
+            }
             for (; i <= slice.Length - 8; i += 8)
             {
                 uint d0 = slice[i], d1 = slice[i + 1], d2 = slice[i + 2], d3 = slice[i + 3];
@@ -189,13 +249,13 @@ internal static class NativeMediaPng
         }
     }
 
-    private static void ValidateScanlines(byte[] compressed, int length, int width, int height, int channels, int interlace,
+    private static void ValidateScanlines(byte[] compressed, int startOffset, int length, int width, int height, int channels, int interlace,
         CancellationToken cancellationToken)
     {
-        if (length < 6 || (compressed[0] & 15) != 8 || (compressed[0] >> 4) > 7 ||
-            ((compressed[0] << 8) | compressed[1]) % 31 != 0 || (compressed[1] & 32) != 0)
+        if (length < 6 || (compressed[startOffset] & 15) != 8 || (compressed[startOffset] >> 4) > 7 ||
+            ((compressed[startOffset] << 8) | compressed[startOffset + 1]) % 31 != 0 || (compressed[startOffset + 1] & 32) != 0)
             throw new InvalidDataException("Invalid N1 PNG zlib header.");
-        using var input = new ExactZlibInput(compressed, length, cancellationToken);
+        using var input = new ExactZlibInput(compressed, startOffset, length, cancellationToken);
         using var zlib = new ZLibStream(input, CompressionMode.Decompress, leaveOpen: true);
         byte[] outBuf = ArrayPool<byte>.Shared.Rent(65536);
         try
@@ -247,7 +307,7 @@ internal static class NativeMediaPng
             a %= 65521;
             b %= 65521;
             if (zlib.ReadByte() != -1 || input.BytesRead != length ||
-                BinaryPrimitives.ReadUInt32BigEndian(compressed.AsSpan(length - 4, 4)) != (b << 16 | a))
+                BinaryPrimitives.ReadUInt32BigEndian(compressed.AsSpan(startOffset + length - 4, 4)) != (b << 16 | a))
                 throw new InvalidDataException("N1 PNG image data has an invalid checksum, extent or zlib termination.");
         }
         finally
@@ -258,7 +318,7 @@ internal static class NativeMediaPng
 
     // .NET inflate can read ahead or return EOF on truncated input. Bulk-feeding up to the 5-byte tail
     // and then metering 1 byte at a time catches both truncation and trailing bytes in a single pass.
-    private sealed class ExactZlibInput(byte[] bytes, int length, CancellationToken cancellationToken) : Stream
+    private sealed class ExactZlibInput(byte[] bytes, int startOffset, int length, CancellationToken cancellationToken) : Stream
     {
         private readonly int tailStart = Math.Max(0, length - 5);
         internal int BytesRead { get; private set; }
@@ -270,7 +330,7 @@ internal static class NativeMediaPng
             int count = BytesRead < tailStart
                 ? Math.Min(buffer.Length, tailStart - BytesRead)
                 : 1;
-            bytes.AsSpan(BytesRead, count).CopyTo(buffer);
+            bytes.AsSpan(startOffset + BytesRead, count).CopyTo(buffer);
             BytesRead += count;
             return count;
         }

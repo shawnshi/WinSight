@@ -1,6 +1,7 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using WinSight.App.Services;
+using WinSight.App.ViewModels;
 using WinSight.App.Views;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
@@ -57,6 +58,8 @@ public partial class App : Application
 
             ApplyAutostart(settings.OpenAtLogin);
             if (backend is DesktopBackend concrete)
+            {
+                concrete.MemoryPressureReleased += SearchItemViewModel.ClearThumbnailCache;
                 concrete.SettingsSaved += saved =>
                 {
                     settings = saved;
@@ -64,6 +67,7 @@ public partial class App : Application
                     dispatcherQueue?.TryEnqueue(() => quickSearchWindow?.ApplyTheme(saved.Theme));
                     _ = ProvisionExecutionProvidersAsync(saved.InstallExecutionProviders);
                 };
+            }
             // Downloads components over the network, so it is gated by the user's setting and backs off after failures.
             _ = Task.Run(() => ProvisionExecutionProvidersAsync(settings.InstallExecutionProviders));
 

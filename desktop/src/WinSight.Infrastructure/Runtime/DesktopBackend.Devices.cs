@@ -273,11 +273,13 @@ public async Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancell
         lock (embeddingsSync)
         {
             ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
-            return embeddings ??= new InferenceHostClient(
-                settings.InferenceExecutable ?? ResolveInferenceExecutable(),
-                settings.ModelDirectory ?? ResolveModelDirectory(),
-                settings.ManifestPath ?? ResolveManifestPath(),
-                settings.Accelerator);
+            return embeddings ??= embeddingFactory is not null
+                ? embeddingFactory()
+                : new InferenceHostClient(
+                    settings.InferenceExecutable ?? ResolveInferenceExecutable(),
+                    settings.ModelDirectory ?? ResolveModelDirectory(),
+                    settings.ManifestPath ?? ResolveManifestPath(),
+                    settings.Accelerator);
         }
     }
 
