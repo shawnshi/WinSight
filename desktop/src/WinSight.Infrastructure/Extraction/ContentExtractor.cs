@@ -67,9 +67,31 @@ public sealed partial class ContentExtractor : IContentExtractor
             return new([], "skipped", "Unsupported: native audio windows/video frame extraction is not implemented; no whole-file or filename-only semantic fallback.");
         if (kind is "image" or "screenshot")
         {
+            if (stream.CanSeek && stream.Length >= 4)
+            {
+                Span<byte> header = stackalloc byte[16];
+                int n = stream.Read(header);
+                stream.Position = 0;
+                if (n >= 5 && header[..5].SequenceEqual("%PDF-"u8))
+                    return new([], "skipped", "Extension mismatch: file header is PDF, not a raster image.");
+                if (n >= 8 && header[..8].SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+                    return new([], "skipped", "Extension mismatch: file header is legacy Office OLE2, not a raster image.");
+                if (n >= 4 && header[..4].SequenceEqual<byte>([0x50, 0x4B, 0x03, 0x04]))
+                    return new([], "skipped", "Extension mismatch: file header is ZIP/OOXML archive, not a raster image.");
+                if (n >= 4 && header[..4].SequenceEqual("8BPS"u8))
+                    return new([], "skipped", "Extension mismatch: file header is Photoshop PSD (8BPS), not a raster image.");
+            }
             if (nativeMedia is null)
                 return new([new("image", "image", null, null, null)], "partial", "Native image inspection is not configured; EXIF/OCR is unavailable.");
-            var image = await nativeMedia.InspectImageAsync(path, cancellationToken).ConfigureAwait(false);
+            NativeImageInspection image;
+            try
+            {
+                image = await nativeMedia.InspectImageAsync(path, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException ex) when (ex.Message.Contains("40 MP / 32768", StringComparison.Ordinal))
+            {
+                return new([], "skipped", "Image dimensions exceed the 40 MP / 32768 px safety limit; OCR was skipped.");
+            }
             return NativeImageExtraction.Create(image, Title(path));
         }
         if (kind == "pdf") return ReadPdf(stream, path, cancellationToken);
@@ -102,18 +124,27 @@ public sealed partial class ContentExtractor : IContentExtractor
         if (!code && ext is "docx" or "pptx" or "xlsx")
         {
             // Legacy OLE2 .doc/.xls/.ppt files renamed to .docx/.xlsx/.pptx lack a ZIP EOCD; route them to the isolated legacy reader.
-            if (nativeMedia is not null && stream.CanSeek && stream.Length >= 8)
+            if (stream.CanSeek && stream.Length >= 6)
             {
-                Span<byte> magic = stackalloc byte[8];
-                int n = stream.Read(magic);
+                Span<byte> peek = stackalloc byte[256];
+                int n = stream.Read(peek);
                 stream.Position = 0;
-                if (n == 8 && magic.SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+                if (nativeMedia is not null && n >= 8 && peek[..8].SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
                 {
                     var legacy = await nativeMedia.ExtractLegacyOfficeTextAsync(path, cancellationToken).ConfigureAwait(false);
                     if (legacy.State == "skipped") return new([], "skipped", legacy.Detail ?? $"No searchable text in the legacy OLE2 .{ext} file.");
                     if (legacy.Text.Contains("PRIVATE KEY-----", StringComparison.Ordinal)) return new([], "skipped", "Content holds a private key.");
                     var (legacyChunks, legacyOmitted) = Chunks(legacy.Text, cancellationToken);
                     return Result(legacyChunks, legacy.State == "partial" || legacyOmitted, legacy.Detail ?? "Document text/chunk limit reached.", Path.GetFileNameWithoutExtension(path));
+                }
+                if (LooksLikeHtmlHeader(peek[..n]))
+                {
+                    var (htmlRaw, htmlTruncated) = await ReadTextAsync(stream, cancellationToken);
+                    var htmlBody = HtmlText(htmlRaw);
+                    if (htmlBody.Contains("PRIVATE KEY-----", StringComparison.Ordinal)) return new([], "skipped", "Content holds a private key.");
+                    if (htmlBody.Contains('\0')) return new([], "skipped", "Not text (NUL characters).");
+                    var (htmlChunks, htmlOmitted) = Chunks(htmlBody, cancellationToken);
+                    return Result(htmlChunks, htmlTruncated || htmlOmitted, "Document text/chunk limit reached.", Path.GetFileNameWithoutExtension(path));
                 }
             }
             return OfficeDocumentExtractor.Read(stream, ext, Path.GetFileNameWithoutExtension(path), options, cancellationToken);
@@ -144,6 +175,18 @@ public sealed partial class ContentExtractor : IContentExtractor
         }
         var (chunks, omitted) = Chunks(text, cancellationToken);
         return Result(chunks, truncated || omitted, "Document text/chunk limit reached.", Path.GetFileNameWithoutExtension(path));
+    }
+
+    private static bool LooksLikeHtmlHeader(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            bytes = bytes[3..];
+        int i = 0;
+        while (i < bytes.Length && bytes[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            i++;
+        var trimmed = bytes[i..];
+        return trimmed.Length >= 14 && System.Text.Ascii.EqualsIgnoreCase(trimmed[..14], "<!DOCTYPE html"u8)
+            || trimmed.Length >= 5 && System.Text.Ascii.EqualsIgnoreCase(trimmed[..5], "<html"u8);
     }
 
     private static ExtractionResult Result(List<IndexSegment> segments, bool partial, string detail, string title) =>
@@ -247,7 +290,16 @@ public sealed partial class ContentExtractor : IContentExtractor
     private static ExtractionResult ReadPdf(Stream stream, string path, CancellationToken token)
     {
         byte[] pdfBytes = ReadPdfBytes(stream, MaxBytes, token);
-        using var pdf = PdfDocument.Open(pdfBytes);
+        PdfDocument pdf;
+        try
+        {
+            pdf = PdfDocument.Open(pdfBytes);
+        }
+        catch (UglyToad.PdfPig.Exceptions.PdfDocumentEncryptedException)
+        {
+            return new([], "skipped", "The PDF is password-protected; its text cannot be indexed.");
+        }
+        using var _ = pdf;
         var segments = new List<IndexSegment>();
         var pageLimit = Math.Min(pdf.NumberOfPages, MaxSegments);
         var partial = pdf.NumberOfPages > MaxSegments;

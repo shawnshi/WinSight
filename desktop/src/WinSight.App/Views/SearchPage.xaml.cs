@@ -30,6 +30,13 @@ public sealed partial class SearchPage : Page
     private bool heroFitToPage = true;
     private int heroRasterPixelWidth;
     private int heroRasterPixelHeight;
+    private List<SearchItemViewModel> heroFileHits = [];
+    private int heroFileHitIndex;
+    private ParsedSpreadsheetTable? currentHeroTable;
+    private bool heroPreferTextView;
+    private bool heroHasRaster;
+    private bool heroHasText;
+    private bool previewZenMode;
 
     /// <summary>Hosts that drive the page headlessly (tests) turn the one-time tip off.</summary>
     internal bool FirstRunTipEnabled { get; set; } = true;
@@ -42,18 +49,33 @@ public sealed partial class SearchPage : Page
         InitializeComponent();
         ViewModel.SetThemeAnchor(this);
         FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+        FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind);
+        RefreshSearchQueryBar();
+        _ = UiErrorGuard.RunSafeAsync(() => ViewModel.EnsureTopLevelFoldersLoadedAsync(), "SearchPage.LoadTopLevelFolders");
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(QuickSearchViewModel.Query))
+            DispatcherQueue?.TryEnqueue(RefreshSearchQueryBar);
         if (e.PropertyName == nameof(QuickSearchViewModel.IsLoading) && !ViewModel.IsLoading)
             DispatcherQueue?.TryEnqueue(AnnounceStatus);
         if (e.PropertyName is nameof(QuickSearchViewModel.SelectedKind) or nameof(QuickSearchViewModel.EffectiveSelectedKind))
-            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind));
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+                FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind);
+            });
+        if (e.PropertyName == nameof(QuickSearchViewModel.FacetCounts))
+            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind));
         if (e.PropertyName == nameof(QuickSearchViewModel.SelectedItem))
         {
-            DispatcherQueue?.TryEnqueue(() => UpdateHeroStage(ViewModel.SelectedItem));
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                BuildHeroFileHitList(ViewModel.SelectedItem);
+                UpdateHeroStage(ViewModel.SelectedItem);
+            });
         }
     }
 
@@ -139,10 +161,111 @@ public sealed partial class SearchPage : Page
 
     private static readonly Windows.UI.ViewManagement.UISettings SystemUi = new();
 
+    private void BuildHeroFileHitList(SearchItemViewModel? selected)
+    {
+        heroFileHits.Clear();
+        heroFileHitIndex = 0;
+        if (selected is null) return;
+
+        var primary = selected.IsSecondary
+            ? ViewModel.Hits.FirstOrDefault(h => !h.IsSecondary && string.Equals(h.Path, selected.Path, StringComparison.OrdinalIgnoreCase)) ?? selected
+            : selected;
+        heroFileHits.Add(primary);
+        foreach (var more in primary.MoreHits)
+            heroFileHits.Add(new SearchItemViewModel(more, null, isSecondary: true) { HighlightQuery = primary.HighlightQuery });
+
+        if (selected.IsSecondary)
+        {
+            int idx = heroFileHits.FindIndex(h => h.Location == selected.Location && string.Equals(h.Excerpt, selected.Excerpt, StringComparison.Ordinal));
+            if (idx >= 0) heroFileHitIndex = idx;
+        }
+    }
+
+    private void UpdateHeroHitStepper()
+    {
+        if (HeroHitStepper is null || HeroHitText is null || HeroPrevHitBtn is null || HeroNextHitBtn is null) return;
+        if (heroFileHits.Count > 1)
+        {
+            HeroHitStepper.Visibility = Visibility.Visible;
+            HeroHitText.Text = $"命中 {heroFileHitIndex + 1} / {heroFileHits.Count}";
+            HeroPrevHitBtn.IsEnabled = heroFileHitIndex > 0;
+            HeroNextHitBtn.IsEnabled = heroFileHitIndex < heroFileHits.Count - 1;
+        }
+        else
+        {
+            HeroHitStepper.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnHeroPrevHitClick(object sender, RoutedEventArgs e)
+    {
+        if (heroFileHitIndex <= 0) return;
+        heroFileHitIndex--;
+        _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(heroFileHits[heroFileHitIndex], overridePage: null), "SearchPage.OnHeroPrevHitClick", ShowPreviewError);
+    }
+
+    private void OnHeroNextHitClick(object sender, RoutedEventArgs e)
+    {
+        if (heroFileHitIndex >= heroFileHits.Count - 1) return;
+        heroFileHitIndex++;
+        _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(heroFileHits[heroFileHitIndex], overridePage: null), "SearchPage.OnHeroNextHitClick", ShowPreviewError);
+    }
+
+    private void UpdateHeroViewModeControls()
+    {
+        if (HeroViewModePanel is null || HeroRasterModeBtn is null || HeroTextModeBtn is null) return;
+        bool bothAvailable = heroHasRaster && heroHasText;
+        HeroViewModePanel.Visibility = bothAvailable ? Visibility.Visible : Visibility.Collapsed;
+        HeroRasterModeBtn.IsChecked = !heroPreferTextView;
+        HeroTextModeBtn.IsChecked = heroPreferTextView;
+
+        if (bothAvailable)
+        {
+            if (DocumentRasterBorder != null)
+                DocumentRasterBorder.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+            if (DocumentExcerptScroll != null)
+                DocumentExcerptScroll.Visibility = heroPreferTextView ? Visibility.Visible : Visibility.Collapsed;
+            if (HeroFitModeBtn != null)
+                HeroFitModeBtn.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+        }
+    }
+
+    private void OnHeroRasterModeClick(object sender, RoutedEventArgs e)
+    {
+        heroPreferTextView = false;
+        UpdateHeroViewModeControls();
+        FitDocumentRasterToViewport();
+    }
+
+    private void OnHeroTextModeClick(object sender, RoutedEventArgs e)
+    {
+        heroPreferTextView = true;
+        UpdateHeroViewModeControls();
+    }
+
+    private void OnCopyHeroTsvClick(object sender, RoutedEventArgs e)
+    {
+        if (currentHeroTable is null) return;
+        if (UiErrorGuard.TrySetClipboardText(SpreadsheetExcerptParser.FormatAsTsv(currentHeroTable), "SearchPage.CopyHeroTsv", out var err))
+            ViewModel.StatusText = "已复制表格（TSV）到剪贴板";
+        else
+            ShowPreviewError("复制表格失败：" + err);
+    }
+
+    private void OnCopyHeroMarkdownClick(object sender, RoutedEventArgs e)
+    {
+        if (currentHeroTable is null) return;
+        if (UiErrorGuard.TrySetClipboardText(SpreadsheetExcerptParser.FormatAsMarkdown(currentHeroTable), "SearchPage.CopyHeroMarkdown", out var err))
+            ViewModel.StatusText = "已复制 Markdown 表格到剪贴板";
+        else
+            ShowPreviewError("复制 Markdown 失败：" + err);
+    }
+
     private void UpdateHeroStage(SearchItemViewModel? selected)
     {
         if (heroStageInitialized && !previewSessionOpen && ReferenceEquals(currentHeroItem, selected))
             return;
+        heroPreferTextView = false;
         _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, overridePage: null), "SearchPage.LoadHeroStageAsync", ShowPreviewError);
     }
 
@@ -155,8 +278,17 @@ public sealed partial class SearchPage : Page
         heroPreviewCts = new CancellationTokenSource();
         var ct = heroPreviewCts.Token;
 
+        UpdateHeroHitStepper();
+        if (CanvasExcerptBlock != null)
+            CanvasExcerptBlock.Text = selected?.CanvasExcerptText ?? string.Empty;
         ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
         ApplyQueryHighlights(CodeExcerptBlock, ViewModel.Query);
+
+        currentHeroTable = null;
+        heroHasRaster = false;
+        heroHasText = !string.IsNullOrWhiteSpace(selected?.CanvasExcerptText);
+        if (HeroSpreadsheetCard != null) HeroSpreadsheetCard.Visibility = Visibility.Collapsed;
+        if (HeroViewModePanel != null) HeroViewModePanel.Visibility = Visibility.Collapsed;
 
         if (!overridePage.HasValue)
         {
@@ -176,15 +308,14 @@ public sealed partial class SearchPage : Page
             if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Collapsed;
             else DocumentRasterImage.Visibility = Visibility.Collapsed;
             if (HeroDocumentCard != null)
-            {
                 HeroDocumentCard.Padding = new Thickness(18, 14, 18, 14);
-                HeroDocumentCard.MaxHeight = 440;
-            }
         }
         if (DocumentMetadataFallback != null)
             DocumentMetadataFallback.Visibility = selected?.MetadataFallbackCardVisibility ?? Visibility.Collapsed;
         if (DocumentExcerptScroll != null)
             DocumentExcerptScroll.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
+        if (HeroDocumentCard != null)
+            HeroDocumentCard.Visibility = selected?.IsDocumentVisibility ?? Visibility.Collapsed;
         if (HeroPreviewNotice != null) HeroPreviewNotice.Visibility = Visibility.Collapsed;
         if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
 
@@ -195,15 +326,32 @@ public sealed partial class SearchPage : Page
         }
         if (previewSessionOpen) return;
 
+        if (!overridePage.HasValue
+            && SpreadsheetGridBuilder.IsSpreadsheetItem(selected)
+            && SpreadsheetExcerptParser.TryParse(selected.CanvasExcerptText, out var parsedTable)
+            && parsedTable is not null)
+        {
+            currentHeroTable = parsedTable;
+            if (HeroSheetTitle != null)
+                HeroSheetTitle.Text = string.IsNullOrWhiteSpace(selected.LocationDisplay) ? "工作表命中数据" : selected.LocationDisplay;
+            SpreadsheetGridBuilder.Populate(HeroSpreadsheetGrid, parsedTable, ViewModel.Query, this);
+            if (HeroSpreadsheetCard != null) HeroSpreadsheetCard.Visibility = Visibility.Visible;
+            if (HeroDocumentCard != null) HeroDocumentCard.Visibility = Visibility.Collapsed;
+            CompositionMotionHelper.PlaySubtleFadeSlide(HeroSpreadsheetCard, 4f);
+            return;
+        }
+
         if (selected.IsImageVisibility == Visibility.Visible && File.Exists(selected.Path))
         {
             try
             {
+                await Task.Delay(60, ct);
                 var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 800, ct);
                 if (ct.IsCancellationRequested) return;
                 if (bmp is not null && HeroPreviewImage != null)
                 {
                     HeroPreviewImage.Source = bmp;
+                    CompositionMotionHelper.PlaySubtleFadeSlide(HeroPreviewImage, 4f);
                     return;
                 }
             }
@@ -219,7 +367,7 @@ public sealed partial class SearchPage : Page
             try
             {
                 if (!ViewModel.HasCachedPreview(selected, overridePage))
-                    await Task.Delay(overridePage.HasValue ? 10 : 20, ct);
+                    await Task.Delay(overridePage.HasValue ? 10 : 60, ct);
                 _ = Task.Run(async () =>
                 {
                     try
@@ -287,6 +435,7 @@ public sealed partial class SearchPage : Page
                     if (ct.IsCancellationRequested) return;
 
                     DocumentRasterImage.Source = bitmap;
+                    heroHasRaster = true;
                     if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Visible;
                     else DocumentRasterImage.Visibility = Visibility.Visible;
                     if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
@@ -307,8 +456,16 @@ public sealed partial class SearchPage : Page
                     {
                         HeroDocumentCard.Padding = new Thickness(12, 10, 12, 10);
                     }
+                    if (!string.IsNullOrWhiteSpace(preview.Excerpt) && CanvasExcerptBlock != null)
+                    {
+                        CanvasExcerptBlock.Text = preview.Excerpt;
+                        ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
+                        heroHasText = true;
+                    }
+                    UpdateHeroViewModeControls();
                     FitDocumentRasterToViewport();
                     DocumentRasterScroll?.ChangeView(0, 0, 1.0f, true);
+                    CompositionMotionHelper.PlaySubtleFadeSlide(DocumentRasterBorder, 4f);
                     if (heroTotalPages is { } max && heroCurrentPage < max)
                         ViewModel.PrefetchPreview(selected, heroCurrentPage + 1);
                     if (!overridePage.HasValue)
@@ -450,7 +607,7 @@ public sealed partial class SearchPage : Page
         double availRasterHeight = Math.Clamp(detailHeight - reserved, 220, 740);
 
         if (HeroDocumentCard != null)
-            HeroDocumentCard.MaxHeight = availRasterHeight + 64;
+            HeroDocumentCard.MaxHeight = double.PositiveInfinity;
         DocumentRasterScroll.MaxHeight = availRasterHeight;
 
         double rawWidth = DocumentRasterScroll.ViewportWidth > 0 ? DocumentRasterScroll.ViewportWidth : DocumentRasterScroll.ActualWidth;
@@ -488,44 +645,8 @@ public sealed partial class SearchPage : Page
     internal static void ApplyQueryHighlights(TextBlock? block, string? rawQuery) =>
         TextHighlightHelper.ApplyTextHighlighters(block, rawQuery);
 
-    private void OnResultsDragItemsStarting(object sender, DragItemsStartingEventArgs e)
-    {
-        var items = e.Items.OfType<SearchItemViewModel>()
-            .Where(i => File.Exists(i.Path) || (i.IsFolder && Directory.Exists(i.Path)))
-            .ToArray();
-        if (items.Length == 0)
-        {
-            e.Cancel = true;
-            return;
-        }
-        e.Data.RequestedOperation = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy;
-        e.Data.SetText(string.Join(Environment.NewLine, items.Select(i => i.Path)));
-        e.Data.SetDataProvider(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems, async request =>
-        {
-            var deferral = request.GetDeferral();
-            try
-            {
-                var storageItems = new List<Windows.Storage.IStorageItem>();
-                foreach (var item in items)
-                {
-                    try
-                    {
-                        if (item.IsFolder)
-                            storageItems.Add(await Windows.Storage.StorageFolder.GetFolderFromPathAsync(item.Path));
-                        else
-                            storageItems.Add(await Windows.Storage.StorageFile.GetFileFromPathAsync(item.Path));
-                    }
-                    catch { }
-                }
-                if (storageItems.Count > 0) request.SetData(storageItems);
-            }
-            catch (Exception ex) { AppLog.Warn("SearchPage.DragItemsStarting.SetDataProvider", ex); }
-            finally
-            {
-                try { deferral.Complete(); } catch { }
-            }
-        });
-    }
+    private void OnResultsDragItemsStarting(object sender, DragItemsStartingEventArgs e) =>
+        FileDragHelper.ConfigureDrag(e);
 
     private SearchItemViewModel? CommandTarget(ExecuteRequestedEventArgs args) =>
         args.Parameter as SearchItemViewModel ?? ViewModel.SelectedItem;
@@ -565,6 +686,100 @@ public sealed partial class SearchPage : Page
             ShowPreviewError("写入剪贴板失败：" + clipErr);
     }
 
+    private void CopyCitation(SearchItemViewModel? item)
+    {
+        if (item is null) return;
+        var text = CitationFormatter.FormatCitation(item.FileName, item.LocationDisplay, item.Excerpt, item.Path);
+        if (UiErrorGuard.TrySetClipboardText(text, "SearchPage.CopyCitation", out var err))
+            ViewModel.StatusText = "已复制带出处引用到剪贴板";
+        else
+            ShowPreviewError("复制引用失败：" + err);
+    }
+
+    private void CopyImageBitmap(SearchItemViewModel? item)
+    {
+        if (item is null) return;
+        _ = UiErrorGuard.RunSafeAsync(async () =>
+        {
+            var (ok, err) = await WorkflowActionHelper.TryCopyImageBitmapAsync(item.Path);
+            if (ok) ViewModel.StatusText = "已复制图片到剪贴板";
+            else ShowPreviewError("复制图片失败：" + err);
+        }, "SearchPage.CopyImageBitmap", ShowPreviewError);
+    }
+
+    private void OpenItemTerminal(SearchItemViewModel? item)
+    {
+        if (item is null) return;
+        var (ok, err) = WorkflowActionHelper.TryOpenTerminalInFolder(item.Path, item.IsFolder);
+        if (ok) ViewModel.StatusText = "已在终端中打开所在目录";
+        else ShowPreviewError("打开终端失败：" + err);
+    }
+
+    private void RefreshSearchQueryBar()
+    {
+        if (SearchTokenAndSuggestBar is null || SearchActiveTokenPanel is null || SearchSuggestPanel is null) return;
+        QueryBarHelper.RenderTokenAndSuggestionBar(
+            SearchTokenAndSuggestBar,
+            SearchActiveTokenPanel,
+            SearchSuggestPanel,
+            ViewModel.Query,
+            ViewModel.TopLevelFolders,
+            RemoveSearchToken,
+            ApplySearchSuggestion);
+    }
+
+    private void RemoveSearchToken(string rawToken)
+    {
+        ViewModel.Query = QueryTokenHelper.RemoveToken(ViewModel.Query, rawToken);
+        FocusSearchBoxToEnd();
+    }
+
+    private void ApplySearchSuggestion(string replacementQuery)
+    {
+        ViewModel.Query = replacementQuery;
+        FocusSearchBoxToEnd();
+    }
+
+    private void ScopeSearchIntoFolder(SearchItemViewModel folder)
+    {
+        ViewModel.ScopeIntoFolder(folder);
+        FocusSearchBoxToEnd();
+    }
+
+    private void FocusSearchBoxToEnd()
+    {
+        SearchBox.Focus(FocusState.Programmatic);
+        if (InnerSearchTextBox() is { } tb)
+            tb.SelectionStart = tb.Text?.Length ?? 0;
+    }
+
+    private void OnStageActionsClick(object sender, RoutedEventArgs e) => ShowStageActionsFlyout();
+
+    private void ShowStageActionsFlyout()
+    {
+        if (ViewModel.SelectedItem is not { } item || StageActionsButton is null) return;
+        var flyout = WorkflowActionHelper.BuildActionMenuFlyout(
+            item,
+            currentHeroTable,
+            onOpen: () => _ = ViewModel.OpenHitAsync(item),
+            onReveal: () => _ = ViewModel.RevealHitAsync(item),
+            onCopyPath: () => _ = UiErrorGuard.RunSafeAsync(async () =>
+            {
+                if (await ViewModel.CopyHitAsync(item))
+                    ViewModel.StatusText = "已复制完整路径到剪贴板";
+            }, "SearchPage.CopyPathAction", ShowPreviewError),
+            onCopyCitation: () => CopyCitation(item),
+            onCopyExcerpt: () => CopyExcerpt(item),
+            onPreview: item.IsFolder ? null : () => _ = UiErrorGuard.RunSafeAsync(() => ShowPreviewAsync(item, keyboard: false), "SearchPage.PreviewAction", ShowPreviewError),
+            onCopyTsv: currentHeroTable is null ? null : () => OnCopyHeroTsvClick(this, new RoutedEventArgs()),
+            onCopyMarkdown: currentHeroTable is null ? null : () => OnCopyHeroMarkdownClick(this, new RoutedEventArgs()),
+            onCopyImage: item.IsImageVisibility == Visibility.Visible ? () => CopyImageBitmap(item) : null,
+            onScopeFolder: item.IsFolder ? () => ScopeSearchIntoFolder(item) : null,
+            onOpenTerminal: () => OpenItemTerminal(item),
+            onShare: () => _ = ViewModel.ShareHitAsync(item, WindowsShareService.ActiveWindowHandle));
+        flyout.ShowAt(StageActionsButton);
+    }
+
     private async void OnShareCommand(XamlUICommand sender, ExecuteRequestedEventArgs args) =>
         await UiErrorGuard.RunSafeAsync(async () =>
         {
@@ -578,6 +793,8 @@ public sealed partial class SearchPage : Page
         ViewModel.RefreshItemThemes();
         ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
         ApplyQueryHighlights(CodeExcerptBlock, ViewModel.Query);
+        if (currentHeroTable is not null)
+            SpreadsheetGridBuilder.Populate(HeroSpreadsheetGrid, currentHeroTable, ViewModel.Query, this);
     }
 
     public void SetInitialQuery(string query, string? kind = null)
@@ -694,6 +911,12 @@ public sealed partial class SearchPage : Page
 
     private void OnSearchBoxKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.Enter && (IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift)))
+        {
+            e.Handled = true;
+            if (ViewModel.SelectedItem is { } item) _ = ViewModel.RevealHitAsync(item);
+            return;
+        }
         if (HasKeyModifier()) return;
         if (e.Key is VirtualKey.Down or VirtualKey.Up && ViewModel.Hits.Count > 0)
         {
@@ -727,9 +950,16 @@ public sealed partial class SearchPage : Page
         if (compact) { showingDetail = true; UpdateColumns(); }
         if (e.ClickedItem is SearchItemViewModel item)
         {
+            ViewModel.MarkUserNavigated();
             var idx = ViewModel.Hits.IndexOf(item);
             if (idx >= 0) ViewModel.SelectedIndex = idx;
         }
+    }
+
+    private void OnApplyPendingRefinementClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.ApplyPendingSemanticRefinement();
+        FocusSearchBox();
     }
 
     private void OnResultsDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -847,7 +1077,15 @@ public sealed partial class SearchPage : Page
 
     private async void OnResultsPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Handled || HasKeyModifier() || IsInteractiveChild(e.OriginalSource as DependencyObject)) return;
+        if (e.Handled || IsInteractiveChild(e.OriginalSource as DependencyObject)) return;
+        if (e.Key == VirtualKey.Enter && (IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift)))
+        {
+            e.Handled = true;
+            if (ViewModel.SelectedItem is { } revealItem)
+                await UiErrorGuard.RunSafeAsync(() => ViewModel.RevealHitAsync(revealItem), "SearchPage.OnResultsPreviewKeyDown", ShowPreviewError);
+            return;
+        }
+        if (HasKeyModifier()) return;
         if (e.Key == VirtualKey.Up && ViewModel.SelectedIndex == 0)
         {
             e.Handled = true;
@@ -898,6 +1136,44 @@ public sealed partial class SearchPage : Page
 
     private async void OnPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        bool ctrl = IsKeyDown(VirtualKey.Control);
+        bool shift = IsKeyDown(VirtualKey.Shift);
+        bool alt = IsKeyDown(VirtualKey.Menu);
+
+        if (alt && !ctrl && !shift && e.Key == VirtualKey.K && !previewSessionOpen && ViewModel.SelectedItem is not null)
+        {
+            e.Handled = true;
+            ShowStageActionsFlyout();
+            return;
+        }
+        if (ctrl && shift && !alt && e.Key == VirtualKey.Y && ViewModel.SelectedItem is not null)
+        {
+            e.Handled = true;
+            CopyCitation(ViewModel.SelectedItem);
+            return;
+        }
+        if (e.Key == VirtualKey.Tab && !HasKeyModifier() && !previewSessionOpen)
+        {
+            if (ViewModel.HasPendingSemanticRefinement)
+            {
+                e.Handled = true;
+                ViewModel.ApplyPendingSemanticRefinement();
+                return;
+            }
+            var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
+            if (suggestions.Count > 0)
+            {
+                e.Handled = true;
+                ApplySearchSuggestion(suggestions[0].ReplacementQuery);
+                return;
+            }
+            if (ViewModel.SelectedItem is { IsFolder: true } folder)
+            {
+                e.Handled = true;
+                ScopeSearchIntoFolder(folder);
+                return;
+            }
+        }
         if (e.Key == VirtualKey.Escape && compact && showingDetail && !previewSessionOpen && !HasKeyModifier())
         {
             e.Handled = true;
@@ -954,7 +1230,12 @@ public sealed partial class SearchPage : Page
         catch (Exception error) { ShowPreviewError(UiText.PreviewCleanupFailed(error.Message)); }
         finally
         {
-            PreviewHost.IsPaneOpen = false;
+            previewZenMode = false;
+            if (PreviewHost is not null)
+            {
+                PreviewHost.OpenPaneLength = Math.Clamp(PreviewHost.ActualWidth * .56, 400, 680);
+                PreviewHost.IsPaneOpen = false;
+            }
             UpdateColumns();
             UpdateHeroStage(ViewModel.SelectedItem);
             closingPreview = false;
@@ -1010,7 +1291,15 @@ public sealed partial class SearchPage : Page
         bool overlay = PreviewHost.ActualWidth < 820;
         PreviewHost.DisplayMode = overlay ? SplitViewDisplayMode.Overlay : SplitViewDisplayMode.Inline;
         SourcePreview.TabFocusNavigation = overlay ? KeyboardNavigationMode.Cycle : KeyboardNavigationMode.Local;
-        PreviewHost.OpenPaneLength = overlay ? PreviewHost.ActualWidth : Math.Clamp(PreviewHost.ActualWidth * .56, 400, 680);
+        PreviewHost.OpenPaneLength = (overlay || previewZenMode)
+            ? PreviewHost.ActualWidth
+            : Math.Clamp(PreviewHost.ActualWidth * .56, 400, 680);
+    }
+
+    private void OnPreviewZenModeToggled(object? sender, bool zen)
+    {
+        previewZenMode = zen;
+        UpdatePreviewLayout();
     }
 
     private void OnPreviewHostSizeChanged(object sender, SizeChangedEventArgs e)

@@ -172,11 +172,102 @@ internal static class FilePolicy
 
     internal const int DefaultMaxNonPageEmbeddingChars = 1200;
 
+    private static readonly HashSet<string> GenericContextFolders = new(
+    [
+        "Users", "User", "Documents", "Desktop", "OneDrive", "Downloads",
+        "Temp", "tmp", "synthetic", "documents", "files", "bin", "obj", "Debug", "Release"
+    ], StringComparer.OrdinalIgnoreCase);
+
     internal static string FormatTextEmbeddingPrompt(string title, string excerpt, string kind, int? maxNonPageChars = DefaultMaxNonPageEmbeddingChars)
     {
         var body = kind == "page"
             ? Prefix(excerpt, 1000)
             : maxNonPageChars is int cap ? Prefix(excerpt, cap) : excerpt;
         return $"title: {title} | text: {body}";
+    }
+
+    /// <summary>
+    /// Enriches the embedding prompt with compact structural context (folder path, sheet/page/part, and key fields)
+    /// while strictly preserving the upstream "title: {title} | text: " prompt contract.
+    /// </summary>
+    internal static string FormatContextualEmbeddingPrompt(
+        string title,
+        string excerpt,
+        string kind,
+        string? filePath = null,
+        SourceAnchor? source = null,
+        int? maxNonPageChars = DefaultMaxNonPageEmbeddingChars)
+    {
+        string contextTag = BuildStructuralContextTag(title, excerpt, filePath, source);
+        if (contextTag.Length == 0)
+            return FormatTextEmbeddingPrompt(title, excerpt, kind, maxNonPageChars);
+
+        int rawCap = kind == "page" ? 1000 : (maxNonPageChars ?? int.MaxValue);
+        string body = rawCap == int.MaxValue
+            ? excerpt
+            : Prefix(excerpt, Math.Max(200, rawCap - contextTag.Length - 3));
+        return $"title: {title} | text: [{contextTag}] {body}";
+    }
+
+    private static string BuildStructuralContextTag(string title, string excerpt, string? filePath, SourceAnchor? source)
+    {
+        var parts = new List<string>(5);
+
+        if (!string.IsNullOrWhiteSpace(filePath))
+        {
+            var dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                var segments = dir.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+                var meaningful = new List<string>(2);
+                int inspected = 0;
+                for (int i = segments.Length - 1; i >= 0 && meaningful.Count < 2 && inspected < 2; i--, inspected++)
+                {
+                    var seg = segments[i];
+                    if (seg.Length == 0 || seg.EndsWith(':')) continue;
+                    if (GenericContextFolders.Contains(seg)) continue;
+                    if (seg.Equals(title, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (seg.StartsWith("fixtures-", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (seg.Length == 32 && seg.All(Uri.IsHexDigit)) continue;
+                    if (Guid.TryParse(seg, out _)) continue;
+                    meaningful.Add(seg);
+                }
+                if (meaningful.Count > 0)
+                {
+                    meaningful.Reverse();
+                    parts.Add(string.Join('/', meaningful));
+                }
+            }
+        }
+
+        if (source is not null)
+        {
+            var loc = source.Location;
+            if (!string.IsNullOrWhiteSpace(loc.Sheet))
+                parts.Add("Sheet: " + loc.Sheet.Trim());
+            else if (loc.Type is "slide" or "page" && loc.Page is > 0)
+                parts.Add((loc.Type == "slide" ? "Slide " : "Page ") + loc.Page.Value);
+
+            if (!string.IsNullOrWhiteSpace(loc.Part) && !loc.Part.Equals("body", StringComparison.OrdinalIgnoreCase))
+                parts.Add("Part: " + loc.Part.Trim());
+
+            if (source.Fields is { Count: > 0 })
+            {
+                int added = 0;
+                foreach (var field in source.Fields)
+                {
+                    if (added >= 3) break;
+                    if (field.Name is not ("project" or "version" or "model" or "date")) continue;
+                    if (string.IsNullOrWhiteSpace(field.Value)) continue;
+                    if (!string.IsNullOrEmpty(excerpt) && excerpt.Contains(field.Value, StringComparison.OrdinalIgnoreCase)) continue;
+                    parts.Add($"{field.Name}={field.Value}");
+                    added++;
+                }
+            }
+        }
+
+        if (parts.Count == 0) return string.Empty;
+        var joined = string.Join(" | ", parts);
+        return joined.Length > 160 ? Prefix(joined, 160) : joined;
     }
 }

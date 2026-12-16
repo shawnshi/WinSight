@@ -93,6 +93,7 @@ public sealed record FoundryInstallResult(bool Success, string Status, IReadOnly
 public sealed record IndexBudgetState(string Class, int ExtractConcurrency, int InferenceConcurrency, string State);
 public sealed record IndexingQueueStatus(int Pending, int Stabilizing, int Ready, int Running, int Failed, int Deferred, long Dropped,
     long WatcherOverflows, DateTimeOffset? LastReconcileUtc, string UsnState, IReadOnlyList<IndexBudgetState> Budgets);
+public sealed record FailedFileRecord(string Path, string Kind, long Size, string Detail);
 public sealed record EmbeddingInput(string Operation, string Value, int Budget = 280);
 public sealed record EmbeddingResult(float[]? Vector, string? Error = null);
 public sealed record EmbeddingInfo(string ProfileId, int Dimension, string Runtime, string Model,
@@ -111,6 +112,8 @@ public interface IIndexService
         Task.FromResult(new IndexingQueueStatus(0, 0, 0, 0, 0, 0, 0, 0, null, "not-implemented", Array.Empty<IndexBudgetState>()));
     Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<string>>([]);
+    Task<IReadOnlyList<FailedFileRecord>> GetFailedFilesAsync(int limit = 500, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<FailedFileRecord>>([]);
 }
 public interface IIndexRepository : IAsyncDisposable
 {
@@ -367,11 +370,32 @@ public interface ISettingsBackend
     event Action<AppSettings>? SettingsSaved { add { } remove { } }
 }
 
+public interface ISearchFrecencyStore
+{
+    void RecordInteraction(string path, string? query = null, double weight = 1.0);
+    double GetBoost(string path, string? query = null, DateTimeOffset? nowUtc = null);
+}
+
+public sealed record RerankCandidate(long FileId, string Path, string Kind, string? Excerpt, string? SegmentKind, double BaseScore);
+
+public interface IHostRerankClient
+{
+    bool SupportsRerank { get; }
+    Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default);
+}
+
+public interface ISearchReranker
+{
+    bool IsAvailable { get; }
+    Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default);
+}
+
 /// <summary>Queries, source preview and the model identity queries depend on.</summary>
 public interface ISearchBackend
 {
     Task<SearchResponse> SearchAsync(SearchRequest request, CancellationToken cancellationToken = default);
     Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default);
+    void RecordHitInteraction(string path, string? query = null, double weight = 1.0) { }
     Task<ISourcePreview> PreviewSourceAsync(SearchHit hit, bool code = false, CancellationToken cancellationToken = default) =>
         Task.FromException<ISourcePreview>(new NotSupportedException("Source preview is unavailable in this backend."));
     Task<ISourcePreview> PreviewSourcePageAsync(SearchHit hit, int pageNumber, bool code = false, CancellationToken cancellationToken = default) =>
@@ -392,8 +416,11 @@ public interface IIndexingBackend
         Task.FromResult(new IndexingQueueStatus(0, 0, 0, 0, 0, 0, 0, 0, null, "not-implemented", Array.Empty<IndexBudgetState>()));
     Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<string>>([]);
+    Task<IReadOnlyList<FailedFileRecord>> GetFailedFilesAsync(int limit = 500, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<FailedFileRecord>>([]);
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task SetIndexingPausedAsync(bool paused, CancellationToken cancellationToken = default);
+    Task TrimIdleMemoryAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
     Task<string> DescribeVectorScaleAsync(CancellationToken cancellationToken = default) => Task.FromResult(string.Empty);
     Task<StorageMetrics?> GetStorageMetricsAsync(CancellationToken cancellationToken = default) => Task.FromResult<StorageMetrics?>(null);
     Task<int> RunVectorBackfillAsync(int maxSegments = 0, IProgress<(int Processed, int Remaining)>? progress = null, CancellationToken cancellationToken = default) => Task.FromResult(0);

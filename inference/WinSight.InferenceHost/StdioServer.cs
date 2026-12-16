@@ -119,7 +119,12 @@ internal static class StdioServer
     {
         var clock = Stopwatch.StartNew();
         EmbeddingEngine engine;
-        try { engine = new EmbeddingEngine(modelRoot, MediaPreprocessor.ProfileVersion, manifestPath, device); }
+        RerankerEngine reranker;
+        try
+        {
+            engine = new EmbeddingEngine(modelRoot, MediaPreprocessor.ProfileVersion, manifestPath, device);
+            reranker = new RerankerEngine(modelRoot, device);
+        }
         catch (Exception error)
         {
             Console.Error.WriteLine($"Host startup failed: {error.GetType().Name}: {error.Message}");
@@ -128,7 +133,7 @@ internal static class StdioServer
         }
         ShmRing? shm = null;
         var bulkChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
 
         Task bulkWorker = Task.Run(async () =>
         {
@@ -140,6 +145,7 @@ internal static class StdioServer
                     if (work.Op == "trim")
                     {
                         int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10));
+                        evicted += reranker.TrimIdle(TimeSpan.FromSeconds(10));
                         Emit(new { id = work.Id, ok = true, evicted });
                     }
                     else
@@ -184,15 +190,22 @@ internal static class StdioServer
             {
                 try
                 {
-                    var activeShm = Volatile.Read(ref shm);
-                    if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
-                    try
+                    if (work.Op == "rerank")
                     {
-                        EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", activeShm, fastInteractiveLane: true);
+                        RerankBatch(reranker, work.Doc.RootElement, work.Id);
                     }
-                    finally
+                    else
                     {
-                        activeShm?.Release();
+                        var activeShm = Volatile.Read(ref shm);
+                        if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
+                        try
+                        {
+                            EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", activeShm, fastInteractiveLane: true);
+                        }
+                        finally
+                        {
+                            activeShm?.Release();
+                        }
                     }
                 }
                 catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
@@ -213,8 +226,8 @@ internal static class StdioServer
             var readChunk = new byte[65536];
             int chunkPos = 0, chunkAvail = 0;
             var loadSeconds = clock.Elapsed.TotalSeconds;
-            var capabilities = new { text = true, image = !textOnly, audio = !textOnly };
-            Emit(new { ready = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1, shm_v1 = true, dual_lane_v1 = true });
+            var capabilities = Capabilities(engine, reranker, textOnly);
+            Emit(new { ready = true, info = Info(engine, reranker, loadSeconds, textOnly), capabilities, protocol = 1, shm_v1 = true, dual_lane_v1 = true });
             while (true)
             {
                 var (hasLine, oversized) = ReadLine(input, readChunk, ref chunkPos, ref chunkAvail, lineBuffer);
@@ -251,7 +264,7 @@ internal static class StdioServer
                             Emit(new { id, ok = true });
                             return 0;
                         case "info":
-                            Emit(new { id, ok = true, info = Info(engine, loadSeconds, textOnly), capabilities, protocol = 1, shm_v1 = true, dual_lane_v1 = true });
+                            Emit(new { id, ok = true, info = Info(engine, reranker, loadSeconds, textOnly), capabilities = Capabilities(engine, reranker, textOnly), protocol = 1, shm_v1 = true, dual_lane_v1 = true });
                             break;
                         case "shm_attach":
                             if (!request.TryGetProperty("name", out var shmNameEl) || shmNameEl.ValueKind != JsonValueKind.String)
@@ -277,9 +290,13 @@ internal static class StdioServer
                                 && txtInputs.ValueKind == JsonValueKind.Array
                                 && txtInputs.GetArrayLength() == 1;
                             if (isInteractiveFast)
-                                interactiveChannel.Writer.TryWrite((document, id));
+                                interactiveChannel.Writer.TryWrite((document, id, "text"));
                             else
                                 bulkChannel.Writer.TryWrite((document, id, "text"));
+                            dispatched = true;
+                            break;
+                        case "rerank":
+                            interactiveChannel.Writer.TryWrite((document, id, "rerank"));
                             dispatched = true;
                             break;
                         case "image" or "audio":
@@ -308,6 +325,7 @@ internal static class StdioServer
             interactiveChannel.Writer.TryComplete();
             try { Task.WhenAll(bulkWorker, interactiveWorker).GetAwaiter().GetResult(); } catch { }
             shm?.Dispose();
+            reranker.Dispose();
             engine.Dispose();
         }
     }
@@ -315,7 +333,42 @@ internal static class StdioServer
     internal static int Run(string modelRoot, string manifestPath, bool textOnly, bool automaticProviders) =>
         Run(modelRoot, manifestPath, textOnly, automaticProviders ? "auto" : "cpu");
 
-    private static object Info(EmbeddingEngine engine, double loadSeconds, bool textOnly) => new
+    private static object Capabilities(EmbeddingEngine engine, RerankerEngine reranker, bool textOnly) => new
+    {
+        text = true,
+        image = !textOnly,
+        audio = !textOnly,
+        npu_quiet = engine.SupportsNpuQuietBackfill,
+        rerank = reranker.IsAvailable
+    };
+
+    private static void RerankBatch(RerankerEngine reranker, JsonElement request, object? id)
+    {
+        if (!reranker.IsAvailable)
+            throw new NotSupportedException("Cross-encoder reranker model is not installed.");
+        if (!request.TryGetProperty("query", out var qEl) || qEl.ValueKind != JsonValueKind.String)
+            throw new ArgumentException("Missing string query.");
+        var query = qEl.GetString()!;
+        if (string.IsNullOrWhiteSpace(query))
+            throw new ArgumentException("query must not be empty.");
+        if (!request.TryGetProperty("candidates", out var cEl) || cEl.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException("Missing candidates array.");
+        int count = cEl.GetArrayLength();
+        if (count is < 1 or > RerankerEngine.MaxCandidatesPerRequest)
+            throw new ArgumentException($"candidates must contain 1..{RerankerEngine.MaxCandidatesPerRequest} items.");
+        var candidates = new string[count];
+        int i = 0;
+        foreach (var item in cEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+                throw new ArgumentException("Each candidate must be a string.");
+            candidates[i++] = item.GetString()!;
+        }
+        var scores = reranker.Score(query, candidates);
+        Emit(new { id, ok = true, scores });
+    }
+
+    private static object Info(EmbeddingEngine engine, RerankerEngine reranker, double loadSeconds, bool textOnly) => new
     {
         model = ModelManifest.Repository, revision = ModelManifest.Revision,
         runtime = "windows-ml-ort-" + OrtEnv.Instance().GetVersionString(), dtype = "q4", quantization_profile = engine.QuantizationProfile, dim = EmbeddingEngine.Dimension,
@@ -329,7 +382,8 @@ internal static class StdioServer
         performance_profile_id = engine.PerformanceProfile,
         // Sessions are lazy: startup time is not a measured model-load time.
         load_seconds = (double?)null, startup_seconds = loadSeconds,
-        sessions_loaded = new { text = engine.TextLoaded, vision = engine.VisionLoaded, audio = engine.AudioLoaded }
+        sessions_loaded = new { text = engine.TextLoaded, vision = engine.VisionLoaded, audio = engine.AudioLoaded },
+        reranker = new { available = reranker.IsAvailable, loaded = reranker.IsLoaded, provider = reranker.ActiveProviderName, architecture = reranker.Architecture }
     };
 
     private static void EmbedBatch(EmbeddingEngine engine, JsonElement request, object? id, string operation, ShmRing? shm, bool fastInteractiveLane)
@@ -359,6 +413,10 @@ internal static class StdioServer
         try
         {
             if (useShm) bytes.AsSpan(0, byteCount).Clear();
+            bool preferNpuQuiet = operation == "text"
+                && !fastInteractiveLane
+                && request.TryGetProperty("npu_quiet", out var nqEl)
+                && nqEl.ValueKind == JsonValueKind.True;
             if (operation == "image" && count > 1 && engine.IsModernPlatform)
             {
                 EmbedImageBatchPipelined(engine, inputs, budget, errors, bytes);
@@ -367,7 +425,7 @@ internal static class StdioServer
             {
                 EmbedAudioBatchPipelined(engine, inputs, errors, bytes);
             }
-            else if (operation == "text" && count > 1 && engine.SupportsBatchedText)
+            else if (operation == "text" && ((count > 1 && engine.SupportsBatchedText) || (preferNpuQuiet && engine.SupportsNpuQuietBackfill)))
             {
                 var rawInputs = new string?[count];
                 int idx = 0;
@@ -381,7 +439,7 @@ internal static class StdioServer
                 }
                 try
                 {
-                    engine.EmbedTextBatch(rawInputs, errors, bytes.AsSpan(0, byteCount));
+                    engine.EmbedTextBatch(rawInputs, errors, bytes.AsSpan(0, byteCount), preferNpuQuiet);
                 }
                 catch (Exception error) when (IsItemEmbeddingException(error))
                 {

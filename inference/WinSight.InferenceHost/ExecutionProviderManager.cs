@@ -81,6 +81,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal bool HasRyzenNpuTextS256 => (ryzenNpuTextActive || ryzenNpuTextCoProcessorConfigured)
         && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
         && (slot.Active is not null || slot.Initializer is not null);
+    internal bool IsRyzenNpuQuietBackfillReady => models.IsRyzenAI && (HasRyzenNpuTextBatched128 || HasRyzenNpuTextS256);
     internal bool IsRyzenNpuVisionConfigured => ryzenNpuVisionConfigured;
     internal bool IsRyzenNpuAudioConfigured => ryzenNpuAudioConfigured;
     internal bool HasDirectMlDynamicTextSlot =>
@@ -197,7 +198,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         var graphList = models.IsRyzenAI
             ? new[]
             {
-                "model_text_s256.onnx", "model_text_d256_fp16.onnx", "model_text_d256.onnx", "model_text_s256_npu_a16w8.onnx", "model_text_b4_s128_npu_a16w8.onnx",
+                "model_text_s256.onnx", "model_text_d256_fp16.onnx", "model_text_d256.onnx", "model_text_d256_q4.onnx", "model_q4.onnx",
+                "model_text_s256_npu_a16w8.onnx", "model_text_b4_s128_npu_a16w8.onnx",
                 "vision_encoder_static_140.onnx", "vision_pre_140.onnx", "vision_trunk_140_npu_a16w8.onnx", "vision_post_140.onnx",
                 "audio_encoder_10s.onnx", "audio_encoder_10s_npu_a16w8.onnx", "model_image_s144_fp16.onnx", "model_audio_10s_fp16.onnx", "model_image_s144.onnx", "model_audio_10s.onnx"
             }
@@ -232,8 +234,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
         idleEvictionTimer = new Timer(_ =>
         {
-            try { TrimIdleSessions(TimeSpan.FromMinutes(5)); } catch { }
-        }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            try { TrimIdleSessions(TimeSpan.FromSeconds(90)); } catch { }
+        }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
     }
 
     private static void EnsureVitisAiRegistered(OrtEnv ort)
@@ -328,11 +330,17 @@ internal sealed class ExecutionProviderManager : IDisposable
             {
                 try
                 {
-                    using var npuOpts = ModelProbe.CpuOptions();
-                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
-                    npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
-                    var session = new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
+                    Func<InferenceSession> npuTextFactory = () =>
+                    {
+                        using var npuOpts = ModelProbe.AcceleratorOptions();
+                        var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
+                        npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
+                        return new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
+                    };
+                    var session = npuTextFactory();
                     npuTextSlot.Active = session;
+                    npuTextSlot.ReInitFactory = npuTextFactory;
+                    npuTextSlot.LastUsedUtc = DateTime.UtcNow;
                     npuTextSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ")";
                     npuTextSlot.LastRunName = npuTextSlot.ActiveName;
                     states["model_text_s256_npu_a16w8.onnx"] = "eligible " + npuTextSlot.ActiveName + " [XDNA 2 X2 A16W8 DPU]";
@@ -348,7 +356,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 npuTextSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + vitisDevice.HardwareDevice.DeviceId + ")";
                 npuTextSlot.ReInitFactory = npuTextSlot.Initializer = () =>
                 {
-                    using var npuOpts = ModelProbe.CpuOptions();
+                    using var npuOpts = ModelProbe.AcceleratorOptions();
                     var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
                     npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                     return new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
@@ -364,7 +372,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             npuBatched128Slot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8 B4x128: " + vitisDevice.HardwareDevice.DeviceId + ")";
             npuBatched128Slot.ReInitFactory = npuBatched128Slot.Initializer = () =>
             {
-                using var npuOpts = ModelProbe.CpuOptions();
+                using var npuOpts = ModelProbe.AcceleratorOptions();
                 var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_b4_s128_x2");
                 npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                 return new InferenceSession(models.Graph("model_text_b4_s128_npu_a16w8.onnx"), npuOpts);
@@ -395,11 +403,17 @@ internal sealed class ExecutionProviderManager : IDisposable
                 {
                     try
                     {
-                        using var dmlOpts = ModelProbe.AcceleratorOptions();
-                        dmlOpts.EnableMemoryPattern = false;
-                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
-                        var session = new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
+                        Func<InferenceSession> fp16DynFactory = () =>
+                        {
+                            using var dmlOpts = ModelProbe.AcceleratorOptions();
+                            dmlOpts.EnableMemoryPattern = false;
+                            dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                            return new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
+                        };
+                        var session = fp16DynFactory();
                         fp16DynSlot.Active = session;
+                        fp16DynSlot.ReInitFactory = fp16DynFactory;
+                        fp16DynSlot.LastUsedUtc = DateTime.UtcNow;
                         fp16DynSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
                         fp16DynSlot.LastRunName = fp16DynSlot.ActiveName;
                         states["model_text_d256_fp16.onnx"] = "eligible " + fp16DynSlot.ActiveName + " [Batched Dynamic FP16 Strategy B]";
@@ -430,11 +444,17 @@ internal sealed class ExecutionProviderManager : IDisposable
                 {
                     try
                     {
-                        using var dmlOpts = ModelProbe.AcceleratorOptions();
-                        dmlOpts.EnableMemoryPattern = false;
-                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
-                        var session = new InferenceSession(models.Graph("model_text_d256.onnx"), dmlOpts);
+                        Func<InferenceSession> dynTextFactory = () =>
+                        {
+                            using var dmlOpts = ModelProbe.AcceleratorOptions();
+                            dmlOpts.EnableMemoryPattern = false;
+                            dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                            return new InferenceSession(models.Graph("model_text_d256.onnx"), dmlOpts);
+                        };
+                        var session = dynTextFactory();
                         dynTextSlot.Active = session;
+                        dynTextSlot.ReInitFactory = dynTextFactory;
+                        dynTextSlot.LastUsedUtc = DateTime.UtcNow;
                         dynTextSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
                         dynTextSlot.LastRunName = dynTextSlot.ActiveName;
                         states["model_text_d256.onnx"] = "eligible " + dynTextSlot.ActiveName + " [Batched Dynamic Strategy B]";
@@ -464,10 +484,16 @@ internal sealed class ExecutionProviderManager : IDisposable
                 {
                     try
                     {
-                        using var dmlOpts = ModelProbe.AcceleratorOptions();
-                        dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
-                        var session = new InferenceSession(models.Graph("model_text_s256.onnx"), dmlOpts);
+                        Func<InferenceSession> textFactory = () =>
+                        {
+                            using var dmlOpts = ModelProbe.AcceleratorOptions();
+                            dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
+                            return new InferenceSession(models.Graph("model_text_s256.onnx"), dmlOpts);
+                        };
+                        var session = textFactory();
                         textSlot.Active = session;
+                        textSlot.ReInitFactory = textFactory;
+                        textSlot.LastUsedUtc = DateTime.UtcNow;
                         textSlot.ActiveName = "DirectML (GPU: " + dmlDevice.HardwareDevice.DeviceId + ")";
                         textSlot.LastRunName = textSlot.ActiveName;
                         states["model_text_s256.onnx"] = "eligible " + textSlot.ActiveName + " [Strategy B]";
@@ -559,7 +585,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 trunkSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8: " + deviceId + ")";
                 trunkSlot.ReInitFactory = trunkSlot.Initializer = () =>
                 {
-                    using var npuOpts = ModelProbe.CpuOptions();
+                    using var npuOpts = ModelProbe.AcceleratorOptions();
                     var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_vis_trunk_140_x2");
                     npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                     return new InferenceSession(models.Graph("vision_trunk_140_npu_a16w8.onnx"), npuOpts);
@@ -624,7 +650,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             npuAudioSlot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8 Audio: " + deviceId + ")";
             npuAudioSlot.ReInitFactory = npuAudioSlot.Initializer = () =>
             {
-                using var npuOpts = ModelProbe.CpuOptions();
+                using var npuOpts = ModelProbe.AcceleratorOptions();
                 var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_audio_10s_x2");
                 npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                 return new InferenceSession(models.Graph("audio_encoder_10s_npu_a16w8.onnx"), npuOpts);
@@ -701,8 +727,20 @@ internal sealed class ExecutionProviderManager : IDisposable
                 if (Directory.Exists(srcKeyDir))
                 {
                     Directory.CreateDirectory(dstKeyDir);
-                    foreach (var srcFile in Directory.EnumerateFiles(srcKeyDir, "*", SearchOption.TopDirectoryOnly))
-                        CopyIfChanged(srcFile, Path.Combine(dstKeyDir, Path.GetFileName(srcFile)));
+                    foreach (var requiredName in new[] { "compiled.AMD_AIE2P_4x8_CMC_Overlay.xmodel", "context.json" })
+                    {
+                        var srcFile = Path.Combine(srcKeyDir, requiredName);
+                        if (File.Exists(srcFile))
+                            CopyIfChanged(srcFile, Path.Combine(dstKeyDir, requiredName));
+                    }
+                    try
+                    {
+                        foreach (var staleTmp in Directory.EnumerateFiles(dstKeyDir, "*.tmp", SearchOption.TopDirectoryOnly))
+                        {
+                            try { File.Delete(staleTmp); } catch { }
+                        }
+                    }
+                    catch { }
                 }
                 resolvedCacheDir = stageRoot;
             }
@@ -1460,7 +1498,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                     if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
                     var cpu = slot.Cpu.Value;
                     if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
-                    int seqLen = graph == "model_text_d256.onnx" ? 32 : 256;
+                    int seqLen = graph is "model_text_d256.onnx" or "model_text_d256_q4.onnx" or "model_q4.onnx" ? 32 : 256;
                     var ids = new long[seqLen];
                     ids[0] = 2;
                     ids[1] = 1;
@@ -1952,8 +1990,8 @@ internal sealed class ExecutionProviderManager : IDisposable
         var now = DateTime.UtcNow;
         foreach (var (graph, slot) in slots)
         {
-            // Keep primary text retrieval backbone hot; evict auxiliary CPU fast-lane or heavy multimodal graphs when idle
-            if (graph == "model_text_d256.onnx" && models.IsRyzenAI && IsRyzenFp16DynamicTextActive)
+            // Keep primary text retrieval backbone hot during bursts; evict auxiliary CPU fast-lane or heavy multimodal graphs when idle
+            if (graph is "model_text_d256_q4.onnx" or "model_q4.onnx" or "model_text_d256.onnx" && models.IsRyzenAI && IsRyzenFp16DynamicTextActive)
             {
                 lock (slot.Gate)
                 {
@@ -1968,8 +2006,8 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
                 continue;
             }
-            // Keep only the active primary retrieval text backbone hot under idle timeouts;
-            // allow secondary lazy co-processor graphs (e.g. NPU B4x128 or standby GPU/NPU slots with ReInitFactory) to evict.
+            // Keep active primary retrieval text backbone hot for up to 5 minutes of inactivity, then evict and allow lazy ReInitFactory rebuild;
+            // secondary lazy co-processor graphs (e.g. NPU B4x128 or standby GPU/NPU slots) evict after idleThreshold.
             string? primaryTextGraph = ryzenNpuTextActive
                 ? "model_text_s256_npu_a16w8.onnx"
                 : IsRyzenFp16DynamicTextActive
@@ -1978,7 +2016,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             bool isPrimaryTextGraph = string.Equals(graph, primaryTextGraph, StringComparison.Ordinal)
                 || (primaryTextGraph is null && slot.ReInitFactory is null
                     && graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx");
-            if (isPrimaryTextGraph && idleThreshold > TimeSpan.Zero)
+            if (isPrimaryTextGraph && idleThreshold > TimeSpan.Zero && (slot.ReInitFactory is null || (now - slot.LastUsedUtc) < TimeSpan.FromMinutes(5)))
                 continue;
             lock (slot.Gate)
             {
@@ -1995,7 +2033,14 @@ internal sealed class ExecutionProviderManager : IDisposable
                 }
             }
         }
-        if (evicted > 0) GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        if (evicted > 0)
+        {
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: false, compacting: true);
+            if (OperatingSystem.IsWindows())
+            {
+                JobObjectInterop.TryTrimWorkingSet();
+            }
+        }
         return evicted;
     }
 
@@ -2258,9 +2303,19 @@ internal static class JobObjectInterop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfoLength);
 
+    internal static void TryTrimWorkingSet()
+    {
+        try { _ = SetProcessWorkingSetSizeEx(Process.GetCurrentProcess().Handle, (nint)(-1), (nint)(-1), 0); }
+        catch { }
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION

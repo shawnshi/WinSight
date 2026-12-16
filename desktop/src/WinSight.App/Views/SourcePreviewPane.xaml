@@ -24,10 +24,17 @@
                     <TextBlock x:Name="SourceTitle" TextWrapping="Wrap" MaxLines="2" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                     <TextBlock x:Name="SourceLocation" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                 </StackPanel>
-                <Button x:Name="ClosePreview" Grid.Column="1" Click="OnClose" MinWidth="32" Padding="6" VerticalAlignment="Top"
-                        AutomationProperties.Name="Close source preview" ToolTipService.ToolTip="关闭预览 (Escape)">
-                    <FontIcon Glyph="&#xE8BB;" FontSize="13"/>
-                </Button>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Top">
+                    <ToggleButton x:Name="ZenToggleBtn" Click="OnZenToggleClick" MinWidth="28" Padding="6" CornerRadius="6"
+                                  Background="Transparent" BorderThickness="0"
+                                  AutomationProperties.Name="全幅专注预览" ToolTipService.ToolTip="全幅专注预览">
+                        <FontIcon Glyph="&#xE740;" FontSize="13"/>
+                    </ToggleButton>
+                    <Button x:Name="ClosePreview" Click="OnClose" MinWidth="32" Padding="6"
+                            AutomationProperties.Name="Close source preview" ToolTipService.ToolTip="关闭预览 (Escape)">
+                        <FontIcon Glyph="&#xE8BB;" FontSize="13"/>
+                    </Button>
+                </StackPanel>
             </Grid>
 
             <ScrollViewer x:Name="PreviewScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" SizeChanged="OnViewportSizeChanged">
@@ -111,16 +118,24 @@
                         </ScrollViewer>
                     </Border>
 
-                    <TextBlock x:Name="BoxStatus" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="BoxStatus" Grid.Column="0" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                        <Button x:Name="CopyAllOcrBtn" Grid.Column="1" Content="复制全部 OCR" Click="OnCopyAllOcrClick"
+                                Visibility="Collapsed" CornerRadius="6" Padding="10,4" FontSize="11" VerticalAlignment="Center"/>
+                    </Grid>
                     <ListBox x:Name="OcrLines" MaxHeight="160" SelectionChanged="OnLineSelected" AutomationProperties.Name="Indexed OCR text lines" Visibility="Collapsed"/>
 
                     <TextBlock Text="正文与索引上下文" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                     <Border Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1" CornerRadius="8" Padding="12">
+                            BorderThickness="1" CornerRadius="8" Padding="14,12">
                         <TextBlock x:Name="Excerpt" TextWrapping="Wrap" IsTextSelectionEnabled="True"
-                                   FontFamily="Cascadia Code, Consolas, Segoe UI Variable"
-                                   FontSize="13" LineHeight="20"
+                                   FontFamily="Segoe UI Variable Text, Microsoft YaHei UI"
+                                   FontSize="13.5" LineHeight="22"
                                    AutomationProperties.Name="Indexed source context"/>
                     </Border>
                 </StackPanel>

@@ -11,7 +11,7 @@ using WinSight.Core;
 namespace WinSight.Infrastructure.Inference;
 
 /// <summary>Owns one lazy, dual-lane JSONL/SHM inference host. Callers supply task prompts verbatim.</summary>
-public sealed class InferenceHostClient : IHostEmbeddingService
+public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClient
 {
     internal const int MaxLineBytes = 1024 * 1024;
     private const int MaxPending = 32;
@@ -34,12 +34,22 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     private readonly LinkedList<(string ProfileId, string Prompt, float[] Vector)> queryCacheLru = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly TaskCompletionSource disposedCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Timer idleWatchdogTimer;
     private volatile Session? session;
     private EmbeddingInfo? identity;
     private volatile EmbeddingInfo? verifiedIdentity;
     private int pending, disposed, interactiveWaiting;
+    private int supportsNpuQuiet;
+    private int supportsRerank;
     private long nextId, lastInteractiveTick = -10000;
+    private long lastActivityTick = Environment.TickCount64;
+    private long lastIdleTrimActivityTick = -1;
 
+    internal TimeSpan IdleTrimTimeout { get; set; } = TimeSpan.FromMinutes(2);
+    internal TimeSpan IdleRetireTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
+    public bool SupportsNpuQuiet => Volatile.Read(ref supportsNpuQuiet) != 0;
+    public bool SupportsRerank => Volatile.Read(ref supportsRerank) != 0;
     internal bool HasPendingInteractiveRequest => Volatile.Read(ref interactiveWaiting) > 0;
 
     public InferenceHostClient(string executable, string modelDirectory, string manifestPath,
@@ -67,6 +77,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         this.accelerator = accelerator;
         this.startupTimeout = startupTimeout;
         this.requestTimeout = requestTimeout;
+        idleWatchdogTimer = new Timer(OnIdleWatchdogTick, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
     }
 
     internal InferenceHostClient(string executable, string modelDirectory, string manifestPath,
@@ -105,7 +116,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         CheckIdentity(info);
         verifiedIdentity = info;
         return info;
-    }, cancellationToken, start: true, interactive: interactive);
+    }, cancellationToken, start: true, interactive: interactive, recordActivity: false);
 
     public async Task TrimIdleSessionsAsync(CancellationToken cancellationToken = default)
     {
@@ -118,7 +129,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                 var reqId = Interlocked.Increment(ref nextId);
                 using var reply = await ExchangeAsync(new { id = reqId, op = "trim" }, reqId, token);
                 return 0;
-            }, cancellationToken, start: false, interactive: false).ConfigureAwait(false);
+            }, cancellationToken, start: false, interactive: false, recordActivity: false).ConfigureAwait(false);
         }
         catch { }
     }
@@ -129,6 +140,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken, CancellationToken preemptToken, int maxTextBatch = 32) =>
         EmbedCoreAsync(inputs, interactive: false, cancellationToken, preemptToken, maxTextBatch);
 
+    public Task<IReadOnlyList<EmbeddingResult>> EmbedAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken, CancellationToken preemptToken, int maxTextBatch, bool preferNpuQuiet) =>
+        EmbedCoreAsync(inputs, interactive: false, cancellationToken, preemptToken, maxTextBatch, preferNpuQuiet);
+
     /// <summary>
     /// User-query path. It overtakes queued bulk batches and, once the host has accepted the request, a caller that stops
     /// waiting (the next keystroke) abandons only its own wait: the host finishes the short request, the reply is consumed,
@@ -137,7 +151,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     public Task<IReadOnlyList<EmbeddingResult>> EmbedInteractiveAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
         EmbedCoreAsync(inputs, interactive: true, cancellationToken);
 
-    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default, int maxTextBatch = 32)
+    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default, int maxTextBatch = 32, bool preferNpuQuiet = false)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         if (inputs.Count > 4096) throw new ArgumentOutOfRangeException(nameof(inputs), "At most 4096 items per call.");
@@ -191,13 +205,18 @@ public sealed class InferenceHostClient : IHostEmbeddingService
                     ? ShmBulkSlot
                     : null;
                 var id = Interlocked.Increment(ref nextId);
+                bool sendNpuQuiet = preferNpuQuiet && !interactive && first.Operation == "text";
                 byte[] payload;
                 while (true)
                 {
                     var items = snapshot.Skip(from).Take(size).Select(item => item.Value).ToArray();
                     payload = shmSlot.HasValue
-                        ? JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", shm_slot = shmSlot.Value, inputs = items })
-                        : JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", inputs = items });
+                        ? (sendNpuQuiet
+                            ? JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = "bulk", npu_quiet = true, shm_slot = shmSlot.Value, inputs = items })
+                            : JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", shm_slot = shmSlot.Value, inputs = items }))
+                        : (sendNpuQuiet
+                            ? JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = "bulk", npu_quiet = true, inputs = items })
+                            : JsonSerializer.SerializeToUtf8Bytes(new { id, op = first.Operation, budget = first.Budget, priority = interactive ? "interactive" : "bulk", inputs = items }));
                     if (payload.Length <= MaxLineBytes) break;
                     if (size == 1) throw new PreWireValidationException(new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(inputs)));
                     size = Math.Max(1, size / 2);
@@ -215,6 +234,102 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             CacheInteractiveQuery(curIdentity.ProfileId, snapshot[0].Value, vec);
         }
         return results;
+    }
+
+    public async Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentNullException.ThrowIfNull(candidates);
+        if (candidates.Count == 0) return Array.Empty<double>();
+        if (candidates.Count > 30) throw new ArgumentOutOfRangeException(nameof(candidates), "At most 30 candidates per rerank call.");
+        cancellationToken.ThrowIfCancellationRequested();
+
+        _ = await GetOrStartInfoAsync(interactive: true, cancellationToken).ConfigureAwait(false);
+        if (!SupportsRerank)
+            throw new NotSupportedException("Host does not advertise rerank capability.");
+
+        var candidateArray = candidates as string[] ?? candidates.ToArray();
+        var curSession = session;
+        if (curSession is { DualLaneReady: true })
+        {
+            if (!await interactiveGate.WaitAsync(requestTimeout, cancellationToken).ConfigureAwait(false))
+                throw new TimeoutException("Interactive inference queue wait timed out.");
+            var gateTransferred = false;
+            try
+            {
+                curSession = session;
+                if (curSession is not null && curSession.DualLaneReady)
+                {
+                    var reqId = Interlocked.Increment(ref nextId);
+                    var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray });
+                    if (payload.Length > MaxLineBytes)
+                        throw new ArgumentException("Rerank request exceeds the bounded JSONL size.");
+
+                    Interlocked.Exchange(ref lastActivityTick, Environment.TickCount64);
+                    var replyTask = curSession.SendMultiplexedAsync(payload, reqId, requestTimeout, lifetime.Token);
+                    JsonDocument reply;
+                    try
+                    {
+                        reply = await replyTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !lifetime.IsCancellationRequested)
+                    {
+                        gateTransferred = true;
+                        var abandonedSession = curSession;
+                        _ = replyTask.ContinueWith(t =>
+                        {
+                            if (t.IsCompletedSuccessfully) t.Result.Dispose();
+                            else { _ = t.Exception; Reset(abandonedSession); }
+                            interactiveGate.Release();
+                        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                        throw;
+                    }
+                    using (reply)
+                    {
+                        return ReadRerankScores(reply.RootElement, candidateArray.Length);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidDataException)
+            {
+                Reset(curSession);
+                throw;
+            }
+            finally
+            {
+                if (!gateTransferred) interactiveGate.Release();
+            }
+        }
+
+        return await ExecuteAsync(async token =>
+        {
+            if (!SupportsRerank)
+                throw new PreWireValidationException(new NotSupportedException("Host does not advertise rerank capability."));
+            var reqId = Interlocked.Increment(ref nextId);
+            var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray });
+            if (payload.Length > MaxLineBytes)
+                throw new PreWireValidationException(new ArgumentException("Rerank request exceeds the bounded JSONL size."));
+            using var reply = await ExchangeBytesAsync(payload, reqId, token).ConfigureAwait(false);
+            return ReadRerankScores(reply.RootElement, candidateArray.Length);
+        }, cancellationToken, start: true, interactive: true).ConfigureAwait(false);
+    }
+
+    private static double[] ReadRerankScores(JsonElement root, int expectedCount)
+    {
+        Require(Flag(root, "ok"), "Host rerank request failed.");
+        var scoresEl = Field(root, "scores", JsonValueKind.Array);
+        Require(scoresEl.GetArrayLength() == expectedCount, "Host rerank score count mismatch.");
+        var scores = new double[expectedCount];
+        int i = 0;
+        foreach (var item in scoresEl.EnumerateArray())
+        {
+            double val = 0;
+            Require(item.ValueKind == JsonValueKind.Number && item.TryGetDouble(out val) && double.IsFinite(val),
+                "Host rerank returned non-finite score.");
+            scores[i++] = val;
+        }
+        return scores;
     }
 
     private async Task<IReadOnlyList<EmbeddingResult>> RunInteractiveDualLaneAsync(EmbeddingInput input, CancellationToken cancellationToken)
@@ -251,6 +366,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             if (payload.Length > MaxLineBytes)
                 throw new ArgumentException("An input exceeds the bounded JSONL request size.", nameof(input));
 
+            Interlocked.Exchange(ref lastActivityTick, Environment.TickCount64);
             var replyTask = curSession.SendMultiplexedAsync(payload, id, requestTimeout, lifetime.Token);
             JsonDocument reply;
             try
@@ -293,20 +409,21 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         }
     }
 
-    private async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken, bool start = true, bool interactive = false, CancellationToken preemptToken = default)
+    private async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken, bool start = true, bool interactive = false, CancellationToken preemptToken = default, bool recordActivity = true)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         preemptToken.ThrowIfCancellationRequested();
+        if (recordActivity) Interlocked.Exchange(ref lastActivityTick, Environment.TickCount64);
         if (Interlocked.Increment(ref pending) > MaxPending)
         {
             Interlocked.Decrement(ref pending);
             throw new InvalidOperationException("Inference request admission limit reached.");
         }
-        if (!interactive) return await RunSerializedAsync(action, cancellationToken, start, interactive: false, preemptToken).ConfigureAwait(false);
+        if (!interactive) return await RunSerializedAsync(action, cancellationToken, start, interactive: false, preemptToken, recordActivity).ConfigureAwait(false);
         // The work runs to completion once the host owns it; only this caller's wait is abandoned on cancellation.
         Interlocked.Increment(ref interactiveWaiting);
-        var work = RunSerializedAsync(action, cancellationToken, start, interactive: true);
+        var work = RunSerializedAsync(action, cancellationToken, start, interactive: true, recordActivity: recordActivity);
         try { return await work.WaitAsync(cancellationToken).ConfigureAwait(false); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !work.IsCompleted)
         {
@@ -316,7 +433,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         }
     }
 
-    private async Task<T> RunSerializedAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken callerToken, bool start, bool interactive, CancellationToken preemptToken = default)
+    private async Task<T> RunSerializedAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken callerToken, bool start, bool interactive, CancellationToken preemptToken = default, bool recordActivity = true)
     {
         CancellationTokenSource? waitLink = null;
         CancellationTokenSource? activeLink = null;
@@ -367,9 +484,39 @@ public sealed class InferenceHostClient : IHostEmbeddingService
             activeLink?.Dispose();
             waitLink?.Dispose();
             if (interactive) Interlocked.Exchange(ref lastInteractiveTick, Environment.TickCount64);
+            if (recordActivity) Interlocked.Exchange(ref lastActivityTick, Environment.TickCount64);
             if (counted && Interlocked.Decrement(ref interactiveWaiting) == 0) session?.SetInteractiveBoost(false);
             if (acquired) gate.Release();
             Interlocked.Decrement(ref pending);
+        }
+    }
+
+    private void OnIdleWatchdogTick(object? state)
+    {
+        if (Volatile.Read(ref disposed) != 0 || session is null || Volatile.Read(ref pending) > 0) return;
+        long actTick = Interlocked.Read(ref lastActivityTick);
+        long idleMs = Environment.TickCount64 - actTick;
+        if (idleMs >= (long)IdleRetireTimeout.TotalMilliseconds)
+        {
+            if (!gate.Wait(0)) return;
+            try
+            {
+                if (Volatile.Read(ref disposed) == 0
+                    && Volatile.Read(ref pending) == 0
+                    && session is not null
+                    && Environment.TickCount64 - Interlocked.Read(ref lastActivityTick) >= (long)IdleRetireTimeout.TotalMilliseconds)
+                {
+                    Reset();
+                }
+            }
+            catch { }
+            finally { gate.Release(); }
+            return;
+        }
+        if (idleMs >= (long)IdleTrimTimeout.TotalMilliseconds
+            && Interlocked.Exchange(ref lastIdleTrimActivityTick, actTick) != actTick)
+        {
+            _ = TrimIdleSessionsAsync(lifetime.Token);
         }
     }
 
@@ -558,6 +705,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         var text = Flag(capabilities, "text");
         var image = Flag(capabilities, "image");
         var audio = Flag(capabilities, "audio");
+        bool npuQuietCap = capabilities.TryGetProperty("npu_quiet", out var nqProp) && nqProp.ValueKind == JsonValueKind.True;
+        Volatile.Write(ref supportsNpuQuiet, npuQuietCap ? 1 : 0);
+        bool rerankCap = capabilities.TryGetProperty("rerank", out var rrProp) && rrProp.ValueKind == JsonValueKind.True;
+        Volatile.Write(ref supportsRerank, rerankCap ? 1 : 0);
         Require(!textOnly && text, "Host mode/capabilities differ from the requested full-media mode.");
         var backendStatus = "";
         if (info.TryGetProperty("backend_status", out var statusProp)
@@ -748,6 +899,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService
         if (old is null || (expected is not null && !ReferenceEquals(old, expected)))
             return;
         verifiedIdentity = null;
+        Volatile.Write(ref supportsNpuQuiet, 0);
+        Volatile.Write(ref supportsRerank, 0);
         ClearQueryCache();
         old.Dispose();
     }
@@ -755,6 +908,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) { await disposedCompletion.Task; return; }
+        try { idleWatchdogTimer.Dispose(); } catch { }
         lifetime.Cancel();
         await gate.WaitAsync();
         await interactiveGate.WaitAsync();

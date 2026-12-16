@@ -15,9 +15,7 @@ internal sealed class PathSearchIndex
     internal readonly record struct FileEntry(
         IndexedFile File,
         string FileName,
-        string NormFileNameLower,
-        string NormStemLower,
-        int DirId);
+        string NormFileNameLower);
 
     internal readonly record struct DirEntry(
         string Dir,
@@ -27,12 +25,41 @@ internal sealed class PathSearchIndex
         int DirectFileStart,
         int DirectFileCount);
 
+    internal readonly struct CompactPostingTable
+    {
+        private readonly ulong[] keys;
+        private readonly int[] offsets;
+        private readonly int[] postings;
+
+        internal CompactPostingTable(ulong[] keys, int[] offsets, int[] postings)
+        {
+            this.keys = keys;
+            this.offsets = offsets;
+            this.postings = postings;
+        }
+
+        internal bool TryGetSlice(ulong key, out int start, out int length)
+        {
+            int idx = Array.BinarySearch(keys, key);
+            if (idx < 0)
+            {
+                start = 0;
+                length = 0;
+                return false;
+            }
+            start = offsets[idx];
+            length = offsets[idx + 1] - start;
+            return true;
+        }
+
+        internal ReadOnlySpan<int> GetSpan(int start, int length) => postings.AsSpan(start, length);
+    }
+
     private readonly FileEntry[] files;
     private readonly DirEntry[] dirs;
     private readonly int[] dirDirectFileIndices;
-    private readonly Dictionary<long, int> fileIndexById;
-    private readonly Dictionary<ulong, int[]> fileNamePostings;
-    private readonly Dictionary<ulong, int[]> dirPostings;
+    private readonly CompactPostingTable fileNamePostings;
+    private readonly CompactPostingTable dirPostings;
 
     internal int FileCount => files.Length;
 
@@ -40,14 +67,12 @@ internal sealed class PathSearchIndex
         FileEntry[] files,
         DirEntry[] dirs,
         int[] dirDirectFileIndices,
-        Dictionary<long, int> fileIndexById,
-        Dictionary<ulong, int[]> fileNamePostings,
-        Dictionary<ulong, int[]> dirPostings)
+        CompactPostingTable fileNamePostings,
+        CompactPostingTable dirPostings)
     {
         this.files = files;
         this.dirs = dirs;
         this.dirDirectFileIndices = dirDirectFileIndices;
-        this.fileIndexById = fileIndexById;
         this.fileNamePostings = fileNamePostings;
         this.dirPostings = dirPostings;
     }
@@ -56,7 +81,6 @@ internal sealed class PathSearchIndex
     {
         int n = headers.Count;
         var fileEntries = new FileEntry[n];
-        var idToIdx = new Dictionary<long, int>(n);
 
         var dirMap = new Dictionary<string, int>(Math.Max(16, n / 4), StringComparer.OrdinalIgnoreCase);
         var dirPaths = new List<string>(Math.Max(16, n / 4));
@@ -126,21 +150,17 @@ internal sealed class PathSearchIndex
         }
 
         var rawFiles = new IndexedFile[n];
-        var fileDirIds = new int[n];
         int fIdx = 0;
         foreach (var kv in headers)
         {
             var f = kv.Value;
             string dir = Path.GetDirectoryName(f.Path) ?? "";
-            int dirId = -1;
             if (dir.Length > 0)
             {
-                dirId = GetOrAddDir(dir, f.ModifiedTime, walkAncestors: true);
+                int dirId = GetOrAddDir(dir, f.ModifiedTime, walkAncestors: true);
                 dirDirectLists[dirId].Add(fIdx);
             }
             rawFiles[fIdx] = f;
-            fileDirIds[fIdx] = dirId;
-            idToIdx[f.Id] = fIdx;
             fIdx++;
         }
 
@@ -175,25 +195,25 @@ internal sealed class PathSearchIndex
         void BuildFileEntry(int i)
         {
             var f = rawFiles[i];
-            int dirId = fileDirIds[i];
             string fileName = Path.GetFileName(f.Path);
-            string stem = Path.GetFileNameWithoutExtension(fileName);
-            string normFileName = fileName.Length == 0 ? "" : SearchText.Normalize(fileName).ToLowerInvariant();
-            string normStem = stem.Length == 0 ? "" : SearchText.Normalize(stem).ToLowerInvariant();
-            fileEntries[i] = new FileEntry(f, fileName, normFileName, normStem, dirId);
+            string normLower = fileName.Length == 0 ? "" : SearchText.Normalize(fileName).ToLowerInvariant();
+            if (string.Equals(normLower, fileName, StringComparison.Ordinal))
+                normLower = fileName;
+            fileEntries[i] = new FileEntry(f, fileName, normLower);
         }
         if (n >= 2048)
             Parallel.For(0, n, BuildFileEntry);
         else
             for (int i = 0; i < n; i++) BuildFileEntry(i);
 
-        static Dictionary<ulong, int[]> BuildPostings(int count, Func<int, string> selector)
+        static CompactPostingTable BuildPostings(int count, Func<int, string> selector)
         {
-            if (count == 0) return new Dictionary<ulong, int[]>();
+            if (count == 0) return new CompactPostingTable([], [0], []);
             if (count < 2048)
             {
                 var map = new Dictionary<ulong, List<int>>(Math.Max(64, count));
                 var keys = new HashSet<ulong>();
+                int totalRefs = 0;
                 for (int i = 0; i < count; i++)
                 {
                     keys.Clear();
@@ -203,11 +223,25 @@ internal sealed class PathSearchIndex
                         if (!map.TryGetValue(k, out var list))
                             map[k] = list = new List<int>(4);
                         list.Add(i);
+                        totalRefs++;
                     }
                 }
-                var seqResult = new Dictionary<ulong, int[]>(map.Count);
-                foreach (var kv in map) seqResult[kv.Key] = kv.Value.ToArray();
-                return seqResult;
+                var sortedKeys = new ulong[map.Count];
+                int kIdx = 0;
+                foreach (ulong k in map.Keys) sortedKeys[kIdx++] = k;
+                Array.Sort(sortedKeys);
+                var offsets = new int[sortedKeys.Length + 1];
+                var flat = new int[totalRefs];
+                int cursor = 0;
+                for (int i = 0; i < sortedKeys.Length; i++)
+                {
+                    offsets[i] = cursor;
+                    var list = map[sortedKeys[i]];
+                    list.CopyTo(flat, cursor);
+                    cursor += list.Count;
+                }
+                offsets[sortedKeys.Length] = cursor;
+                return new CompactPostingTable(sortedKeys, offsets, flat);
             }
 
             int workers = Math.Clamp(Environment.ProcessorCount, 2, 16);
@@ -235,6 +269,7 @@ internal sealed class PathSearchIndex
             });
 
             var totalCounts = new Dictionary<ulong, int>(Math.Max(64, count));
+            int grandTotalRefs = 0;
             foreach (var p in partials)
             {
                 if (p is null) continue;
@@ -242,35 +277,45 @@ internal sealed class PathSearchIndex
                 {
                     ref int total = ref CollectionsMarshal.GetValueRefOrAddDefault(totalCounts, kv.Key, out _);
                     total += kv.Value.Count;
+                    grandTotalRefs += kv.Value.Count;
                 }
             }
 
-            var merged = new Dictionary<ulong, int[]>(totalCounts.Count);
-            var writeOffsets = new Dictionary<ulong, int>(totalCounts.Count);
-            foreach (var kv in totalCounts)
-            {
-                merged[kv.Key] = new int[kv.Value];
-                writeOffsets[kv.Key] = 0;
-            }
+            var flatKeys = new ulong[totalCounts.Count];
+            int fk = 0;
+            foreach (ulong k in totalCounts.Keys) flatKeys[fk++] = k;
+            Array.Sort(flatKeys);
 
+            var flatOffsets = new int[flatKeys.Length + 1];
+            var cursorsMap = new Dictionary<ulong, int>(flatKeys.Length);
+            int curPos = 0;
+            for (int i = 0; i < flatKeys.Length; i++)
+            {
+                ulong k = flatKeys[i];
+                flatOffsets[i] = curPos;
+                cursorsMap[k] = curPos;
+                curPos += totalCounts[k];
+            }
+            flatOffsets[flatKeys.Length] = curPos;
+
+            var flatPostings = new int[grandTotalRefs];
             foreach (var p in partials)
             {
                 if (p is null) continue;
                 foreach (var kv in p)
                 {
-                    var arr = merged[kv.Key];
-                    ref int pos = ref CollectionsMarshal.GetValueRefOrAddDefault(writeOffsets, kv.Key, out _);
-                    kv.Value.CopyTo(arr, pos);
-                    pos += kv.Value.Count;
+                    ref int writePos = ref CollectionsMarshal.GetValueRefOrAddDefault(cursorsMap, kv.Key, out _);
+                    kv.Value.CopyTo(flatPostings, writePos);
+                    writePos += kv.Value.Count;
                 }
             }
-            return merged;
+            return new CompactPostingTable(flatKeys, flatOffsets, flatPostings);
         }
 
         var fnPostings = BuildPostings(n, i => fileEntries[i].NormFileNameLower);
         var dirPostingsFinal = BuildPostings(dirCount, d => dirEntries[d].NormDirLower);
 
-        return new PathSearchIndex(fileEntries, dirEntries, flatDirectFiles, idToIdx, fnPostings, dirPostingsFinal);
+        return new PathSearchIndex(fileEntries, dirEntries, flatDirectFiles, fnPostings, dirPostingsFinal);
     }
 
     private const ulong TagUnigram = 1UL << 56;
@@ -302,29 +347,30 @@ internal sealed class PathSearchIndex
         }
     }
 
-    private static bool TryPickBestKeyForTerm(string termLower, Dictionary<ulong, int[]> postings, out int[]? postingList)
+    private static bool TryPickBestKeyForTerm(string termLower, in CompactPostingTable postings, out int bestStart, out int bestLen)
     {
-        postingList = null;
+        bestStart = 0;
+        bestLen = int.MaxValue;
         int len = termLower.Length;
         if (len == 0) return false;
 
-        int bestLen = int.MaxValue;
         bool foundAny = false;
 
         // First try 3-char trigrams across the term
         for (int i = 0; i + 2 < len; i++)
         {
             ulong tri = TagTrigram | ((ulong)termLower[i] << 32) | ((ulong)termLower[i + 1] << 16) | termLower[i + 2];
-            if (!postings.TryGetValue(tri, out var list))
+            if (!postings.TryGetSlice(tri, out int s, out int l))
             {
-                postingList = [];
+                bestStart = 0;
+                bestLen = 0;
                 return true; // Guaranteed 0 matches
             }
             foundAny = true;
-            if (list.Length < bestLen)
+            if (l < bestLen)
             {
-                bestLen = list.Length;
-                postingList = list;
+                bestLen = l;
+                bestStart = s;
             }
         }
 
@@ -336,31 +382,33 @@ internal sealed class PathSearchIndex
             if (i + 1 < len)
             {
                 ulong bi = TagBigram | ((ulong)c0 << 16) | termLower[i + 1];
-                if (!postings.TryGetValue(bi, out var list))
+                if (!postings.TryGetSlice(bi, out int s, out int l))
                 {
-                    postingList = [];
+                    bestStart = 0;
+                    bestLen = 0;
                     return true;
                 }
                 foundAny = true;
-                if (list.Length < bestLen)
+                if (l < bestLen)
                 {
-                    bestLen = list.Length;
-                    postingList = list;
+                    bestLen = l;
+                    bestStart = s;
                 }
             }
             else if (len == 1)
             {
                 ulong uni = TagUnigram | c0;
-                if (!postings.TryGetValue(uni, out var list))
+                if (!postings.TryGetSlice(uni, out int s, out int l))
                 {
-                    postingList = [];
+                    bestStart = 0;
+                    bestLen = 0;
                     return true;
                 }
                 foundAny = true;
-                if (list.Length < bestLen)
+                if (l < bestLen)
                 {
-                    bestLen = list.Length;
-                    postingList = list;
+                    bestLen = l;
+                    bestStart = s;
                 }
             }
         }
@@ -368,34 +416,34 @@ internal sealed class PathSearchIndex
         return foundAny;
     }
 
-    private static int[]? IntersectTerms(string[] lowerTerms, Dictionary<ulong, int[]> postings)
+    private static int[]? IntersectTerms(string[] lowerTerms, in CompactPostingTable postings)
     {
-        var lists = new List<int[]>(lowerTerms.Length);
+        var slices = new List<(int Start, int Length)>(lowerTerms.Length);
         foreach (var term in lowerTerms)
         {
-            if (!TryPickBestKeyForTerm(term, postings, out var list))
+            if (!TryPickBestKeyForTerm(term, in postings, out int start, out int length))
                 continue; // Term has <3 non-CJK chars; verified via full substring check on candidates
-            if (list is { Length: 0 })
+            if (length == 0)
                 return [];
-            lists.Add(list!);
+            slices.Add((start, length));
         }
-        if (lists.Count == 0) return null; // No indexed n-gram constraints -> fallback scan
-        if (lists.Count == 1) return lists[0];
+        if (slices.Count == 0) return null; // No indexed n-gram constraints -> fallback scan
+        if (slices.Count == 1) return postings.GetSpan(slices[0].Start, slices[0].Length).ToArray();
 
-        lists.Sort(static (a, b) => a.Length.CompareTo(b.Length));
-        var current = lists[0];
+        slices.Sort(static (a, b) => a.Length.CompareTo(b.Length));
+        var current = postings.GetSpan(slices[0].Start, slices[0].Length).ToArray();
         var buffer = new List<int>(current.Length);
-        for (int l = 1; l < lists.Count; l++)
+        for (int l = 1; l < slices.Count; l++)
         {
             buffer.Clear();
-            IntersectSorted(current, lists[l], buffer);
+            IntersectSorted(current, postings.GetSpan(slices[l].Start, slices[l].Length), buffer);
             if (buffer.Count == 0) return [];
             current = buffer.ToArray();
         }
         return current;
     }
 
-    private static void IntersectSorted(int[] a, int[] b, List<int> output)
+    private static void IntersectSorted(ReadOnlySpan<int> a, ReadOnlySpan<int> b, List<int> output)
     {
         int i = 0, j = 0;
         while (i < a.Length && j < b.Length)
@@ -436,7 +484,7 @@ internal sealed class PathSearchIndex
         string? normRootSlash = normRoot is null ? null : normRoot + Path.DirectorySeparatorChar;
         string? normRootAlt = normRoot is null ? null : normRoot + Path.AltDirectorySeparatorChar;
 
-        int[]? candidates = lowerTerms.Length > 0 ? IntersectTerms(lowerTerms, dirPostings) : null;
+        int[]? candidates = lowerTerms.Length > 0 ? IntersectTerms(lowerTerms, in dirPostings) : null;
         var matched = new List<(string Dir, int Tier, int Length, double Mtime)>();
 
         bool DirInScope(in DirEntry d, out double mtime)
@@ -601,18 +649,26 @@ internal sealed class PathSearchIndex
             return normPlanLower.Length > 0 && normLower.Contains(normPlanLower, StringComparison.Ordinal);
         }
 
-        int FilenameRankTier(string normStemLower)
+        static ReadOnlySpan<char> NormStemSpan(string normFileNameLower)
+        {
+            var span = normFileNameLower.AsSpan();
+            int dot = span.LastIndexOf('.');
+            return dot < 0 ? span : span[..dot];
+        }
+
+        int FilenameRankTier(ReadOnlySpan<char> normStemLower)
         {
             if (normPlanLower.Length == 0) return 3;
-            if (normStemLower.Equals(normPlanLower, StringComparison.Ordinal)) return 0;
-            if (normStemLower.StartsWith(normPlanLower, StringComparison.Ordinal)) return 1;
-            if (normStemLower.Contains(normPlanLower, StringComparison.Ordinal)) return 2;
+            var planSpan = normPlanLower.AsSpan();
+            if (normStemLower.Equals(planSpan, StringComparison.Ordinal)) return 0;
+            if (normStemLower.StartsWith(planSpan, StringComparison.Ordinal)) return 1;
+            if (normStemLower.Contains(planSpan, StringComparison.Ordinal)) return 2;
             return 3;
         }
 
         // 1. Directory matches (deduplicated once per directory instead of per file)
         var dirMatchedMap = new Dictionary<int, (int Tier, int DirLength)>();
-        int[]? dirCandidates = IntersectTerms(lowerTerms, dirPostings);
+        int[]? dirCandidates = IntersectTerms(lowerTerms, in dirPostings);
 
         void EvalDirMatch(int dIdx)
         {
@@ -691,12 +747,13 @@ internal sealed class PathSearchIndex
             if (!plan.PathLiteralsMatch(fe.File.Path)) return;
             if (!plan.Matches(fe.File.Path, fe.File.Info, null)) return;
 
-            filenameMatches.Add((fe.File, fe.FileName, FilenameRankTier(fe.NormStemLower), fe.NormStemLower.Length));
+            var normStem = NormStemSpan(fe.NormFileNameLower);
+            filenameMatches.Add((fe.File, fe.FileName, FilenameRankTier(normStem), normStem.Length));
         }
 
         if (lowerTerms.Length == 1)
         {
-            int[]? fnCandidates = IntersectTerms(lowerTerms, fileNamePostings);
+            int[]? fnCandidates = IntersectTerms(lowerTerms, in fileNamePostings);
             if (fnCandidates is not null)
             {
                 for (int i = 0; i < fnCandidates.Length; i++) EvalFileCandidate(fnCandidates[i]);
@@ -709,7 +766,7 @@ internal sealed class PathSearchIndex
         else
         {
             // Case A: all terms in fileName
-            int[]? fnAllCandidates = IntersectTerms(lowerTerms, fileNamePostings);
+            int[]? fnAllCandidates = IntersectTerms(lowerTerms, in fileNamePostings);
             if (fnAllCandidates is not null)
             {
                 for (int i = 0; i < fnAllCandidates.Length; i++) EvalFileCandidate(fnAllCandidates[i]);
@@ -719,20 +776,20 @@ internal sealed class PathSearchIndex
             // Pick a pivot term t with the smallest union(fileNamePostings[t], filesInDir(dirPostings[t])).
             int bestTerm = -1;
             int bestEstCost = int.MaxValue;
-            int[]? bestFnList = null;
-            int[]? bestDirList = null;
+            (int Start, int Length) bestFnSlice = default;
+            (int Start, int Length) bestDirSlice = default;
             bool impossible = false;
 
             for (int t = 0; t < lowerTerms.Length; t++)
             {
-                bool hasFn = TryPickBestKeyForTerm(lowerTerms[t], fileNamePostings, out var fnL);
-                bool hasDir = TryPickBestKeyForTerm(lowerTerms[t], dirPostings, out var dirL);
+                bool hasFn = TryPickBestKeyForTerm(lowerTerms[t], in fileNamePostings, out int fnStart, out int fnLen);
+                bool hasDir = TryPickBestKeyForTerm(lowerTerms[t], in dirPostings, out int dirStart, out int dirLen);
                 if (!hasFn || !hasDir) continue;
-                int fnCount = fnL!.Length;
                 int dirFileEst = 0;
-                for (int k = 0; k < dirL!.Length && dirFileEst <= bestEstCost; k++)
-                    dirFileEst += dirs[dirL[k]].DirectFileCount;
-                int total = fnCount + dirFileEst;
+                var dirSpan = dirPostings.GetSpan(dirStart, dirLen);
+                for (int k = 0; k < dirSpan.Length && dirFileEst <= bestEstCost; k++)
+                    dirFileEst += dirs[dirSpan[k]].DirectFileCount;
+                int total = fnLen + dirFileEst;
                 if (total == 0)
                 {
                     impossible = true;
@@ -742,8 +799,8 @@ internal sealed class PathSearchIndex
                 {
                     bestEstCost = total;
                     bestTerm = t;
-                    bestFnList = fnL;
-                    bestDirList = dirL;
+                    bestFnSlice = (fnStart, fnLen);
+                    bestDirSlice = (dirStart, dirLen);
                 }
             }
 
@@ -751,10 +808,12 @@ internal sealed class PathSearchIndex
             {
                 if (bestTerm >= 0 && bestEstCost < files.Length / 2)
                 {
-                    for (int i = 0; i < bestFnList!.Length; i++) EvalFileCandidate(bestFnList[i]);
-                    for (int k = 0; k < bestDirList!.Length; k++)
+                    var fnSpan = fileNamePostings.GetSpan(bestFnSlice.Start, bestFnSlice.Length);
+                    for (int i = 0; i < fnSpan.Length; i++) EvalFileCandidate(fnSpan[i]);
+                    var dirSpan = dirPostings.GetSpan(bestDirSlice.Start, bestDirSlice.Length);
+                    for (int k = 0; k < dirSpan.Length; k++)
                     {
-                        ref readonly var d = ref dirs[bestDirList[k]];
+                        ref readonly var d = ref dirs[dirSpan[k]];
                         for (int j = 0; j < d.DirectFileCount; j++)
                             EvalFileCandidate(dirDirectFileIndices[d.DirectFileStart + j]);
                     }
@@ -763,24 +822,25 @@ internal sealed class PathSearchIndex
                 {
                     // Fallback: union of fileNamePostings across terms (any term must appear in fileName for Case B!)
                     bool canUseFnUnion = true;
-                    var unionTermLists = new int[lowerTerms.Length][];
+                    var unionTermSlices = new (int Start, int Length)[lowerTerms.Length];
                     int unionSum = 0;
                     for (int t = 0; t < lowerTerms.Length; t++)
                     {
-                        if (!TryPickBestKeyForTerm(lowerTerms[t], fileNamePostings, out var fnL))
+                        if (!TryPickBestKeyForTerm(lowerTerms[t], in fileNamePostings, out int fnStart, out int fnLen))
                         {
                             canUseFnUnion = false;
                             break;
                         }
-                        unionTermLists[t] = fnL!;
-                        unionSum += fnL!.Length;
+                        unionTermSlices[t] = (fnStart, fnLen);
+                        unionSum += fnLen;
                     }
                     if (canUseFnUnion && unionSum < files.Length)
                     {
                         for (int t = 0; t < lowerTerms.Length; t++)
                         {
-                            var list = unionTermLists[t];
-                            for (int i = 0; i < list.Length; i++) EvalFileCandidate(list[i]);
+                            var slice = unionTermSlices[t];
+                            var span = fileNamePostings.GetSpan(slice.Start, slice.Length);
+                            for (int i = 0; i < span.Length; i++) EvalFileCandidate(span[i]);
                         }
                     }
                     else

@@ -189,7 +189,7 @@ internal static class BackfillCoalescer
                 batchSlice[k] = segments[idx + k];
 
             string body = BuildRepresentativeBody(segments, idx, groupCount, isArchive);
-            string prompt = FilePolicy.FormatTextEmbeddingPrompt(first.Title, body, first.Kind, maxNonPageChars: null);
+            string prompt = FilePolicy.FormatContextualEmbeddingPrompt(first.Title, body, first.Kind, first.Path, null, maxNonPageChars: null);
             groups.Add((prompt, batchSlice));
             idx = j;
         }

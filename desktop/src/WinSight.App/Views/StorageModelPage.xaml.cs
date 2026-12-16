@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
@@ -130,6 +132,67 @@ public sealed partial class StorageModelPage : Page
 
     private async void OnProbeNpuClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.ProbeNpuAsync(), "StorageModelPage.OnProbeNpuClick");
+
+    private async void OnFailedTileClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
+        {
+            await ViewModel.ToggleDiagnosticDrawerAsync();
+            if (ViewModel.IsDiagnosticDrawerOpen)
+                CompositionMotionHelper.PlaySubtleFadeSlide(FailedDiagnosticDrawer, 6f);
+        }, "StorageModelPage.OnFailedTileClick");
+
+    private void OnCloseDiagnosticDrawerClick(object sender, RoutedEventArgs e) =>
+        ViewModel.CloseDiagnosticDrawer();
+
+    private async void OnRefreshDiagnosticsClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(() => ViewModel.LoadFailedDiagnosticsAsync(), "StorageModelPage.OnRefreshDiagnosticsClick");
+
+    private void OnFailureCategoryPillClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string key })
+            ViewModel.SelectFailureCategory(key);
+    }
+
+    private void OnRevealFailedFileClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string path } || string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            if (File.Exists(path))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            else
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+        }
+        catch { }
+    }
+
+    private void OnCopyFailedPathClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string path } && !string.IsNullOrWhiteSpace(path))
+            UiErrorGuard.TrySetClipboardText(path, "StorageModelPage.CopyFailedPath", out _);
+    }
+
+    private void OnExportFailedCsvClick(object sender, RoutedEventArgs e)
+    {
+        var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var downloads = Path.Combine(userHome, "Downloads");
+        var targetDir = Directory.Exists(downloads)
+            ? downloads
+            : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        var filePath = Path.Combine(targetDir, $"WinSight-failed-files-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
+        if (ViewModel.ExportFailedCsv(filePath, out _) && File.Exists(filePath))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{filePath}\"") { UseShellExecute = true });
+            }
+            catch { }
+        }
+    }
 
     public double ComputePercent(int done, int total) => total > 0 ? Math.Clamp((double)done * 100 / total, 0, 100) : 0;
     public bool Invert(bool value) => !value;

@@ -4,6 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:services="using:WinSight.App.Services"
     mc:Ignorable="d">
 
     <ScrollViewer Padding="24,16,24,24">
@@ -76,13 +77,27 @@
                                            Foreground="{ThemeResource SystemFillColorCautionBrush}"/>
                             </StackPanel>
                         </Border>
-                        <Border Grid.Column="3" Style="{StaticResource WsSubCardStyle}">
+                        <Button Grid.Column="3"
+                                Click="OnFailedTileClick"
+                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top"
+                                Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="14,12"
+                                ToolTipService.ToolTip="点击查看按根因分类的异常文件诊断明细"
+                                AutomationProperties.Name="查看异常文件诊断">
                             <StackPanel Spacing="4">
-                                <TextBlock Text="异常文件" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <Grid>
+                                    <TextBlock Text="异常文件" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="诊断 ›" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                               Visibility="{x:Bind BoolToVisibility(ViewModel.HasAnyFailedFiles), Mode=OneWay}"/>
+                                </Grid>
                                 <TextBlock Text="{x:Bind ViewModel.FailedCount, Mode=OneWay}" Style="{StaticResource WsKpiValueTextStyle}"
                                            Foreground="{ThemeResource SystemFillColorCriticalBrush}"/>
                             </StackPanel>
-                        </Border>
+                        </Button>
                     </Grid>
 
                     <StackPanel Spacing="6">
@@ -95,6 +110,102 @@
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    TextWrapping="Wrap"/>
                     </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Clickable Failed-Files Root-Cause Diagnostic Drawer -->
+            <Border x:Name="FailedDiagnosticDrawer"
+                    Style="{StaticResource WsCardStyle}"
+                    Visibility="{x:Bind BoolToVisibility(ViewModel.IsDiagnosticDrawerOpen), Mode=OneWay}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="异常文件根因诊断" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                            <TextBlock Text="{x:Bind ViewModel.DiagnosticSummaryText, Mode=OneWay}"
+                                       Style="{StaticResource WsTabularCaptionTextStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="刷新" CornerRadius="6" Padding="10,5" Click="OnRefreshDiagnosticsClick"/>
+                            <Button Content="导出 CSV" CornerRadius="6" Padding="10,5" Click="OnExportFailedCsvClick"/>
+                            <Button Content="重试异常文件" Style="{ThemeResource AccentButtonStyle}" CornerRadius="6" Padding="10,5"
+                                    Click="OnRetryFailedClick" AutomationProperties.Name="重新排队全部异常文件"/>
+                            <Button Content="收起" CornerRadius="6" Padding="10,5" Click="OnCloseDiagnosticDrawerClick"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                                  HorizontalScrollMode="Auto" VerticalScrollMode="Disabled">
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.FailedCategorySummaries, Mode=OneWay}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" Spacing="6"/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="services:FailedCategorySummary">
+                                    <Button Content="{x:Bind PillLabel}" Tag="{x:Bind Key}"
+                                            Click="OnFailureCategoryPillClick"
+                                            CornerRadius="14" Padding="11,4" FontSize="12"/>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+
+                    <ProgressBar IsIndeterminate="True"
+                                 Visibility="{x:Bind BoolToVisibility(ViewModel.IsLoadingDiagnostics), Mode=OneWay}"/>
+
+                    <ScrollViewer MaxHeight="340" VerticalScrollBarVisibility="Auto">
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.FailedFileItems, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="services:FailedFileItem">
+                                    <Border Style="{StaticResource WsSubCardStyle}" Padding="12,9" Margin="0,0,0,6">
+                                        <StackPanel Spacing="4">
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind FileName}" FontWeight="SemiBold"
+                                                               TextTrimming="CharacterEllipsis" MaxWidth="360"/>
+                                                    <TextBlock Text="{x:Bind SizeDisplay}"
+                                                               Style="{StaticResource WsTabularCaptionTextStyle}"
+                                                               Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                                               VerticalAlignment="Center"/>
+                                                    <Border Background="{ThemeResource ControlFillColorSecondaryBrush}"
+                                                            CornerRadius="6" Padding="7,1" VerticalAlignment="Center">
+                                                        <TextBlock Text="{x:Bind CategoryLabel}" FontSize="11"
+                                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                    </Border>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                                    <Button Content="定位" Tag="{x:Bind Path}" Click="OnRevealFailedFileClick"
+                                                            CornerRadius="6" Padding="9,3" FontSize="12"
+                                                            ToolTipService.ToolTip="在资源管理器中选中文件"/>
+                                                    <Button Content="复制路径" Tag="{x:Bind Path}" Click="OnCopyFailedPathClick"
+                                                            CornerRadius="6" Padding="9,3" FontSize="12"/>
+                                                </StackPanel>
+                                            </Grid>
+                                            <TextBlock Text="{x:Bind DirectoryPath}" Style="{StaticResource WsMonoPathTextStyle}" IsTextSelectionEnabled="True"/>
+                                            <TextBlock Text="{x:Bind Detail}" Style="{ThemeResource CaptionTextBlockStyle}"
+                                                       Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                       TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+
+                    <TextBlock Text="{x:Bind ViewModel.DiagnosticStatusText, Mode=OneWay}"
+                               Style="{ThemeResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
 
@@ -139,7 +250,8 @@
                         <Button Content="停止补全" CornerRadius="6" Click="OnStopBackfillClick"
                                 Visibility="{x:Bind BoolToVisibility(ViewModel.IsBackfilling), Mode=OneWay}"/>
                         <Button Content="清理预览缓存" CornerRadius="6" Click="OnClearCacheClick"/>
-                        <Button Content="整理索引空间" CornerRadius="6" Click="OnCompactDbClick"/>
+                        <Button Content="整理索引空间" CornerRadius="6" Click="OnCompactDbClick"
+                                IsEnabled="{x:Bind ViewModel.CanCompactDatabase, Mode=OneWay}"/>
                     </StackPanel>
 
                     <TextBlock Text="{x:Bind ViewModel.MaintenanceStatus, Mode=OneWay}"

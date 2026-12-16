@@ -5,12 +5,14 @@
     <ResourceDictionary.ThemeDictionaries>
         <!-- Dark (Default) Theme Tokens -->
         <ResourceDictionary x:Key="Default">
-            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#5CF2A900"/>
+            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#5CF59E0B"/>
             <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FF1E2025"/>
             <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#9E1B1D23"/>
             <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#B220232A"/>
 
             <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Dark) -->
+            <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="#FFFCD34D"/>
+            <SolidColorBrush x:Key="WsBadgeFolderBgBrush" Color="#2EF59E0B"/>
             <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="#FFFCA5A5"/>
             <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="#33EF4444"/>
             <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="#FF93C5FD"/>
@@ -38,12 +40,14 @@
 
         <!-- Light Theme Tokens (Fluent 2 Paper & Ink) -->
         <ResourceDictionary x:Key="Light">
-            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#52EAB308"/>
+            <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#78FEF08A"/>
             <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FFFCFCFD"/>
             <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#B2FFFFFF"/>
             <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#CCFFFFFF"/>
 
             <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Light) -->
+            <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="#FFB45309"/>
+            <SolidColorBrush x:Key="WsBadgeFolderBgBrush" Color="#18D97706"/>
             <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="#FFB91C1C"/>
             <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="#18DC2626"/>
             <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="#FF1D4ED8"/>
@@ -76,6 +80,8 @@
             <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="{ThemeResource SystemColorWindowColor}"/>
             <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="{ThemeResource SystemColorWindowColor}"/>
 
+            <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="WsBadgeFolderBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
             <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
             <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="{ThemeResource SystemColorWindowColor}"/>
             <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
@@ -166,6 +172,17 @@
     <Style x:Key="WsSectionLabelStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+    </Style>
+
+    <Style x:Key="WsReadingBodyTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Microsoft YaHei UI"/>
+        <Setter Property="FontSize" Value="13.5"/>
+        <Setter Property="LineHeight" Value="22"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+
+    <Style x:Key="WsTabularCaptionTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
     </Style>
 
     <!-- Native Visual-State Filter Pill (zero imperative background overrides, theme-safe hover/checked) -->

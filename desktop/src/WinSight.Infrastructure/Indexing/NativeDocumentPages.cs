@@ -174,7 +174,17 @@ internal sealed class NativeDocumentPages
                                 int take = Math.Min(TextEmbedBatchSize, embedCount - offset);
                                 var textInputs = new EmbeddingInput[take];
                                 for (int k = 0; k < take; k++)
-                                    textInputs[k] = new("text", $"title: {title} | text: {ocrToCommit[offset + k].Chunk.Excerpt}");
+                                {
+                                    var entry = ocrToCommit[offset + k];
+                                    var prompt = FilePolicy.FormatContextualEmbeddingPrompt(
+                                        title,
+                                        entry.Chunk.Excerpt ?? string.Empty,
+                                        "page",
+                                        path,
+                                        new(entry.Location, "ocr", entry.PageFields, entry.Regions),
+                                        maxNonPageChars: null);
+                                    textInputs[k] = new("text", prompt);
+                                }
                                 var textResults = await EmbedBatchAsync(textInputs, pendingPages, embeddings, batchToken).ConfigureAwait(false);
                                 for (int k = 0; k < take; k++)
                                 {

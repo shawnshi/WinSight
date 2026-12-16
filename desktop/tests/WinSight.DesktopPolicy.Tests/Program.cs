@@ -316,6 +316,91 @@ await Test("P1-THUMBNAIL-DISK-CACHE round-trips, enforces maxBytes, skips empty/
         try { if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, recursive: true); } catch { }
     }
 });
+await Test("PHASE2-SPREADSHEET-EXCERPT-PARSER parses multi-row headers, formats TSV/Markdown, and rejects prose", () =>
+{
+    var sample = "项目编号: PRJ-01 | 金额: 12800.50 | 备注: 含|竖线\n项目编号: PRJ-02 | 金额: 6400.00 | 状态: 已验收";
+    Check(SpreadsheetExcerptParser.TryParse(sample, out var table) && table is not null, "Tabular excerpt failed to parse.");
+    Check(table!.Headers.SequenceEqual(new[] { "项目编号", "金额", "备注", "状态" }), "Merged column headers mismatch.");
+    Check(table.Rows.Count == 2 && table.Rows[0][0] == "PRJ-01" && table.Rows[0][3] == "" && table.Rows[1][3] == "已验收", "Parsed row alignment mismatch.");
+
+    var tsv = SpreadsheetExcerptParser.FormatAsTsv(table);
+    Check(tsv.Contains("项目编号\t金额\t备注\t状态") && tsv.Contains("PRJ-01\t12800.50"), "TSV output mismatch.");
+    var md = SpreadsheetExcerptParser.FormatAsMarkdown(table);
+    Check(md.Contains("| 项目编号 | 金额 |") && md.Contains("含\\|竖线"), "Markdown escaping mismatch.");
+
+    Check(!SpreadsheetExcerptParser.TryParse("这是一段普通 Word 正文段落，不包含表格列分隔符。", out _), "Plain prose should not parse as spreadsheet table.");
+    Check(SpreadsheetExcerptParser.IsSpreadsheetPath(@"D:\test\budget.xlsx", null) && !SpreadsheetExcerptParser.IsSpreadsheetPath(@"D:\test\report.docx", null),
+        "Spreadsheet path detection mismatch.");
+    return Task.CompletedTask;
+});
+await Test("PHASE3-QUERY-TOKEN-AND-CITATION parses tokens, suggests completions, scopes folders, and formats citations", () =>
+{
+    var chips = QueryTokenHelper.ExtractTokens("预算 type:pdf folder1:\"北大 医院\" sheet:汇总");
+    Check(chips.Count == 3, $"Expected 3 chips, got {chips.Count}.");
+    Check(chips[0].DisplayLabel == "类型: PDF" && chips[1].Value == "北大 医院" && chips[2].Key == "sheet", "Extracted chip metadata mismatch.");
+
+    var codeChips = QueryTokenHelper.ExtractTokens("code: RefreshToken");
+    Check(codeChips.Count == 1 && codeChips[0].Key == "code" && codeChips[0].DisplayLabel == "代码模式", "Code prefix chip mismatch.");
+    Check(QueryTokenHelper.RemoveToken("code: RefreshToken", codeChips[0].RawToken) == "RefreshToken", "Code prefix removal mismatch.");
+
+    var removed = QueryTokenHelper.RemoveToken("预算 type:pdf folder1:\"北大 医院\" sheet:汇总", chips[1].RawToken);
+    Check(removed == "预算 type:pdf sheet:汇总", $"RemoveToken mismatch: {removed}");
+
+    var scoped = QueryTokenHelper.BuildFolderScopeQuery("预算 folder:旧目录", @"D:\OneDrive\北大 医院");
+    Check(scoped == "预算 folder:\"北大 医院\"", $"BuildFolderScopeQuery mismatch: {scoped}");
+
+    var typeSuggest = QueryTokenHelper.GetSuggestions("预算 type:p", null);
+    Check(typeSuggest.Count == 1 && typeSuggest[0].ReplacementQuery == "预算 type:pdf ", "type:p suggestion mismatch.");
+    Check(QueryTokenHelper.GetSuggestions("预算 type:pdf", null).Count == 0, "Completed type:pdf should not suggest redundant completion.");
+
+    var folderSuggest = QueryTokenHelper.GetSuggestions("folder1:北", ["行政", "北大 医院", "研发中心"]);
+    Check(folderSuggest.Count == 1 && folderSuggest[0].ReplacementQuery == "folder1:\"北大 医院\" ", "folder1 suggestion mismatch.");
+
+    var dateSuggest = QueryTokenHelper.GetSuggestions("date:", null);
+    Check(dateSuggest.Count == 3 && dateSuggest[0].DisplayText.StartsWith("date:", StringComparison.Ordinal), "date: suggestion mismatch.");
+
+    var partialSuggest = QueryTokenHelper.GetSuggestions("预算 she", null);
+    Check(partialSuggest.Count == 1 && partialSuggest[0].ReplacementQuery == "预算 sheet:", "Partial operator suggestion mismatch.");
+
+    var citation = CitationFormatter.FormatCitation("采购合同.pdf", "第 3 页", "总价 128 万元\n质保期三年", @"D:\Docs\采购合同.pdf");
+    Check(citation.Contains("> 总价 128 万元") && citation.Contains("——《采购合同.pdf》（第 3 页）") && citation.Contains(@"路径：D:\Docs\采购合同.pdf"),
+        "Formatted citation mismatch.");
+    var emptyCitation = CitationFormatter.FormatCitation("采购合同.pdf", null, null, @"D:\Docs\采购合同.pdf");
+    Check(emptyCitation.StartsWith("《采购合同.pdf》", StringComparison.Ordinal) && !emptyCitation.Contains("> "),
+        "Empty-excerpt citation mismatch.");
+    return Task.CompletedTask;
+});
+await Test("PHASE4-FAILED-FILE-DIAGNOSTICS classifies root causes and exports RFC-4180 CSV", () =>
+{
+    var sampleRecords = new FailedFileRecord[]
+    {
+        new(@"D:\Docs\broken.docx", "doc", 1024, "End of Central Directory record could not be found."),
+        new(@"D:\Images\photo.wmf", "image", 2048, "Unsupported image codec in WIC decoder"),
+        new(@"D:\Images\fake.png", "image", 512, "Magic signature mismatch: expected PNG"),
+        new(@"D:\Cloud\locked.pdf", "pdf", 4096, "Access denied / OneDrive offline file locked"),
+        new(@"D:\Misc\mystery.bin", "doc", 128, "Unexpected parser state"),
+        new(@"D:\Docs\bad2.xlsx", "doc", 3072, "Corrupt ZIP payload")
+    };
+
+    var (items, categories) = FailedFileDiagnosticsHelper.Classify(sampleRecords);
+    Check(items.Count == 6, $"Expected 6 classified items, got {items.Count}.");
+    Check(items[0].CategoryKey == "corrupted" && items[1].CategoryKey == "codec"
+        && items[2].CategoryKey == "mismatch" && items[3].CategoryKey == "access"
+        && items[4].CategoryKey == "other", "Root-cause categorization mismatch.");
+
+    Check(categories[0].Key == "all" && categories[0].Count == 6, "Summary 'all' bucket mismatch.");
+    Check(categories[1].Key == "corrupted" && categories[1].Count == 2, "Top failure bucket ordering mismatch.");
+
+    var csvRecords = new[]
+    {
+        items[0] with { Detail = "Error with \"quotes\", comma\nand newline" }
+    };
+    var csv = FailedFileDiagnosticsHelper.FormatCsv(csvRecords);
+    Check(csv.StartsWith("Category,FileName,Size,Path,Detail", StringComparison.Ordinal)
+        && csv.Contains("\"Error with \"\"quotes\"\", comma\nand newline\""),
+        "RFC-4180 CSV escaping mismatch.");
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 

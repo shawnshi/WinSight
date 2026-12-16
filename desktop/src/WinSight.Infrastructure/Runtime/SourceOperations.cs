@@ -43,6 +43,13 @@ public sealed partial class DesktopBackend
         }
     }
 
+    internal Task RetirePreviewServerIfIdleAsync()
+    {
+        PreviewServerClient? current;
+        lock (previewServerLock) current = previewServer;
+        return current is not null ? current.RetireIfIdleAsync() : Task.CompletedTask;
+    }
+
     private static void SweepStaleMediaDirectories(string dataDir)
     {
         try
@@ -953,6 +960,7 @@ public sealed partial class DesktopBackend
             string workspace=Path.Combine(dataDirectory,"source-navigation");Directory.CreateDirectory(workspace);
             await using var client=new NativeMediaProcessClient(new(){HostExecutable=snapshot.Settings.InferenceExecutable??Path.Combine(applicationDirectory,"inference","WinSight.InferenceHost.exe"),WorkspaceRoot=workspace});
             var result=await client.NavigateOfficeAsync(request,token);
+            frecencyStore.RecordInteraction(snapshot.File.Path, null, 1.0);
             return new(true,"Opened a new read-only Office view at "+result.Target+". The window now belongs to you."+(result.CleanupWarning is null?"":" "+result.CleanupWarning),result.ProcessId);
         }
         finally{sourceOperationsGate.Release();}

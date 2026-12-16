@@ -1,3 +1,6 @@
+using System.IO;
+using System.Text;
+using WinSight.App.Services;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 
@@ -43,6 +46,47 @@ public sealed class StorageModelViewModel : ObservableObject
         get => queueActionStatus;
         private set => SetProperty(ref queueActionStatus, value);
     }
+
+    private IReadOnlyList<FailedFileItem> allFailedItems = Array.Empty<FailedFileItem>();
+    private IReadOnlyList<FailedFileItem> filteredFailedItems = Array.Empty<FailedFileItem>();
+    private IReadOnlyList<FailedCategorySummary> failedCategories = Array.Empty<FailedCategorySummary>();
+    private bool isDiagnosticDrawerOpen;
+    private bool isLoadingDiagnostics;
+    private string selectedFailureCategory = "all";
+    private string diagnosticStatusText = string.Empty;
+
+    public bool IsDiagnosticDrawerOpen
+    {
+        get => isDiagnosticDrawerOpen;
+        private set => SetProperty(ref isDiagnosticDrawerOpen, value);
+    }
+
+    public bool IsLoadingDiagnostics
+    {
+        get => isLoadingDiagnostics;
+        private set => SetProperty(ref isLoadingDiagnostics, value);
+    }
+
+    public string SelectedFailureCategory
+    {
+        get => selectedFailureCategory;
+        private set => SetProperty(ref selectedFailureCategory, value);
+    }
+
+    public IReadOnlyList<FailedFileItem> FailedFileItems => filteredFailedItems;
+    public IReadOnlyList<FailedCategorySummary> FailedCategorySummaries => failedCategories;
+
+    public string DiagnosticSummaryText => allFailedItems.Count == 0
+        ? "当前没有索引异常文件。"
+        : $"共 {allFailedItems.Count} 个异常文件 · 按根因分为 {Math.Max(0, failedCategories.Count - 1)} 类";
+
+    public string DiagnosticStatusText
+    {
+        get => diagnosticStatusText;
+        private set => SetProperty(ref diagnosticStatusText, value);
+    }
+
+    public bool HasAnyFailedFiles => FailedCount > 0 || allFailedItems.Count > 0;
 
     public IReadOnlyList<string> BudgetRows => queue is null || queue.Budgets.Count == 0
         ? Array.Empty<string>()
@@ -110,6 +154,7 @@ public sealed class StorageModelViewModel : ObservableObject
     private StorageMetrics? metrics;
     private CancellationTokenSource? backfillCts;
     private bool isBackfilling;
+    private bool isCompacting;
     private string maintenanceStatus = "";
     private int coverageRefreshInFlight;
     private long lastCoverageRefreshTick;
@@ -134,6 +179,16 @@ public sealed class StorageModelViewModel : ObservableObject
         }
     }
     public bool CanStartBackfill => !isBackfilling;
+    public bool IsCompacting
+    {
+        get => isCompacting;
+        private set
+        {
+            if (SetProperty(ref isCompacting, value))
+                OnPropertyChanged(nameof(CanCompactDatabase));
+        }
+    }
+    public bool CanCompactDatabase => !isCompacting;
     public string MaintenanceStatus
     {
         get => maintenanceStatus;
@@ -195,6 +250,7 @@ public sealed class StorageModelViewModel : ObservableObject
             OnPropertyChanged(nameof(PartialCount));
             OnPropertyChanged(nameof(IndexedAndPartialCount));
             OnPropertyChanged(nameof(FailedCount));
+            OnPropertyChanged(nameof(HasAnyFailedFiles));
             OnPropertyChanged(nameof(StatusDetail));
             await RefreshQueueStatusAsync();
             bool shouldFetchMetrics = forceMetrics
@@ -346,6 +402,9 @@ public sealed class StorageModelViewModel : ObservableObject
 
     public async Task CompactDatabaseAsync()
     {
+        if (isCompacting) return;
+        IsCompacting = true;
+        MaintenanceStatus = "正在整理索引空间…";
         try
         {
             int pages = await backend.CompactDatabaseAsync();
@@ -358,6 +417,10 @@ public sealed class StorageModelViewModel : ObservableObject
         {
             MaintenanceStatus = $"整理索引空间失败：{ex.Message}";
         }
+        finally
+        {
+            IsCompacting = false;
+        }
     }
 
     public async Task RetryFailedAsync()
@@ -369,6 +432,8 @@ public sealed class StorageModelViewModel : ObservableObject
                 ? $"已将 {count} 个异常文件重新加入队列并开始处理…"
                 : "当前没有需要重试的异常文件。";
             await RefreshStatusAsync();
+            if (isDiagnosticDrawerOpen)
+                await LoadFailedDiagnosticsAsync();
             if (count > 0)
             {
                 var s = await backend.LoadSettingsAsync();
@@ -406,6 +471,86 @@ public sealed class StorageModelViewModel : ObservableObject
         OnPropertyChanged(nameof(QueueSummary));
         OnPropertyChanged(nameof(QueueHealth));
         OnPropertyChanged(nameof(BudgetRows));
+    }
+
+    public async Task ToggleDiagnosticDrawerAsync()
+    {
+        if (IsDiagnosticDrawerOpen)
+        {
+            IsDiagnosticDrawerOpen = false;
+            return;
+        }
+        IsDiagnosticDrawerOpen = true;
+        await LoadFailedDiagnosticsAsync();
+    }
+
+    public void CloseDiagnosticDrawer() => IsDiagnosticDrawerOpen = false;
+
+    public async Task LoadFailedDiagnosticsAsync()
+    {
+        if (isLoadingDiagnostics) return;
+        IsLoadingDiagnostics = true;
+        DiagnosticStatusText = string.Empty;
+        try
+        {
+            var records = await backend.GetFailedFilesAsync(500);
+            var (items, categories) = FailedFileDiagnosticsHelper.Classify(records);
+            allFailedItems = items;
+            failedCategories = categories;
+            if (!categories.Any(c => string.Equals(c.Key, selectedFailureCategory, StringComparison.Ordinal)))
+                selectedFailureCategory = "all";
+            OnPropertyChanged(nameof(FailedCategorySummaries));
+            OnPropertyChanged(nameof(DiagnosticSummaryText));
+            OnPropertyChanged(nameof(HasAnyFailedFiles));
+            ApplyFailureFilter();
+        }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            DiagnosticStatusText = $"加载异常诊断清单失败：{ex.Message}";
+        }
+        finally
+        {
+            IsLoadingDiagnostics = false;
+        }
+    }
+
+    public void SelectFailureCategory(string categoryKey)
+    {
+        var normalized = string.IsNullOrWhiteSpace(categoryKey) ? "all" : categoryKey;
+        if (string.Equals(selectedFailureCategory, normalized, StringComparison.Ordinal)) return;
+        SelectedFailureCategory = normalized;
+        ApplyFailureFilter();
+    }
+
+    private void ApplyFailureFilter()
+    {
+        filteredFailedItems = string.Equals(selectedFailureCategory, "all", StringComparison.Ordinal)
+            ? allFailedItems
+            : allFailedItems.Where(i => string.Equals(i.CategoryKey, selectedFailureCategory, StringComparison.Ordinal)).ToArray();
+        OnPropertyChanged(nameof(FailedFileItems));
+        OnPropertyChanged(nameof(SelectedFailureCategory));
+    }
+
+    public bool ExportFailedCsv(string filePath, out string? error)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            var csv = FailedFileDiagnosticsHelper.FormatCsv(filteredFailedItems);
+            File.WriteAllText(filePath, csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            DiagnosticStatusText = $"已导出 {filteredFailedItems.Count} 条记录至：{filePath}";
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            DiagnosticStatusText = $"导出 CSV 失败：{ex.Message}";
+            return false;
+        }
     }
 
     public async Task InspectModelAsync()

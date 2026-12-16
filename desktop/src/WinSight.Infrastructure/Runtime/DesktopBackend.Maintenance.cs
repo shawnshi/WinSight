@@ -717,12 +717,15 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         if (background is not { } coord) return 0;
 
         var budgets = coord.BudgetController.ComputeBudgets();
-        if (budgets.FirstOrDefault(b => b.Class == "Backfill") is not { State: "active", InferenceConcurrency: > 0 })
+        var backfillBudget = budgets.FirstOrDefault(b => b.Class == "Backfill");
+        if (backfillBudget is not { InferenceConcurrency: > 0 }
+            || (backfillBudget.State != "active" && backfillBudget.State != "active:npu-quiet"))
             return 0;
+        bool npuQuiet = backfillBudget.State == "active:npu-quiet";
 
         var qStatus = await coord.GetIndexingQueueStatusAsync(cancellationToken).ConfigureAwait(false);
         long queuedBacklog = (long)qStatus.Pending + qStatus.Stabilizing + qStatus.Ready;
-        bool fastFirstBacklog = settings.DeferComplexParse && queuedBacklog >= FilePolicy.BacklogDeferInlineThreshold;
+        bool fastFirstBacklog = !npuQuiet && settings.DeferComplexParse && queuedBacklog >= FilePolicy.BacklogDeferInlineThreshold;
         if (!fastFirstBacklog && (indexing.HasWork || queuedBacklog != 0 || qStatus.Running != 0))
             return 0;
 
@@ -738,25 +741,35 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         }
         if (!hasPending) return 0;
 
-        int effectiveMax = fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments;
-        return await BackfillMissingEmbeddingsAsync(effectiveMax, null, cancellationToken).ConfigureAwait(false);
+        int effectiveMax = npuQuiet
+            ? Math.Min(maxSegments, 64)
+            : (fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments);
+        return await BackfillMissingEmbeddingsCoreAsync(effectiveMax, null, npuQuiet ? 16 : 256, npuQuiet, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Performs in-place embedding backfill for legacy text-only segments without re-parsing files from disk.
     /// Uses the active inference accelerator (DirectML GPU or NPU) to generate embeddings at maximum speed.
     /// </summary>
-    public async Task<int> BackfillMissingEmbeddingsAsync(
+    public Task<int> BackfillMissingEmbeddingsAsync(
         int maxSegments = 0,
         IProgress<(int Processed, int Remaining)>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        BackfillMissingEmbeddingsCoreAsync(maxSegments, progress, batchSize: 256, preferNpuQuiet: false, cancellationToken);
+
+    private async Task<int> BackfillMissingEmbeddingsCoreAsync(
+        int maxSegments,
+        IProgress<(int Processed, int Remaining)>? progress,
+        int batchSize,
+        bool preferNpuQuiet,
+        CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         if (Volatile.Read(ref migrationRunning) != 0)
             throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
         ArgumentOutOfRangeException.ThrowIfNegative(maxSegments);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
-        const int batchSize = 256;
+        batchSize = Math.Clamp(batchSize, 1, 256);
         int totalProcessed = 0;
 
         var backfillRunCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
@@ -1015,7 +1028,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                                         {
                                             if (service is InferenceHostClient hostClient)
                                             {
-                                                results = await hostClient.EmbedAsync(inputsArray, runToken, preemptToken, maxTextBatch: batchSize).ConfigureAwait(false);
+                                                results = await hostClient.EmbedAsync(inputsArray, runToken, preemptToken, maxTextBatch: batchSize, preferNpuQuiet: preferNpuQuiet).ConfigureAwait(false);
                                             }
                                             else
                                             {
@@ -1231,6 +1244,38 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     reclaimed += await sqliteRepo.CompactStorageAsync(50000, cancellationToken).ConfigureAwait(false);
             }
             return reclaimed;
+        }
+        finally { reconfiguration.Release(); }
+    }
+
+    public async Task<IReadOnlyList<DatabaseMaintenanceReport>> MaintainDatabasesAsync(
+        bool upgradeVecBinSq4 = true,
+        bool fullVacuum = true,
+        Action<string>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(stopping != 0, this);
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before maintaining databases.");
+            using var runLock = AcquireRunLock()
+                ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
+            var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+            var reports = new List<DatabaseMaintenanceReport>(repos.Count);
+            foreach (var repo in repos)
+            {
+                if (repo is SqliteIndexRepository sqliteRepo)
+                {
+                    var st = await sqliteRepo.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+                    if (st.Files == 0) continue;
+                    onProgress?.Invoke($"Maintaining database: {sqliteRepo.DatabasePath} ({st.Files:N0} files)...");
+                    var report = await sqliteRepo.MaintainAndUpgradeStorageAsync(upgradeVecBinSq4, fullVacuum, onProgress, cancellationToken).ConfigureAwait(false);
+                    reports.Add(report);
+                }
+            }
+            return reports;
         }
         finally { reconfiguration.Release(); }
     }

@@ -20,8 +20,9 @@ desktop/tests/**/synthetic-runs/
 # Evals that name your own files
 evals/*.local.json
 
-# Model cache used by Windows package checks
+# Model cache and local release installer payloads are excluded from git source tracking
 /models/
+/releases/
 
 # Local agent execution artifacts
 .pi/

@@ -23,7 +23,12 @@ public sealed partial class SourcePreviewPane : UserControl
     private int currentPixelHeight;
     private bool fitToPage = true;
     private readonly List<Rectangle> rectangles = [];
+    private string[] currentOcrTexts = [];
+    private bool[] currentRegionMatched = [];
+    private static readonly FontFamily ReadingFont = new("Segoe UI Variable Text, Microsoft YaHei UI");
+    private static readonly FontFamily CodeFont = new("Cascadia Code, Consolas, Segoe UI Variable");
     public event EventHandler? CloseRequested;
+    public event EventHandler<bool>? ZenModeToggled;
 
     public SourcePreviewPane() { InitializeComponent(); }
 
@@ -35,7 +40,12 @@ public sealed partial class SourcePreviewPane : UserControl
         request?.Cancel(); request?.Dispose(); request = new(); var token = request.Token; long epoch = ++generation;
         viewModel = model; item = selected; var old = preview; preview = null;
         SourceTitle.Text = selected.FileName; SourceLocation.Text = selected.LocationDisplay;
-        if (!overridePage.HasValue) Excerpt.Text = selected.Excerpt ?? "";
+        Excerpt.FontFamily = selected.Kind.Equals("code", StringComparison.OrdinalIgnoreCase) ? CodeFont : ReadingFont;
+        if (!overridePage.HasValue)
+        {
+            Excerpt.Text = selected.Excerpt ?? "";
+            TextHighlightHelper.ApplyTextHighlighters(Excerpt, model.Query);
+        }
         Notice.Text = UiText.PreviewLoading;
         ResetRaster();
         LoadingRing.Visibility = Visibility.Visible; LoadingRing.IsActive = true;
@@ -71,7 +81,11 @@ public sealed partial class SourcePreviewPane : UserControl
             UpdatePageStepper();
             DrawRegions(loaded, showRegions: !overridePage.HasValue || overridePage.Value == (selected.Hit.Source?.Location.Page ?? 1));
             Notice.Text = loaded.Notice;
-            if (!string.IsNullOrEmpty(loaded.Excerpt) || !overridePage.HasValue) Excerpt.Text = loaded.Excerpt;
+            if (!string.IsNullOrEmpty(loaded.Excerpt) || !overridePage.HasValue)
+            {
+                Excerpt.Text = loaded.Excerpt;
+                TextHighlightHelper.ApplyTextHighlighters(Excerpt, model.Query);
+            }
             ExactOpen.IsEnabled = loaded.SourceCurrent && loaded.CanNavigate;
             preview = loaded; loaded = null;
             UpdateLayout();
@@ -172,21 +186,49 @@ public sealed partial class SourcePreviewPane : UserControl
     {
         Overlay.Children.Clear(); rectangles.Clear(); OcrLines.Items.Clear();
         var regions = showRegions && value.SourceCurrent && value.RasterPath is not null ? value.Source?.Regions ?? [] : [];
+        var queryTerms = TextHighlightHelper.ExtractTerms(viewModel?.Query);
+        currentRegionMatched = new bool[regions.Count];
+        var ocrTexts = new List<string>(regions.Count);
+
+        var baseStroke = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 59, 130, 246));
+        var baseFill = new SolidColorBrush(Windows.UI.Color.FromArgb(20, 59, 130, 246));
+        var hoverFill = new SolidColorBrush(Windows.UI.Color.FromArgb(48, 59, 130, 246));
+        var matchStroke = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11));
+        var matchFill = new SolidColorBrush(Windows.UI.Color.FromArgb(56, 245, 158, 11));
+
         for (int i = 0; i < regions.Count; i++)
         {
             var region = regions[i];
             int lineIndex = i;
+            bool isMatch = !string.IsNullOrWhiteSpace(region.Text) && queryTerms.Count > 0
+                && queryTerms.Any(t => region.Text.Contains(t, StringComparison.OrdinalIgnoreCase));
+            currentRegionMatched[i] = isMatch;
+            if (!string.IsNullOrWhiteSpace(region.Text))
+                ocrTexts.Add(region.Text);
+
             var box = PreviewGeometry.Project(region, value.PixelWidth, value.PixelHeight);
             var rect = new Rectangle
             {
                 Width = box.Width,
                 Height = box.Height,
-                Stroke = new SolidColorBrush(Microsoft.UI.Colors.DodgerBlue),
-                StrokeThickness = 4,
-                Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(24, 0, 100, 220))
+                RadiusX = 3,
+                RadiusY = 3,
+                Stroke = isMatch ? matchStroke : baseStroke,
+                StrokeThickness = isMatch ? 5 : 2.5,
+                Fill = isMatch ? matchFill : baseFill
             };
             if (!string.IsNullOrWhiteSpace(region.Text))
                 ToolTipService.SetToolTip(rect, $"点击复制：{region.Text}");
+            rect.PointerEntered += (_, _) =>
+            {
+                if (OcrLines.SelectedIndex != lineIndex)
+                    rect.Fill = isMatch ? matchFill : hoverFill;
+            };
+            rect.PointerExited += (_, _) =>
+            {
+                if (OcrLines.SelectedIndex != lineIndex)
+                    rect.Fill = isMatch ? matchFill : baseFill;
+            };
             rect.Tapped += (_, _) =>
             {
                 if (lineIndex < OcrLines.Items.Count) OcrLines.SelectedIndex = lineIndex;
@@ -202,20 +244,30 @@ public sealed partial class SourcePreviewPane : UserControl
             Overlay.Children.Add(rect); rectangles.Add(rect);
             OcrLines.Items.Add(new ListBoxItem { Content = $"{region.Line + 1}. {region.Text ?? UiText.OcrLineFallback}", Tag = region.Line });
         }
+        currentOcrTexts = ocrTexts.ToArray();
+        if (CopyAllOcrBtn != null)
+            CopyAllOcrBtn.Visibility = currentOcrTexts.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         OcrLines.Visibility = regions.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        BoxStatus.Text = regions.Count == 0 ? UiText.NoOcrBoxes : $"已索引 {regions.Count} 个文字行位置；点击图上蓝框可直接复制文字。";
+        int matchCount = currentRegionMatched.Count(m => m);
+        BoxStatus.Text = regions.Count == 0
+            ? UiText.NoOcrBoxes
+            : matchCount > 0
+                ? $"已索引 {regions.Count} 个文字行（{matchCount} 处命中高亮）；点击图上选框可直接复制。"
+                : $"已索引 {regions.Count} 个文字行位置；点击图上选框可直接复制文字。";
         Overlay.Visibility = ShowBoxes.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnLineSelected(object sender, SelectionChangedEventArgs e)
     {
-        var blue = new SolidColorBrush(Microsoft.UI.Colors.DodgerBlue);
-        var amber = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 242, 169, 0));
+        var baseStroke = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 59, 130, 246));
+        var matchStroke = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11));
+        var selectedStroke = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 242, 169, 0));
         for (int n = 0; n < rectangles.Count; n++)
         {
             bool sel = n == OcrLines.SelectedIndex;
-            rectangles[n].StrokeThickness = sel ? 8 : 4;
-            rectangles[n].Stroke = sel ? amber : blue;
+            bool isMatch = n < currentRegionMatched.Length && currentRegionMatched[n];
+            rectangles[n].StrokeThickness = sel ? 8 : (isMatch ? 5 : 2.5);
+            rectangles[n].Stroke = sel ? selectedStroke : (isMatch ? matchStroke : baseStroke);
         }
         if (OcrLines.SelectedIndex >= 0 && OcrLines.SelectedIndex < rectangles.Count && RasterZoomScroll is not null)
         {
@@ -225,6 +277,22 @@ public sealed partial class SourcePreviewPane : UserControl
             double targetX = Math.Max(0, Canvas.GetLeft(r) * z - RasterZoomScroll.ViewportWidth * 0.25);
             RasterZoomScroll.ChangeView(targetX, targetY, null);
         }
+    }
+
+    private void OnCopyAllOcrClick(object sender, RoutedEventArgs e)
+    {
+        if (currentOcrTexts.Length == 0) return;
+        string all = string.Join(Environment.NewLine, currentOcrTexts);
+        if (UiErrorGuard.TrySetClipboardText(all, "SourcePreviewPane.CopyAllOcr", out var err))
+            BoxStatus.Text = $"已复制全部 {currentOcrTexts.Length} 行 OCR 文字到剪贴板";
+        else
+            BoxStatus.Text = $"写入剪贴板失败：{err}";
+    }
+
+    private void OnZenToggleClick(object sender, RoutedEventArgs e)
+    {
+        bool zen = ZenToggleBtn?.IsChecked == true;
+        ZenModeToggled?.Invoke(this, zen);
     }
 
     private void OnBoxesChanged(object sender, RoutedEventArgs e)
@@ -256,6 +324,7 @@ public sealed partial class SourcePreviewPane : UserControl
     public async Task ClearAsync()
     {
         ++generation; request?.Cancel(); request?.Dispose(); request = null; var old = preview; preview = null;
+        if (ZenToggleBtn != null) ZenToggleBtn.IsChecked = false;
         ResetRaster(); LoadingRing.IsActive = false; LoadingRing.Visibility = Visibility.Collapsed;
         viewModel = null; item = null;
         if (old is not null) await old.DisposeAsync();
@@ -265,6 +334,8 @@ public sealed partial class SourcePreviewPane : UserControl
     {
         ExactOpen.IsEnabled = false; RasterImage.Source = null; RasterArea.Visibility = Visibility.Collapsed;
         PreviewToolbar.Visibility = Visibility.Collapsed; PageStepperPanel.Visibility = Visibility.Collapsed;
+        if (CopyAllOcrBtn != null) CopyAllOcrBtn.Visibility = Visibility.Collapsed;
+        currentOcrTexts = []; currentRegionMatched = [];
         Overlay.Children.Clear(); rectangles.Clear(); OcrLines.Items.Clear(); OcrLines.Visibility = Visibility.Collapsed; BoxStatus.Text = "";
     }
 

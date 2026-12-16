@@ -846,6 +846,10 @@ await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurr
     var info = await client.GetInfoAsync();
     Check(info.Dimension == 768, "Unexpected host dimension.");
 
+    // Trigger one interactive query first so dual-lane fast-lane tracks active user search before bulk batches.
+    var preWarmInteractive = await client.EmbedInteractiveAsync([new("text", "task: search result | query: interactive fast-lane session warmup")]);
+    Check(preWarmInteractive.Count == 1 && preWarmInteractive[0].Error is null && preWarmInteractive[0].Vector is { Length: 768 }, "Interactive session pre-warmup failed.");
+
     // Warmup GPU bulk path + trigger background CPU fast-lane warmup without blocking interactive latency
     var bulkInputs = Enumerable.Range(0, 64)
         .Select(i => new EmbeddingInput("text", $"title: doc_{i}.md | text: 医疗数智化架构设计与多模态向量检索性能压测样本 {i}。"))
@@ -976,6 +980,145 @@ await Test("NPU-WS-MIXED-BATCH-B4X128-WORK-STEALING drains long s256 then short 
     Check(npuSeen.Count + gpuSeen.Count == 64 && queue.RemainingCount == 0,
         $"Expected all 64 jobs covered with 0 remaining, got {npuSeen.Count}+{gpuSeen.Count}, rem={queue.RemainingCount}");
     return Task.CompletedTask;
+});
+await Test("P0-02 SnapDynamicBatchSize snaps to compact {1,4,16,32,64} ladder", () =>
+{
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(1, 64) == 1, "1 must snap to 1.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(2, 64) == 1, "2 must snap to 1 (avoiding 2-batch DML shape cache bloat).");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(3, 64) == 1, "3 must snap to 1.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(4, 64) == 4, "4 must snap to 4.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(8, 64) == 4, "8 must snap to 4 (avoiding 8-batch DML shape cache bloat).");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(15, 64) == 4, "15 must snap to 4.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(16, 64) == 16, "16 must snap to 16.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(31, 64) == 16, "31 must snap to 16.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(32, 64) == 32, "32 must snap to 32.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(64, 32) == 32, "64 capped at 32 must yield 32.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(64, 64) == 64, "64 capped at 64 must yield 64.");
+    return Task.CompletedTask;
+});
+await Test("P2-RERANKER-V35-LIVE-DIRECTML listwise sibling discovery, EN/ZH ranking, Top-12 latency & info probe", async () =>
+{
+    var hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Release/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    var modelDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/RyzenAI"));
+    var manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/model-manifest.json"));
+    var rerankerManifest = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/reranker-v3.5-ONNX/reranker-manifest.json"));
+    if (!File.Exists(hostExe) || !Directory.Exists(modelDir) || !File.Exists(manifestPath) || !File.Exists(rerankerManifest))
+    {
+        Console.WriteLine("SKIP P2-RERANKER-V35-LIVE-DIRECTML (InferenceHost, RyzenAI models, or reranker-v3.5-ONNX absent).");
+        return;
+    }
+
+    await using (var client = new InferenceHostClient(hostExe, modelDir, manifestPath, "auto",
+        TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(120)))
+    {
+        _ = await client.GetInfoAsync();
+        Check(client.SupportsRerank, "Expected InferenceHostClient.SupportsRerank=true when sibling reranker-v3.5-ONNX exists.");
+
+        // 1. Warmup + EN ranking parity
+        string[] enDocs =
+        [
+            "Green tea catechins and EGCG polyphenols provide antioxidant cardiovascular benefits.",
+            "Quarterly GAAP financial balance sheet overview for municipal utilities.",
+            "绿茶中的茶多酚与儿茶素具有抗氧化与心血管保护作用。",
+            "Windows firewall inbound rule configuration guide for enterprise SMB shares."
+        ];
+        var enScores = await client.RerankAsync("benefits of green tea polyphenols", enDocs);
+        Check(enScores.Length == 4 && enScores.All(double.IsFinite), "EN rerank returned invalid scores.");
+        Check(Math.Min(enScores[0], enScores[2]) > Math.Max(enScores[1], enScores[3]),
+            $"EN ranking failed: [{string.Join(", ", enScores.Select(s => s.ToString("F4")))}]");
+
+        // 2. ZH ranking parity
+        string[] zhDocs =
+        [
+            "国家卫健委电子病历系统功能应用水平分级评价六级要求实现全院级临床数据中心、闭环管理及高级临床决策支持。",
+            "今日食堂午餐供应红烧牛肉面、清炒西兰花与水果拼盘。",
+            "三级公立医院在推进电子病历六级评审时需重点打通检验检查、手术麻醉与护理闭环记录。",
+            "Nvidia RTX driver update release notes for DirectX 12 shader model 6.8."
+        ];
+        var zhScores = await client.RerankAsync("电子病历六级评审标准核心要求", zhDocs);
+        Check(zhScores.Length == 4 && zhScores.All(double.IsFinite), "ZH rerank returned invalid scores.");
+        Check(Math.Min(zhScores[0], zhScores[2]) > Math.Max(zhScores[1], zhScores[3]),
+            $"ZH ranking failed: [{string.Join(", ", zhScores.Select(s => s.ToString("F4")))}]");
+
+        // 3. Realistic Top-12 bilingual Stage-2 batch <= 160 chars/candidate under 750ms
+        string[] top12Docs =
+        [
+            "budget_2025.xlsx | Q4 regional electricity tariff adjustment summary and meter calibration.",
+            "lunch_menu.txt | Cafeteria weekly menu: braised beef noodles, steamed broccoli, green apples.",
+            "gpu_notes.md | Shader Model 6.8 release overview and swapchain presentation latency notes.",
+            "hr_policy.docx | Annual leave carry-over rules and travel reimbursement mileage caps.",
+            "network_acl.cfg | Inbound TCP port 445 firewall rule restrictions for guest VLAN subnets.",
+            "facility_log.csv | HVAC chiller preventive maintenance inspection checklist for Building B.",
+            "backup_cron.sh | Nightly incremental snapshots to local NAS storage with SHA-256 verification.",
+            "emr_eval_guide.pdf | 电子病历系统功能应用水平六级评审标准要求全院级临床数据中心、医嘱检验闭环管理及高级临床决策支持。",
+            "storage_sata.txt | NVMe SMART health thresholds and thermal throttling wear-leveling counters.",
+            "printer_queue.log | Floor 3 PostScript spooler driver reinstall troubleshooting procedure.",
+            "audit_tax.pdf | Municipal bond amortization schedules and depreciation worksheet templates.",
+            "ui_tokens.css | Warm paper light-mode surface tokens and keyboard focus ring outlines."
+        ];
+        // Pre-warm exact 12-candidate seq bucket once so steady-state DirectML latency is measured
+        _ = await client.RerankAsync("电子病历六级评审临床数据中心闭环管理要求", top12Docs);
+        var swTop12 = Stopwatch.StartNew();
+        var top12Scores = await client.RerankAsync("电子病历六级评审临床数据中心闭环管理要求", top12Docs);
+        swTop12.Stop();
+
+        Check(top12Scores.Length == 12 && top12Scores.All(double.IsFinite), "Top-12 rerank returned invalid scores.");
+        int bestIdx = Array.IndexOf(top12Scores, top12Scores.Max());
+        Check(bestIdx == 7, $"Expected Top-12 best index 7, got {bestIdx} (scores: {string.Join(", ", top12Scores.Select(s => s.ToString("F3")))}).");
+        Check(swTop12.Elapsed.TotalMilliseconds <= 750.0,
+            $"Warm Top-12 DirectML rerank took {swTop12.Elapsed.TotalMilliseconds:F1}ms, exceeding 750ms budget.");
+        Console.WriteLine($"INFO P2-RERANKER-V35 en=[{enScores[0]:F3},{enScores[1]:F3},{enScores[2]:F3},{enScores[3]:F3}] zh=[{zhScores[0]:F3},{zhScores[1]:F3},{zhScores[2]:F3},{zhScores[3]:F3}] top12Ms={swTop12.Elapsed.TotalMilliseconds:F1}ms");
+    }
+
+    // 4. Verify StdioServer wire `info.reranker` metadata reports loaded=true and provider=DirectML
+    var psi = new ProcessStartInfo(hostExe)
+    {
+        UseShellExecute = false,
+        RedirectStandardInput = true,
+        RedirectStandardOutput = true,
+        CreateNoWindow = true,
+    };
+    psi.ArgumentList.Add("--stdio");
+    psi.ArgumentList.Add("--models");
+    psi.ArgumentList.Add(modelDir);
+    psi.ArgumentList.Add("--manifest");
+    psi.ArgumentList.Add(manifestPath);
+    psi.ArgumentList.Add("--device");
+    psi.ArgumentList.Add("auto");
+    using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start WinSight.InferenceHost.exe");
+    try
+    {
+        string? readyLine = await proc.StandardOutput.ReadLineAsync();
+        Check(!string.IsNullOrWhiteSpace(readyLine), "InferenceHost produced no ready banner.");
+        await proc.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            id = 1,
+            op = "rerank",
+            query = "电子病历六级",
+            candidates = new[] { "电子病历六级临床数据中心", "食堂午餐菜单" }
+        }));
+        await proc.StandardInput.FlushAsync();
+        string? rerankLine = await proc.StandardOutput.ReadLineAsync();
+        Check(!string.IsNullOrWhiteSpace(rerankLine), "Missing rerank response line.");
+
+        await proc.StandardInput.WriteLineAsync("{\"id\":2,\"op\":\"info\"}");
+        await proc.StandardInput.FlushAsync();
+        string? infoLine = await proc.StandardOutput.ReadLineAsync();
+        Check(!string.IsNullOrWhiteSpace(infoLine), "Missing info response line.");
+        using var infoDoc = JsonDocument.Parse(infoLine!);
+        var rr = infoDoc.RootElement.GetProperty("info").GetProperty("reranker");
+        Check(rr.GetProperty("available").GetBoolean(), "info.reranker.available must be true.");
+        Check(rr.GetProperty("loaded").GetBoolean(), "info.reranker.loaded must be true after rerank.");
+        Check(string.Equals(rr.GetProperty("provider").GetString(), "DirectML", StringComparison.Ordinal),
+            $"Expected info.reranker.provider='DirectML', got '{rr.GetProperty("provider").GetString()}'.");
+        Check(string.Equals(rr.GetProperty("architecture").GetString(), "jina_reranker_v3_listwise", StringComparison.Ordinal),
+            $"Unexpected info.reranker.architecture: '{rr.GetProperty("architecture").GetString()}'.");
+    }
+    finally
+    {
+        try { proc.StandardInput.Close(); } catch { }
+        if (!proc.WaitForExit(3000)) { try { proc.Kill(entireProcessTree: true); } catch { } }
+    }
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")

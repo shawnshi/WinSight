@@ -504,6 +504,27 @@ try
         int hungPid = int.Parse(await File.ReadAllTextAsync(pidFile), CultureInfo.InvariantCulture);
         Check(!IsProcessAlive(hungPid), $"Timed-out startup worker {hungPid} leaked.");
     });
+    await Test("P2-PREVIEW-CLIENT-IDLE-RETIREMENT", async () =>
+    {
+        var hostExe = ResolveSelfHostExecutable();
+        var previewWs = Path.Combine(root, "preview-idle-retire-ws");
+        Directory.CreateDirectory(previewWs);
+        await using var client = new PreviewServerClient(
+            hostExe,
+            previewWs,
+            TimeSpan.FromSeconds(15),
+            idleTimeoutOverride: TimeSpan.FromMilliseconds(220));
+
+        int pid1 = ParsePidPayload(await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)), "ok:");
+        Check(IsProcessAlive(pid1), $"Preview worker {pid1} should be alive initially.");
+
+        using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (IsProcessAlive(pid1))
+            await Task.Delay(30, waitCts.Token);
+
+        int pid2 = ParsePidPayload(await client.InvokeForTestAsync("ping", "req", TimeSpan.FromSeconds(5)), "ok:");
+        Check(pid2 != pid1 && IsProcessAlive(pid2), $"Expected fresh preview worker after idle retirement (old={pid1}, new={pid2}).");
+    });
     await Test("VECTOR-CONTRACT", () =>
     {
         var valid = new float[768]; valid[0] = 1;

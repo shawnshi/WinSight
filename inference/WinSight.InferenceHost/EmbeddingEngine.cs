@@ -34,10 +34,12 @@ internal sealed class EmbeddingEngine : IDisposable
         : "model_text_d256.onnx";
     private readonly bool hasRyzenFp16;
     private int bulkGpuActive;
+    private long lastInteractiveQueryTick = long.MinValue;
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
     internal bool SupportsBatchedText => hasRyzenD256Graph || hasIntelD256Graph;
+    internal bool SupportsNpuQuietBackfill => providers.IsRyzenNpuQuietBackfillReady;
     internal string QuantizationProfile
     {
         get
@@ -89,6 +91,7 @@ internal sealed class EmbeddingEngine : IDisposable
         {
             Profile = models.Profile(mediaPreprocessorVersion);
             tokenizer = NativeTokenizer.Load(models.TokenizerJson);
+            models.ReleaseTokenizerJsonBuffer();
             Preference = preference;
             ProviderDownloadsAllowed = false;
             hasIntelQ32Graph = models.IsIntelOpenVINO && File.Exists(models.Graph("model_text_q32.onnx"));
@@ -110,13 +113,28 @@ internal sealed class EmbeddingEngine : IDisposable
     {
     }
 
+    private string SelectCpuFastLaneGraph()
+    {
+        if (providers.HasGraphSlot("model_text_d256_q4.onnx")) return "model_text_d256_q4.onnx";
+        if (providers.HasGraphSlot("model_q4.onnx")) return "model_q4.onnx";
+        if (providers.HasGraphSlot("model_text_d256.onnx")) return "model_text_d256.onnx";
+        return "model_text_s256.onnx";
+    }
+
     internal void BeginBulkWork(int itemCount = 1)
     {
         Interlocked.Increment(ref bulkGpuActive);
         if (itemCount >= 8 && models.IsRyzenAI && providers.IsRyzenFp16DynamicTextActive)
         {
-            string cpuGraph = providers.HasGraphSlot("model_text_d256.onnx") ? "model_text_d256.onnx" : "model_text_s256.onnx";
-            providers.BeginWarmCpuSlot(cpuGraph);
+            string cpuGraph = SelectCpuFastLaneGraph();
+            bool isLightweightQ4 = cpuGraph is "model_text_d256_q4.onnx" or "model_q4.onnx";
+            long lastTick = Volatile.Read(ref lastInteractiveQueryTick);
+            bool hasRecentInteractive = lastTick != long.MinValue && (Environment.TickCount64 - lastTick) <= 300_000;
+            bool eagerOverride = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_EAGER_CPU_FASTLANE"), "1", StringComparison.Ordinal);
+            if (isLightweightQ4 || hasRecentInteractive || eagerOverride)
+            {
+                providers.BeginWarmCpuSlot(cpuGraph);
+            }
         }
     }
     internal void EndBulkWork() => Interlocked.Decrement(ref bulkGpuActive);
@@ -142,6 +160,7 @@ internal sealed class EmbeddingEngine : IDisposable
         if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Text must not be empty");
         if (input.Length > 65536 || System.Text.Encoding.UTF8.GetByteCount(input) > 65536)
             throw new ArgumentException("Text exceeds 64 KiB UTF8");
+        Volatile.Write(ref lastInteractiveQueryTick, Environment.TickCount64);
         long[] ids = tokenizer.Encode(input);
         if (ids.Length is <= 0 or > MaxTokens)
             throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
@@ -152,8 +171,8 @@ internal sealed class EmbeddingEngine : IDisposable
             return EmbedTokenizedText(ids);
 
         // Dual-lane fast path: while GPU/NPU bulk batch holds DirectML/VitisAI, run the short interactive query concurrently on the pre-warmed independent CPU graph slot.
-        bool useDynamicCpu = providers.HasGraphSlot("model_text_d256.onnx");
-        string cpuGraph = useDynamicCpu ? "model_text_d256.onnx" : "model_text_s256.onnx";
+        string cpuGraph = SelectCpuFastLaneGraph();
+        bool useDynamicCpu = cpuGraph is "model_text_d256_q4.onnx" or "model_q4.onnx" or "model_text_d256.onnx";
         if (!providers.IsCpuSlotReady(cpuGraph))
         {
             providers.BeginWarmCpuSlot(cpuGraph);
@@ -224,9 +243,7 @@ internal sealed class EmbeddingEngine : IDisposable
     {
         <= 32 => 32,
         <= 64 => 64,
-        <= 96 => 96,
         <= 128 => 128,
-        <= 192 => 192,
         _ => TextWindowing.WindowSeqLen
     };
 
@@ -275,7 +292,7 @@ internal sealed class EmbeddingEngine : IDisposable
         return NormalizeInPlace(accum);
     }
 
-    internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, Span<byte> outputBytes)
+    internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, Span<byte> outputBytes, bool preferNpuQuiet = false)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         int count = rawInputs.Length;
@@ -352,9 +369,10 @@ internal sealed class EmbeddingEngine : IDisposable
         bool npuPrimary = models.IsRyzenAI && providers.IsRyzenNpuTextActive;
         bool hasNpuB4S128 = models.IsRyzenAI && providers.HasRyzenNpuTextBatched128;
         bool hasNpuS256 = models.IsRyzenAI && providers.HasRyzenNpuTextS256;
-        bool npuCoProcess = !npuPrimary && models.IsRyzenAI && (hasNpuB4S128 || providers.HasRyzenNpuTextCoProcessor) && providers.HasDirectMlDynamicTextSlot && count >= 16;
+        bool npuOnlyQuiet = preferNpuQuiet && !npuPrimary && models.IsRyzenAI && (hasNpuB4S128 || hasNpuS256);
+        bool npuCoProcess = !npuPrimary && !npuOnlyQuiet && models.IsRyzenAI && (hasNpuB4S128 || providers.HasRyzenNpuTextCoProcessor) && providers.HasDirectMlDynamicTextSlot && count >= 16;
 
-        if (npuPrimary || npuCoProcess)
+        if (npuPrimary || npuOnlyQuiet || npuCoProcess)
         {
             var allJobs = new List<(int ItemIndex, TextWindowing.WindowSlice Window)>(count);
             for (int i = 0; i < count; i++)
@@ -373,7 +391,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 if (allJobs[i].Window.ValidCount > 128) longJobCount++;
             }
 
-            bool useWorkStealing = providers.HasDirectMlDynamicTextSlot
+            bool useWorkStealing = !npuOnlyQuiet && providers.HasDirectMlDynamicTextSlot
                 && (npuPrimary
                     ? allJobs.Count >= 4
                     : EpPlacementPolicy.ShouldEnableAutoNpuCoProcess(allJobs.Count, longJobCount));
@@ -484,10 +502,11 @@ internal sealed class EmbeddingEngine : IDisposable
                 return;
             }
 
-            if (npuPrimary)
+            if (npuPrimary || npuOnlyQuiet)
             {
                 var pureAccums = new float[count][];
                 var jobResults = new float[allJobs.Count][];
+                var failedNpuQuietJobs = npuOnlyQuiet ? new List<int>() : null;
                 var queue = new EpPlacementPolicy.WorkStealingTextQueue(
                     allJobs.Select((j, idx) => (idx, j.Window.ValidCount, BucketSeqLen(j.Window.ValidCount))));
                 var npuChunk = new List<int>(4);
@@ -502,16 +521,49 @@ internal sealed class EmbeddingEngine : IDisposable
                         else
                         {
                             foreach (int jobIdx in npuChunk)
-                                jobResults[jobIdx] = RunNpuSingle256(allJobs[jobIdx].Window);
+                            {
+                                if (hasNpuS256)
+                                    jobResults[jobIdx] = RunNpuSingle256(allJobs[jobIdx].Window);
+                                else if (hasNpuB4S128)
+                                    RunNpuBatched128(allJobs, [jobIdx], jobResults);
+                                else
+                                    throw new InvalidDataException("No NPU text graph is available.");
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
                         or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
                     {
-                        foreach (int jobIdx in npuChunk)
+                        if (failedNpuQuietJobs is not null)
                         {
-                            int itemIdx = allJobs[jobIdx].ItemIndex;
-                            errors[itemIdx] ??= $"{ex.GetType().Name}: {ex.Message}";
+                            failedNpuQuietJobs.AddRange(npuChunk);
+                        }
+                        else
+                        {
+                            foreach (int jobIdx in npuChunk)
+                            {
+                                int itemIdx = allJobs[jobIdx].ItemIndex;
+                                errors[itemIdx] ??= $"{ex.GetType().Name}: {ex.Message}";
+                                Console.Error.WriteLine($"Item {itemIdx} failed: {ex.GetType().Name}");
+                            }
+                        }
+                    }
+                }
+
+                if (failedNpuQuietJobs is { Count: > 0 })
+                {
+                    foreach (int jobIdx in failedNpuQuietJobs)
+                    {
+                        int itemIdx = allJobs[jobIdx].ItemIndex;
+                        if (errors[itemIdx] is not null) continue;
+                        try
+                        {
+                            jobResults[jobIdx] = RunSingleDynamicWindow(allJobs[jobIdx].Window);
+                        }
+                        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException
+                            or NotSupportedException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or OnnxRuntimeException)
+                        {
+                            errors[itemIdx] = $"{ex.GetType().Name}: {ex.Message}";
                             Console.Error.WriteLine($"Item {itemIdx} failed: {ex.GetType().Name}");
                         }
                     }
@@ -790,7 +842,7 @@ internal sealed class EmbeddingEngine : IDisposable
         int cursor = 0;
         while (cursor < items.Count)
         {
-            int take = EpPlacementPolicy.LargestPowerOfTwoAtMost(items.Count - cursor, maxBatchSize);
+            int take = EpPlacementPolicy.SnapDynamicBatchSize(items.Count - cursor, maxBatchSize);
             var batch = new (int ItemIndex, TextWindowing.WindowSlice Window)[take];
             for (int i = 0; i < take; i++)
                 batch[i] = items[cursor + i];

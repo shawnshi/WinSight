@@ -17,7 +17,7 @@ try
     if (args.Length == 0 || args[0] is "help" or "--help")
     {
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
-            + "Commands: configure, status, search, index, model-info, backfill, diagnostics, migrate-schema6\n"
+            + "Commands: configure, status, search, index, model-info, backfill, retry-failed, diagnostics, migrate-schema6\n"
             + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH). configure: --root PATH [--root PATH] [--code-root PATH]\n"
             + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
@@ -32,7 +32,7 @@ try
     {
         var key = args[i];
         if (!key.StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"Unexpected argument {key}.");
-        var value = key is "--code" or "--force" ? "true"
+        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" ? "true"
             : ++i < args.Length ? args[i] : throw new ArgumentException($"Missing value for {key}.");
         if (!options.TryGetValue(key, out var values)) options[key] = values = [];
         values.Add(value);
@@ -43,7 +43,9 @@ try
         "search" => ["--data-dir", "--query", "--mode", "--root", "--kind", "--limit"],
         "index" => ["--data-dir", "--root", "--code", "--force"],
         "status" or "model-info" => ["--data-dir"],
+        "maintain" => ["--data-dir", "--sq4", "--no-vacuum"],
         "backfill" => ["--data-dir", "--limit"],
+        "retry-failed" => ["--data-dir", "--app-dir"],
         "diagnostics" => ["--data-dir", "--out"],
         "migrate-schema6" => ["--source", "--target"],
         _ => throw new ArgumentException($"Unknown command {command}.")
@@ -73,7 +75,7 @@ try
         return 0;
     }
     bool readOnlyCommand = command is "status" or "search" or "model-info";
-    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand), stop.Token);
+    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, ApplicationDirectory: One("--app-dir"), EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand), stop.Token);
     object response;
     switch (command)
     {
@@ -129,6 +131,25 @@ try
             var processed = await backend.BackfillMissingEmbeddingsAsync(maxSegs, backfillProgress, stop.Token);
             Console.Error.WriteLine();
             response = new { ok = true, backfilledSegments = processed, status = await backend.GetStatusAsync(stop.Token) };
+            break;
+        case "retry-failed":
+            var retryProgress = new Progress<IndexProgress>(p =>
+            {
+                if (p.Phase is "done" or "partial" or "skipped" or "failed")
+                    Console.Error.WriteLine($"[{p.Phase}] {p.Path} {(string.IsNullOrEmpty(p.Detail) ? "" : "-> " + p.Detail)}");
+            });
+            var retried = await backend.RetryFailedOnlyAsync(retryProgress, stop.Token);
+            response = new { ok = true, retried, status = await backend.GetStatusAsync(stop.Token) };
+            break;
+        case "maintain":
+            bool useSq4 = !options.ContainsKey("--sq4") || string.Equals(One("--sq4"), "true", StringComparison.OrdinalIgnoreCase);
+            bool useVacuum = !options.ContainsKey("--no-vacuum");
+            var maintReports = await backend.MaintainDatabasesAsync(
+                upgradeVecBinSq4: useSq4,
+                fullVacuum: useVacuum,
+                msg => Console.Error.WriteLine(msg),
+                stop.Token);
+            response = new { ok = maintReports.All(r => r.QuickCheckOk), reports = maintReports, status = await backend.GetStatusAsync(stop.Token) };
             break;
         default: throw new ArgumentException("Unsupported command.");
     }

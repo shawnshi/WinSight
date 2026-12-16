@@ -74,7 +74,9 @@ internal sealed class NativePresentationPages(NativeMediaProcessClient? client)
                         foreach(var chunk in chunks)
                         {
                             if(segments.Count>=ContentExtractor.MaxSegments||segments.Sum(s=>(long)(s.Excerpt?.Length??0))+chunk.Excerpt!.Length>ContentExtractor.MaxCharacters){problems.Add("PPTX combined text/segment bound reached.");break;}
-                            var vector=info.Capabilities.Contains("text",StringComparer.OrdinalIgnoreCase)?await Embed(new("text",$"title: {title} | text: {chunk.Excerpt}"),batch,embeddings,token):null;
+                            var slideSource = new SourceAnchor(location, "ocr", pageFields, regions);
+                            var prompt = FilePolicy.FormatContextualEmbeddingPrompt(title, chunk.Excerpt ?? string.Empty, "page", path, slideSource, maxNonPageChars: null);
+                            var vector=info.Capabilities.Contains("text",StringComparer.OrdinalIgnoreCase)?await Embed(new("text",prompt),batch,embeddings,token):null;
                             if(vector is null){problems.Add($"Slide{slide.Number}: OCR text embedding failed.");transient=true;}
                             segments.Add(chunk with{Location=slide.Number,LocationEnd=slide.Number,Vector=vector,Source=new(location,"ocr",pageFields,regions)});
                         }

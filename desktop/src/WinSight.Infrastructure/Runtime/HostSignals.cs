@@ -5,24 +5,81 @@ namespace WinSight.Infrastructure.Runtime;
 
 public sealed record SystemPowerInfo(bool IsAcPower, bool IsBatterySaver, int BatteryPercent);
 public sealed record SystemMemoryInfo(ulong AvailablePhysicalBytes, double CommitPercent);
+public sealed record SystemHardwareProfile(ulong TotalPhysicalBytes, int LogicalProcessorCount, bool NpuQuietAvailable = false);
 
 public sealed class HostSignals
 {
     private readonly Func<SystemPowerInfo>? powerStatusDouble;
     private readonly Func<TimeSpan>? idleTimeDouble;
     private readonly Func<SystemMemoryInfo>? memoryStatusDouble;
+    private readonly Func<SystemHardwareProfile>? hardwareProfileDouble;
     private readonly Action<Exception>? onError;
+    private Func<bool>? npuQuietDouble;
+    private SystemHardwareProfile? cachedWindowsHardwareProfile;
 
     public HostSignals(
         Func<SystemPowerInfo>? powerStatus = null,
         Func<TimeSpan>? idleTime = null,
         Func<SystemMemoryInfo>? memoryStatus = null,
-        Action<Exception>? onError = null)
+        Action<Exception>? onError = null,
+        Func<SystemHardwareProfile>? hardwareProfile = null,
+        Func<bool>? npuQuietAvailable = null)
     {
         powerStatusDouble = powerStatus;
         idleTimeDouble = idleTime;
         memoryStatusDouble = memoryStatus;
         this.onError = onError;
+        hardwareProfileDouble = hardwareProfile;
+        npuQuietDouble = npuQuietAvailable;
+    }
+
+    public void SetNpuQuietProvider(Func<bool>? provider) => Volatile.Write(ref npuQuietDouble, provider);
+
+    public SystemHardwareProfile GetHardwareProfile()
+    {
+        bool npuQuiet = false;
+        var quietProbe = Volatile.Read(ref npuQuietDouble);
+        if (quietProbe is not null)
+        {
+            try { npuQuiet = quietProbe(); }
+            catch (Exception ex) { onError?.Invoke(ex); }
+        }
+
+        if (hardwareProfileDouble != null)
+        {
+            try
+            {
+                var p = hardwareProfileDouble();
+                return quietProbe is not null ? p with { NpuQuietAvailable = npuQuiet || p.NpuQuietAvailable } : p;
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex);
+                return new SystemHardwareProfile(0, 0, false);
+            }
+        }
+
+        // Preserve deterministic Constrained defaults for legacy 3-delegate unit-test doubles unless hardwareProfile is supplied.
+        if (powerStatusDouble != null || idleTimeDouble != null || memoryStatusDouble != null)
+            return new SystemHardwareProfile(0, 0, npuQuiet);
+
+        var baseline = cachedWindowsHardwareProfile ??= ProbeSystemHardwareProfile();
+        return baseline with { NpuQuietAvailable = npuQuiet };
+    }
+
+    public static SystemHardwareProfile ProbeSystemHardwareProfile()
+    {
+        int logicalProcessors = Math.Max(1, Environment.ProcessorCount);
+        if (!OperatingSystem.IsWindows())
+            return new SystemHardwareProfile(0, logicalProcessors, false);
+        try
+        {
+            var status = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            if (GlobalMemoryStatusEx(ref status))
+                return new SystemHardwareProfile(status.ullTotalPhys, logicalProcessors, false);
+        }
+        catch { }
+        return new SystemHardwareProfile(0, logicalProcessors, false);
     }
 
     public SystemPowerInfo GetPowerInfo()

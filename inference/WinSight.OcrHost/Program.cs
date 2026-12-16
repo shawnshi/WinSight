@@ -31,7 +31,7 @@ internal static class Program
             phase = "models";
             using var models = PinnedModels.Open();
             phase = "engine";
-            using var options = CreateSessionOptions();
+            using var options = CreateSessionOptions(models.CpuThreads);
             using var engine = new RapidOcr();
             engine.InitModels(models.ModelSet, options);
             byte[] output = DetectAndSerialize(bitmap, engine, models.Profile);
@@ -48,12 +48,24 @@ internal static class Program
         }
     }
 
-    private static SessionOptions CreateSessionOptions()
+    internal static int ResolveOcrThreadCount(int manifestCpuThreads, string? envOverride = null)
+    {
+        var envValue = envOverride ?? Environment.GetEnvironmentVariable("WINSIGHT_OCR_THREADS");
+        if (int.TryParse(envValue, out int parsed) && parsed > 0)
+            return Math.Clamp(parsed, 1, Math.Min(8, Math.Max(1, Environment.ProcessorCount)));
+
+        // Pin small PP-OCRv6 CNNs to P-core count (capped at 4) unless manifest/env narrows it further.
+        int fallback = manifestCpuThreads > 0 ? manifestCpuThreads : 4;
+        return Math.Clamp(fallback, 1, Math.Min(4, Math.Max(1, Environment.ProcessorCount)));
+    }
+
+    private static SessionOptions CreateSessionOptions(int manifestCpuThreads)
     {
         // Application runtime policy, not a change to the vendored recognition algorithm.
-        // Bounded CPU threads scaled to physical/logical topology (4-8 threads) for high throughput on multi-core Zen/Core architectures.
-        int cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, Math.Min(8, Math.Max(1, Environment.ProcessorCount)));
+        int cpuThreads = ResolveOcrThreadCount(manifestCpuThreads);
         var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
+        options.InterOpNumThreads = 1;
+        options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
         options.AppendExecutionProvider_CPU(0);
         options.EnableMemoryPattern = true;
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
@@ -65,7 +77,7 @@ internal static class Program
         phase = "models";
         using var models = PinnedModels.Open();
         phase = "engine";
-        using var options = CreateSessionOptions();
+        using var options = CreateSessionOptions(models.CpuThreads);
         using var engine = new RapidOcr();
         engine.InitModels(models.ModelSet, options);
 
@@ -405,6 +417,7 @@ internal sealed class PinnedModels : IDisposable
 {
     private readonly List<LockedFile> files = [];
     public string Profile { get; private set; } = "";
+    public int CpuThreads { get; private set; } = 4;
     public RapidOcrModelSet ModelSet { get; private set; } = null!;
 
     public static PinnedModels Open()
@@ -421,6 +434,13 @@ internal sealed class PinnedModels : IDisposable
             owner.files.Add(manifest);
             if (!Program.ReadBounded(manifest.Stream, 64 * 1024).AsSpan().SequenceEqual(expected)) throw new InvalidDataException("Manifest mismatch.");
             using var doc = JsonDocument.Parse(expected);
+            if (doc.RootElement.TryGetProperty("cpuThreads", out var cpuThreadsEl)
+                && cpuThreadsEl.ValueKind == JsonValueKind.Number
+                && cpuThreadsEl.TryGetInt32(out int parsedThreads)
+                && parsedThreads > 0)
+            {
+                owner.CpuThreads = parsedThreads;
+            }
             foreach (var item in doc.RootElement.GetProperty("files").EnumerateArray())
             {
                 string relative = item.GetProperty("path").GetString()!;

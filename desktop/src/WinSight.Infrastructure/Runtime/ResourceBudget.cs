@@ -2,8 +2,16 @@ using WinSight.Core;
 
 namespace WinSight.Infrastructure.Runtime;
 
+public enum HardwareTier
+{
+    Constrained,
+    Standard,
+    Workstation
+}
+
 public sealed class ResourceBudgetController
 {
+    private const ulong GiB = 1024UL * 1024 * 1024;
     private readonly HostSignals hostSignals;
     private readonly Action? onMemoryPressure;
     private readonly object sync = new();
@@ -12,6 +20,15 @@ public sealed class ResourceBudgetController
     private bool severeMemoryPressureActive;
 
     public HostSignals HostSignals => hostSignals;
+
+    public static HardwareTier ClassifyTier(ulong totalPhysicalBytes, int logicalProcessorCount)
+    {
+        if (totalPhysicalBytes >= 24UL * GiB && logicalProcessorCount >= 8)
+            return HardwareTier.Workstation;
+        if (totalPhysicalBytes >= 12UL * GiB && logicalProcessorCount >= 6)
+            return HardwareTier.Standard;
+        return HardwareTier.Constrained;
+    }
 
     public ResourceBudgetController(HostSignals hostSignals, Action? onMemoryPressure = null)
     {
@@ -49,6 +66,8 @@ public sealed class ResourceBudgetController
         var power = hostSignals.GetPowerInfo();
         var idle = hostSignals.GetIdleTime();
         var memory = hostSignals.GetMemoryInfo();
+        var hardware = hostSignals.GetHardwareProfile();
+        var tier = ClassifyTier(hardware.TotalPhysicalBytes, hardware.LogicalProcessorCount);
 
         bool hasMemoryPressure = memory.AvailablePhysicalBytes < 1024UL * 1024 * 1024 || memory.CommitPercent > 85.0;
         bool triggerReleaseCallback = false;
@@ -135,13 +154,30 @@ public sealed class ResourceBudgetController
             }
             else if (isIdle)
             {
-                backfillExtract = 2;
+                (backfillExtract, complexExtract) = tier switch
+                {
+                    HardwareTier.Workstation => (4, 3),
+                    HardwareTier.Standard => (3, 2),
+                    _ => (2, 1)
+                };
                 backfillInference = 1;
                 backfillState = "active";
 
-                complexExtract = 1;
                 complexInference = 0;
                 complexState = "active";
+            }
+            else if (hardware.NpuQuietAvailable
+                && !hasMemoryPressure
+                && memory.AvailablePhysicalBytes >= 4UL * GiB
+                && memory.CommitPercent < 75.0)
+            {
+                backfillExtract = 1;
+                backfillInference = 1;
+                backfillState = "active:npu-quiet";
+
+                complexExtract = 0;
+                complexInference = 0;
+                complexState = "paused:idle";
             }
             else
             {

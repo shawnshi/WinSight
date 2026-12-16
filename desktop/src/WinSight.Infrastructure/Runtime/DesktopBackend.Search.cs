@@ -38,8 +38,12 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             clock = System.Diagnostics.Stopwatch.StartNew();
             SearchService.DiagnosticLog ??= AppLog.Info;
             var stores = await GetRepositoriesAsync(cancellationToken);
-            service = new SearchService(stores[codeQuery ? 1 : 0], request.Mode == SearchMode.Keyword ? null : GetEmbeddings(),
-                CreateAuthorizer(codeQuery));
+            var embeddingService = request.Mode == SearchMode.Keyword ? null : GetEmbeddings();
+            ISearchReranker? reranker = embeddingService is InferenceHostClient hostClient
+                ? new InferenceHostReranker(hostClient)
+                : null;
+            service = new SearchService(stores[codeQuery ? 1 : 0], embeddingService,
+                CreateAuthorizer(codeQuery), frecencyStore, reranker);
         }
         catch
         {
@@ -54,6 +58,13 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             var response = await service.SearchAsync(request, cancellationToken);
             return response with { Elapsed = clock.Elapsed };
         }
+    }
+
+    public void RecordHitInteraction(string path, string? query = null, double weight = 1.0)
+    {
+        if (disposed || stopping != 0 || string.IsNullOrWhiteSpace(path)) return;
+        if (!IsAuthorizedResult(path, code: false) && !IsAuthorizedResult(path, code: true)) return;
+        frecencyStore.RecordInteraction(path, query, weight);
     }
 
 private string IndexDirectory => settings.IndexDirectory ?? Path.Combine(dataDirectory, "index");

@@ -866,7 +866,7 @@ public sealed class SearchItemViewModel : ObservableObject
     {
         get
         {
-            if (IsFolder) return "Media";
+            if (IsFolder) return "Folder";
             var ext = System.IO.Path.GetExtension(Path).TrimStart('.').ToLowerInvariant();
             return ext switch
             {

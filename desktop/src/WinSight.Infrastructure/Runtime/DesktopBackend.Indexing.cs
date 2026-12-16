@@ -454,6 +454,16 @@ public async Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, C
             : Array.Empty<string>();
     }
 
+    public async Task<IReadOnlyList<FailedFileRecord>> GetFailedFilesAsync(int limit = 500, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        var repository = (await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))[0];
+        return repository is SqliteIndexRepository sqlite
+            ? await sqlite.ReadFailedFilesAsync(limit, cancellationToken).ConfigureAwait(false)
+            : Array.Empty<FailedFileRecord>();
+    }
+
 public async Task<IndexingQueueStatus> GetIndexingQueueStatusAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -533,6 +543,128 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
             finally { lifecycle.Release(); }
         }
         finally { reconfiguration.Release(); }
+    }
+
+    public async Task<int> RetryFailedOnlyAsync(IProgress<IndexProgress>? progress = null, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        int retriedTotal = 0;
+        await indexing.RunAsync(async token =>
+        {
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before retrying failed files.");
+            using var runLock = AcquireRunLock()
+                ?? throw new InvalidOperationException("Another WinSight process is indexing this data directory.");
+
+            IReadOnlyList<IIndexRepository> stores;
+            IEmbeddingService model;
+            string mediaHost;
+            IReadOnlyList<string> docRoots;
+            IReadOnlyList<string> codeRoots;
+            DocumentExtractionOptions docOpts;
+            bool defer;
+            bool generatePages;
+            await lifecycle.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                stores = await GetRepositoriesAsync(token).ConfigureAwait(false);
+                model = GetEmbeddings();
+                mediaHost = settings.InferenceExecutable ?? ResolveInferenceExecutable();
+                docRoots = settings.Folders;
+                codeRoots = settings.CodeFolders;
+                docOpts = new DocumentExtractionOptions(settings.IncludeWordComments, settings.IncludeWordHeadersFooters);
+                defer = settings.DeferComplexParse;
+                generatePages = settings.GeneratePageImages;
+            }
+            finally { lifecycle.Release(); }
+
+            EmbeddingInfo? info = null;
+            try
+            {
+                info = await model.GetInfoAsync(token).ConfigureAwait(false);
+                Volatile.Write(ref backgroundEmbeddingUnavailable, 0);
+            }
+            catch (Exception modelError) when (modelError is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception)
+            {
+                Volatile.Write(ref backgroundEmbeddingUnavailable, 1);
+                AppLog.Warn("Embedding model host unavailable during retry-failed; falling back to lexical-only indexing", modelError);
+                backgroundError = "Embedding model unavailable; lexical/keyword indexing only: " + modelError.Message;
+            }
+
+            NativeMediaProcessClient? mediaClient = null;
+            Exception? retryFailure = null;
+            try
+            {
+                if (File.Exists(mediaHost))
+                {
+                    var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
+                    using var dataPin = SafeFile.Open(dataDirectory, directory: true);
+                    Directory.CreateDirectory(workspace);
+                    using var workspacePin = SafeFile.Open(workspace, directory: true);
+                    mediaClient = new NativeMediaProcessClient(new NativeMediaProcessOptions
+                    {
+                        HostExecutable = mediaHost,
+                        WorkspaceRoot = workspace,
+                        UseWarmImageWorker = true
+                    });
+                }
+                else
+                {
+                    AppLog.Warn($"Inference host not found at '{mediaHost}'; media/image processing will degrade gracefully.");
+                }
+
+                for (int storeIndex = 0; storeIndex < stores.Count; storeIndex++)
+                {
+                    bool isCode = storeIndex == 1;
+                    if (stores[storeIndex] is not SqliteIndexRepository sqliteRepo) continue;
+                    var failedPaths = await sqliteRepo.GetFailedFilePathsAsync(token).ConfigureAwait(false);
+                    if (failedPaths.Count == 0) continue;
+
+                    var roots = isCode ? codeRoots : docRoots;
+                    if (roots.Count == 0) continue;
+
+                    var pages = !isCode && generatePages && mediaClient is not null;
+                    int inlineCap = defer
+                        ? await GetEffectiveInlineEmbeddingCapAsync(sqliteRepo, token).ConfigureAwait(false)
+                        : FilePolicy.InlineEmbeddingCap;
+                    var service = new IndexingService(
+                        sqliteRepo,
+                        new ContentExtractor(isCode ? null : mediaClient),
+                        info is null ? null : model,
+                        isCode || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
+                        pages ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true) : null,
+                        pages ? new NativePresentationPages(mediaClient!) : null,
+                        allowDeferredStages: !pages,
+                        reportMissingMediaAsPartial: !isCode && !defer && mediaClient is null,
+                        inlineEmbeddingCap: inlineCap);
+
+                    await service.IndexPathsAsync(roots, failedPaths, isCode, progress, token, docOpts).ConfigureAwait(false);
+                    retriedTotal += failedPaths.Count;
+                }
+            }
+            catch (Exception error)
+            {
+                retryFailure = error;
+                if (error is not OperationCanceledException) AppLog.Error("retry-failed run failed", error);
+                throw;
+            }
+            finally
+            {
+                if (mediaClient is not null)
+                {
+                    try { await mediaClient.DisposeAsync().ConfigureAwait(false); }
+                    catch (Exception cleanup)
+                    {
+                        indexing.ReportUnsettled(cleanup);
+                        if (retryFailure is not null)
+                            throw new AggregateException("Retry-failed and native media shutdown failed.", retryFailure, cleanup);
+                        throw;
+                    }
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+        return retriedTotal;
     }
 
 /// <summary>

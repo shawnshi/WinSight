@@ -167,6 +167,13 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     pipelineItems.Add((file.Path, item.Root, file, row));
             }
 
+            IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? priorVectorsByPath = null;
+            if (!request.Force && pipelineItems.Count > 0 && pipelineItems.Count <= 256)
+            {
+                priorVectorsByPath = await LoadPriorSegmentVectorsByPathAsync(
+                    pipelineItems, previous, request.Code, info, cancellationToken).ConfigureAwait(false);
+            }
+
             if (pendingMarkers.Count > 0)
             {
                 if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
@@ -203,7 +210,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 var (pCompleted, pFailed, pPartial) = await ProcessPipelineBatchAsync(
                     pipelineItems, request.Code, info, docOpts, completed, failed, partial, progress, cancellationToken,
-                    ackTasks: false, maxFileSeconds: request.MaxFileSeconds, probeFirstFile: true).ConfigureAwait(false);
+                    ackTasks: false, maxFileSeconds: request.MaxFileSeconds, probeFirstFile: true,
+                    priorVectorsByPath: priorVectorsByPath).ConfigureAwait(false);
                 completed = pCompleted;
                 failed = pFailed;
                 partial = pPartial;
@@ -442,8 +450,16 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     await repository.AckTasksAsync(plainPaths, cancellationToken).ConfigureAwait(false);
             }
 
+            IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? priorVectorsByPath = null;
+            if (!force && pipelineItems.Count > 0 && pipelineItems.Count <= 256)
+            {
+                priorVectorsByPath = await LoadPriorSegmentVectorsByPathAsync(
+                    pipelineItems, previous, code, info, cancellationToken).ConfigureAwait(false);
+            }
+
             await AckBatchPathsAsync(ackOnlyPaths).ConfigureAwait(false);
             await AckBatchPathsAsync(unchangedPaths).ConfigureAwait(false);
+
             if (pendingMarkers.Count > 0)
             {
                 if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
@@ -466,7 +482,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 var (pCompleted, pFailed, pPartial) = await ProcessPipelineBatchAsync(
                     pipelineItems, code, info, docOpts, completed, failed, partial, progress, cancellationToken,
-                    tasksByPath: tasksByPath).ConfigureAwait(false);
+                    tasksByPath: tasksByPath, priorVectorsByPath: priorVectorsByPath).ConfigureAwait(false);
                 completed = pCompleted;
                 failed = pFailed;
                 partial = pPartial;
@@ -530,11 +546,19 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         bool Unavailable,
         bool TruncatedForBackfill,
         bool DeferredAllTextForBackfill,
-        string? SourceSha256V1);
+        string? SourceSha256V1,
+        int ReusedCount = 0);
 
     private static (ExtractionResult? Terminal, IndexSegment[] Segments, string RawState, string? RawDetail, string? RawInfo,
-        List<(int Index, EmbeddingInput Input)> Jobs, bool Unavailable, bool TruncatedForBackfill, bool DeferredAllTextForBackfill)
-        PrepareExtractedSegments(Candidate file, ExtractionResult result, bool code, IEmbeddingService? embeddings, EmbeddingInfo? info, int inlineEmbeddingCap)
+        List<(int Index, EmbeddingInput Input)> Jobs, bool Unavailable, bool TruncatedForBackfill, bool DeferredAllTextForBackfill, int ReusedCount)
+        PrepareExtractedSegments(
+            Candidate file,
+            ExtractionResult result,
+            bool code,
+            IEmbeddingService? embeddings,
+            EmbeddingInfo? info,
+            int inlineEmbeddingCap,
+            IReadOnlyDictionary<(string Kind, string Modality, string Prompt), float[]>? priorVectors = null)
     {
         if (result.State is not ("done" or "partial" or "skipped" or "failed"))
             throw new InvalidDataException("Extractor returned an invalid terminal state.");
@@ -543,7 +567,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             || result.Segments.Any(s => s.Excerpt?.Length > 65536))
             throw new InvalidDataException("Extractor exceeded segment/text limits.");
         if (result.Segments.Any(s => s.Excerpt?.Contains("PRIVATE KEY-----", StringComparison.Ordinal) == true))
-            return (new([], "skipped", "Content holds private-key material."), [], "skipped", null, null, [], false, false, false);
+            return (new([], "skipped", "Content holds private-key material."), [], "skipped", null, null, [], false, false, false, 0);
 
         var segments = result.Segments.Select(s => s with { Vector = null }).ToArray();
         if (!code && FilePolicy.Extension(file.Path) == "pptx" && result.State == "skipped" && result.Info is not null)
@@ -551,11 +575,12 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             // PresentationPages flag handled cleanly by callers when presentationPages is non-null.
         }
         if (result.State is "failed" or "skipped")
-            return (result with { Segments = [] }, [], result.State, result.Detail, result.Info, [], false, false, false);
+            return (result with { Segments = [] }, [], result.State, result.Detail, result.Info, [], false, false, false, 0);
 
         var textJobs = new List<(int Index, EmbeddingInput Input)>();
         var nonTextJobs = new List<(int Index, EmbeddingInput Input)>();
         var unavailable = false;
+        int reusedCount = 0;
         var title = FilePolicy.ResolveEmbeddingTitle(file.Path, code, result.Info);
         for (int index = 0; index < segments.Length; index++)
         {
@@ -564,7 +589,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 "none" => null,
                 "text" when segment.Excerpt is null || !HasWords(segment.Excerpt) => null,
-                "text" => new("text", FilePolicy.FormatTextEmbeddingPrompt(title, segment.Excerpt!, segment.Kind)),
+                "text" => new("text", FilePolicy.FormatContextualEmbeddingPrompt(title, segment.Excerpt!, segment.Kind, file.Path, segment.Source)),
                 "image" when segment.Kind == "image" => new("image", file.Path, file.Kind == "screenshot" ? 280 : 140),
                 _ => throw new NotSupportedException("Extractor modality has no safe media path/ownership contract.")
             };
@@ -572,6 +597,14 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             if (embeddings is null || info is null || !info.Capabilities.Contains(input.Operation, StringComparer.OrdinalIgnoreCase))
             {
                 unavailable = true;
+                continue;
+            }
+            if (input.Operation == "text"
+                && priorVectors is not null
+                && priorVectors.TryGetValue((segment.Kind, segment.Modality, input.Value), out var reusedVec))
+            {
+                segments[index] = segment with { Vector = reusedVec };
+                reusedCount++;
                 continue;
             }
             if (input.Operation == "text") textJobs.Add((index, input));
@@ -613,7 +646,54 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             jobs.AddRange(textJobs);
             jobs.AddRange(nonTextJobs);
         }
-        return (null, segments, result.State, result.Detail, result.Info, jobs, unavailable, truncatedForBackfill, deferredAllText);
+        return (null, segments, result.State, result.Detail, result.Info, jobs, unavailable, truncatedForBackfill, deferredAllText, reusedCount);
+    }
+
+    private async Task<IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>?> LoadPriorSegmentVectorsByPathAsync(
+        IReadOnlyList<(string NormPath, string Root, Candidate Candidate, IndexedFile Row)> pipelineItems,
+        IReadOnlyDictionary<string, IndexedFile> previous,
+        bool code,
+        EmbeddingInfo? info,
+        CancellationToken cancellationToken)
+    {
+        if (embeddings is null || info is null || inlineEmbeddingCap == 0)
+            return null;
+
+        string? storedProfile = await repository.GetMetaAsync("profile_id", cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(storedProfile, info.ProfileId, StringComparison.Ordinal))
+            return null;
+
+        Dictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? result = null;
+        foreach (var item in pipelineItems)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!previous.TryGetValue(item.NormPath, out var old) || old.State is not ("done" or "partial"))
+                continue;
+
+            var full = await repository.GetFileAsync(old.Path, cancellationToken).ConfigureAwait(false);
+            if (full is null || full.Segments.Count == 0) continue;
+
+            var title = FilePolicy.ResolveEmbeddingTitle(item.Candidate.Path, code, full.Info);
+            Dictionary<(string Kind, string Modality, string Prompt), float[]>? segMap = null;
+            foreach (var seg in full.Segments)
+            {
+                if (seg.Modality != "text" || seg.Vector is not { } vec || string.IsNullOrEmpty(seg.Excerpt))
+                    continue;
+                try { VectorContract.Validate(vec); }
+                catch (InvalidDataException) { continue; }
+
+                string prompt = FilePolicy.FormatContextualEmbeddingPrompt(title, seg.Excerpt, seg.Kind, item.Candidate.Path, seg.Source);
+                segMap ??= new Dictionary<(string Kind, string Modality, string Prompt), float[]>();
+                segMap.TryAdd((seg.Kind, seg.Modality, prompt), vec);
+            }
+
+            if (segMap is { Count: > 0 })
+            {
+                result ??= new Dictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>(StringComparer.OrdinalIgnoreCase);
+                result[item.NormPath] = segMap;
+            }
+        }
+        return result;
     }
 
     private async Task<(int Completed, int Failed, int Partial)> ProcessPipelineBatchAsync(
@@ -629,7 +709,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         bool ackTasks = true,
         int maxFileSeconds = 0,
         bool probeFirstFile = false,
-        IReadOnlyDictionary<string, IndexTask>? tasksByPath = null)
+        IReadOnlyDictionary<string, IndexTask>? tasksByPath = null,
+        IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? priorVectorsByPath = null)
     {
         var workQueue = new ConcurrentQueue<(string NormPath, string Root, Candidate Candidate, IndexedFile Row)>(items);
         var channel = Channel.CreateBounded<PreparedPipelineFile>(new BoundedChannelOptions(64)
@@ -655,13 +736,16 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     workerToken.ThrowIfCancellationRequested();
                     bool usesMediaHost = !code && (entry.Candidate.Kind is "image" or "screenshot"
                         || FilePolicy.LegacyOfficeText.Contains(FilePolicy.Extension(entry.Candidate.Path)));
+                    var priorSegs = priorVectorsByPath is not null && priorVectorsByPath.TryGetValue(entry.NormPath, out var foundPrior)
+                        ? foundPrior
+                        : null;
                     PreparedPipelineFile prepared;
                     if (usesMediaHost)
                     {
                         await mediaInspectGate.WaitAsync(workerToken).ConfigureAwait(false);
                         try
                         {
-                            prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken).ConfigureAwait(false);
+                            prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -670,7 +754,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     }
                     else
                     {
-                        prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken).ConfigureAwait(false);
+                        prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs).ConfigureAwait(false);
                     }
                     await channel.Writer.WriteAsync(prepared, workerToken).ConfigureAwait(false);
                 }
@@ -769,6 +853,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
                 var fileErrors = new List<string>?[batch.Count];
                 var fileSucceeded = new int[batch.Count];
+                for (int fIdx = 0; fIdx < batch.Count; fIdx++)
+                    fileSucceeded[fIdx] = batch[fIdx].ReusedCount;
                 progress?.Report(new("pending", batch[0].NormPath, completed, failed, partial));
 
                 if (totalJobs > 0)
@@ -1010,7 +1096,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         EmbeddingInfo? info,
         DocumentExtractionOptions options,
         int maxFileSeconds,
-        CancellationToken token)
+        CancellationToken token,
+        IReadOnlyDictionary<(string Kind, string Modality, string Prompt), float[]>? priorVectors = null)
     {
         try
         {
@@ -1058,8 +1145,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (metadata.RootElement.TryGetProperty("nativeVisualEligible", out var eligible) && eligible.ValueKind == JsonValueKind.True)
                     result = result with { State = "done", Detail = null };
             }
-            var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText) =
-                PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap);
+            var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, reusedCount) =
+                PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap, priorVectors);
             if (early is not null)
             {
                 if (includeSourceSnapshot
@@ -1117,7 +1204,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
             }
 
-            return new(normPath, root, file, row, null, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, hash);
+            return new(normPath, root, file, row, null, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, hash, reusedCount);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
@@ -1316,7 +1403,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     if (metadata.RootElement.TryGetProperty("nativeVisualEligible", out var eligible) && eligible.ValueKind == JsonValueKind.True)
                         result = result with { State = "done", Detail = null };
                 }
-                var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncatedForBackfill, deferredAllText) =
+                var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncatedForBackfill, deferredAllText, _) =
                     PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap);
                 if (early is not null)
                 {

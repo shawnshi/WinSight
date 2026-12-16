@@ -23,6 +23,15 @@ public sealed partial class QuickSearchWindow : Window
     private CancellationTokenSource? quickPreviewCts;
     private bool isExiting;
     private bool isSharing;
+    private bool isDragging;
+    private int anchorCenterX;
+    private int anchorTopY;
+    private int lastWindowWidthDip;
+    private int lastWindowHeightDip;
+    private ParsedSpreadsheetTable? currentQuickTable;
+    private const int CapsuleWidthDip = 720;
+    private const int ExpandedWidthDip = 1000;
+    private const int ExpandedHeightDip = 640;
 
     public event Action<string, string?>? OpenInFullWindowRequested;
 
@@ -60,14 +69,29 @@ public sealed partial class QuickSearchWindow : Window
             ApplyTheme(settings.Theme);
 
         FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+        FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind);
+        RefreshQuickQueryBar();
+        _ = UiErrorGuard.RunSafeAsync(() => ViewModel.EnsureTopLevelFoldersLoadedAsync(), "QuickSearchWindow.LoadTopLevelFolders");
         ViewModel.PropertyChanged += OnQuickViewModelPropertyChanged;
         Activated += OnWindowActivated;
+        UpdateWindowMode();
     }
 
     private void OnQuickViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(QuickSearchViewModel.Query))
+            DispatcherQueue?.TryEnqueue(RefreshQuickQueryBar);
         if (e.PropertyName is nameof(QuickSearchViewModel.SelectedKind) or nameof(QuickSearchViewModel.EffectiveSelectedKind))
-            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind));
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
+                FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind);
+                UpdateWindowMode();
+            });
+        if (e.PropertyName == nameof(QuickSearchViewModel.FacetCounts))
+            DispatcherQueue?.TryEnqueue(() => FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind));
+        if (e.PropertyName == nameof(QuickSearchViewModel.ViewState))
+            DispatcherQueue?.TryEnqueue(UpdateWindowMode);
         if (e.PropertyName == nameof(QuickSearchViewModel.SelectedItem))
         {
             DispatcherQueue?.TryEnqueue(() =>
@@ -121,16 +145,60 @@ public sealed partial class QuickSearchWindow : Window
             var workArea = displayArea.WorkArea;
             int centerX = workArea.X + workArea.Width / 2;
             int centerY = workArea.Y + workArea.Height / 2;
-            int scaledW = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 980, windowHandle);
-            int scaledH = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, 620, windowHandle);
-            int w = Math.Min(scaledW, Math.Max(360, workArea.Width - 32));
-            int h = Math.Min(scaledH, Math.Max(280, workArea.Height - 32));
-            int x = workArea.X + (workArea.Width - w) / 2;
-            int y = workArea.Y + (workArea.Height - h) / 3;
-            appWindow.Move(new PointInt32(x, y));
-            appWindow.Resize(new SizeInt32(w, h));
-            appWindow.Move(new PointInt32(x, y));
+            int expandedH = NativeMethods.ScaleDipToMonitorPoint(centerX, centerY, ExpandedHeightDip, windowHandle);
+            expandedH = Math.Min(expandedH, Math.Max(280, workArea.Height - 32));
+            anchorCenterX = centerX;
+            anchorTopY = workArea.Y + Math.Max(40, (workArea.Height - expandedH) / 3);
+            lastWindowWidthDip = 0;
+            lastWindowHeightDip = 0;
+            UpdateWindowMode();
         }
+    }
+
+    private void UpdateWindowMode()
+    {
+        if (isExiting) return;
+        bool capsule = ViewModel.IsIdle && string.IsNullOrEmpty(ViewModel.EffectiveSelectedKind);
+        if (KindFilterRow != null)
+            KindFilterRow.Visibility = capsule ? Visibility.Collapsed : Visibility.Visible;
+        if (ListCol != null && DividerCol != null && PreviewCol != null)
+        {
+            if (capsule)
+            {
+                ListCol.MinWidth = 0;
+                ListCol.Width = new GridLength(1, GridUnitType.Star);
+                DividerCol.Width = new GridLength(0);
+                PreviewCol.Width = new GridLength(0);
+            }
+            else
+            {
+                ListCol.MinWidth = 300;
+                ListCol.Width = new GridLength(4.2, GridUnitType.Star);
+                DividerCol.Width = new GridLength(1);
+                PreviewCol.Width = new GridLength(5.8, GridUnitType.Star);
+            }
+        }
+        if (SplitDivider != null)
+            SplitDivider.Visibility = capsule ? Visibility.Collapsed : Visibility.Visible;
+        if (RightStageGrid != null)
+            RightStageGrid.Visibility = capsule ? Visibility.Collapsed : Visibility.Visible;
+
+        int targetWDip = capsule ? CapsuleWidthDip : ExpandedWidthDip;
+        int targetHDip = capsule ? (ViewModel.History.Items.Count > 0 ? 320 : 185) : ExpandedHeightDip;
+        if (targetWDip == lastWindowWidthDip && targetHDip == lastWindowHeightDip) return;
+        lastWindowWidthDip = targetWDip;
+        lastWindowHeightDip = targetHDip;
+
+        DisplayArea? displayArea = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary);
+        if (displayArea is null) return;
+        var workArea = displayArea.WorkArea;
+        int refX = anchorCenterX != 0 ? anchorCenterX : workArea.X + workArea.Width / 2;
+        int refY = anchorTopY != 0 ? anchorTopY : workArea.Y + workArea.Height / 4;
+        int w = Math.Min(NativeMethods.ScaleDipToMonitorPoint(refX, refY, targetWDip, windowHandle), Math.Max(360, workArea.Width - 32));
+        int h = Math.Min(NativeMethods.ScaleDipToMonitorPoint(refX, refY, targetHDip, windowHandle), Math.Max(180, workArea.Height - 32));
+        int x = Math.Clamp(refX - w / 2, workArea.X + 8, Math.Max(workArea.X + 8, workArea.X + workArea.Width - w - 8));
+        int y = Math.Clamp(refY, workArea.Y + 8, Math.Max(workArea.Y + 8, workArea.Y + workArea.Height - h - 8));
+        appWindow.MoveAndResize(new RectInt32(x, y, w, h));
     }
 
     public void ShowAndFocus()
@@ -139,6 +207,7 @@ public sealed partial class QuickSearchWindow : Window
         CenterOnActiveMonitor();
         appWindow.Show();
         Activate();
+        CompositionMotionHelper.PlayPanelEntrance(RootGrid);
         SearchBox.Focus(FocusState.Programmatic);
         SearchBox.SelectAll();
     }
@@ -172,7 +241,7 @@ public sealed partial class QuickSearchWindow : Window
 
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
-        if (isExiting || isSharing) return;
+        if (isExiting || isSharing || isDragging) return;
         if (args.WindowActivationState == WindowActivationState.Deactivated)
             HidePanel();
     }
@@ -184,6 +253,44 @@ public sealed partial class QuickSearchWindow : Window
     {
         bool ctrl = IsModifierDown(VirtualKey.Control);
         bool shift = IsModifierDown(VirtualKey.Shift);
+        bool alt = IsModifierDown(VirtualKey.Menu);
+
+        if (alt && !ctrl && !shift && e.Key == VirtualKey.K && ViewModel.SelectedItem is not null)
+        {
+            e.Handled = true;
+            ShowQuickActionsFlyout();
+            return;
+        }
+
+        if (ctrl && shift && !alt && e.Key == VirtualKey.Y && ViewModel.SelectedItem is not null)
+        {
+            e.Handled = true;
+            CopySelectedCitation();
+            return;
+        }
+
+        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt)
+        {
+            if (ViewModel.HasPendingSemanticRefinement)
+            {
+                e.Handled = true;
+                ViewModel.ApplyPendingSemanticRefinement();
+                return;
+            }
+            var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
+            if (suggestions.Count > 0)
+            {
+                e.Handled = true;
+                ApplyQuickSuggestion(suggestions[0].ReplacementQuery);
+                return;
+            }
+            if (ViewModel.SelectedItem is { IsFolder: true } folder)
+            {
+                e.Handled = true;
+                ScopeQuickIntoFolder(folder);
+                return;
+            }
+        }
 
         if (e.Key == VirtualKey.Escape)
         {
@@ -315,10 +422,34 @@ public sealed partial class QuickSearchWindow : Window
     {
         if (e.ClickedItem is SearchItemViewModel item)
         {
+            ViewModel.MarkUserNavigated();
             var idx = ViewModel.Hits.IndexOf(item);
             if (idx >= 0) ViewModel.SelectedIndex = idx;
             SearchBox.Focus(FocusState.Programmatic);
         }
+    }
+
+    private void OnResultsDragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        if (FileDragHelper.ConfigureDrag(e))
+            isDragging = true;
+    }
+
+    private void OnResultsDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args) => isDragging = false;
+
+    private void OnApplyPendingRefinementClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.ApplyPendingSemanticRefinement();
+        SearchBox.Focus(FocusState.Programmatic);
+    }
+
+    private void OnCopyQuickTsvClick(object sender, RoutedEventArgs e)
+    {
+        if (currentQuickTable is null) return;
+        if (UiErrorGuard.TrySetClipboardText(SpreadsheetExcerptParser.FormatAsTsv(currentQuickTable), "QuickSearchWindow.CopyQuickTsv", out var err))
+            ViewModel.StatusText = "已复制表格（TSV）到剪贴板";
+        else
+            ViewModel.StatusText = "复制表格失败：" + err;
     }
 
     private void OnResultsDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => HandleOpenAction();
@@ -350,6 +481,9 @@ public sealed partial class QuickSearchWindow : Window
             QuickDocumentRasterImage.Source = null;
             QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
         }
+        currentQuickTable = null;
+        if (QuickSpreadsheetCard != null)
+            QuickSpreadsheetCard.Visibility = Visibility.Collapsed;
         if (QuickDocumentCanvas != null)
             QuickDocumentCanvas.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
         if (QuickMetadataFallback != null)
@@ -361,13 +495,32 @@ public sealed partial class QuickSearchWindow : Window
 
         if (selected is null || selected.IsFolder) return;
 
+        if (SpreadsheetGridBuilder.IsSpreadsheetItem(selected)
+            && SpreadsheetExcerptParser.TryParse(selected.CanvasExcerptText, out var parsedTable)
+            && parsedTable is not null)
+        {
+            currentQuickTable = parsedTable;
+            if (QuickSheetTitle != null)
+                QuickSheetTitle.Text = string.IsNullOrWhiteSpace(selected.LocationDisplay) ? "工作表命中数据" : selected.LocationDisplay;
+            SpreadsheetGridBuilder.Populate(QuickSpreadsheetGrid, parsedTable, ViewModel.Query, RootGrid);
+            if (QuickSpreadsheetCard != null) QuickSpreadsheetCard.Visibility = Visibility.Visible;
+            if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Collapsed;
+            CompositionMotionHelper.PlaySubtleFadeSlide(QuickSpreadsheetCard, 4f);
+            return;
+        }
+
         if (selected.IsImageVisibility == Visibility.Visible && File.Exists(selected.Path))
         {
             try
             {
+                await Task.Delay(60, ct);
                 var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 640, ct);
                 if (ct.IsCancellationRequested) return;
-                if (bmp is not null && QuickHeroImage != null) QuickHeroImage.Source = bmp;
+                if (bmp is not null && QuickHeroImage != null)
+                {
+                    QuickHeroImage.Source = bmp;
+                    CompositionMotionHelper.PlaySubtleFadeSlide(QuickHeroImage, 4f);
+                }
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex) { WinSight.Core.Diagnostics.AppLog.Warn("QuickSearchWindow.UpdateQuickPreviewAsync", ex); }
@@ -380,7 +533,7 @@ public sealed partial class QuickSearchWindow : Window
             try
             {
                 if (!ViewModel.HasCachedPreview(selected, null))
-                    await Task.Delay(50, ct);
+                    await Task.Delay(60, ct);
                 preview = await ViewModel.PreviewAsync(selected, ct);
                 if (ct.IsCancellationRequested) return;
                 if (preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
@@ -394,6 +547,7 @@ public sealed partial class QuickSearchWindow : Window
                     if (ct.IsCancellationRequested) return;
                     QuickDocumentRasterImage.Source = bitmap;
                     QuickDocumentRasterImage.Visibility = Visibility.Visible;
+                    CompositionMotionHelper.PlaySubtleFadeSlide(QuickDocumentCanvas, 4f);
                     if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
                     if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
                     if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
@@ -455,6 +609,105 @@ public sealed partial class QuickSearchWindow : Window
                 msg => ViewModel.StatusText = "分享失败：" + msg);
         }
         finally { isSharing = false; }
+    }
+
+    private void RefreshQuickQueryBar()
+    {
+        if (QuickTokenAndSuggestBar is null || QuickActiveTokenPanel is null || QuickSuggestPanel is null) return;
+        QueryBarHelper.RenderTokenAndSuggestionBar(
+            QuickTokenAndSuggestBar,
+            QuickActiveTokenPanel,
+            QuickSuggestPanel,
+            ViewModel.Query,
+            ViewModel.TopLevelFolders,
+            RemoveQuickToken,
+            ApplyQuickSuggestion);
+    }
+
+    private void RemoveQuickToken(string rawToken)
+    {
+        ViewModel.Query = QueryTokenHelper.RemoveToken(ViewModel.Query, rawToken);
+        SearchBox.Focus(FocusState.Programmatic);
+        SearchBox.SelectionStart = SearchBox.Text?.Length ?? 0;
+    }
+
+    private void ApplyQuickSuggestion(string replacementQuery)
+    {
+        ViewModel.Query = replacementQuery;
+        SearchBox.Focus(FocusState.Programmatic);
+        SearchBox.SelectionStart = SearchBox.Text?.Length ?? 0;
+    }
+
+    private void ScopeQuickIntoFolder(SearchItemViewModel folder)
+    {
+        ViewModel.ScopeIntoFolder(folder);
+        SearchBox.Focus(FocusState.Programmatic);
+        SearchBox.SelectionStart = SearchBox.Text?.Length ?? 0;
+    }
+
+    private void CopySelectedCitation()
+    {
+        if (ViewModel.SelectedItem is not { } item) return;
+        var text = CitationFormatter.FormatCitation(item.FileName, item.LocationDisplay, item.Excerpt, item.Path);
+        if (UiErrorGuard.TrySetClipboardText(text, "QuickSearchWindow.CopyCitation", out var err))
+            ViewModel.StatusText = "已复制带出处引用到剪贴板";
+        else
+            ViewModel.StatusText = "复制引用失败：" + err;
+    }
+
+    private void CopySelectedImage()
+    {
+        if (ViewModel.SelectedItem is not { } item) return;
+        _ = UiErrorGuard.RunSafeAsync(async () =>
+        {
+            var (ok, err) = await WorkflowActionHelper.TryCopyImageBitmapAsync(item.Path);
+            ViewModel.StatusText = ok ? "已复制图片到剪贴板" : $"复制图片失败：{err}";
+        }, "QuickSearchWindow.CopyImage");
+    }
+
+    private void OpenSelectedTerminal()
+    {
+        if (ViewModel.SelectedItem is not { } item) return;
+        var (ok, err) = WorkflowActionHelper.TryOpenTerminalInFolder(item.Path, item.IsFolder);
+        if (ok)
+        {
+            ViewModel.StatusText = "已在终端中打开所在目录";
+            HidePanel();
+        }
+        else
+        {
+            ViewModel.StatusText = "打开终端失败：" + err;
+        }
+    }
+
+    private void OnQuickActionsClick(object sender, RoutedEventArgs e) => ShowQuickActionsFlyout();
+
+    private void ShowQuickActionsFlyout()
+    {
+        if (ViewModel.SelectedItem is not { } item || QuickActionsBtn is null) return;
+        var flyout = WorkflowActionHelper.BuildActionMenuFlyout(
+            item,
+            currentQuickTable,
+            onOpen: () => OnQuickOpenHeroClick(this, new RoutedEventArgs()),
+            onReveal: () => OnQuickRevealClick(this, new RoutedEventArgs()),
+            onCopyPath: () => CopySelected(copyExcerpt: false),
+            onCopyCitation: CopySelectedCitation,
+            onCopyExcerpt: () => CopySelected(copyExcerpt: true),
+            onPreview: null,
+            onCopyTsv: currentQuickTable is null ? null : () => OnCopyQuickTsvClick(this, new RoutedEventArgs()),
+            onCopyMarkdown: currentQuickTable is null ? null : () =>
+            {
+                if (currentQuickTable is null) return;
+                if (UiErrorGuard.TrySetClipboardText(SpreadsheetExcerptParser.FormatAsMarkdown(currentQuickTable), "QuickSearchWindow.CopyMarkdown", out var err))
+                    ViewModel.StatusText = "已复制 Markdown 表格到剪贴板";
+                else
+                    ViewModel.StatusText = "复制 Markdown 失败：" + err;
+            },
+            onCopyImage: item.IsImageVisibility == Visibility.Visible ? CopySelectedImage : null,
+            onScopeFolder: item.IsFolder ? () => ScopeQuickIntoFolder(item) : null,
+            onOpenTerminal: OpenSelectedTerminal,
+            onShare: () => OnQuickShareClick(this, new RoutedEventArgs()));
+        flyout.ShowAt(QuickActionsBtn);
     }
 
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;

@@ -426,6 +426,31 @@ try {
             New-Item -ItemType Directory -Path $dstIntel -Force | Out-Null
             Copy-Item (Join-Path $srcIntel '*') $dstIntel -Recurse -Force
         }
+        $srcReranker = Join-Path $sourceModels 'reranker-v3.5-ONNX'
+        if (Test-Path -LiteralPath $srcReranker -PathType Container) {
+            $dstReranker = Join-Path $modelsOut 'reranker-v3.5-ONNX'
+            $skipLegacyQ8 = $false
+            $srcRerankerManifest = Join-Path $srcReranker 'reranker-manifest.json'
+            if (Test-Path -LiteralPath $srcRerankerManifest -PathType Leaf) {
+                try {
+                    $rrCfg = Get-Content -LiteralPath $srcRerankerManifest -Raw | ConvertFrom-Json
+                    $rrRel = ($rrCfg.modelFile -replace '/', '\')
+                    if ($rrRel -and ($rrRel.ToLowerInvariant() -ne 'onnx\model_q8.onnx') -and (Test-Path -LiteralPath (Join-Path $srcReranker $rrRel) -PathType Leaf)) {
+                        $skipLegacyQ8 = $true
+                    }
+                } catch { }
+            }
+            $srcRerankerFull = [IO.Path]::GetFullPath($srcReranker).TrimEnd('\') + '\'
+            Get-ChildItem -LiteralPath $srcReranker -Recurse -File | ForEach-Object {
+                $rel = $_.FullName.Substring($srcRerankerFull.Length)
+                if ($skipLegacyQ8 -and ($rel.Equals('onnx\model_q8.onnx', [StringComparison]::OrdinalIgnoreCase) -or $rel.Equals('onnx\model_q8.onnx_data', [StringComparison]::OrdinalIgnoreCase))) {
+                    return
+                }
+                $destFile = Join-Path $dstReranker $rel
+                New-Item -ItemType Directory -Path (Split-Path $destFile -Parent) -Force | Out-Null
+                Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
+            }
+        }
     }
     Copy-Item (Join-Path $desktop 'THIRD-PARTY-NOTICES.txt') (Join-Path $stage 'app/THIRD-PARTY-NOTICES.txt')
     if (Test-Path -LiteralPath (Join-Path $desktop 'licenses')) {
@@ -463,10 +488,34 @@ try {
         $n.EndsWith('.pdb') -or $n.EndsWith('.lib') -or ($diagNames -contains $n) -or $n.StartsWith('mscordaccore_amd64_') -or
             ($_.FullName.ToLowerInvariant().StartsWith($modelsPrefix) -and (
                 $n.EndsWith('.py') -or $n.EndsWith('.pyc') -or $n -eq 'readme.md' -or
-                $n.EndsWith('_unskip.onnx') -or $n.EndsWith('.rai')
+                $n.EndsWith('_unskip.onnx') -or $n.EndsWith('.rai') -or $n.EndsWith('.tmp')
             ))
     } | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force
+    }
+
+    # 2b. When an optimized DirectML reranker-v3.5-ONNX variant + reranker-manifest.json is staged,
+    #     strip the un-trimmed 718 MB Q8 model_q8.onnx* payload from the release bundle.
+    $rerankerDir = Join-Path (Join-Path $appRoot 'models') 'reranker-v3.5-ONNX'
+    $rerankerManifestPath = Join-Path $rerankerDir 'reranker-manifest.json'
+    if (Test-Path -LiteralPath $rerankerManifestPath) {
+        try {
+            $rerankerManifest = Get-Content -LiteralPath $rerankerManifestPath -Raw | ConvertFrom-Json
+            $activeRel = ($rerankerManifest.modelFile -replace '/', '\')
+            if ($activeRel -and ($activeRel.ToLowerInvariant() -ne 'onnx\model_q8.onnx')) {
+                $activeModelPath = Join-Path $rerankerDir $activeRel
+                if (Test-Path -LiteralPath $activeModelPath) {
+                    foreach ($legacyName in @('model_q8.onnx', 'model_q8.onnx_data')) {
+                        $legacyPath = Join-Path (Join-Path $rerankerDir 'onnx') $legacyName
+                        if (Test-Path -LiteralPath $legacyPath) {
+                            Remove-Item -LiteralPath $legacyPath -Force
+                        }
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "Failed to inspect $rerankerManifestPath during release slimming: $($_.Exception.Message)"
+        }
     }
 
     # 3. Remove unused in-process AI, ML, Search, ONNX and DirectML libraries from root app/

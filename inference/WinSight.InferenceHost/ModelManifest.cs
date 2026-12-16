@@ -22,7 +22,7 @@ internal sealed class ModelManifest : IDisposable
     private readonly Manifest? manifest;
     private readonly List<FileStream> readLocks = [];
     internal string Root { get; }
-    internal byte[] TokenizerJson { get; }
+    internal byte[] TokenizerJson { get; private set; }
     internal PlatformKind Platform { get; }
     internal string PlatformDir { get; } = "";
     internal string OnnxDir { get; } = "";
@@ -665,8 +665,11 @@ internal sealed class ModelManifest : IDisposable
         }
     }
 
+    internal void ReleaseTokenizerJsonBuffer() => TokenizerJson = Array.Empty<byte>();
+
     public void Dispose()
     {
+        TokenizerJson = Array.Empty<byte>();
         foreach (var file in readLocks) file.Dispose();
         readLocks.Clear();
     }

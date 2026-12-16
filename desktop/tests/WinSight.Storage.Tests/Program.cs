@@ -2468,6 +2468,571 @@ await Test("P1-VECBIN-IDLE-MAINTENANCE-AND-ORPHAN-SWEEP", async () =>
     Check(File.Exists(freshTmp) && File.Exists(vbPath), "Fresh staging file and active .vecbin must remain intact.");
 });
 
+await Test("CompactStorageAsync preserves .vecbin/vec_epoch on clean Int8 DB, restores temp_store, and reclaims via incremental_vacuum", async () =>
+{
+    var dbPath = Db("compact-incremental-preserve-vecbin");
+    var vecBinPath = dbPath + ".vecbin";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+    var sbText = new System.Text.StringBuilder(36_000);
+    var rng = new Random(20261216);
+    const string alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int t = 0; t < 3600; t++)
+    {
+        for (int c = 0; c < 9; c++) sbText.Append(alphabet[rng.Next(alphabet.Length)]);
+        sbText.Append(' ');
+    }
+    string bigText = sbText.ToString();
+    for (int i = 0; i < 40; i++)
+        await repo.UpsertFileAsync(SampleFile($"C:/inc/doc_{i}.txt", $"doc{i} " + bigText, Unit(i % 8)));
+
+    // First compact completes one-time legacy_compact_v1 pass.
+    _ = await repo.CompactStorageAsync();
+
+    using (var buildSnap = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 5, CancellationToken.None))
+        Check(buildSnap.Vectors is { HasMmapBacking: true, Count: 40 }, "Expected warm .vecbin mmap with 40 vectors before clean compact.");
+
+    var vecInfoBefore = new FileInfo(vecBinPath);
+    DateTime vecMtimeBefore = vecInfoBefore.LastWriteTimeUtc;
+    long vecLenBefore = vecInfoBefore.Length;
+    string? epochBefore;
+    string? legacyDone;
+    using (var raw = Open(dbPath))
+    {
+        epochBefore = Scalar(raw, "SELECT value FROM meta WHERE key='vec_epoch'") as string;
+        legacyDone = Scalar(raw, "SELECT value FROM meta WHERE key='legacy_compact_v1'") as string;
+    }
+    Check(legacyDone == "1", $"Expected legacy_compact_v1='1' after first compact, got '{legacyDone}'.");
+
+    // Clean compact must preserve .vecbin, vec_epoch, warm mmap, and restore PRAGMA temp_store=MEMORY (2).
+    _ = await repo.CompactStorageAsync();
+    var vecInfoAfter = new FileInfo(vecBinPath);
+    Check(vecInfoAfter.Exists && vecInfoAfter.LastWriteTimeUtc == vecMtimeBefore && vecInfoAfter.Length == vecLenBefore,
+        "Clean CompactStorageAsync must not delete or rewrite .vecbin.");
+    using (var raw = Open(dbPath))
+    {
+        string? epochAfter = Scalar(raw, "SELECT value FROM meta WHERE key='vec_epoch'") as string;
+        Check(epochAfter == epochBefore, $"Clean CompactStorageAsync must not bump vec_epoch ({epochBefore} -> {epochAfter}).");
+    }
+    var writerConnField = typeof(SqliteIndexRepository).GetField("connection", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    if (writerConnField?.GetValue(repo) is SqliteConnection writerConn)
+    {
+        long tempStore = Convert.ToInt64(Scalar(writerConn, "PRAGMA temp_store"));
+        Check(tempStore == 2, $"Expected writer PRAGMA temp_store restored to MEMORY (2), got {tempStore}.");
+    }
+    using (var snapAfterClean = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 5, CancellationToken.None))
+        Check(snapAfterClean.Vectors is { HasMmapBacking: true, Count: 40 }, "Clean compact must keep warm .vecbin mmap usable.");
+
+    // Delete 35 of 40 large files, then run CompactStorageAsync again (uses chunked incremental_vacuum, keeping .vecbin + .delta).
+    long peakSize = new FileInfo(dbPath).Length;
+    Check(peakSize > 1_000_000, $"Expected >1MB peak DB before delete, got {peakSize}.");
+    for (int i = 0; i < 35; i++)
+        await repo.DeleteFileAsync($"C:/inc/doc_{i}.txt");
+
+    int reclaimed = await repo.CompactStorageAsync();
+    long sizeAfter = new FileInfo(dbPath).Length;
+    Check(reclaimed > 0 && sizeAfter < peakSize / 2,
+        $"Expected incremental_vacuum inside CompactStorageAsync to shrink DB below 50% of {peakSize} B, got {sizeAfter} B (reclaimed={reclaimed}).");
+    Check(File.Exists(vecBinPath) && File.Exists(vecBinPath + ".delta"),
+        "Incremental compact after deletes must preserve .vecbin + .vecbin.delta chain.");
+    using (var snapAfterDelete = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 5, CancellationToken.None))
+        Check(snapAfterDelete.Headers.Count == 5
+              && snapAfterDelete.Vectors is { HasMmapBacking: true }
+              && snapAfterDelete.Vectors.Count - snapAfterDelete.Vectors.Tombstones == 5,
+            $"Expected 5 live headers and 5 active mmap vectors after incremental compact, got headers={snapAfterDelete.Headers.Count}, active={(snapAfterDelete.Vectors is { } v ? v.Count - v.Tombstones : -1)}.");
+});
+
+await Test("GetSegmentVectorCountsAsync covering-index fastpath & data_version cache exact parity", async () =>
+{
+    var dbPath = Db("segment-vector-counts-parity");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.UpsertFileAsync(new(0, "C:/cnt/doc1.txt", "doc", 100, 1, "done", null, null,
+    [
+        new("chunk", "text", 1, null, "embedded chunk", Unit(0)),
+        new("chunk", "none", 2, null, "pending chunk", null),
+        new("page", "image", 3, null, "", Unit(1)),
+        new("page", "image", 4, null, "   ", Unit(2)),
+        new("page", "image", 5, null, null, Unit(3))
+    ]));
+
+    var c1 = await repo.GetSegmentVectorCountsAsync();
+    Check(c1.TotalSegments == 2 && c1.EmbeddedSegments == 1,
+        $"Expected TotalSegments=2 EmbeddedSegments=1, got Total={c1.TotalSegments} Embedded={c1.EmbeddedSegments}.");
+    var c2 = await repo.GetSegmentVectorCountsAsync();
+    Check(c2 == c1, $"Expected cached GetSegmentVectorCountsAsync parity ({c1}), got {c2}.");
+
+    await repo.UpsertFileAsync(new(0, "C:/cnt/doc2.txt", "doc", 100, 2, "done", null, null,
+    [
+        new("chunk", "text", 1, null, "second embedded chunk", Unit(4))
+    ]));
+    var c3 = await repo.GetSegmentVectorCountsAsync();
+    Check(c3.TotalSegments == 3 && c3.EmbeddedSegments == 2,
+        $"Expected TotalSegments=3 EmbeddedSegments=2 after upsert, got Total={c3.TotalSegments} Embedded={c3.EmbeddedSegments}.");
+});
+
+await Test("STAGEA-IVF-MRL-CALIBRATION-AND-LEXICAL-REUSE verifies MRL IVF, calibration cache, and lexical cache invalidation", async () =>
+{
+    var dbPath = Db("stagea_lexical_reuse");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+
+    await repo.UpsertFileAsync(new(0, "C:/stagea/alpha_budget.txt", "doc", 100, 1, "done", null, null,
+        [new("chunk", "text", 1, null, "hospital budget allocation report 2026", Unit(0))]));
+    for (int i = 1; i <= 12; i++)
+    {
+        await repo.UpsertFileAsync(new(0, $"C:/stagea/filler_{i}.txt", "doc", 100, 1 + i, "done", null, null,
+            [new("chunk", "text", 1, null, $"unrelated background document {i}", Unit((i % 20) + 1))]));
+    }
+    Check(await repo.RefreshVecBinAsync(forceStreaming: false, forceV4: true), "StageA RefreshVecBinAsync must succeed.");
+
+    var svc = new SearchService(repo, new FakeEmbedding { Vector = Unit(0) });
+    var p1 = await svc.SearchAsync(new SearchRequest("budget allocation", Limit: 10, Mode: SearchMode.Keyword));
+    Check(p1.Hits.Count >= 1 && p1.Hits[0].Path == "C:/stagea/alpha_budget.txt", "Phase 1 keyword hit missing.");
+
+    var p2 = await svc.SearchAsync(new SearchRequest("budget allocation", Limit: 10, Mode: SearchMode.Hybrid));
+    Check(p2.Hits.Count >= 1 && p2.Hits[0].Path == "C:/stagea/alpha_budget.txt" && p2.SemanticAvailable, "Phase 2 hybrid reuse hit missing.");
+
+    // Verify LexicalChannelCache invalidates immediately on subsequent index upsert.
+    await repo.UpsertFileAsync(new(0, "C:/stagea/beta_budget.txt", "doc", 100, 99, "done", null, null,
+        [new("chunk", "text", 1, null, "hospital budget allocation addendum", Unit(2))]));
+    var p3 = await svc.SearchAsync(new SearchRequest("budget allocation", Limit: 10, Mode: SearchMode.Hybrid));
+    Check(p3.Hits.Any(h => h.Path == "C:/stagea/beta_budget.txt"), "LexicalChannelCache failed to invalidate after upsert.");
+
+    // Verify CalibrationSampleCache on mmap store.
+    using (var snap = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None))
+    {
+        var cal1 = snap.Vectors?.MmapStore?.GetOrBuildCalibrationSamples();
+        var cal2 = snap.Vectors?.MmapStore?.GetOrBuildCalibrationSamples();
+        Check(cal1 is not null && cal1.Count > 0 && ReferenceEquals(cal1, cal2), "CalibrationSampleCache should build once and return cached instance.");
+    }
+    SearchText.ClearCaches();
+});
+
+await Test("STAGEB-BROTLI-CODEC-COMPACT-AND-CSR-PATHINDEX compresses text/anchors losslessly and exercises CSR PathSearchIndex", async () =>
+{
+    // 1. StorageTextCodec round-trip & threshold behavior
+    var shortTxt = "短文本不需要压缩";
+    Check(StorageTextCodec.EncodeForSqlite(shortTxt) is string s && s == shortTxt, "Short text should stay uncompressed string.");
+
+    var longCjk = string.Concat(Enumerable.Repeat("北京市医疗数字化转型与集成平台建设招标采购文件第12条，预算金额128.50万元。", 12));
+    var encCjk = StorageTextCodec.EncodeForSqlite(longCjk);
+    Check(encCjk is byte[] cjkBlob && cjkBlob.Length < System.Text.Encoding.UTF8.GetByteCount(longCjk) * 0.6,
+        $"Expected long CJK prose to compress cleanly (<60%), got {encCjk.GetType().Name}.");
+    Check(StorageTextCodec.Decode(encCjk) == longCjk, "Decoded CJK prose mismatch.");
+
+    // 2. End-to-end SQLite write/read/UDF/hydration + CompactStorageAsync retroactive compression
+    var dbPath = Db("stageb_brotli");
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+        await repo.SetMetaAsync("vector_encoding", "int8");
+
+        var anchor = new SourceAnchor(new SourceLocation("sheet", null, null, "预算汇总", "B2:D18", null), "body",
+            [new SearchField("project", "PRJ-2026-999"), new SearchField("amount", "1285000")]);
+        var segs = new List<IndexSegment>();
+        for (int idx = 0; idx < 6; idx++)
+            segs.Add(new IndexSegment("chunk", "text", idx + 1, idx + 1, longCjk + $" 分段{idx} PRJ-2026-999", idx == 0 ? Unit(0) : null, Source: anchor with { Location = new SourceLocation("sheet", null, null, $"Sheet{idx}", $"A1:E{10 + idx}", null) }));
+
+        await repo.UpsertFileAsync(new(0, "C:/stageb/2026/招标预算方案.xlsx", "doc", 4096, 100, "done", null, null, segs));
+        Check(await repo.RefreshVecBinAsync(forceStreaming: false, forceV4: true), "StageB vecbin build failed.");
+    }
+
+    using (var rawDb = Open(dbPath))
+    {
+        var exType = Scalar(rawDb, "SELECT typeof(excerpt) FROM segments WHERE kind='chunk' LIMIT 1") as string;
+        var faType = Scalar(rawDb, "SELECT typeof(anchors_json) FROM file_anchors LIMIT 1") as string;
+        Check(exType == "blob" && faType == "blob", $"Expected Brotli BLOB storage for excerpt & anchors_json, got excerpt={exType}, anchors={faType}.");
+
+        // Inject a legacy plain-text row and verify CompactStorageAsync compresses it without touching vec_epoch.
+        var expectedPlain = longCjk + " 分段0 PRJ-2026-999";
+        Sql(rawDb, $"UPDATE segments SET excerpt = '{expectedPlain.Replace("'", "''")}' WHERE kind='chunk'");
+        Sql(rawDb, "DELETE FROM meta WHERE key='brotli_compact_v1'");
+    }
+
+    string? epochBefore;
+    await using (var repo = new SqliteIndexRepository(dbPath))
+    {
+        await repo.InitializeAsync();
+        epochBefore = await repo.GetMetaAsync("vec_epoch");
+        await repo.CompactStorageAsync();
+        var epochAfter = await repo.GetMetaAsync("vec_epoch");
+        Check(epochAfter == epochBefore, $"Brotli compaction must preserve vec_epoch (before={epochBefore}, after={epochAfter}).");
+
+        var loaded = await repo.GetFileAsync("C:/stageb/2026/招标预算方案.xlsx");
+        var expectedSeg0 = longCjk + " 分段0 PRJ-2026-999";
+        var chunkSeg = loaded?.Segments.FirstOrDefault(s => s.Kind == "chunk");
+        Check(chunkSeg is not null && chunkSeg.Excerpt == expectedSeg0, $"GetFileAsync decoded excerpt mismatch (got len={chunkSeg?.Excerpt?.Length ?? -1}).");
+
+        var svc = new SearchService(repo, new FakeEmbedding { Vector = Unit(0) });
+        var hitRes = await svc.SearchAsync(new SearchRequest("PRJ-2026-999 sheet:Sheet0 数字化转型", Limit: 5, Mode: SearchMode.Hybrid));
+        Check(hitRes.Hits.Count >= 1 && hitRes.Hits[0].Excerpt == expectedSeg0, "Hybrid search with sheet filter & literal mask over Brotli BLOB failed.");
+    }
+
+    using (var rawDb = Open(dbPath))
+    {
+        var exTypeAfter = Scalar(rawDb, "SELECT typeof(excerpt) FROM segments WHERE kind='chunk' LIMIT 1") as string;
+        Check(exTypeAfter == "blob", $"Expected CompactStorageAsync to compress legacy plain-text excerpt to blob, got {exTypeAfter}.");
+    }
+
+    // 3. Parallel CSR PathSearchIndex (>2048 files) lookup & stem tier parity
+    var largeHeaders = new Dictionary<long, IndexedFile>(2200);
+    for (int i = 1; i <= 2200; i++)
+    {
+        string p = i == 777
+            ? @"D:\临床信息科\2026招标\budget.xlsx"
+            : i == 778
+                ? @"D:\临床信息科\2026招标\budget_draft_long.xlsx"
+                : $@"D:\归档\目录{i % 20}\文件_{i}.docx";
+        largeHeaders[i] = new IndexedFile(i, p, "doc", 100, i, "done", null, null, []);
+    }
+    var csrPathIdx = PathSearchIndex.Build(largeHeaders);
+    var fnMatches = new List<(IndexedFile File, string Name, int Tier, int Length)>();
+    var dirMatches = new List<(IndexedFile File, int Tier, int DirLength)>();
+    var plan = new DocumentSearchQuery("budget", null);
+    csrPathIdx.QueryFilenamesAndFolders(largeHeaders, isFullScope: true, ["budget"], "budget", plan, fnMatches, dirMatches, CancellationToken.None);
+    Check(fnMatches.Count == 2 && fnMatches[0].File.Id == 777 && fnMatches[0].Tier == 0,
+        $"Expected CSR PathSearchIndex exact stem tier=0 for budget.xlsx (#777), got count={fnMatches.Count}, first={(fnMatches.Count > 0 ? fnMatches[0].File.Id : -1)}.");
+});
+
+await Test("STAGEC-INTENT-VERSION-FRECENCY-AND-RESCORER", async () =>
+{
+    // 1. QueryIntentClassifier (all 5 intents + weight ordering)
+    var idProfile = QueryIntentClassifier.Classify("HIS-2026-041", null, SearchText.LexicalTerms("HIS-2026-041").Latin);
+    Check(idProfile.Intent == QueryIntentKind.IdentifierCode && idProfile.KeywordWeight > idProfile.SemanticWeight,
+        $"Expected IdentifierCode with KeywordWeight > SemanticWeight, got {idProfile.Intent}.");
+
+    var pathProfile = QueryIntentClassifier.Classify("budget.xlsx", null, SearchText.LexicalTerms("budget.xlsx").Latin);
+    Check(pathProfile.Intent == QueryIntentKind.PathOrFilename && pathProfile.FilenameWeight > pathProfile.SemanticWeight,
+        $"Expected PathOrFilename for budget.xlsx, got {pathProfile.Intent}.");
+
+    var folderFilterProfile = QueryIntentClassifier.Classify("财务", [new("folder", "2026")], ["财务"]);
+    Check(folderFilterProfile.Intent == QueryIntentKind.PathOrFilename,
+        $"Expected PathOrFilename for folder filter, got {folderFilterProfile.Intent}.");
+
+    var nlQuery = "如何设计公立医院数据中台架构？";
+    var nlLex = SearchText.LexicalTerms(nlQuery);
+    var nlProfile = QueryIntentClassifier.Classify(nlQuery, null, nlLex.Latin.Concat(nlLex.Cjk).ToArray());
+    Check(nlProfile.Intent == QueryIntentKind.NaturalLanguageQuestion && nlProfile.SemanticWeight > nlProfile.KeywordWeight,
+        $"Expected NaturalLanguageQuestion with SemanticWeight > KeywordWeight, got {nlProfile.Intent}.");
+
+    var shortLex = SearchText.LexicalTerms("医保");
+    var shortProfile = QueryIntentClassifier.Classify("医保", null, shortLex.Latin.Concat(shortLex.Cjk).ToArray());
+    Check(shortProfile.Intent == QueryIntentKind.ShortKeyword,
+        $"Expected ShortKeyword for single token, got {shortProfile.Intent}.");
+
+    var multiQuery = "卫宁 电子病历 招标";
+    var multiLex = SearchText.LexicalTerms(multiQuery);
+    var multiProfile = QueryIntentClassifier.Classify(multiQuery, null, multiLex.Latin.Concat(multiLex.Cjk).ToArray());
+    Check(multiProfile.Intent == QueryIntentKind.MultiTermEntity,
+        $"Expected MultiTermEntity for 3 entities, got {multiProfile.Intent}.");
+
+    // 2. DocumentVersionGrouper (collapse drafts/copies, keep final #1, cross-dir & cross-ext distinct, explicit query guard, pure-date safety)
+    var pureDateFam = DocumentVersionGrouper.ExtractFamily(@"D:\notes\2026-04-01.md");
+    Check(pureDateFam.CanonicalStem == "2026-04-01" && !pureDateFam.HasVersionOrCopySuffix,
+        $"Pure date stem should not be stripped away: {pureDateFam.CanonicalStem}");
+
+    var famDir = @"D:\docs\project";
+    var versionCandidates = new[]
+    {
+        (Id: 1L, Path: Path.Combine(famDir, "医院规划方案_v1.docx"), Score: 0.91, Mtime: 100.0),
+        (Id: 2L, Path: Path.Combine(famDir, "医院规划方案_v2.docx"), Score: 0.90, Mtime: 200.0),
+        (Id: 3L, Path: Path.Combine(famDir, "医院规划方案_终稿.docx"), Score: 0.895, Mtime: 300.0),
+        (Id: 4L, Path: Path.Combine(famDir, "医院规划方案 - 副本.docx"), Score: 0.88, Mtime: 250.0),
+        (Id: 5L, Path: Path.Combine(famDir, "医院规划方案_终稿.pdf"), Score: 0.85, Mtime: 300.0),
+        (Id: 6L, Path: Path.Combine(@"D:\docs\archive", "医院规划方案_v1.docx"), Score: 0.84, Mtime: 100.0),
+        (Id: 7L, Path: Path.Combine(famDir, "其他重要规范.docx"), Score: 0.83, Mtime: 150.0)
+    };
+    var folded = DocumentVersionGrouper.ApplyVersionFolding(
+        versionCandidates, x => x.Id, x => x.Path, x => x.Score, x => x.Mtime, disableFolding: false);
+    Check(folded.Count == versionCandidates.Length
+        && folded[0].Id == 3L
+        && folded[1].Id == 5L
+        && folded[2].Id == 6L
+        && folded[3].Id == 7L,
+        $"Expected Final (#3) first followed by cross-ext (#5), cross-dir (#6), unrelated (#7), then drafts; got ids=[{string.Join(',', folded.Select(x => x.Id))}].");
+
+    Check(DocumentVersionGrouper.ShouldDisableFolding("医院规划方案 v1", null),
+        "Explicit version token in query should disable folding.");
+    Check(DocumentVersionGrouper.ShouldDisableFolding("医院规划方案", [new("version", "2.0")]),
+        "Explicit version filter should disable folding.");
+
+    // 3. SearchFrecencyStore persistence, 14-day half-life decay, query hint affinity, bounded < 1.0
+    var frecencyPath = Path.Combine(root, "frecency-test.json");
+    var t0 = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+    var frecency = new SearchFrecencyStore(frecencyPath);
+    var favPath = Path.Combine(root, "docs", "年度预算终稿.docx");
+    frecency.RecordInteractionAt(favPath, "预算审批", 1.5, t0);
+    frecency.RecordInteractionAt(favPath, "预算审批", 1.5, t0);
+    var frecencyReloaded = new SearchFrecencyStore(frecencyPath);
+    double boostNow = frecencyReloaded.GetBoost(favPath, "预算审批", t0);
+    double boostUnrelated = frecencyReloaded.GetBoost(favPath, "无关查询", t0);
+    double boostAfter14Days = frecencyReloaded.GetBoost(favPath, "预算审批", t0.AddDays(14));
+    Check(boostNow > 0 && boostNow < 1.0, $"Expected bounded frecency boost in (0, 1), got {boostNow}.");
+    Check(boostNow > boostUnrelated, $"Query hint should raise boost ({boostNow} vs {boostUnrelated}).");
+    Check(boostAfter14Days > 0 && boostAfter14Days < boostNow, $"Expected 14-day half-life decay ({boostAfter14Days} < {boostNow}).");
+
+    // 4. End-to-end SearchService: Frecency tie-breaker + Mock/Throwing Reranker + Cross-instance LexicalChannelCaches
+    await using var cRepo = new SqliteIndexRepository(Db("stagec"));
+    await cRepo.InitializeAsync();
+    var cDir = Path.Combine(root, "stagec-files");
+    Directory.CreateDirectory(cDir);
+    var pathA = Path.Combine(cDir, "医保接口规范A.txt");
+    var pathB = Path.Combine(cDir, "医保接口规范B.txt");
+    var pathBlocked = Path.Combine(root, "secret-other", "医保接口规范C.txt");
+    await cRepo.UpsertFileAsync(new(0, pathA, "doc", 120, 1000, "done", null, null, [new("chunk", "text", null, null, "门诊医保结算接口规范说明")]));
+    await cRepo.UpsertFileAsync(new(0, pathB, "doc", 120, 1000, "done", null, null, [new("chunk", "text", null, null, "门诊医保结算接口规范说明")]));
+    await cRepo.UpsertFileAsync(new(0, pathBlocked, "doc", 120, 1000, "done", null, null, [new("chunk", "text", null, null, "门诊医保结算接口规范说明")]));
+
+    var liveFrecency = new SearchFrecencyStore();
+    liveFrecency.RecordInteraction(pathB, "医保结算", 2.0);
+    liveFrecency.RecordInteraction(pathB, "医保结算", 2.0);
+    Func<string, bool> allowMain = p => p.StartsWith(cDir, StringComparison.OrdinalIgnoreCase);
+    Func<string, bool> allowAll = _ => true;
+
+    var svc1 = new SearchService(cRepo, null, allowMain, liveFrecency);
+    var resFrecency = await svc1.SearchAsync(new("医保结算", Limit: 10, Mode: SearchMode.Keyword));
+    Check(resFrecency.Hits.Count == 2 && string.Equals(resFrecency.Hits[0].Path, pathB, StringComparison.OrdinalIgnoreCase),
+        $"Expected frecency-boosted {pathB} to rank #1 on tie, got {resFrecency.Hits.FirstOrDefault()?.Path}.");
+
+    // Cross-instance lexical channel reuse & separate authorizer isolation
+    var svc2 = new SearchService(cRepo, null, allowMain, liveFrecency);
+    var resReuse = await svc2.SearchAsync(new("医保结算", Limit: 10, Mode: SearchMode.Hybrid));
+    Check(resReuse.Hits.Count == 2 && resReuse.Hits.All(h => allowMain(h.Path)),
+        "Cross-instance LexicalChannelCaches must keep authorizer isolation intact.");
+
+    var svcAll = new SearchService(cRepo, null, allowAll, liveFrecency);
+    var resAll = await svcAll.SearchAsync(new("医保结算", Limit: 10, Mode: SearchMode.Hybrid));
+    Check(resAll.Hits.Count == 3 && resAll.Hits.Any(h => string.Equals(h.Path, pathBlocked, StringComparison.OrdinalIgnoreCase)),
+        $"Distinct authorizer must NOT reuse filtered lexical cache; expected 3 hits, got {resAll.Hits.Count}.");
+
+    // Stage2Rescorer phrase & proximity check + custom/throwing reranker
+    var tiedInputs = new[]
+    {
+        new Stage2Rescorer.RescoreInput(10L, Path.Combine(cDir, "doc1.txt"), "doc", "这里讨论医保以及很多不相关的财务与行政流程后最后才提到结算规则", "chunk", 100, 0.5, false, true),
+        new Stage2Rescorer.RescoreInput(11L, Path.Combine(cDir, "doc2.txt"), "doc", "本节详细定义医保结算的实时对账标准", "chunk", 100, 0.5, false, true)
+    };
+    var rescoredHeuristic = await Stage2Rescorer.RescoreAsync(tiedInputs, "医保结算", ["医保", "结算"], multiProfile);
+    Check(rescoredHeuristic[1] > rescoredHeuristic[0],
+        $"Exact phrase/tight proximity should outscore distant tokens ({rescoredHeuristic[1]} vs {rescoredHeuristic[0]}).");
+
+    var svcMockRerank = new SearchService(cRepo, null, allowMain, null, new PreferFileReranker(pathA));
+    var rerankRes = await svcMockRerank.SearchAsync(new("医保结算", Limit: 10, Mode: SearchMode.Keyword));
+    Check(rerankRes.Hits.Count == 2 && string.Equals(rerankRes.Hits[0].Path, pathA, StringComparison.OrdinalIgnoreCase),
+        $"Expected custom ISearchReranker to promote {pathA}, got {rerankRes.Hits.FirstOrDefault()?.Path}.");
+
+    var svcThrowingRerank = new SearchService(cRepo, null, allowMain, liveFrecency, new ThrowingReranker());
+    var fallbackRes = await svcThrowingRerank.SearchAsync(new("医保结算", Limit: 10, Mode: SearchMode.Keyword));
+    Check(fallbackRes.Hits.Count == 2 && string.Equals(fallbackRes.Hits[0].Path, pathB, StringComparison.OrdinalIgnoreCase),
+        "Throwing ISearchReranker must fall back gracefully to Stage-2 heuristic ranking.");
+
+    // P2-1: Stage2Rescorer skips cross-encoder reranker on PathOrFilename / IdentifierCode intents and applies it on NaturalLanguageQuestion
+    var preferFirstReranker = new PreferFileReranker(Path.Combine(cDir, "doc1.txt"));
+    var skippedPathScores = await Stage2Rescorer.RescoreAsync(tiedInputs, "doc2.txt", ["doc2"], pathProfile, null, preferFirstReranker);
+    Check(skippedPathScores[1] >= skippedPathScores[0], "PathOrFilename intent must skip cross-encoder reranker.");
+    var skippedIdScores = await Stage2Rescorer.RescoreAsync(tiedInputs, "HIS-2026-041", ["HIS-2026-041"], idProfile, null, preferFirstReranker);
+    Check(skippedIdScores[0] <= skippedIdScores[1], "IdentifierCode intent must skip cross-encoder reranker.");
+    var nlRerankedScores = await Stage2Rescorer.RescoreAsync(tiedInputs, "如何规范医保实时对账接口？", ["医保", "对账"], nlProfile, null, preferFirstReranker);
+    Check(nlRerankedScores[0] > nlRerankedScores[1], "NaturalLanguageQuestion intent must invoke ISearchReranker.");
+});
+
+await Test("STAGED-VECBIN-V5-SQ4-SIMD-AND-ANN-RECALL", async () =>
+{
+    var rng = new Random(20261216);
+    float[] MakeUnit()
+    {
+        var v = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++) { float x = (float)(rng.NextDouble() * 2 - 1); v[i] = x; sq += x * x; }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+    (sbyte[] Q, float Scale) Quant768(float[] src)
+    {
+        float maxAbs = src.Max(MathF.Abs);
+        float scale = maxAbs / 127f;
+        var q = new sbyte[CompactVectorIndex.Dimension];
+        for (int d = 0; d < q.Length; d++) q[d] = (sbyte)Math.Clamp((int)MathF.Round(src[d] / scale), -127, 127);
+        return (q, scale);
+    }
+
+    // 1. SIMD vs Scalar parity for 768d & 256d SQ4 dot products + cosine fidelity
+    var query = MakeUnit();
+    var q768 = new short[CompactVectorIndex.Dimension];
+    CompactVectorIndex.QuantizeQuery(query, q768, out float q768Scale);
+    var q256 = new short[CompactVectorIndex.MrlDimension];
+    CompactVectorIndex.QuantizeQueryPrefix(query, CompactVectorIndex.MrlDimension, q256, out float q256Scale);
+
+    double ScalarSq4(ReadOnlySpan<byte> packed, float vScale, ReadOnlySpan<short> qInt16, float qScale, int dim)
+    {
+        long acc = 0;
+        for (int b = 0; b < dim; b += 32)
+        {
+            int pBase = b >> 1;
+            for (int j = 0; j < 16; j++)
+            {
+                byte p = packed[pBase + j];
+                acc += (long)((p & 0x0F) - 8) * qInt16[b + j];
+                acc += (long)((p >> 4) - 8) * qInt16[b + 16 + j];
+            }
+        }
+        return acc * ((double)vScale * qScale);
+    }
+
+    var sq4Samples = new byte[256][];
+    var sq4Scales = new float[256];
+    var exactDots = new double[256];
+    var sq4Dots = new double[256];
+    for (int i = 0; i < 256; i++)
+    {
+        var vec = i == 0 ? query : MakeUnit();
+        var (iq, isc) = Quant768(vec);
+        sq4Samples[i] = new byte[CompactVectorIndex.Dimension >> 1];
+        CompactVectorIndex.QuantizeSq4(iq, isc, CompactVectorIndex.Dimension, sq4Samples[i], out sq4Scales[i]);
+        double simdDot = CompactVectorIndex.DotSq4PreQuantized(sq4Samples[i], sq4Scales[i], q768, q768Scale);
+        double refDot = ScalarSq4(sq4Samples[i], sq4Scales[i], q768, q768Scale, CompactVectorIndex.Dimension);
+        Check(Math.Abs(simdDot - refDot) < 1e-6, $"SQ4 768d SIMD/scalar mismatch at i={i}: {simdDot} vs {refDot}");
+
+        var sq256 = new byte[CompactVectorIndex.MrlDimension >> 1];
+        CompactVectorIndex.QuantizeSq4(iq, isc, CompactVectorIndex.MrlDimension, sq256, out float sc256);
+        double simd256 = CompactVectorIndex.DotSq4PreQuantized256(sq256, sc256, q256, q256Scale);
+        double ref256 = ScalarSq4(sq256, sc256, q256, q256Scale, CompactVectorIndex.MrlDimension);
+        Check(Math.Abs(simd256 - ref256) < 1e-6, $"SQ4 256d SIMD/scalar mismatch at i={i}: {simd256} vs {ref256}");
+
+        double exact = 0;
+        for (int d = 0; d < CompactVectorIndex.Dimension; d++) exact += (double)vec[d] * query[d];
+        exactDots[i] = exact;
+        sq4Dots[i] = simdDot;
+    }
+
+    // Pearson correlation between exact float32 dot products and Clipped-RMS SQ4 dot products across 256 vectors
+    double meanX = exactDots.Average(), meanY = sq4Dots.Average();
+    double cov = 0, varX = 0, varY = 0;
+    for (int i = 0; i < 256; i++)
+    {
+        double dx = exactDots[i] - meanX, dy = sq4Dots[i] - meanY;
+        cov += dx * dy; varX += dx * dx; varY += dy * dy;
+    }
+    double corr = cov / Math.Sqrt(varX * varY);
+    Check(corr >= 0.985, $"Expected Clipped-RMS SQ4 Pearson correlation >= 0.985, got {corr:F5}.");
+
+    // 2. .vecbin v5 SQ4 (768d + MRL-256d) file savings, header check, mixed delta search, and streaming writer
+    var dbPath = Db("staged_sq4_stream");
+    var vbPath = dbPath + ".vecbin";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+    await repo.UpsertFileAsync(new(0, "C:/sq4/a.txt", "doc", 10, 1, "done", null, null,
+        [new("chunk", "text", 1, 1, "first sq4 doc", Unit(0)), new("chunk", "text", 2, 2, "second seg", Unit(1))]));
+    await repo.UpsertFileAsync(new(0, "C:/sq4/b.txt", "doc", 10, 2, "done", null, null,
+        [new("chunk", "text", 1, 1, "third seg", Unit(2))]));
+
+    Check(await repo.RefreshVecBinAsync(forceStreaming: true, forceV4: false, useSq4: true),
+        "Streaming RefreshVecBinAsync(useSq4: true) must succeed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(vbPath, out var v5Hdr)
+        && v5Hdr.Version == CompactVectorIndex.VecBinVersionV5 && v5Hdr.Count == 3,
+        $"Expected v5 header Count=3, got ver={v5Hdr.Version}, count={v5Hdr.Count}.");
+
+    await using (var ro = new SqliteIndexRepository(dbPath, readOnly: true))
+    {
+        await ro.InitializeAsync();
+        using var snap = await ro.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 10, CancellationToken.None);
+        Check(snap.Vectors is not null && snap.Vectors.IsMmapSq4 && snap.Vectors.HasMmapFileIndex,
+            "v5 .vecbin must expose IsMmapSq4=true and HasMmapFileIndex=true.");
+
+        // CoW clone + live 768d Int8 delta mix
+        var clone = snap.Vectors!.CloneForMutation();
+        var liveFiles = new Dictionary<long, IndexedFile>(snap.Headers);
+        long deltaFid = 999L;
+        var deltaFile = new IndexedFile(deltaFid, "C:/sq4/delta.txt", "doc", 10, 3, "done", null, null, []);
+        liveFiles[deltaFid] = deltaFile;
+        clone.UpsertHeader(deltaFile);
+        var (dqb, dqs) = Quant768(Unit(0));
+        clone.Add(999L, deltaFid, 999UL, clone.InternChannel("text"), dqb, dqs);
+        var mixedHits = SearchService.SemanticCompact(clone, liveFiles, Unit(0), 10, CancellationToken.None, allowAnn: false);
+        clone.ReleaseMmap();
+        Check(mixedHits.Any(g => g.Winners.Any(w => w.FileId == deltaFid)) && mixedHits.Any(g => g.Winners.Any(w => w.FileId != deltaFid)),
+            "Mixed v5 SQ4 mmap + 768d Int8 delta search must return both mmap and delta winners.");
+    }
+
+    // 3. v5 SQ4 + IVF ANN >= 98% recall@10 and ~50% vector payload size reduction vs v4 Int8
+    const int Total = 36_000;
+    const int Clusters = 128;
+    var centers = new float[Clusters][];
+    for (int c = 0; c < Clusters; c++) centers[c] = MakeUnit();
+    var annFiles = new Dictionary<long, IndexedFile>(Total);
+    var annIdx = new CompactVectorIndex(annFiles);
+    byte ch = annIdx.InternChannel("text");
+    for (int i = 1; i <= Total; i++)
+    {
+        annFiles[i] = new IndexedFile(i, $@"C:\Sq4Ann\doc_{i:D5}.txt", "doc", 64, i, "done", null, null, []);
+        var cVec = centers[(i - 1) % Clusters];
+        float noise = ((i - 1) / Clusters) < 12 ? 0.08f : 0.45f;
+        var noisy = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int d = 0; d < noisy.Length; d++)
+        {
+            float v = cVec[d] + (float)((rng.NextDouble() * 2 - 1) * noise);
+            noisy[d] = v;
+            sq += (double)v * v;
+        }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int d = 0; d < noisy.Length; d++) noisy[d] *= inv;
+        var (qb, qs) = Quant768(noisy);
+        annIdx.Add(i, i, (ulong)i, ch, qb, qs);
+    }
+
+    var v4Path = Path.Combine(root, "cmp_v4_256.vecbin");
+    var v5MrlPath = Path.Combine(root, "cmp_v5_sq4_256.vecbin");
+    var v5FullPath = Path.Combine(root, "cmp_v5_sq4_768.vecbin");
+    Check(CompactVectorIndex.TrySaveVecBin(v4Path, annIdx, "fp-ann", "prof-ann", storedDim: CompactVectorIndex.MrlDimension, forceV4: true, ivfThreshold: 10000, useSq4: false),
+        "TrySaveVecBin v4 failed.");
+    Check(CompactVectorIndex.TrySaveVecBin(v5MrlPath, annIdx, "fp-ann", "prof-ann", storedDim: CompactVectorIndex.MrlDimension, forceV4: true, ivfThreshold: 10000, useSq4: true),
+        "TrySaveVecBin v5 MRL SQ4 failed.");
+    Check(CompactVectorIndex.TrySaveVecBin(v5FullPath, annIdx, "fp-ann", "prof-ann", storedDim: CompactVectorIndex.Dimension, forceV4: true, ivfThreshold: 10000, useSq4: true),
+        "TrySaveVecBin v5 768d SQ4 failed.");
+    long bytesSaved = new FileInfo(v4Path).Length - new FileInfo(v5MrlPath).Length;
+    long expectedSaved = (long)Total * (CompactVectorIndex.MrlDimension / 2);
+    Check(Math.Abs(bytesSaved - expectedSaved) <= 4096,
+        $"Expected v5 MRL SQ4 to save ~{expectedSaved} bytes vs v4, saved {bytesSaved}.");
+
+    Check(CompactVectorIndex.TryLoadVecBin(v5MrlPath, annFiles, "fp-ann", "prof-ann", out var loadedV5Mrl)
+        && loadedV5Mrl is not null && loadedV5Mrl.IsMmapSq4 && loadedV5Mrl.HasIvf && loadedV5Mrl.HasMmapFileIndex,
+        "TryLoadVecBin v5 MRL SQ4 must expose IsMmapSq4, HasIvf, and HasMmapFileIndex.");
+    loadedV5Mrl!.ReleaseMmap();
+
+    Check(CompactVectorIndex.TryLoadVecBin(v5FullPath, annFiles, "fp-ann", "prof-ann", out var loadedV5)
+        && loadedV5 is not null && loadedV5.IsMmapSq4 && loadedV5.HasIvf && loadedV5.HasMmapFileIndex,
+        "TryLoadVecBin v5 768d SQ4 must expose IsMmapSq4, HasIvf, and HasMmapFileIndex.");
+    double recallSum = 0;
+    for (int q = 0; q < 10; q++)
+    {
+        var qVec = new float[CompactVectorIndex.Dimension];
+        double sq = 0;
+        for (int d = 0; d < qVec.Length; d++)
+        {
+            float v = centers[q][d] + (float)((rng.NextDouble() * 2 - 1) * 0.05);
+            qVec[d] = v;
+            sq += (double)v * v;
+        }
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int d = 0; d < qVec.Length; d++) qVec[d] *= inv;
+        var exactTop10 = SearchService.SemanticCompact(loadedV5!, annFiles, qVec, 100, CancellationToken.None, allowAnn: false)[0].Winners.Take(10).Select(w => w.FileId).ToHashSet();
+        var annTop10 = SearchService.SemanticCompact(loadedV5!, annFiles, qVec, 100, CancellationToken.None, allowAnn: true)[0].Winners.Take(10).Select(w => w.FileId).ToArray();
+        recallSum += annTop10.Count(exactTop10.Contains) / 10.0;
+    }
+    loadedV5!.ReleaseMmap();
+    Check(recallSum / 10.0 >= 0.98, $"Expected v5 SQ4 SemanticCompactAnn Top-10 recall >= 0.98, got {recallSum / 10.0:F4}.");
+});
+
 await InvariantRegressionCases.RunAsync(root, Test);
 
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
@@ -2572,4 +3137,19 @@ sealed class FakeEmbedding : IEmbeddingService
         return Task.FromResult<IReadOnlyList<EmbeddingResult>>([new(Vector, Error)]);
     }
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+sealed class PreferFileReranker(string preferredPath) : ISearchReranker
+{
+    public bool IsAvailable => true;
+    public Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default)
+        => Task.FromResult<double[]?>(candidates.Select(c =>
+            string.Equals(c.Path, preferredPath, StringComparison.OrdinalIgnoreCase) ? 10.0 : 0.1).ToArray());
+}
+
+sealed class ThrowingReranker : ISearchReranker
+{
+    public bool IsAvailable => true;
+    public Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default)
+        => Task.FromException<double[]?>(new InvalidOperationException("Simulated reranker failure"));
 }

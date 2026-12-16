@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     private readonly SearchLayoutStore? layoutStore;
     private readonly Dictionary<string, Page> cachedPages = new(StringComparer.Ordinal);
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer statusPollTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer trayIdleTrimTimer;
     private bool isExiting;
 
     public IntPtr WindowHandle => windowHandle;
@@ -90,6 +91,15 @@ public sealed partial class MainWindow : Window
                 _ = ViewModel.RefreshStatusAsync();
         };
         statusPollTimer.Start();
+
+        trayIdleTrimTimer = DispatcherQueue.CreateTimer();
+        trayIdleTrimTimer.Interval = TimeSpan.FromSeconds(60);
+        trayIdleTrimTimer.IsRepeating = false;
+        trayIdleTrimTimer.Tick += (_, _) =>
+        {
+            if (!isExiting && !appWindow.IsVisible)
+                _ = backend.TrimIdleMemoryAsync();
+        };
 
         // Navigate to search page initially
         NavigateTo("search");
@@ -200,6 +210,7 @@ public sealed partial class MainWindow : Window
                 // Close button hides window to tray instead of quitting
                 args.Cancel = true;
                 appWindow.Hide();
+                trayIdleTrimTimer.Start();
                 return;
             }
             if (QuitRequested is not null)
@@ -212,6 +223,7 @@ public sealed partial class MainWindow : Window
 
     public void Quit()
     {
+        trayIdleTrimTimer.Stop();
         statusPollTimer.Stop();
         SaveWindowPlacement();
         isExiting = true;
@@ -220,6 +232,7 @@ public sealed partial class MainWindow : Window
 
     public void ShowAndActivate()
     {
+        trayIdleTrimTimer.Stop();
         appWindow.Show();
         Activate();
     }

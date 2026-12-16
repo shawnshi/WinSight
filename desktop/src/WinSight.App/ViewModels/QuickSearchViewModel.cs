@@ -45,8 +45,26 @@ public sealed class QuickSearchViewModel : ObservableObject
     private readonly TimeSpan searchDebounce;
     private readonly Stack<(string Query, string? Kind)> navBackStack = new();
 
-    /// <summary>Quiet period after the last keystroke before a search starts; keeps fast typing from issuing one query per character.</summary>
-    public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(150);
+    private bool userNavigatedSinceQuery;
+    private PendingSemanticSnapshot? pendingSemanticResult;
+    private IReadOnlyDictionary<string, int>? facetCounts;
+    private IReadOnlyList<string>? cachedTopLevelFolders;
+    private Task? topLevelFoldersTask;
+
+    private sealed record PendingSemanticSnapshot(
+        IReadOnlyList<SearchHit> Hits,
+        string? Notice,
+        string RawQuery,
+        string? Kind,
+        double FirstMs,
+        double FullMs,
+        bool SemanticAvailable);
+
+    /// <summary>Quiet period after the last keystroke before lexical search starts; keeps fast typing responsive with minimal churn.</summary>
+    public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(35);
+
+    /// <summary>Extra quiet window after lexical hits render before firing the ONNX semantic pass.</summary>
+    public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.FromMilliseconds(110);
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
     private ObservableCollection<SearchHitGroup> hitGroups = [];
@@ -148,6 +166,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             selectedKind = prevKind;
             OnPropertyChanged(nameof(Query));
             OnPropertyChanged(nameof(SelectedKind));
+            OnPropertyChanged(nameof(EffectiveSelectedKind));
             OnPropertyChanged(nameof(CanGoBack));
             if (changed) TriggerSearch();
             return;
@@ -156,6 +175,68 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             SelectedKind = null;
         }
+    }
+
+    public IReadOnlyList<string> TopLevelFolders => cachedTopLevelFolders ?? [];
+
+    public Task EnsureTopLevelFoldersLoadedAsync()
+    {
+        if (cachedTopLevelFolders is not null) return Task.CompletedTask;
+        return topLevelFoldersTask ??= LoadTopLevelFoldersCoreAsync();
+    }
+
+    private async Task LoadTopLevelFoldersCoreAsync()
+    {
+        try
+        {
+            var settings = await backend.LoadSettingsAsync();
+            var roots = settings.Folders ?? [];
+            var names = await Task.Run(() =>
+            {
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var root in roots)
+                {
+                    if (string.IsNullOrWhiteSpace(root) || !System.IO.Directory.Exists(root)) continue;
+                    try
+                    {
+                        foreach (var sub in System.IO.Directory.GetDirectories(root))
+                        {
+                            var name = System.IO.Path.GetFileName(sub.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
+                            if (string.IsNullOrWhiteSpace(name) || name.StartsWith('.') || name.StartsWith('$')) continue;
+                            set.Add(name);
+                        }
+                    }
+                    catch { }
+                }
+                return set.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).Take(40).ToArray();
+            });
+            cachedTopLevelFolders = names;
+        }
+        catch
+        {
+            cachedTopLevelFolders = [];
+        }
+    }
+
+    public void ScopeIntoFolder(SearchItemViewModel? folderItem)
+    {
+        if (folderItem is null || !folderItem.IsFolder) return;
+        if (navBackStack.Count < 16)
+            navBackStack.Push((query, selectedKind));
+
+        if (string.Equals(selectedKind, "folder", StringComparison.OrdinalIgnoreCase))
+        {
+            selectedKind = null;
+            OnPropertyChanged(nameof(SelectedKind));
+            OnPropertyChanged(nameof(EffectiveSelectedKind));
+        }
+
+        OnPropertyChanged(nameof(CanGoBack));
+        var scoped = QueryTokenHelper.BuildFolderScopeQuery(query, folderItem.Path);
+        if (!string.Equals(scoped, query, StringComparison.Ordinal))
+            Query = scoped;
+        else
+            TriggerSearch();
     }
 
     public SearchMode SelectedMode
@@ -224,9 +305,46 @@ public sealed class QuickSearchViewModel : ObservableObject
     public bool IsNoResults => viewState == SearchViewState.NoResults;
     public bool IsError => viewState == SearchViewState.Error;
 
+    public bool HasPendingSemanticRefinement => pendingSemanticResult is not null;
+
+    public string PendingSemanticText => pendingSemanticResult is not null ? "语义排序已就绪 · 按 Tab 应用" : string.Empty;
+
+    public IReadOnlyDictionary<string, int>? FacetCounts
+    {
+        get => facetCounts;
+        private set => SetProperty(ref facetCounts, value);
+    }
+
+    public void MarkUserNavigated() => userNavigatedSinceQuery = true;
+
+    public void ApplyPendingSemanticRefinement()
+    {
+        if (pendingSemanticResult is not { } pending) return;
+        pendingSemanticResult = null;
+        OnPropertyChanged(nameof(HasPendingSemanticRefinement));
+        OnPropertyChanged(nameof(PendingSemanticText));
+
+        ApplyHits(pending.Hits, preserveSelection: true, pending.RawQuery, pending.Kind);
+        SetNotice(pending.Notice);
+        StatusText = pending.Hits.Count == 0
+            ? UiText.NoResult
+            : UiText.Completed(pending.Hits.Count, FileCount(pending.Hits), pending.FirstMs, pending.FullMs,
+                keywordOnly: !pending.SemanticAvailable && pending.Hits.All(h => h.MatchType == "keyword"));
+        ViewState = Hits.Count == 0 ? SearchViewState.NoResults : SearchViewState.Results;
+    }
+
+    private void ClearPendingSemanticRefinement()
+    {
+        if (pendingSemanticResult is null) return;
+        pendingSemanticResult = null;
+        OnPropertyChanged(nameof(HasPendingSemanticRefinement));
+        OnPropertyChanged(nameof(PendingSemanticText));
+    }
+
     public bool MoveSelection(int delta)
     {
         if (Hits.Count == 0) return false;
+        userNavigatedSinceQuery = true;
         int current = SelectedIndex;
         int next = current < 0 ? (delta >= 0 ? 0 : Hits.Count - 1) : Math.Clamp(current + delta, 0, Hits.Count - 1);
         SelectedIndex = next;
@@ -257,6 +375,8 @@ public sealed class QuickSearchViewModel : ObservableObject
         activeCts = new CancellationTokenSource();
         var ct = activeCts.Token;
 
+        userNavigatedSinceQuery = false;
+        ClearPendingSemanticRefinement();
         long currentSeq = Interlocked.Increment(ref querySequence);
         _ = ExecuteSearchAsync(query, selectedKind, currentSeq, ct);
     }
@@ -278,6 +398,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             selectedIndex = -1;
             Hits.Clear();
             ReplaceHitGroups([]);
+            FacetCounts = null;
             OnPropertyChanged(nameof(SelectedIndex));
             OnPropertyChanged(nameof(SelectedItem));
             IsLoading = false;
@@ -325,19 +446,25 @@ public sealed class QuickSearchViewModel : ObservableObject
                 else
                 {
                     if (fast is not null) firstMs = fast.Elapsed.TotalMilliseconds;
-                    // Never leave the previous query's rows on screen while a different query is still being resolved.
-                    if (Hits.Count > 0) ApplyHits(Array.Empty<SearchHit>(), preserveSelection: false, q, kind);
-                    ViewState = SearchViewState.Searching;
-                    StatusText = selectedMode == SearchMode.Keyword ? UiText.Searching : UiText.KeywordPhase(0);
+                    if (selectedMode == SearchMode.Keyword)
+                    {
+                        if (Hits.Count > 0) ApplyHits(Array.Empty<SearchHit>(), preserveSelection: false, q, kind);
+                        ViewState = SearchViewState.NoResults;
+                        StatusText = UiText.NoResult;
+                        return;
+                    }
+                    // In Hybrid mode, keep previous results on screen during semantic lookup instead of flashing blank.
+                    StatusText = UiText.KeywordPhase(0);
                 }
 
                 if (selectedMode == SearchMode.Keyword)
                 {
-                    if (fast is { Hits.Count: 0 } or null)
-                        StatusText = UiText.NoResult;
                     ViewState = Hits.Count == 0 ? SearchViewState.NoResults : SearchViewState.Results;
                     return;
                 }
+
+                if (keywordShown && searchDebounce > TimeSpan.Zero)
+                    await Task.Delay(SemanticRefinementDelay, ct);
             }
 
             // Phase 2: hybrid or pure semantic ranking replaces the provisional list.
@@ -355,6 +482,24 @@ public sealed class QuickSearchViewModel : ObservableObject
                 return;
             }
             if (IsStale(seq, ct)) return;
+
+            if (keywordShown && userNavigatedSinceQuery && SelectedIndex > 0)
+            {
+                var existingByKey = new Dictionary<string, SearchItemViewModel>(Hits.Count, StringComparer.Ordinal);
+                foreach (var item in Hits) existingByKey.TryAdd(RowIdentityKey(item), item);
+                var (candidateRows, _) = BuildRowsAndGroups(full.Hits, existingByKey, q, kind);
+                var candidateKeys = candidateRows.Select(RowKey).ToArray();
+                if (!candidateKeys.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
+                {
+                    pendingSemanticResult = new PendingSemanticSnapshot(
+                        full.Hits, full.Notice, q, kind, firstMs, full.Elapsed.TotalMilliseconds, full.SemanticAvailable);
+                    OnPropertyChanged(nameof(HasPendingSemanticRefinement));
+                    OnPropertyChanged(nameof(PendingSemanticText));
+                    StatusText = UiText.Completed(Hits.Count, FileCount(fast!.Hits), firstMs, full.Elapsed.TotalMilliseconds,
+                        keywordOnly: !full.SemanticAvailable);
+                    return;
+                }
+            }
 
             ApplyHits(full.Hits, preserveSelection: keywordShown, q, kind);
             SetNotice(full.Notice);
@@ -621,6 +766,27 @@ public sealed class QuickSearchViewModel : ObservableObject
             existingByKey.TryAdd(RowIdentityKey(item), item);
 
         var (rows, groups) = BuildRowsAndGroups(hits, existingByKey, rawQuery, effectiveKind);
+        if (string.IsNullOrEmpty(effectiveKind))
+        {
+            if (rows.Count == 0)
+            {
+                FacetCounts = null;
+            }
+            else
+            {
+                var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int primaryTotal = 0;
+                foreach (var r in rows)
+                {
+                    if (r.IsSecondary) continue;
+                    primaryTotal++;
+                    var key = BucketFor(r).Key;
+                    counts[key] = counts.GetValueOrDefault(key) + 1;
+                }
+                counts["all"] = primaryTotal;
+                FacetCounts = counts;
+            }
+        }
         var incoming = rows.Select(RowKey).ToArray();
         if (incoming.Length == Hits.Count && incoming.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
         {
@@ -780,6 +946,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             NoticeText = result.Message;
             StatusText = result.Message;
         }
+        backend.RecordHitInteraction(item.Path, query, 1.0);
         return true;
     }
 
@@ -800,6 +967,8 @@ public sealed class QuickSearchViewModel : ObservableObject
         }
 
         var result = await FileActionService.ExecutePlanAsync(plan);
+        if (result.Success)
+            backend.RecordHitInteraction(item.Path, query, 0.6);
         return result.Success;
     }
 
@@ -824,6 +993,8 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             StatusText = result.Message;
         }
+        if (result.Success)
+            backend.RecordHitInteraction(item.Path, query, 0.5);
         return result.Success;
     }
 

@@ -586,6 +586,68 @@ internal sealed partial class Suite
             Check(stored!.Segments.Count == 2 && stored.Segments.All(s => s.Vector is null),
                 "Expected both text segments retained with null vectors for backfill.");
         });
+        await Test("STAGED-CONTEXTUAL-PROMPT-AND-INCREMENTAL-VECTOR-REUSE", async () =>
+        {
+            // 1. Contextual Retrieval prompt builder invariants
+            var anchor = new SourceAnchor(
+                new SourceLocation("sheet", Sheet: "预算表", Range: "A1:C10"),
+                "table",
+                [new SearchField("project", "HIS-01"), new SearchField("amount", "999")]);
+            var ctxPrompt = FilePolicy.FormatContextualEmbeddingPrompt(
+                "采购明细",
+                "第一行HIS系统采购明细预算统计",
+                "cells",
+                @"D:\工作\2026招标\医院信息科\采购明细.xlsx",
+                anchor);
+            Check(ctxPrompt.StartsWith("title: 采购明细 | text: [2026招标/医院信息科 | Sheet: 预算表 | project=HIS-01] ", StringComparison.Ordinal),
+                $"Expected structured context prefix inside prompt, got: {ctxPrompt}");
+            Check(!ctxPrompt.Contains("amount=999", StringComparison.Ordinal),
+                $"Expected numeric-only amount omitted from structural context tag, got: {ctxPrompt}");
+
+            var plainPrompt = FilePolicy.FormatContextualEmbeddingPrompt(
+                "notes",
+                "plain document body",
+                "chunk",
+                Path.Combine(Folder("documents"), "notes.md"));
+            Check(plainPrompt == "title: notes | text: plain document body",
+                $"Plain fixture folder path should emit clean base prompt without context noise, got: {plainPrompt}");
+
+            // 2. Incremental unchanged-chunk vector reuse across file edit (Force=false vs Force=true)
+            var dir = Folder("stage-d-reuse");
+            var path = Put(dir, "spec.txt", "initial multi-chunk content");
+            var phase = 0;
+            var extractor = new StubExtractor((p, _) => phase switch
+            {
+                0 => new([
+                    new("chunk", "text", 1, 1, "Paragraph alpha architecture overview for hospital."),
+                    new("chunk", "text", 2, 2, "Paragraph beta initial draft details."),
+                    new("chunk", "text", 3, 3, "Paragraph gamma deployment checklist and SLA.")
+                ], "done"),
+                _ => new([
+                    new("chunk", "text", 1, 1, "Paragraph alpha architecture overview for hospital."),
+                    new("chunk", "text", 2, 2, "Paragraph beta updated revision details."),
+                    new("chunk", "text", 3, 3, "Paragraph gamma deployment checklist and SLA.")
+                ], "done")
+            });
+            var repo = new FakeRepository();
+            var model = new FakeEmbedding();
+            var index = new IndexingService(repo, extractor, model);
+
+            await index.IndexAsync(new([dir]));
+            Check(model.Inputs.Count == 3, $"Initial index must embed all 3 chunks, got {model.Inputs.Count}.");
+
+            phase = 1;
+            File.WriteAllText(path, "initial multi-chunk content with slightly larger length to trigger mtime/size change");
+            await index.IndexAsync(new([dir]));
+            Check(model.Inputs.Count == 4, $"Incremental update should reuse 2 unchanged chunks and embed only 1 changed chunk (total=4), got {model.Inputs.Count}.");
+            Check(model.Inputs[3].Value.Contains("Paragraph beta updated revision details.", StringComparison.Ordinal),
+                $"Expected only changed chunk 2 to be embedded, got: {model.Inputs[3].Value}");
+            Check(repo.Files[path].State == "done" && repo.Files[path].Segments.Count == 3 && repo.Files[path].Segments.All(s => s.Vector is not null),
+                "File after partial chunk reuse must remain done with all 3 valid vectors.");
+
+            await index.IndexAsync(new([dir], Force: true));
+            Check(model.Inputs.Count == 7, $"Force: true must bypass reuse and embed all 3 chunks (total=7), got {model.Inputs.Count}.");
+        });
         await RunInvariantRegressionCasesAsync();
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {

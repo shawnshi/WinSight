@@ -108,6 +108,9 @@
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="↑ / ↓"/></Border>
                                     <TextBlock Grid.Row="0" Grid.Column="1" Text="不断流切换选中项" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
@@ -115,18 +118,36 @@
                                     <TextBlock Grid.Row="1" Grid.Column="1" Text="打开并定位" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
                                     <Border Grid.Row="2" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Space"/></Border>
                                     <TextBlock Grid.Row="2" Grid.Column="1" Text="交互大图与 OCR 预览" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
-                                    <Border Grid.Row="3" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Ctrl + C"/></Border>
-                                    <TextBlock Grid.Row="3" Grid.Column="1" Text="复制完整路径（Shift 加选摘要）" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
-                                    <Border Grid.Row="4" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="← / →"/></Border>
-                                    <TextBlock Grid.Row="4" Grid.Column="1" Text="收起或展开同文件多命中" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
-                                    <Border Grid.Row="5" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Ctrl + K"/></Border>
-                                    <TextBlock Grid.Row="5" Grid.Column="1" Text="聚焦并全选搜索框" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="3" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Alt + K"/></Border>
+                                    <TextBlock Grid.Row="3" Grid.Column="1" Text="上下文动作面板" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="4" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Tab"/></Border>
+                                    <TextBlock Grid.Row="4" Grid.Column="1" Text="补全语法 / 限定目录 / 语义重排" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="5" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Ctrl + C"/></Border>
+                                    <TextBlock Grid.Row="5" Grid.Column="1" Text="复制完整路径（Shift 加选摘要）" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="6" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Ctrl + Shift + Y"/></Border>
+                                    <TextBlock Grid.Row="6" Grid.Column="1" Text="复制带出处引用" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="7" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="← / →"/></Border>
+                                    <TextBlock Grid.Row="7" Grid.Column="1" Text="收起或展开同文件多命中" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
+                                    <Border Grid.Row="8" Grid.Column="0" Style="{StaticResource WsKeyCapBorder}"><TextBlock Style="{StaticResource WsKeyCapText}" Text="Ctrl + K"/></Border>
+                                    <TextBlock Grid.Row="8" Grid.Column="1" Text="聚焦并全选搜索框" Style="{ThemeResource CaptionTextBlockStyle}" VerticalAlignment="Center"/>
                                 </Grid>
                             </StackPanel>
                         </Flyout>
                     </Button.Flyout>
                 </Button>
             </Grid>
+
+            <!-- Active Query Operator Token Chips & Inline Autocomplete Suggestions -->
+            <StackPanel x:Name="SearchTokenAndSuggestBar" Visibility="Collapsed" Spacing="4">
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                              HorizontalScrollMode="Auto" VerticalScrollMode="Disabled">
+                    <StackPanel x:Name="SearchActiveTokenPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed"/>
+                </ScrollViewer>
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                              HorizontalScrollMode="Auto" VerticalScrollMode="Disabled">
+                    <StackPanel x:Name="SearchSuggestPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed"/>
+                </ScrollViewer>
+            </StackPanel>
 
             <!-- Category Pills + Live Metrics + Mode Selector -->
             <Grid ColumnSpacing="8">
@@ -203,7 +224,7 @@
         <SplitView x:Name="PreviewHost" Grid.Row="2" PanePlacement="Right"
                    DisplayMode="Inline" IsPaneOpen="False"
                    PaneClosed="OnPreviewPaneClosed" SizeChanged="OnPreviewHostSizeChanged">
-            <SplitView.Pane><views:SourcePreviewPane x:Name="SourcePreview" CloseRequested="OnPreviewCloseRequested"/></SplitView.Pane>
+            <SplitView.Pane><views:SourcePreviewPane x:Name="SourcePreview" CloseRequested="OnPreviewCloseRequested" ZenModeToggled="OnPreviewZenModeToggled"/></SplitView.Pane>
             <Grid>
                 <ProgressBar IsIndeterminate="True" VerticalAlignment="Top" Canvas.ZIndex="10"
                              Visibility="{x:Bind VisibleIf(ViewModel.IsLoading), Mode=OneWay}"
@@ -293,9 +314,8 @@
                 <Border Visibility="{x:Bind GetResultsVisibility(ViewModel.Hits.Count, ViewModel.IsSearching), Mode=OneWay}"
                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1" CornerRadius="10" Translation="0,0,12"
+                        BorderThickness="1" CornerRadius="8"
                         x:Name="ResultsCard" SizeChanged="OnResultsCardSizeChanged">
-                    <Border.Shadow><ThemeShadow/></Border.Shadow>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition x:Name="ListColumn" Width="3.8*" MinWidth="260"/>
@@ -303,10 +323,25 @@
                             <ColumnDefinition x:Name="StageColumn" Width="6.2*"/>
                         </Grid.ColumnDefinitions>
 
-                        <!-- Left Column: Native Grouped Master List -->
-                        <ListView x:Name="ResultsListView"
-                                  Grid.Column="0"
-                                  Padding="6"
+                        <!-- Left Column: Native Grouped Master List + Pending Semantic Pill -->
+                        <Grid Grid.Column="0">
+                            <Button x:Name="SearchPendingRefinementPill"
+                                    Canvas.ZIndex="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0"
+                                    Visibility="{x:Bind VisibleIf(ViewModel.HasPendingSemanticRefinement), Mode=OneWay}"
+                                    Click="OnApplyPendingRefinementClick"
+                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                    Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
+                                    CornerRadius="14" Padding="12,4" BorderThickness="0"
+                                    ToolTipService.ToolTip="语义重排已就绪，点击或按 Tab 更新排序">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE8AB;" FontSize="11"/>
+                                    <TextBlock Text="{x:Bind ViewModel.PendingSemanticText, Mode=OneWay}" FontSize="11" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Button>
+
+                            <ListView x:Name="ResultsListView"
+                                      Padding="6"
                                   CanDragItems="True"
                                   DragItemsStarting="OnResultsDragItemsStarting"
                                   ItemsSource="{Binding Source={StaticResource SearchResultsCvs}}"
@@ -560,6 +595,7 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        </Grid>
 
                         <!-- Draggable divider with tactile hover opacity -->
                         <views:SplitterHandle x:Name="ListSplitter" Grid.Column="1"
@@ -661,11 +697,49 @@
                                             Visibility="{x:Bind ViewModel.SelectedItem.IsImageVisibility, Mode=OneWay, FallbackValue=Collapsed}"
                                             Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
                                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                            BorderThickness="1" CornerRadius="10"
-                                            MinHeight="240" MaxHeight="540" Padding="8">
+                                            BorderThickness="1" CornerRadius="8"
+                                            MinHeight="240" MaxHeight="560" Padding="8">
                                         <Image x:Name="HeroPreviewImage" Stretch="Uniform"
-                                               MinHeight="220" MaxHeight="500"
+                                               MinHeight="220" MaxHeight="520"
                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+
+                                    <!-- Spreadsheet / Excel Mini-Table Card -->
+                                    <Border x:Name="HeroSpreadsheetCard"
+                                            Visibility="Collapsed"
+                                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                            BorderThickness="1" CornerRadius="8" Padding="14,12">
+                                        <Grid RowSpacing="10">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="*"/>
+                                            </Grid.RowDefinitions>
+                                            <Grid Grid.Row="0" ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock x:Name="HeroSheetTitle" Grid.Column="0"
+                                                           Style="{ThemeResource CaptionTextBlockStyle}"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                <Button Grid.Column="1" Content="复制表格 (TSV)" Click="OnCopyHeroTsvClick"
+                                                        CornerRadius="6" Padding="10,4" FontSize="12"/>
+                                                <Button Grid.Column="2" Content="Markdown" Click="OnCopyHeroMarkdownClick"
+                                                        CornerRadius="6" Padding="10,4" FontSize="12"/>
+                                            </Grid>
+                                            <Border Grid.Row="1"
+                                                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                                    BorderThickness="1" CornerRadius="6">
+                                                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                                                              HorizontalScrollMode="Auto" VerticalScrollMode="Disabled">
+                                                    <Grid x:Name="HeroSpreadsheetGrid"/>
+                                                </ScrollViewer>
+                                            </Border>
+                                        </Grid>
                                     </Border>
 
                                     <!-- Document / PDF / Office Canvas -->
@@ -673,8 +747,8 @@
                                             Visibility="{x:Bind ViewModel.SelectedItem.IsDocumentVisibility, Mode=OneWay, FallbackValue=Visible}"
                                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                            BorderThickness="1" CornerRadius="10"
-                                            MinHeight="200" MaxHeight="440" Padding="18,14">
+                                            BorderThickness="1" CornerRadius="8"
+                                            MinHeight="200" Padding="18,14">
                                         <Grid RowSpacing="10">
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="Auto"/>
@@ -682,11 +756,13 @@
                                                 <RowDefinition Height="*"/>
                                             </Grid.RowDefinitions>
 
-                                            <!-- Clean Stepper + Fit Mode Controls (only shown when multipage / raster available) -->
+                                            <!-- Clean Stepper + View Mode + Fit Controls -->
                                             <Grid Grid.Row="0" ColumnSpacing="8">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel x:Name="HeroPageStepper" Grid.Column="0" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" VerticalAlignment="Center">
@@ -699,7 +775,22 @@
                                                         <FontIcon Glyph="&#xE76C;" FontSize="11"/>
                                                     </Button>
                                                 </StackPanel>
-                                                <Button x:Name="HeroFitModeBtn" Grid.Column="2" Click="OnHeroFitModeToggleClick"
+                                                <StackPanel x:Name="HeroHitStepper" Grid.Column="1" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" VerticalAlignment="Center">
+                                                    <Button x:Name="HeroPrevHitBtn" Click="OnHeroPrevHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件上一处命中">
+                                                        <FontIcon Glyph="&#xE70E;" FontSize="10"/>
+                                                    </Button>
+                                                    <TextBlock x:Name="HeroHitText" Text="命中 1 / 1" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
+                                                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                                               VerticalAlignment="Center" Typography.NumeralAlignment="Tabular" Margin="4,0"/>
+                                                    <Button x:Name="HeroNextHitBtn" Click="OnHeroNextHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件下一处命中">
+                                                        <FontIcon Glyph="&#xE70D;" FontSize="10"/>
+                                                    </Button>
+                                                </StackPanel>
+                                                <StackPanel x:Name="HeroViewModePanel" Grid.Column="3" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" VerticalAlignment="Center">
+                                                    <ToggleButton x:Name="HeroRasterModeBtn" Content="页图" Click="OnHeroRasterModeClick" Padding="8,2" MinHeight="24" CornerRadius="6" FontSize="11" IsChecked="True"/>
+                                                    <ToggleButton x:Name="HeroTextModeBtn" Content="文本" Click="OnHeroTextModeClick" Padding="8,2" MinHeight="24" CornerRadius="6" FontSize="11" IsChecked="False"/>
+                                                </StackPanel>
+                                                <Button x:Name="HeroFitModeBtn" Grid.Column="4" Click="OnHeroFitModeToggleClick"
                                                         Content="适宽" Padding="9,3" MinHeight="24" CornerRadius="6"
                                                         FontSize="11" Visibility="Collapsed" VerticalAlignment="Center"
                                                         ToolTipService.ToolTip="在适应整页与适应宽度间切换"
@@ -737,12 +828,13 @@
                                                 <TextBlock Grid.Row="2" Grid.Column="1" Text="{x:Bind ViewModel.SelectedItem.FileSizeDisplay, Mode=OneWay, FallbackValue=''}" Style="{ThemeResource BodyTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                             </Grid>
 
-                                            <ScrollViewer x:Name="DocumentExcerptScroll" Grid.Row="2" MaxHeight="320" VerticalScrollBarVisibility="Auto"
+                                            <ScrollViewer x:Name="DocumentExcerptScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto"
                                                           Visibility="{x:Bind ViewModel.SelectedItem.HasTextExcerptVisibility, Mode=OneWay, FallbackValue=Collapsed}">
                                                 <TextBlock x:Name="CanvasExcerptBlock"
                                                            Text="{x:Bind ViewModel.SelectedItem.CanvasExcerptText, Mode=OneWay, FallbackValue=''}"
                                                            TextWrapping="Wrap"
                                                            IsTextSelectionEnabled="True"
+                                                           FontSize="13.5" LineHeight="22"
                                                            Style="{ThemeResource BodyTextBlockStyle}"
                                                            Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
                                             </ScrollViewer>
@@ -842,18 +934,13 @@
                                             <TextBlock Text="页图 / OCR"/>
                                         </StackPanel>
                                     </Button>
-                                    <Button Grid.Column="4" CornerRadius="6" Padding="10,7"
-                                            ToolTipService.ToolTip="更多操作" AutomationProperties.Name="更多操作">
-                                        <FontIcon Glyph="&#xE712;" FontSize="14"/>
-                                        <Button.Flyout>
-                                            <MenuFlyout Placement="TopEdgeAlignedRight">
-                                                <MenuFlyoutItem Command="{StaticResource CopyPathCommand}" CommandParameter="{x:Bind ViewModel.SelectedItem, Mode=OneWay}"/>
-                                                <MenuFlyoutItem Command="{StaticResource CopyExcerptCommand}"
-                                                                CommandParameter="{x:Bind ViewModel.SelectedItem, Mode=OneWay}"
-                                                                Visibility="{x:Bind ViewModel.SelectedItem.PreviewActionVisibility, Mode=OneWay, FallbackValue=Visible}"/>
-                                                <MenuFlyoutItem Command="{StaticResource ShareCommand}" CommandParameter="{x:Bind ViewModel.SelectedItem, Mode=OneWay}"/>
-                                            </MenuFlyout>
-                                        </Button.Flyout>
+                                    <Button x:Name="StageActionsButton" Grid.Column="4" CornerRadius="6" Padding="10,7"
+                                            Click="OnStageActionsClick"
+                                            ToolTipService.ToolTip="动作面板 (Alt+K)" AutomationProperties.Name="动作面板">
+                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                            <FontIcon Glyph="&#xE712;" FontSize="13"/>
+                                            <TextBlock Text="动作"/>
+                                        </StackPanel>
                                     </Button>
                                 </Grid>
                             </Border>

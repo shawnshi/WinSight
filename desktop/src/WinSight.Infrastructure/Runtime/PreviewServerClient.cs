@@ -34,10 +34,13 @@ internal sealed class PreviewServerClient : IAsyncDisposable
     private readonly SemaphoreSlim lifecycleGate = new(1, 1);
     private readonly CancellationTokenSource disposeCts = new();
     private readonly object disposeLock = new();
+    private readonly TimeSpan idleTimeout;
+    private readonly Timer idleTimer;
     private WorkerSession? activeSession;
     private Task? disposeTask;
     private SafeFileHandle? jobHandle;
     private long nextId;
+    private long lastActivityTicks = Environment.TickCount64;
     private int disposed;
 
     internal PreviewServerClient(string hostExecutable, string workspaceRoot)
@@ -45,12 +48,17 @@ internal sealed class PreviewServerClient : IAsyncDisposable
     {
     }
 
-    internal PreviewServerClient(string hostExecutable, string workspaceRoot, TimeSpan startupTimeout, string[]? extraStartupArgs = null)
+    internal PreviewServerClient(string hostExecutable, string workspaceRoot, TimeSpan startupTimeout, string[]? extraStartupArgs = null, TimeSpan? idleTimeoutOverride = null)
     {
         hostPath = MediaTaskFiles.LocalPath(hostExecutable);
         workspacePath = MediaTaskFiles.LocalPath(workspaceRoot);
         this.startupTimeout = startupTimeout;
         this.extraStartupArgs = extraStartupArgs;
+        idleTimeout = idleTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : TimeSpan.FromSeconds(90);
+        var timerInterval = idleTimeout < TimeSpan.FromSeconds(30)
+            ? TimeSpan.FromMilliseconds(Math.Max(40, (long)idleTimeout.TotalMilliseconds / 2))
+            : TimeSpan.FromSeconds(30);
+        idleTimer = new Timer(OnIdleTimerTick, null, timerInterval, timerInterval);
     }
 
     internal async Task<NativePdfPageLease> RenderPdfPageAsync(NativePdfPageRequest request, CancellationToken token)
@@ -154,6 +162,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
 
     private async Task<string> InvokeAsync(string op, string requestPath, TimeSpan timeout, Action<Task> onRemoteStarted, CancellationToken token)
     {
+        Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64);
         var session = await EnsureStartedAsync(token).ConfigureAwait(false);
         var id = Interlocked.Increment(ref nextId);
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -214,8 +223,38 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         }
         finally
         {
+            Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64);
             if (!callerCancelledWhileInflight)
                 session.Pending.TryRemove(id, out _);
+        }
+    }
+
+    private void OnIdleTimerTick(object? state)
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        var current = Volatile.Read(ref activeSession);
+        if (current is null || current.IsClosing || !current.Pending.IsEmpty) return;
+        if (Environment.TickCount64 - Interlocked.Read(ref lastActivityTicks) < (long)idleTimeout.TotalMilliseconds) return;
+        _ = RetireIfIdleAsync();
+    }
+
+    internal async Task RetireIfIdleAsync()
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        var current = Volatile.Read(ref activeSession);
+        if (current is null || current.IsClosing || !current.Pending.IsEmpty) return;
+        if (!lifecycleGate.Wait(0)) return;
+        try
+        {
+            if (Volatile.Read(ref disposed) != 0) return;
+            current = Volatile.Read(ref activeSession);
+            if (current is null || current.IsClosing || !current.Pending.IsEmpty) return;
+            await TeardownSessionAsync(current, "Preview worker idle timeout.").ConfigureAwait(false);
+        }
+        catch { }
+        finally
+        {
+            lifecycleGate.Release();
         }
     }
 
@@ -497,6 +536,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         Volatile.Write(ref disposed, 1);
+        try { idleTimer.Dispose(); } catch { }
         try { disposeCts.Cancel(); } catch { }
         await lifecycleGate.WaitAsync().ConfigureAwait(false);
         try

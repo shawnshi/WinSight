@@ -77,11 +77,13 @@ internal static partial class SearchText
 
         if (original.Length <= 256)
         {
-            if (NormalizedShortCache.Count > 131_072) NormalizedShortCache.Clear();
+            if (NormalizedShortCache.Count >= 4_096) NormalizedShortCache.Clear();
             NormalizedShortCache[original] = result;
         }
         return result;
     }
+
+    internal static void ClearCaches() => NormalizedShortCache.Clear();
 
     private static unsafe string SimplifyChinese(string value)
     {

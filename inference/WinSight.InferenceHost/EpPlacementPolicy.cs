@@ -132,6 +132,21 @@ internal static class EpPlacementPolicy
         return p;
     }
 
+    internal static int SnapDynamicBatchSize(int count, int maxBatchSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
+        int cap = Math.Min(count, maxBatchSize);
+        return cap switch
+        {
+            >= 64 => 64,
+            >= 32 => 32,
+            >= 16 => 16,
+            >= 4 => 4,
+            _ => 1
+        };
+    }
+
     internal static bool ShouldEnableAutoNpuCoProcess(int totalJobs, int longJobs) =>
         longJobs >= 16 || totalJobs >= 96;
 
@@ -249,7 +264,7 @@ internal static class EpPlacementPolicy
                     int limit = Math.Min(shortAvail, maxBatch);
                     while (sameBucket < limit && shortMedJobs[shortHead + sameBucket].SeqBucket == seqBucket)
                         sameBucket++;
-                    int take = LargestPowerOfTwoAtMost(sameBucket, maxBatch);
+                    int take = SnapDynamicBatchSize(sameBucket, maxBatch);
                     for (int i = 0; i < take; i++)
                         jobIndices.Add(shortMedJobs[shortHead++].JobIndex);
                     return true;
@@ -264,7 +279,7 @@ internal static class EpPlacementPolicy
                     int limit = Math.Min(longAvail, maxBatch);
                     while (sameBucket < limit && longJobs[longHead + sameBucket].SeqBucket == seqBucket)
                         sameBucket++;
-                    int take = LargestPowerOfTwoAtMost(sameBucket, maxBatch);
+                    int take = SnapDynamicBatchSize(sameBucket, maxBatch);
                     for (int i = 0; i < take; i++)
                         jobIndices.Add(longJobs[longHead++].JobIndex);
                     return true;

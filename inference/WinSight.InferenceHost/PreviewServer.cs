@@ -199,6 +199,7 @@ internal static class PreviewServer
         var stdoutLock = new object();
         var inflight = new ConcurrentDictionary<long, Task>();
         long seq = 0;
+        long renderCount = 0;
 
         void Emit(object value)
         {
@@ -263,6 +264,12 @@ internal static class PreviewServer
                     };
                     var payload = JsonSerializer.Serialize(result, CamelJson);
                     Emit(new { id = hasId ? (object)idClone : null, ok = true, payload });
+                    if ((Interlocked.Increment(ref renderCount) & 7) == 0 || GC.GetTotalMemory(false) > 64L * 1024 * 1024)
+                    {
+                        GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                        if (OperatingSystem.IsWindows())
+                            JobObjectInterop.TryTrimWorkingSet();
+                    }
                 }
                 catch (Exception ex)
                 {

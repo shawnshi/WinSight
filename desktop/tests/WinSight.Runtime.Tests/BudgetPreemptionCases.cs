@@ -169,6 +169,72 @@ internal static class BudgetPreemptionCases
             return Task.CompletedTask;
         });
 
+        await test("P1-BUDGET-HARDWARE-TIERS scales idle concurrency for Standard and Workstation hardware", () =>
+        {
+            const ulong GiB = 1024UL * 1024 * 1024;
+            var stdSignals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(IsAcPower: true, IsBatterySaver: false, BatteryPercent: 100),
+                idleTime: () => TimeSpan.FromMinutes(10),
+                memoryStatus: () => new SystemMemoryInfo(AvailablePhysicalBytes: 8UL * GiB, CommitPercent: 40.0),
+                hardwareProfile: () => new SystemHardwareProfile(TotalPhysicalBytes: 16UL * GiB, LogicalProcessorCount: 8));
+            var stdBudgets = new ResourceBudgetController(stdSignals).ComputeBudgets();
+            var stdBackfill = stdBudgets.First(b => b.Class == "Backfill");
+            var stdComplex = stdBudgets.First(b => b.Class == "ComplexParse");
+            Require(stdBackfill.ExtractConcurrency == 3 && stdComplex.ExtractConcurrency == 2,
+                $"Expected Standard tier 3/2, got {stdBackfill.ExtractConcurrency}/{stdComplex.ExtractConcurrency}.");
+
+            var wsSignals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(IsAcPower: true, IsBatterySaver: false, BatteryPercent: 100),
+                idleTime: () => TimeSpan.FromMinutes(10),
+                memoryStatus: () => new SystemMemoryInfo(AvailablePhysicalBytes: 12UL * GiB, CommitPercent: 40.0),
+                hardwareProfile: () => new SystemHardwareProfile(TotalPhysicalBytes: 32UL * GiB, LogicalProcessorCount: 20));
+            var wsBudgets = new ResourceBudgetController(wsSignals).ComputeBudgets();
+            var wsBackfill = wsBudgets.First(b => b.Class == "Backfill");
+            var wsComplex = wsBudgets.First(b => b.Class == "ComplexParse");
+            Require(wsBackfill.ExtractConcurrency == 4 && wsComplex.ExtractConcurrency == 3,
+                $"Expected Workstation tier 4/3, got {wsBackfill.ExtractConcurrency}/{wsComplex.ExtractConcurrency}.");
+
+            return Task.CompletedTask;
+        });
+
+        await test("P1-BUDGET-NPU-QUIET enables active:npu-quiet on healthy AC and falls back to paused:idle under memory/commit limits", () =>
+        {
+            const ulong GiB = 1024UL * 1024 * 1024;
+            bool npuAvailable = true;
+            ulong availMem = 8UL * GiB;
+            double commitPct = 55.0;
+
+            var signals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(IsAcPower: true, IsBatterySaver: false, BatteryPercent: 100),
+                idleTime: () => TimeSpan.FromMinutes(1),
+                memoryStatus: () => new SystemMemoryInfo(AvailablePhysicalBytes: availMem, CommitPercent: commitPct),
+                hardwareProfile: () => new SystemHardwareProfile(TotalPhysicalBytes: 32UL * GiB, LogicalProcessorCount: 20),
+                npuQuietAvailable: () => npuAvailable);
+            var controller = new ResourceBudgetController(signals);
+
+            var healthy = controller.ComputeBudgets();
+            var backfillHealthy = healthy.First(b => b.Class == "Backfill");
+            var complexHealthy = healthy.First(b => b.Class == "ComplexParse");
+            Require(backfillHealthy.ExtractConcurrency == 1 && backfillHealthy.InferenceConcurrency == 1 && backfillHealthy.State == "active:npu-quiet",
+                $"Expected active:npu-quiet 1/1, got {backfillHealthy.ExtractConcurrency}/{backfillHealthy.InferenceConcurrency} {backfillHealthy.State}.");
+            Require(complexHealthy.State == "paused:idle", "ComplexParse must stay paused:idle during active user NPU quiet backfill.");
+
+            // Low available RAM (< 4 GiB) must fall back to paused:idle
+            availMem = 3UL * GiB;
+            var lowAvail = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(lowAvail.State == "paused:idle" && lowAvail.InferenceConcurrency == 0,
+                $"Expected paused:idle below 4 GiB, got {lowAvail.State}.");
+
+            // High commit (>= 75%) must fall back to paused:idle
+            availMem = 8UL * GiB;
+            commitPct = 76.0;
+            var highCommit = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(highCommit.State == "paused:idle" && highCommit.InferenceConcurrency == 0,
+                $"Expected paused:idle at commit >= 75%, got {highCommit.State}.");
+
+            return Task.CompletedTask;
+        });
+
         await test("S2-BATTERY-PRIORITIZE-RECENT-SMALL-FILES Prioritizes recent small files on battery", () =>
         {
             var now = DateTimeOffset.UtcNow;

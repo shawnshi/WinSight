@@ -114,6 +114,7 @@ private bool backgroundMediaDisposePending;
 private long backgroundMediaLastUsedTick64;
 private System.Threading.Timer? backgroundMediaIdleTimer;
 private readonly List<Task> backgroundMediaInFlightDisposals = [];
+private readonly SearchFrecencyStore frecencyStore;
 
 private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSettings settings)
     {
@@ -122,6 +123,7 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
         settingsStore = store;
         enableBackgroundIndexing = options.EnableBackgroundIndexing;
         readOnlyRepositories = options.ReadOnly;
+        frecencyStore = new SearchFrecencyStore(readOnlyRepositories ? null : SearchFrecencyStore.FileIn(dataDirectory));
         enableMcpSearchHost = options.EnableMcpSearchHost ?? (options.EnableBackgroundIndexing && !options.ReadOnly);
         embeddingFactory = options.EmbeddingFactory;
         isOnAcPower = options.IsOnAcPower ?? PowerSource.IsOnAcPower;
@@ -133,6 +135,7 @@ public static async Task<DesktopBackend> CreateAsync(DesktopOptions options, Can
     {
         MaintenanceJobStore.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
         SqliteIndexRepository.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
+        SearchFrecencyStore.OnWarning ??= (msg, ex) => AppLog.Warn(msg, ex);
         if (!Path.IsPathFullyQualified(options.DataDirectory)) throw new ArgumentException("Data directory must be absolute.");
         var store = new JsonSettingsStore(Path.Combine(options.DataDirectory, "settings.json"));
         var settings = await store.LoadAsync(cancellationToken);
@@ -306,6 +309,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         FastTextPreviewCache.Clear();
         FastRasterPreviewCache.Clear();
         VerifiedSourceFingerprints.Clear();
+        SearchText.ClearCaches();
         try { MemoryPressureReleased?.Invoke(); } catch { }
         foreach (var store in openStores)
         {
@@ -315,6 +319,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
                 catch (ObjectDisposedException) { }
             }
         }
+        try { await RetirePreviewServerIfIdleAsync().ConfigureAwait(false); } catch { }
         if (currentEmbeddings is InferenceHostClient hostClient)
         {
             try { await hostClient.TrimIdleSessionsAsync(cancellationToken).ConfigureAwait(false); } catch { }
@@ -325,6 +330,12 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
             AppLog.Warn("Background media worker disposal under memory pressure failed", error);
             backgroundError ??= error.GetType().Name + ": " + error.Message;
         }
+    }
+
+    public async Task TrimIdleMemoryAsync(CancellationToken cancellationToken = default)
+    {
+        if (stopping != 0 || disposed) return;
+        await ReleaseCachesForMemoryPressureAsync(cancellationToken).ConfigureAwait(false);
     }
 
 private async Task DisposeRepositoriesCoreAsync()
@@ -398,6 +409,15 @@ private async Task StartWatchingAsync()
             await codeRepository.ResetHangingTasksAsync(lifetimeStop.Token).ConfigureAwait(false);
 
             var mediaHostPath = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
+            var hostSignals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(isOnAcPower(), false, 100),
+                hardwareProfile: HostSignals.ProbeSystemHardwareProfile,
+                npuQuietAvailable: IsNpuQuietBackfillAvailable,
+                onError: error =>
+                {
+                    if (error is not ObjectDisposedException)
+                        backgroundError = error.GetType().Name + ": " + error.Message;
+                });
             background = new BackgroundIndexCoordinator(
                 settings,
                 async (request, token) =>
@@ -416,6 +436,7 @@ private async Task StartWatchingAsync()
                 isOnAcPower: isOnAcPower,
                 repository: repository,
                 indexPaths: IndexPathsBackgroundAsync,
+                hostSignals: hostSignals,
                 indexPathsWithTasks: IndexPathsBackgroundWithTasksAsync,
                 releaseCaches: ReleaseCachesForMemoryPressureAsync,
                 codeRepository: codeRepository,
@@ -429,6 +450,16 @@ private async Task StartWatchingAsync()
         finally
         {
             watchingLock.Release();
+        }
+    }
+
+    private bool IsNpuQuietBackfillAvailable()
+    {
+        if (stopping != 0 || disposed) return false;
+        if (settings.Accelerator is not ("auto" or "npu")) return false;
+        lock (embeddingsSync)
+        {
+            return embeddings is InferenceHostClient { SupportsNpuQuiet: true };
         }
     }
 

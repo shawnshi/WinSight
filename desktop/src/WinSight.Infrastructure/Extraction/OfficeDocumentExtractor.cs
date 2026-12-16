@@ -15,10 +15,13 @@ internal static partial class OfficeDocumentExtractor
 {
     internal const string Revision = "office-source-units-v2";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(1);
-    private const long MaxPackageBytes = 128L << 20;
-    private const long MaxXmlPartBytes = 64L << 20;
-    private const long MaxMediaExpandedBytes = 256L << 20;
-    private const long MaxPackageXmlNodes = 5_000_000;
+    private const long MaxPackageBytes = 512L << 20;
+    private const long MaxXmlPartBytes = 320L << 20;
+    private const long MaxMediaExpandedBytes = 512L << 20;
+    private const long MaxPackageXmlNodes = 30_000_000;
+    private const long ZipBombCheckBytes = 64L << 20;
+
+    private sealed class OfficeNodeLimitReachedException : Exception;
 
     internal static string Identity(DocumentExtractionOptions options) =>
         $"{Revision};comments={options.IncludeWordComments};headers={options.IncludeWordHeadersFooters}";
@@ -79,7 +82,10 @@ internal static partial class OfficeDocumentExtractor
         static bool IsMediaEntry(string fullName) =>
             fullName.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
             || fullName.StartsWith("xl/media/", StringComparison.OrdinalIgnoreCase)
-            || fullName.StartsWith("ppt/media/", StringComparison.OrdinalIgnoreCase);
+            || fullName.StartsWith("ppt/media/", StringComparison.OrdinalIgnoreCase)
+            || fullName.StartsWith("word/embeddings/", StringComparison.OrdinalIgnoreCase)
+            || fullName.StartsWith("xl/embeddings/", StringComparison.OrdinalIgnoreCase)
+            || fullName.StartsWith("ppt/embeddings/", StringComparison.OrdinalIgnoreCase);
 
         foreach (var entry in zip.Entries)
         {
@@ -87,19 +93,21 @@ internal static partial class OfficeDocumentExtractor
             if (entry.Length < 0) throw new InvalidDataException("Office package has negative entry length.");
             if (IsMediaEntry(entry.FullName))
             {
-                if (entry.Length > MaxXmlPartBytes && (entry.CompressedLength == 0 || entry.Length > entry.CompressedLength * 100L))
+                if (entry.Length > ZipBombCheckBytes && (entry.CompressedLength == 0 || entry.Length > entry.CompressedLength * 100L))
                     throw new InvalidDataException("Office package media entry exceeds safe decompression ratio.");
                 declaredMedia = checked(declaredMedia + entry.Length);
                 if (declaredMedia > MaxMediaExpandedBytes)
-                    throw new InvalidDataException("Office package media exceeds 256 MiB expanded.");
+                    throw new InvalidDataException("Office package media exceeds 512 MiB expanded.");
             }
             else
             {
+                if (entry.Length > ZipBombCheckBytes && (entry.CompressedLength == 0 || entry.Length > entry.CompressedLength * 250L))
+                    throw new InvalidDataException("Office XML part exceeds safe decompression ratio.");
                 declaredExpanded = checked(declaredExpanded + entry.Length);
             }
             if (declaredExpanded > MaxPackageBytes || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                 || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
-                throw new InvalidDataException("Office package has ambiguous entries or exceeds 128 MiB expanded.");
+                throw new InvalidDataException("Office package has ambiguous entries or exceeds 512 MiB expanded.");
             if (entry.FullName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Macro-bearing packages are not supported.");
 
@@ -129,8 +137,14 @@ internal static partial class OfficeDocumentExtractor
         bool ReadNext(XmlReader reader)
         {
             if (!reader.Read()) return false;
-            if (++nodes > MaxPackageXmlNodes || reader.Depth > 128)
+            if (reader.Depth > 128)
                 throw new InvalidDataException("Office XML node/depth limit exceeded.");
+            if (++nodes > MaxPackageXmlNodes)
+            {
+                if (output.Segments.Count > 0)
+                    throw new OfficeNodeLimitReachedException();
+                throw new InvalidDataException("Office XML node/depth limit exceeded.");
+            }
             if ((nodes & 1023) == 0) token.ThrowIfCancellationRequested();
             return true;
         }
@@ -296,13 +310,26 @@ internal static partial class OfficeDocumentExtractor
         if (hasMissingDanglingRel)
             output.Omit("Office package had missing or invalid optional parts; extracted directly from archive.");
 
-        int? sourceUnits = extension switch
+        int? sourceUnits = null;
+        bool nodeLimitReached = false;
+        try
         {
-            "docx" => ExtractDocx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, options, output),
-            "pptx" => ExtractPptx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, output),
-            "xlsx" => ExtractXlsx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, output),
-            _ => throw new ArgumentException("Unsupported Office package.", nameof(extension))
-        };
+            sourceUnits = extension switch
+            {
+                "docx" => ExtractDocx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, options, output),
+                "pptx" => ExtractPptx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, output),
+                "xlsx" => ExtractXlsx(entriesByPath, relsByOwner, IsPackageXmlPart, ParseXmlLenient, output),
+                _ => throw new ArgumentException("Unsupported Office package.", nameof(extension))
+            };
+        }
+        catch (OfficeNodeLimitReachedException)
+        {
+            nodeLimitReached = true;
+            output.Omit("Office XML node limit reached; remaining content was not indexed.");
+        }
+
+        if (nodeLimitReached)
+            return sourceUnits;
 
         // Guard any remaining unvisited XML parts and drain media/binary parts within strict budgets.
         var drainBuffer = ArrayPool<byte>.Shared.Rent(16384);
@@ -328,10 +355,37 @@ internal static partial class OfficeDocumentExtractor
 
                 if (IsPackageXmlPart(entry))
                 {
-                    ParseXmlWithGuard(entry, static (reader, readNext) =>
+                    if (entry.Length == 0) continue;
+                    if (entryName.StartsWith("xl/pivotCache/", StringComparison.OrdinalIgnoreCase))
                     {
-                        while (readNext(reader)) { }
-                    });
+                        using var boundedPivot = new BoundedReadStream(entry.Open(), MaxXmlPartBytes, packageBudget);
+                        bool checkedHeader = false;
+                        int read;
+                        while ((read = boundedPivot.Read(drainBuffer, 0, drainBuffer.Length)) > 0)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (!checkedHeader)
+                            {
+                                checkedHeader = true;
+                                var headText = Encoding.ASCII.GetString(drainBuffer, 0, Math.Min(read, 4096));
+                                if (headText.Contains("<!DOCTYPE", StringComparison.OrdinalIgnoreCase))
+                                    throw new XmlException("DTD is prohibited in Office XML.");
+                            }
+                        }
+                        continue;
+                    }
+                    try
+                    {
+                        ParseXmlWithGuard(entry, static (reader, readNext) =>
+                        {
+                            while (readNext(reader)) { }
+                        });
+                    }
+                    catch (OfficeNodeLimitReachedException)
+                    {
+                        output.Omit("Office XML node limit reached; remaining auxiliary parts were skipped.");
+                        break;
+                    }
                 }
                 else
                 {
@@ -1412,8 +1466,12 @@ internal static partial class OfficeDocumentExtractor
                             {
                                 if (reader.IsEmptyElement)
                                 {
+                                    if (sstList.Count >= 1_000_000)
+                                    {
+                                        output.Omit("XLSX shared string table exceeded 1,000,000 entries; later shared strings were omitted.");
+                                        break;
+                                    }
                                     sstList.Add(string.Empty);
-                                    if (sstList.Count > 200000) throw new InvalidDataException("XLSX shared string count exceeds limit.");
                                 }
                                 else
                                 {
@@ -1428,8 +1486,13 @@ internal static partial class OfficeDocumentExtractor
                         }
                         else if (reader.NodeType == XmlNodeType.EndElement && siDepth >= 0 && reader.Depth == siDepth && reader.LocalName == "si")
                         {
+                            if (sstList.Count >= 1_000_000)
+                            {
+                                output.Omit("XLSX shared string table exceeded 1,000,000 entries; later shared strings were omitted.");
+                                siDepth = -1;
+                                break;
+                            }
                             sstList.Add(siText.ToString());
-                            if (sstList.Count > 200000) throw new InvalidDataException("XLSX shared string count exceeds limit.");
                             siDepth = -1;
                         }
                     }
@@ -1644,6 +1707,7 @@ internal static partial class OfficeDocumentExtractor
             int inferredRow = 0;
             int rowDepth = -1;
             int currentRowIndex = 0;
+            int currentDeclaredRowIndex = 0;
             bool currentRowHidden = false;
             int currentCol = 0;
             HashSet<int> seenCols = [];
@@ -1661,7 +1725,8 @@ internal static partial class OfficeDocumentExtractor
                 int col;
                 if (cellRef is not null)
                 {
-                    if (!TryParseCellRef(cellRef.AsSpan(), currentRowIndex, out col))
+                    if (!TryParseCellRef(cellRef.AsSpan(), currentRowIndex, out col)
+                        && (currentDeclaredRowIndex == currentRowIndex || !TryParseCellRef(cellRef.AsSpan(), currentDeclaredRowIndex, out col)))
                         throw new InvalidDataException("XLSX cell reference disagrees with its row.");
                     currentCol = col;
                 }
@@ -1705,10 +1770,15 @@ internal static partial class OfficeDocumentExtractor
                     if (rowDepth < 0 && local == "row")
                     {
                         var rAttr = reader.GetAttribute("r");
-                        int rowIndex = rAttr is not null
+                        int declaredRowIndex = rAttr is not null
                             ? checked((int)uint.Parse(rAttr, NumberStyles.None, CultureInfo.InvariantCulture))
                             : checked(inferredRow + 1);
-                        if (rowIndex <= inferredRow) throw new InvalidDataException("XLSX rows must have unique increasing indices.");
+                        int rowIndex = declaredRowIndex;
+                        if (rowIndex <= inferredRow)
+                        {
+                            output.Omit("Worksheet contained duplicate or out-of-order row indices; sequential fallback indices were used.");
+                            rowIndex = checked(inferredRow + 1);
+                        }
                         inferredRow = rowIndex;
                         if (rowIndex is < 1 or > 1048576) throw new InvalidDataException("Invalid XLSX row index.");
 
@@ -1722,6 +1792,7 @@ internal static partial class OfficeDocumentExtractor
                         {
                             rowDepth = reader.Depth;
                             currentRowIndex = rowIndex;
+                            currentDeclaredRowIndex = declaredRowIndex;
                             currentRowHidden = hidden;
                             currentCol = 0;
                             seenCols.Clear();

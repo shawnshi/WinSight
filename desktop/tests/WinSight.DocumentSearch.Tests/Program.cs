@@ -272,7 +272,7 @@ await using(var sql=new SqliteConnection($"Data Source={repository.DatabasePath}
     await sql.OpenAsync();
     using var command=sql.CreateCommand();command.CommandText="PRAGMA user_version";
     Check("No schema migration",Convert.ToInt64(await command.ExecuteScalarAsync())==6);
-    command.CommandText="SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$path",word);var originalAnchors=(string)(await command.ExecuteScalarAsync())!;
+    command.CommandText="SELECT anchors_json FROM file_anchors WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$path",word);var originalAnchors=(await command.ExecuteScalarAsync())!;
     command.CommandText="UPDATE file_anchors SET anchors_json=$aj WHERE file_id=(SELECT id FROM files WHERE path=$path)";command.Parameters.AddWithValue("$aj","[]");await command.ExecuteNonQueryAsync();
     try{await repository.GetFileAsync(word);Check("Malformed out-of-line anchor metadata is not empty",false);}catch(InvalidDataException){Check("Malformed out-of-line anchor metadata is not empty",true);}
     command.Parameters["$aj"].Value=originalAnchors;await command.ExecuteNonQueryAsync();
@@ -477,6 +477,76 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
         && coalesced.Segments.Any(s => (s.LocationEnd ?? s.Location) >= 12 && s.Excerpt!.Contains("第甲条") && s.Excerpt!.Contains("第丑条"))
         && coalesced.Segments.Any(s => s.Location == 14 && s.Source?.Fields?.Any(f => f.Name == "amount" && f.Value == "54321.00") == true)
         && coalesced.Segments.Any(s => s.Location == 15 && s.Source?.Fields?.Any(f => f.Name == "amount" && f.Value == "67890.00") == true));
+}
+{
+    // 1. DOCX with 0-byte customXml/item1.xml extracts cleanly.
+    var zeroCustomXmlDocx = Package("zero-customxml.docx", new()
+    {
+        ["[Content_Types].xml"] = Types(("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")),
+        ["_rels/.rels"] = RootRels("word/document.xml"),
+        ["word/document.xml"] = $"<w:document xmlns:w=\"{wordNs}\"><w:body>{Wp("零字节自定义XML容错验证")}</w:body></w:document>",
+        ["customXml/item1.xml"] = ""
+    });
+    var zeroCustomXmlResult = await extractor.ExtractAsync(zeroCustomXmlDocx, false);
+    Check("DOCX with 0-byte auxiliary XML extracts cleanly",
+        zeroCustomXmlResult.State == "done" && zeroCustomXmlResult.Segments.Any(s => s.Excerpt!.Contains("零字节自定义XML容错验证")));
+
+    // 2. XLSX with duplicate row indices extracts both rows cleanly as partial.
+    var dupRowXlsx = Package("dup-row.xlsx", new()
+    {
+        ["[Content_Types].xml"] = Types(("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"), ("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")),
+        ["_rels/.rels"] = RootRels("xl/workbook.xml"),
+        ["xl/workbook.xml"] = $"<workbook xmlns=\"{sheetNs}\" xmlns:r=\"{office}\"><sheets><sheet name=\"部署\" sheetId=\"1\" r:id=\"s1\"/></sheets></workbook>",
+        ["xl/_rels/workbook.xml.rels"] = $"<Relationships xmlns=\"{rels}\"><Relationship Id=\"s1\" Type=\"{office}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+        ["xl/worksheets/sheet1.xml"] = $"<worksheet xmlns=\"{sheetNs}\"><sheetData><row r=\"6\"><c r=\"A6\" t=\"inlineStr\"><is><t>首条重复行</t></is></c></row><row r=\"6\"><c r=\"A6\" t=\"inlineStr\"><is><t>次条重复行</t></is></c></row></sheetData></worksheet>"
+    });
+    var dupRowResult = await extractor.ExtractAsync(dupRowXlsx, false);
+    Check("XLSX with duplicate row indices indexes both rows cleanly",
+        dupRowResult.State == "partial"
+        && dupRowResult.Detail!.Contains("duplicate or out-of-order row indices")
+        && dupRowResult.Segments.Any(s => s.Excerpt!.Contains("首条重复行"))
+        && dupRowResult.Segments.Any(s => s.Excerpt!.Contains("次条重复行")));
+
+    // 3. HTML disguised as .docx extracts searchable text.
+    var htmlDocx = Path.Combine(root, "cda-spec.docx");
+    await File.WriteAllTextAsync(htmlDocx, "  \n\n<!DOCTYPE html>\n<html><head><title>CDA</title></head><body><h1>HL7 China CDA 规范</h1><p>门诊就诊摘要测试正文</p></body></html>", Encoding.UTF8);
+    var htmlDocxResult = await extractor.ExtractAsync(htmlDocx, false);
+    Check("HTML disguised as .docx extracts searchable text",
+        htmlDocxResult.State == "done" && htmlDocxResult.Segments.Any(s => s.Excerpt!.Contains("门诊就诊摘要测试正文")));
+
+    // 4. Extension-mismatched image files return skipped instead of failed.
+    var fakePdfImg = Path.Combine(root, "flow.jpg");
+    await File.WriteAllBytesAsync(fakePdfImg, "%PDF-1.6\n%fake-pdf-payload"u8.ToArray());
+    var fakePsdImg = Path.Combine(root, "design.png");
+    await File.WriteAllBytesAsync(fakePsdImg, "8BPS\x00\x01\x00\x00\x00\x00"u8.ToArray());
+    var fakeOleImg = Path.Combine(root, "doc.jpg");
+    await File.WriteAllBytesAsync(fakeOleImg, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]);
+    var fakeZipImg = Path.Combine(root, "pkg.jpg");
+    await File.WriteAllBytesAsync(fakeZipImg, [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+    foreach (var (label, imgPath) in new[] { ("PDF-as-jpg", fakePdfImg), ("PSD-as-png", fakePsdImg), ("OLE2-as-jpg", fakeOleImg), ("ZIP-as-jpg", fakeZipImg) })
+    {
+        var r = await extractor.ExtractAsync(imgPath, false);
+        Check($"Extension-mismatched {label} is skipped cleanly", r.State == "skipped" && r.Detail!.Contains("Extension mismatch"));
+    }
+
+    // 5. Encrypted PDF returns skipped with password-protected message.
+    var encryptedPdf = Path.Combine(root, "encrypted.pdf");
+    var pdfBuilder = new StringBuilder();
+    pdfBuilder.Append("%PDF-1.7\n");
+    int o1 = Encoding.ASCII.GetByteCount(pdfBuilder.ToString());
+    pdfBuilder.Append("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    int o2 = Encoding.ASCII.GetByteCount(pdfBuilder.ToString());
+    pdfBuilder.Append("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    int o3 = Encoding.ASCII.GetByteCount(pdfBuilder.ToString());
+    pdfBuilder.Append("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+    int o4 = Encoding.ASCII.GetByteCount(pdfBuilder.ToString());
+    pdfBuilder.Append("4 0 obj\n<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF> /U <00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF> >>\nendobj\n");
+    int xrefPos = Encoding.ASCII.GetByteCount(pdfBuilder.ToString());
+    pdfBuilder.Append($"xref\n0 5\n0000000000 65535 f \n{o1:D10} 00000 n \n{o2:D10} 00000 n \n{o3:D10} 00000 n \n{o4:D10} 00000 n \n");
+    pdfBuilder.Append($"trailer\n<< /Size 5 /Root 1 0 R /Encrypt 4 0 R /ID [<0123456789ABCDEF> <0123456789ABCDEF>] >>\nstartxref\n{xrefPos}\n%%EOF\n");
+    await File.WriteAllBytesAsync(encryptedPdf, Encoding.ASCII.GetBytes(pdfBuilder.ToString()));
+    var encryptedPdfResult = await extractor.ExtractAsync(encryptedPdf, false);
+    Check("Encrypted PDF is skipped cleanly", encryptedPdfResult.State == "skipped" && encryptedPdfResult.Detail!.Contains("password-protected"));
 }
 var result = new { scope = "synthetic Office + real SQLite/index/search; fake vectors only; no OCR/model/Office process execution", passed = checks.Count, failed = 0, checks };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
