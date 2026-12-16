@@ -1,15 +1,6 @@
 <Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
   <PropertyGroup>
-    <!-- Single product version for the app, CLI, bridge and tests; the installer and the update check read it. -->
-    <VersionPrefix>1.5.15</VersionPrefix>
-    <VersionSuffix></VersionSuffix>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <!-- The exact SDK pin selects the RC runtime; allow rolling forward across patch/RC releases. -->
-    <RollForward>LatestPatch</RollForward>
   </PropertyGroup>
 </Project>

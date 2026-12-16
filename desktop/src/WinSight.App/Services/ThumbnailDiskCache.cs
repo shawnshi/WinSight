@@ -15,7 +15,7 @@ internal sealed class ThumbnailDiskCache
     internal const int DefaultPruneInterval = 200;
 
     internal static readonly string DefaultDirectory =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinSight", "ThumbCache");
+        WinSight.Core.WinSightPaths.ThumbnailCacheDirectory;
 
     internal static readonly ThumbnailDiskCache Default = new(DefaultDirectory);
 

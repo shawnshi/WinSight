@@ -2,10 +2,7 @@ namespace WinSight.App.Services;
 
 public static class CommandLineParser
 {
-    public static string DefaultDataDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "WinSight",
-        "NativePreview");
+    public static string DefaultDataDirectory => WinSight.Core.WinSightPaths.ResolveDefaultDataDirectory();
 
     public static bool TryParse(
         string[] args,

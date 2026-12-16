@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
+using WinSight.Core;
 using WinSight.Core.Diagnostics;
 
 namespace WinSight.App.Services;
@@ -99,10 +100,7 @@ public sealed class SandboxedWebPreviewHost
     {
         try
         {
-            string udf = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "WinSight",
-                "WebView2Preview");
+            string udf = WinSightPaths.WebView2CacheDirectory;
             Directory.CreateDirectory(udf);
             return await CoreWebView2Environment.CreateWithOptionsAsync(null, udf, null).AsTask().ConfigureAwait(false);
         }
@@ -139,10 +137,14 @@ public sealed class SandboxedWebPreviewHost
             {
                 var env = await GetSharedEnvironmentAsync().ConfigureAwait(true);
                 if (token.IsCancellationRequested) return false;
-                if (env is not null)
-                    await webView.EnsureCoreWebView2Async(env).AsTask(token);
-                else
-                    await webView.EnsureCoreWebView2Async().AsTask(token);
+                if (env is null)
+                {
+                    // Never fall back to parameterless EnsureCoreWebView2Async(): it tries to write
+                    // <exe>.WebView2 beside WinSight.App.exe inside read-only Program Files.
+                    unavailable = true;
+                    return false;
+                }
+                await webView.EnsureCoreWebView2Async(env).AsTask(token);
 
                 if (token.IsCancellationRequested || webView.CoreWebView2 is null)
                     return false;

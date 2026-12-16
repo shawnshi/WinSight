@@ -146,7 +146,7 @@ await Test("OPS-AUTOSTART launch flag is parsed and an ordinary launch is not qu
     Check(CommandLineParser.TryParse(["--autostart", "--toggle"], out _, out _, out var both, out var withToggle, out _) && both && withToggle, "Flags combine.");
     Check(!CommandLineParser.TryParse(["--autostart=1"], out _, out _, out _, out _, out var bad) && bad!.StartsWith("Unknown argument", StringComparison.Ordinal), "Unknown spellings stay rejected.");
     Check(CommandLineParser.TryParse([], out _, out _, out _, out var legacy) is false || legacy is null, "The five-argument overload still works.");
-    Check(CommandLineParser.DefaultDataDirectory.EndsWith(Path.Combine("WinSight", "NativePreview"), StringComparison.Ordinal), "Default data directory changed.");
+    Check(CommandLineParser.DefaultDataDirectory == WinSightPaths.ResolveDefaultDataDirectory(), "Default data directory mismatch.");
     return Task.CompletedTask;
 });
 await Test("WS-SETTINGS save roundtrips accelerator, theme, trayClick and codeEditor", async () =>
@@ -400,6 +400,65 @@ await Test("PHASE4-FAILED-FILE-DIAGNOSTICS classifies root causes and exports RF
         && csv.Contains("\"Error with \"\"quotes\"\", comma\nand newline\""),
         "RFC-4180 CSV escaping mismatch.");
     return Task.CompletedTask;
+});
+await Test("PATHS-01-DATA-AND-CACHE-CONVENTIONS", () =>
+{
+    var tempLocal = Path.Combine(Path.GetTempPath(), "winsight-paths-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var fresh = WinSightPaths.ResolveDefaultDataDirectory(tempLocal);
+        Check(fresh == Path.Combine(tempLocal, "WinSight", "Data"), "Fresh install must default to WinSight\\Data, got: " + fresh);
+
+        var legacyDir = Path.Combine(tempLocal, "WinSight", "NativePreview");
+        Directory.CreateDirectory(legacyDir);
+        var legacyResolved = WinSightPaths.ResolveDefaultDataDirectory(tempLocal);
+        Check(legacyResolved == legacyDir, "Existing NativePreview profile must stay active for upgrade continuity.");
+
+        Directory.CreateDirectory(fresh);
+        Check(WinSightPaths.ResolveDefaultDataDirectory(tempLocal) == fresh, "Canonical Data directory must win once present.");
+
+        Check(WinSightPaths.ThumbnailCacheDirectory == Path.Combine(WinSightPaths.CacheRoot, "Thumbnails"), "Thumbnails cache path mismatch.");
+        Check(WinSightPaths.WebView2CacheDirectory == Path.Combine(WinSightPaths.CacheRoot, "WebView2"), "WebView2 cache path mismatch.");
+        Check(WinSightPaths.VaipCacheStageDirectory == Path.Combine(WinSightPaths.CacheRoot, "Vaip"), "Vaip cache path mismatch.");
+        Check(WinSightPaths.SharedModelsDirectory.EndsWith(Path.Combine("WinSight", "Models"), StringComparison.Ordinal), "SharedModelsDirectory mismatch.");
+
+        var emptyModels = Path.Combine(tempLocal, "empty-models");
+        Directory.CreateDirectory(emptyModels);
+        File.WriteAllText(Path.Combine(emptyModels, "config.json"), "{}");
+        Check(!WinSightPaths.HasPopulatedModels(emptyModels), "Template-only models dir must not count as populated.");
+
+        Directory.CreateDirectory(Path.Combine(emptyModels, "RyzenAI"));
+        Check(WinSightPaths.HasPopulatedModels(emptyModels), "Populated RyzenAI models dir must be detected.");
+    }
+    finally
+    {
+        try { if (Directory.Exists(tempLocal)) Directory.Delete(tempLocal, recursive: true); } catch { }
+    }
+    return Task.CompletedTask;
+});
+await Test("SINGLE-INSTANCE-01-GRACEFUL-SHUTDOWN-SIGNAL", async () =>
+{
+    var tempData = Path.Combine(Path.GetTempPath(), "winsight-shutdown-test-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tempData);
+    try
+    {
+        Check(SingleInstanceService.TryAcquire(tempData, isToggle: false, out var instance) && instance is not null,
+            "Failed to acquire primary SingleInstanceService.");
+        using (var acquired = instance!)
+        {
+            var shutdownSignaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            acquired.ShutdownRequested += () => shutdownSignaled.TrySetResult();
+
+            Check(SingleInstanceService.TrySignalShutdown(), "TrySignalShutdown did not find GlobalShutdownEventName.");
+            await shutdownSignaled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+
+        Check(!SingleInstanceService.TrySignalShutdown(), "Shutdown event handle must be released on Dispose.");
+    }
+    finally
+    {
+        try { if (Directory.Exists(tempData)) Directory.Delete(tempData, recursive: true); } catch { }
+    }
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;

@@ -73,7 +73,7 @@ public static class Program
         bool explicitDataDirArg = !string.IsNullOrWhiteSpace(dataDirectory);
 
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var defaultDataDir = Path.Combine(localAppData, "WinSight", "NativePreview");
+        var defaultDataDir = WinSight.Core.WinSightPaths.ResolveDefaultDataDirectory(localAppData);
         var defaultSettingsFile = Path.Combine(defaultDataDir, "settings.json");
 
         if (string.IsNullOrWhiteSpace(indexPath))
@@ -100,6 +100,7 @@ public static class Program
                 {
                     var candidates = new[]
                     {
+                        Path.Combine(localAppData, "WinSight", "Data", "index", "index.sqlite"),
                         Path.Combine(localAppData, "WinSight", "NativePreview", "index", "index.sqlite"),
                         Path.Combine(localAppData, "Programs", "WinSight Native Preview", "data", "index", "index.sqlite"),
                         Path.Combine(localAppData, "WinSight", "data", "index", "index.sqlite")

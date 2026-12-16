@@ -23,7 +23,7 @@ Set-StrictMode -Version Latest
 if (-not (Test-Path -LiteralPath $Path)) { throw "Path not found: $Path" }
 $item = Get-Item -LiteralPath $Path
 $candidates = if ($item.PSIsContainer) {
-    @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -match '^(?i)winsight' })
+    @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Name -match '^(?i)(winsight|RapidOcrNet\.WinSight)' })
 } else { @($item) }
 if (-not $candidates.Count) { throw 'No first-party WinSight binaries found to sign.' }
 

@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <!-- Single product version and shared compiler policy across desktop, inference, CLI, bridge and tests. -->
+    <VersionPrefix>1.5.15</VersionPrefix>
+    <VersionSuffix></VersionSuffix>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- The exact SDK pin selects the RC runtime; allow rolling forward across patch/RC releases. -->
+    <RollForward>LatestPatch</RollForward>
+  </PropertyGroup>
+</Project>

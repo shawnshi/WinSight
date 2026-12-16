@@ -6,10 +6,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/WinSight.Core/Contracts.cs" Link="Core/Contracts.cs" />
+    <Compile Include="../../src/WinSight.Core/WinSightPaths.cs" Link="Core/WinSightPaths.cs" />
     <Compile Include="../../src/WinSight.Core/Diagnostics/AppLog.cs" Link="Core/Diagnostics/AppLog.cs" />
     <Compile Include="../../src/WinSight.App/Services/NativeMethods.cs" Link="Services/NativeMethods.cs" />
     <Compile Include="../../src/WinSight.App/Services/HotkeyService.cs" Link="Services/HotkeyService.cs" />
     <Compile Include="../../src/WinSight.App/Services/CommandLineParser.cs" Link="Services/CommandLineParser.cs" />
+    <Compile Include="../../src/WinSight.App/Services/SingleInstanceService.cs" Link="Services/SingleInstanceService.cs" />
     <Compile Include="../../src/WinSight.App/Services/TrayIconRegistration.cs" Link="Services/TrayIconRegistration.cs" />
     <Compile Include="../../src/WinSight.App/Services/ThumbnailDiskCache.cs" Link="Services/ThumbnailDiskCache.cs" />
     <Compile Include="../../src/WinSight.App/Services/SpreadsheetExcerptParser.cs" Link="Services/SpreadsheetExcerptParser.cs" />

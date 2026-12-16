@@ -9,6 +9,7 @@ WinSight（智寻）基于 .NET 11、WinUI 3（Windows App SDK 2.5.1）、SQLite
 > 1. **Stage A–D 压缩、6 支柱检索提速与 `.lexbin`（`WSLX` v1）高频词侧边索引**：在 `StorageTextCodec`（`WSBR` Brotli）与 `.vecbin` v5 **SQ4**（AVX-512BW / AVX-VNNI / AVX2 SIMD 内核）基础上，引入 `BmpTables` 零分配归一化查表、`.pathbin` 持久化 CSR 路径索引、`FindWords` 分层覆盖率剪枝、SQ4 ANN 工作窃取并行扫描及融合后延迟水合；同步新增 `LexBinIndex`（`.lexbin` `WSLX` v1 `mmap` 侧边索引，针对 `df >= 100,000` 高频通用词提供单词 O(1) Top-2000 直读与 128-doc LEB128 Block-Max WAND 多词合取检索，结合 `lex_epoch` 增量合并与空闲维护，实机索引库单词耗时 `0.22–0.66 ms`、三词合取 `10.06–15.04 ms`）。`winsight-native maintain [--sq4] [--no-vacuum]` 支持单趟并行 Brotli 压缩、FTS5 `optimize`、全库 `VACUUM`、SQ4 v5 流式重建与 `PRAGMA quick_check`（实机 `98,639` 文件、`475 万` 片段索引库压缩净省 `5.09 GiB`）。
 > 2. **BestMatch v2.1 精度/速度双轨重构与 DirectML 重排治理**：`RerankerEngine` 支持自动发现 `reranker-v3.5-ONNX`（`Younicorn/jina-reranker-v3.5-ONNX`）与 `reranker-manifest.json`，配合 [optimize-reranker-v35.py](scripts/optimize-reranker-v35.py) 导出混合 FP16 DirectML 图与 `320`-token 快速分桶；`Stage2Rescorer` 收紧至 `WindowSize = 60`、`RerankerTopK = 6`、每候选 `240` 字符查询居中片段，重排前先排序并按唯一 `FileId` 去重，采用 `ComputeCalibratedRerankFactors` 离散度阻尼校准；融合层接入 `QueryIntent` 自适应 `RrfK (30..55)`、非媒体查询 `0.58x` 跨模态先验及 Top-12 首选多样性打包；配合 `DocumentVersionGrouper` 空格版本/跨目录副本折叠、`BestMatchEvaluator` 置信度门控与 `QuickSearchViewModel` Phase 3 零重检直达重排（`RefineHitsWithRerankerAsync`；实机 20 查询基准 `Uniq10` 从 `8.40` 升至 `10.00`、`P3 P95` 从 `3633.6 ms` 降至 `199.9 ms` 提速 `18.2x`、高置信/精确命中跳过降至 `0.1 ms`）。`ExecutionProviderManager` / `EpPlacementPolicy` 维持紧凑动态 Batch 阶梯 `{1,4,16,32,64}`、`HardwareTier` / `npu_quiet` 后台静音回填、`WinSight.OcrHost` P 核线程封顶、`PreviewServer` 工作集回收及 [Clean-WinSightModelCache.ps1](scripts/Clean-WinSightModelCache.ps1) 缓存清理。
 > 3. **WinUI 3 搜索交互、离线富文本预览与异常文档容错**：延续 `QueryTokenHelper` / `QueryBarHelper`、`CitationFormatter`、`SpreadsheetExcerptParser` / `SpreadsheetGridBuilder`、`FailedFileDiagnosticsHelper` 与 `FileDragHelper`；新增 `MarkdownHtmlRenderer` / `RichDocumentPreviewService` 为 `.md/.markdown/.html/.htm` 提供离线去脚本沙盒 WebView2 渲染预览；同步强化 `OfficeDocumentExtractor` 对损坏 ZIP 容器（`TryRecoverDamagedZipPackage`）的 XML 分部抢救与畸形/加密/扩展名伪装文档的确定性容错。
+> 4. **Windows 目录治理、安装器合规与打包前性能门禁**：统一仓库根 [Directory.Build.props](Directory.Build.props)、单一 [global.json](global.json) 与 `.editorconfig`，修复 `inference` 版本漂移并统一 `RollForward=LatestPatch`；引入 [WinSightPaths.cs](desktop/src/WinSight.Core/WinSightPaths.cs) 将用户数据与可丢弃缓存分离至 `%LOCALAPPDATA%\WinSight\{Data,Cache}`（兼容存量 `NativePreview`），修复 WebView2 环境缺失时回退写入只读 `Program Files` 的隐患；打包通过 `{app}\bin\` 接入 `PATH`、写入 `App Paths`、剥离 `bridge/` 未使用解析 DLL，新增 `Local\WinSight_Shutdown` 优雅退出信号、`-Vendor app-only` / `%PROGRAMDATA%\WinSight\Models` 解耦部署，并在 `Build-NativeInstaller.ps1` 中默认集成 `winsight-native perf-gate` + [Verify-PrePackagePerfGate.ps1](scripts/Verify-PrePackagePerfGate.ps1)（单词/多词/长句延迟、内存/CPU 与缩略图/预览门禁）。
 
 ---
 
@@ -16,7 +17,7 @@ WinSight（智寻）基于 .NET 11、WinUI 3（Windows App SDK 2.5.1）、SQLite
 
 * **WinUI 3 桌面主控制台（`WinSight.App.exe`）**：`LeftCompact` 导航配合 `Ctrl+1..5` 切页保活；提供支持令牌语法与作用域补全的胶囊搜索框、可滚动类型筛选胶囊、`DocumentVersionGrouper` 修订版本折叠及下钻返回栈；右侧 `SourcePreviewPane` 集成滚动翻页、滚轮缩放、OCR 文本框选复制、结构化表格网格渲染、引文格式化复制、文件拖拽与原位诊断 CSV 导出。
 * **快捷搜索浮窗（`QuickSearchWindow`）**：无边框 Acrylic 悬浮面板，在鼠标所在显示器呼出，与主窗口共享筛选令牌、版本聚合、分类折叠（`←`/`→` 展开同文件多处命中）及右侧实时预览能力（`Ctrl+C` 复制路径、`Ctrl+Shift+C` 复制摘要）。
-* **原生命令行工具（`winsight-native.exe`）**：面向脚本化与自动化运维，支持配置管理、全量/增量扫描、混合检索、原位后台向量补全（`backfill`）、`retry-failed` 失败重试、Schema 5→6 无损迁移（`migrate-schema6`）、全库维护压缩升级（`maintain`）与脱敏诊断导出，默认输出结构化 JSON。
+* **原生命令行工具（`winsight-native.exe`）**：面向脚本化与自动化运维，支持配置管理、全量/增量扫描、混合检索、原位后台向量补全（`backfill`）、`retry-failed` 失败重试、Schema 5→6 无损迁移（`migrate-schema6`）、全库维护压缩升级（`maintain`）、打包前只读性能/资源/缩略图门禁（`perf-gate`）与脱敏诊断导出，默认输出结构化 JSON。
 * **本地 Agent MCP 桥（`winsight-mcp.exe`）**：只读挂载本地索引，不自加载深度学习嵌入模型；当桌面主程序在线时通过本地授权命名管道（`McpSearchIpc`）提供混合语义+词法+重排检索，离线自动回退为只读词法检索；支持一键导出 Claude Desktop、Cursor、Windsurf、VS Code 等客户端配置。
 
 ---
@@ -43,8 +44,8 @@ WinSight/
 │   ├── src/
 │   │   ├── WinSight.App/            # WinUI 3 桌面端（令牌搜索、表格/Markdown/HTML 预览、引文复制、诊断导出、托盘/热键）
 │   │   ├── WinSight.Bridge/         # 本地 MCP 桥接服务（winsight-mcp.exe + HostSearchClient）
-│   │   ├── WinSight.Cli/            # 原生命令行工具（winsight-native.exe，含 maintain / backfill / migrate-schema6）
-│   │   ├── WinSight.Core/           # 共享契约、PathAuthorization、滚动日志与 SSRF 更新检查
+│   │   ├── WinSight.Cli/            # 原生命令行工具（winsight-native.exe，含 maintain / perf-gate / backfill / migrate-schema6）
+│   │   ├── WinSight.Core/           # 共享契约、WinSightPaths、PathAuthorization、滚动日志与 SSRF 更新检查
 │   │   └── WinSight.Infrastructure/ # 存储、检索、分词互操作、提取与后台协调分部类
 │   │       ├── Runtime/             # DesktopBackend、HardwareTier/ResourceBudget、BackfillCoalescer 与 McpSearchHost/Ipc
 │   │       ├── Search/              # SearchService、Stage2Rescorer、BestMatchEvaluator、InferenceHostReranker、QueryIntent 与 Frecency
@@ -60,7 +61,7 @@ WinSight/
 ├── native/
 │   ├── winsight-segmenter/          # jieba-rs 中文分词 Rust CDylib
 │   └── winsight-tokenizer/          # HuggingFace Tokenizers Rust CDylib（支持批量编码 FFI）
-└── scripts/                         # 发布打包、Reranker DirectML 图裁剪优化与模型缓存清理脚本
+└── scripts/                         # 发布打包、打包前性能门禁、Reranker DirectML 图裁剪优化与模型缓存清理脚本
 ```
 
 * **进程树隔离**：推理、OCR 与硬件探测子进程均绑定 `KILL_ON_JOB_CLOSE` Job Object，后台运行默认处于 `BelowNormal` 优先级，用户触发交互检索或 NPU 静音回填时动态调度资源档位；Office 自动化预览通过 PID 差集仅管理由自身拉起的无界面实例，避免误关用户文档。
@@ -70,7 +71,7 @@ WinSight/
 
 ## 4. 核心技术栈
 
-版本声明锚定于 `desktop/Directory.Build.props`、`inference/Directory.Build.props` 与各项目 `packages.lock.json`。
+版本声明锚定于仓库根目录 [Directory.Build.props](Directory.Build.props)（由 `desktop/` 与 `inference/` 共同继承）、[global.json](global.json) 与各项目 `packages.lock.json`。
 
 | 层次 | 选型与实现细节 |
 | :--- | :--- |
@@ -79,7 +80,7 @@ WinSight/
 | **向量检索引擎** | **`.vecbin` v5（SQ4 4-bit 标量量化 + MRL-256 + 紧凑 IVF + 磁盘 CSR `fileIndex`，兼容 v1–v4）** `mmap` 零堆常驻直读（`StreamingVecBinWriter` + `RefreshVecBinAsync` + `.vecbin.delta`），配合 `Avx512BW` / `AvxVnni` / `Avx2` 预量化内积及 `HammingDistanceWithCutoff` 半程剪枝。 |
 | **词法与元数据存储** | **Microsoft.Data.Sqlite 10.0.13**（WAL + `busy_timeout=5000`）+ **FTS5 Schema 6**（`fts(name,body,seg)`、`ix_segments_vec_empty_excerpt`、外置 `file_anchors` 与 `StorageTextCodec` `WSBR` Brotli 压缩列），配套 `.pathbin` 持久化目录倒排与 `.lexbin`（`WSLX` v1，`df >= 100,000` 高频词 Top-2000 与 128-doc LEB128 Block-Max WAND 侧边索引）。 |
 | **原生与媒体依赖** | Rust `winsight_segmenter.dll`（jieba-rs 0.11.0）+ `winsight_tokenizer.dll`；WIC COM ABI；`Windows.Data.Pdf`；`RapidOcrNet.WinSight 4.2.0-winsight.1`。 |
-| **打包安装** | **Inno Setup 7**（Shape B 统一安装包），自动探测 AMD Ryzen AI / Intel 平台并按需条件解压对应模型资产（共享 `reranker-v3.5-ONNX` 优化权重）。 |
+| **打包安装** | **Inno Setup 7**（Shape B 统一安装包，并支持 `-Vendor app-only` 程序增量包与 `%PROGRAMDATA%\WinSight\Models` 分离部署），自动探测 AMD Ryzen AI / Intel 平台按需条件解压模型；CLI/MCP 通过 `{app}\bin\` 接入 `PATH`，用户数据与可丢弃缓存分离至 `%LOCALAPPDATA%\WinSight\{Data,Cache}`。 |
 
 ---
 
@@ -94,7 +95,7 @@ WinSight/
 
 ### 终端用户安装包（v1.5.15 Shape B）
 
-预编译安装包（`WinSight-1.5.15-x64-setup.exe` 及分卷 `.bin` 文件，默认安装路径 `C:\Program Files\WinSight`）体积较大且已从源码仓库排除（见 `.gitignore` 的 `/releases/`），可通过下方发布脚本在本地一键构建；`Prepare-NativeRelease.ps1` 会在检测到已优化的 `models/reranker-v3.5-ONNX/reranker-manifest.json`（如 `onnx/model_fp16_dml.onnx`）时自动剔除未裁剪的 718 MB `model_q8.onnx*`。
+预编译安装包（`WinSight-1.5.15-x64-setup.exe` 及分卷 `.bin` 文件，默认安装路径 `C:\Program Files\WinSight`，勾选 PATH 时仅注册 `{app}\bin`）体积较大且已从源码仓库排除（见 `.gitignore` 的 `/releases/`），可通过下方发布脚本在本地一键构建；`Prepare-NativeRelease.ps1` 会在检测到已优化的 `models/reranker-v3.5-ONNX/reranker-manifest.json`（如 `onnx/model_fp16_dml.onnx`）时自动剔除未裁剪的 718 MB `model_q8.onnx*`，并移除 `bridge/` 下未使用的文档解析程序集。
 
 ### 开发者环境与本地构建
 
@@ -135,7 +136,10 @@ dotnet run --project desktop/tests/WinSight.Bridge.Tests/WinSight.Bridge.Tests.c
 
 ```powershell
 ./scripts/Prepare-NativeRelease.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.5.15" -IncludePlatformModels
+# Build-NativeInstaller.ps1 默认在打包前自动执行 Verify-PrePackagePerfGate.ps1 门禁（输出 logs/perf-gate-report.json）；仅特殊场景可用 -SkipPerfGate 跳过
 ./scripts/Build-NativeInstaller.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.5.15" -Vendor all -OutputDirectory "D:\projects\WinSight\releases"
+# 仅构建不含模型权重的轻量程序增量安装包（需提前使用 -AppOnlyPreview 暂存）：
+# ./scripts/Build-NativeInstaller.ps1 -StageDirectory "D:\projects\WinSight\.dev\native-migration\release-1.5.15-app" -Vendor app-only -OutputDirectory "D:\projects\WinSight\releases"
 ```
 
 ### 原生 CLI 常用命令
@@ -150,6 +154,7 @@ winsight-native search --data-dir "C:\MyData" --query "电子病历六级评审"
 winsight-native backfill --data-dir "C:\MyData"
 winsight-native retry-failed --data-dir "C:\MyData"
 winsight-native maintain --data-dir "C:\MyData" --sq4
+winsight-native perf-gate --data-dir "C:\MyData" --mode hybrid --out "C:\MyData\perf-gate.json"
 winsight-native diagnostics --data-dir "C:\MyData" --out "C:\MyData\diag.zip"
 winsight-native migrate-schema6 --source "D:\WinSightIndex\index.sqlite" --target "D:\WinSightIndex\index.sqlite.schema6.staged"
 ```
@@ -160,7 +165,7 @@ winsight-native migrate-schema6 --source "D:\WinSightIndex\index.sqlite" --targe
 
 * **日志、托盘降级与诊断脱敏**：GUI 向 `<data>\logs\winsight-app.log` 写入滚动日志（2 MiB × 8）；未处理异常落盘 `crash-*.txt`。`TrayIconService` 启动期或外壳重启后若遇 `Shell_NotifyIcon` 失败，自动短退避重试并转入后台恢复（无图标状态下关闭窗口自动安全退出）。导出诊断包时自动对用户名、计算机名与主目录路径做正则脱敏，不含正文与向量数据。
 * **网络下载与 SSRF 防御**：可选模型组件下载默认关闭，开启后受 Windows Job Object 监管并在失败后按 `1h / 6h / 24h` 阶梯退避；自定义版本更新检查强制直连并通过 `SocketsHttpHandler.ConnectCallback` 拦截内网/环回/CGNAT 等非公网地址。
-* **CI 与本地回归套件**：GitHub Actions (`.github/workflows/ci.yml`) 覆盖源码布局审计（`check-windows-source.py`）、Rust 单测、7 个交付目标构建及多套无模型测试；本地完整回归涵盖 `WinSight.DesktopPolicy.Tests`（含 `WS-TRAY-01`、`P1-THUMBNAIL-DISK-CACHE`、`PHASE2-SPREADSHEET-EXCERPT-PARSER`、`PHASE3-QUERY-TOKEN-AND-CITATION` 与 `PHASE4-FAILED-FILE-DIAGNOSTICS`）、`WinSight.Storage.Tests`（含 `PERF-01..26`、`BESTMATCH-01..06`、`STAGEA/B/C/D`、`STAGED-VECBIN-V5-SQ4-SIMD-AND-ANN-RECALL` 与 `STAGEB-BROTLI-CODEC-COMPACT-AND-CSR-PATHINDEX`）、`WinSight.Runtime.Tests`（含 `P1-BUDGET-*`、`P2-PREVIEW-CLIENT-IDLE-RETIREMENT` 与 `PREVIEW-HTML-MD-DECODE-AND-LIVE-DRIFT`）、`WinSight.Inference.Tests`（含 `PERF-09`、`PERF-23-RERANKER-BUCKETED-DIRECTML-PARITY`、`P0-02` 与 `P2-RERANKER-V35-LIVE-DIRECTML`）、`WinSight.Indexing.Tests`、`WinSight.DocumentSearch.Tests`、`WinSight.Bridge.Tests`、`WinSight.Pause.Tests`、`WinSight.IndexingSettlement.Tests` 与媒体合成套件。
+* **CI 与本地回归套件**：GitHub Actions (`.github/workflows/ci.yml`) 覆盖源码布局审计（`check-windows-source.py`）、Rust 单测、7 个交付目标构建及多套无模型测试；打包门禁（[Verify-PrePackagePerfGate.ps1](scripts/Verify-PrePackagePerfGate.ps1) + `winsight-native perf-gate`）在编译安装器前自动校验单词、多词、长句检索延迟、进程及推理宿主内存/CPU 资源消耗与缩略图/预览冷热耗时；本地完整回归涵盖 `WinSight.DesktopPolicy.Tests`（含 `WS-TRAY-01`、`P1-THUMBNAIL-DISK-CACHE`、`PHASE2-SPREADSHEET-EXCERPT-PARSER`、`PHASE3-QUERY-TOKEN-AND-CITATION`、`PHASE4-FAILED-FILE-DIAGNOSTICS`、`PATHS-01-DATA-AND-CACHE-CONVENTIONS` 与 `SINGLE-INSTANCE-01-GRACEFUL-SHUTDOWN-SIGNAL`）、`WinSight.Storage.Tests`（含 `PERF-01..26`、`BESTMATCH-01..06`、`STAGEA/B/C/D`、`STAGED-VECBIN-V5-SQ4-SIMD-AND-ANN-RECALL` 与 `STAGEB-BROTLI-CODEC-COMPACT-AND-CSR-PATHINDEX`）、`WinSight.Runtime.Tests`（含 `P1-BUDGET-*`、`P2-PREVIEW-CLIENT-IDLE-RETIREMENT` 与 `PREVIEW-HTML-MD-DECODE-AND-LIVE-DRIFT`）、`WinSight.Inference.Tests`（含 `PERF-09`、`PERF-23-RERANKER-BUCKETED-DIRECTML-PARITY`、`P0-02` 与 `P2-RERANKER-V35-LIVE-DIRECTML`）、`WinSight.Indexing.Tests`、`WinSight.DocumentSearch.Tests`、`WinSight.Bridge.Tests`、`WinSight.Pause.Tests`、`WinSight.IndexingSettlement.Tests` 与媒体合成套件。
 
 ---
 

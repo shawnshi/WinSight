@@ -78,7 +78,7 @@ public partial class App : Application
             mainWindow.QuitRequested = QuitApp;
             quickSearchWindow = new QuickSearchWindow(backend, settings, customDataDir);
 
-            // Wire single instance signals to window activation
+            // Wire single instance signals to window activation and installer graceful shutdown
             if (singleInstanceService != null)
             {
                 singleInstanceService.ShowRequested += () =>
@@ -88,6 +88,10 @@ public partial class App : Application
                 singleInstanceService.ToggleRequested += () =>
                 {
                     dispatcherQueue?.TryEnqueue(() => quickSearchWindow?.TogglePanel());
+                };
+                singleInstanceService.ShutdownRequested += () =>
+                {
+                    dispatcherQueue?.TryEnqueue(QuitApp);
                 };
             }
 

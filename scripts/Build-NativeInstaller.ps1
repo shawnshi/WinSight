@@ -21,17 +21,29 @@ signs each installer executable through an Inno Setup "SignTool" definition.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$StageDirectory,
-    [ValidateSet('all', 'amd', 'intel')][string[]]$Vendor = @('all'),
+    [ValidateSet('all', 'amd', 'intel', 'app-only')][string[]]$Vendor = @('all'),
+    [ValidateSet('AppDir', 'ProgramData')][string]$ModelsDestination = 'AppDir',
     [string]$OutputDirectory,
     [string]$CompilerPath,
     [string]$CertificateThumbprint,
     [string]$PfxPath,
-    [string]$TimestampUrl = 'https://timestamp.digicert.com'
+    [switch]$RequireSigned,
+    [string]$TimestampUrl = 'https://timestamp.digicert.com',
+    [switch]$SkipPerfGate,
+    [string]$PerfGateDataDirectory,
+    [ValidateSet('auto', 'hybrid', 'keyword')][string]$PerfGateMode = 'auto'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($TimestampUrl -notmatch '^https://[^\s"'']+$') { throw 'TimestampUrl must be an https:// RFC 3161 URL without spaces or quotes.' }
+if (-not $CertificateThumbprint -and -not $PfxPath) {
+    if ($env:WINSIGHT_SIGN_THUMBPRINT) { $CertificateThumbprint = $env:WINSIGHT_SIGN_THUMBPRINT }
+    elseif ($env:WINSIGHT_SIGN_PFX) { $PfxPath = $env:WINSIGHT_SIGN_PFX }
+}
 $signing = [bool]($CertificateThumbprint -or $PfxPath)
+if ($RequireSigned -and -not $signing) {
+    throw 'Authenticode signing is required (-RequireSigned), but neither -CertificateThumbprint/-PfxPath nor WINSIGHT_SIGN_THUMBPRINT/WINSIGHT_SIGN_PFX was provided.'
+}
 if ($signing) {
     if ($CertificateThumbprint -and $CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'CertificateThumbprint must be a 40-character hex SHA-1 thumbprint.' }
     if ($PfxPath -and -not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { throw "PFX not found: $PfxPath" }
@@ -69,8 +81,11 @@ foreach ($hostDir in $hostDirs) {
         throw "Host directory still carries its own .NET runtime (self-contained publish): $hostDir; re-run Prepare-NativeRelease.ps1."
     }
 }
-$modelDirs = @{ amd = 'models\RyzenAI'; intel = 'models\IntelOpenVINO' }
-$vendorsToCheck = if ($Vendor -contains 'all') { @('amd', 'intel') } else { $Vendor }
+$modelDirs = @{ amd = 'models\RyzenAI'; intel = 'models\IntelOpenVINO'; reranker = 'models\reranker-v3.5-ONNX' }
+$vendorsToCheck = @($Vendor | ForEach-Object {
+    if ($_ -eq 'all') { 'amd'; 'intel' }
+    elseif ($_ -ne 'app-only') { $_ }
+} | Sort-Object -Unique)
 foreach ($v in $vendorsToCheck) {
     $dir = Join-Path $payload $modelDirs[$v]
     if (-not (Test-Path -LiteralPath $dir -PathType Container) -or -not (Get-ChildItem -LiteralPath $dir -Recurse -File)) {
@@ -82,6 +97,25 @@ if (Get-ChildItem -LiteralPath $payload -Recurse -Directory | Where-Object { -no
     throw 'Payload contains empty directories; the generated per-file [Files] list would not create them.'
 }
 
+if (-not $SkipPerfGate) {
+    $perfGateScript = Join-Path $PSScriptRoot 'Verify-PrePackagePerfGate.ps1'
+    if (-not (Test-Path -LiteralPath $perfGateScript -PathType Leaf)) {
+        throw "Pre-package performance gate script missing: $perfGateScript"
+    }
+    $gateArgs = @{
+        StageDirectory = $StageDirectory
+        Mode = $PerfGateMode
+        ReportPath = (Join-Path $StageDirectory 'logs\perf-gate-report.json')
+    }
+    if ($PerfGateDataDirectory) { $gateArgs['DataDirectory'] = $PerfGateDataDirectory }
+    & $perfGateScript @gateArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pre-package performance gate failed (exit $LASTEXITCODE); aborting installer build."
+    }
+} else {
+    Write-Warning 'Pre-package performance gate bypassed via -SkipPerfGate.'
+}
+
 # Inno Setup merges entries only when they share a Source path, never by content, so every copy of an
 # identical file points at one canonical source.
 $payloadRoot = [IO.Path]::GetFullPath($payload).TrimEnd('\')
@@ -89,7 +123,10 @@ $records = foreach ($file in $payloadFiles) {
     $rel = $file.FullName.Substring($payloadRoot.Length + 1)
     # Braces are Inno constants in DestDir/DestName and ISPP inline syntax; refuse rather than mis-escape.
     if ($rel.IndexOfAny([char[]]'{}') -ge 0) { throw "Payload path contains '{' or '}': $rel" }
-    $owner = if ($rel -like "$($modelDirs.amd)\*") { 'amd' } elseif ($rel -like "$($modelDirs.intel)\*") { 'intel' } else { 'common' }
+    $owner = if ($rel -like "$($modelDirs.amd)\*") { 'amd' }
+             elseif ($rel -like "$($modelDirs.intel)\*") { 'intel' }
+             elseif ($rel -like "$($modelDirs.reranker)\*") { 'reranker' }
+             else { 'common' }
     [pscustomobject]@{ Rel = $rel; Owner = $owner; Length = $file.Length; Extension = $file.Extension.ToLowerInvariant(); Name = $file.Name.ToLowerInvariant(); Key = $null }
 }
 # Only files whose size collides can be duplicates; hash just those.
@@ -119,11 +156,18 @@ foreach ($hostDir in $hostDirs) {
 foreach ($oldPattern in @('{app}\*.old', '{app}\bridge\*.old', '{app}\inference\*.old', '{app}\inference\ocr\*.old')) {
     $installDelete.Add("Type: files; Name: `"$oldPattern`"")
 }
+if (-not ($payloadRelSet.Contains('bridge\DocumentFormat.OpenXml.dll'))) {
+    $installDelete.Add('Type: files; Name: "{app}\bridge\DocumentFormat.OpenXml*.dll"')
+    $installDelete.Add('Type: files; Name: "{app}\bridge\UglyToad.PdfPig*.dll"')
+    $installDelete.Add('Type: files; Name: "{app}\bridge\System.IO.Packaging.dll"')
+}
 
-[xml]$props = Get-Content -LiteralPath (Join-Path $root 'desktop/Directory.Build.props') -Raw
+$propsPath = Join-Path $root 'Directory.Build.props'
+if (-not (Test-Path -LiteralPath $propsPath)) { $propsPath = Join-Path $root 'desktop/Directory.Build.props' }
+[xml]$props = Get-Content -LiteralPath $propsPath -Raw
 $prefix = $props.Project.PropertyGroup.VersionPrefix | Where-Object { $_ } | Select-Object -First 1
 $suffix = $props.Project.PropertyGroup.VersionSuffix | Where-Object { $_ } | Select-Object -First 1
-if ($prefix -notmatch '^\d+\.\d+\.\d+$') { throw 'VersionPrefix in desktop/Directory.Build.props must be major.minor.patch.' }
+if ($prefix -notmatch '^\d+\.\d+\.\d+$') { throw "VersionPrefix in $propsPath must be major.minor.patch." }
 $version = if ($suffix) { "$prefix-$suffix" } else { $prefix }
 
 $iscc = $CompilerPath
@@ -139,7 +183,7 @@ if (-not $iscc) {
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-        "C:\Users\shich\AppData\Local\Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"
+        "$env:LOCALAPPDATA\Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"
     )
     $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
@@ -155,7 +199,17 @@ if ($signing) {
 }
 
 $issFile = Join-Path $root 'desktop/installer/WinSight.iss'
-if (-not (Test-Path -LiteralPath $issFile)) { $issFile = Join-Path $root 'desktop/installer/WinSight.Simple.iss' }
+if (-not (Test-Path -LiteralPath $issFile)) { throw "Canonical Inno Setup script missing: $issFile" }
+
+function Resolve-DestDir([string]$RelPath, [string]$ModelsDest) {
+    $dir = Split-Path $RelPath -Parent
+    if (-not $dir) { return '{app}' }
+    if ($ModelsDest -eq 'ProgramData' -and ($dir -ieq 'models' -or $dir.StartsWith('models\', [StringComparison]::OrdinalIgnoreCase))) {
+        $sub = if ($dir.Length -gt 6) { $dir.Substring(6) } else { '' }
+        return "{commonappdata}\WinSight\Models$sub"
+    }
+    return "{app}\$dir"
+}
 
 foreach ($v in $Vendor) {
     $lines = [Collections.Generic.List[string]]::new()
@@ -175,7 +229,7 @@ foreach ($v in $Vendor) {
         $contents = foreach ($g in $records | Group-Object Key) {
             $copies = @($g.Group | Sort-Object Rel)
             $owners = @($copies.Owner | Sort-Object -Unique)
-            $stream = if ($owners -contains 'common') { 'common' }
+            $stream = if ($owners -contains 'common' -or $owners -contains 'reranker') { 'common' }
                       elseif ($owners.Count -gt 1) { 'shared' }
                       else { $owners[0] }
             [pscustomobject]@{
@@ -183,13 +237,12 @@ foreach ($v in $Vendor) {
                 Extension = $copies[0].Extension; Name = $copies[0].Name; Copies = $copies
             }
         }
-        $checks = @{ common = $null; amd = 'IsAmdCpu'; intel = 'IsIntelCpu' }
+        $checks = @{ common = $null; reranker = $null; amd = 'IsAmdCpu'; intel = 'IsIntelCpu' }
         $currentStream = $null
         foreach ($c in $contents | Sort-Object Order, Extension, Name, { $_.Copies[0].Rel }) {
             $source = Join-Path $payloadRoot $c.Copies[0].Rel
             foreach ($copy in $c.Copies) {
-                $dir = Split-Path $copy.Rel -Parent
-                $destDir = if ($dir) { "{app}\$dir" } else { '{app}' }
+                $destDir = Resolve-DestDir $copy.Rel $ModelsDestination
                 $isHostExe = $copy.Extension -eq '.exe'
                 $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
                 $flags = 'ignoreversion'
@@ -203,8 +256,12 @@ foreach ($v in $Vendor) {
         }
         $storedBytes = ($contents | ForEach-Object { $_.Copies[0].Length } | Measure-Object -Sum).Sum
     } else {
-        # Single-vendor installer: only common and this vendor's models are included.
-        $selected = @($records | Where-Object { $_.Owner -eq 'common' -or $_.Owner -eq $v })
+        # Single-vendor or app-only lightweight installer.
+        $selected = if ($v -eq 'app-only') {
+            @($records | Where-Object { $_.Owner -eq 'common' })
+        } else {
+            @($records | Where-Object { $_.Owner -in @('common', 'reranker', $v) })
+        }
         $contents = foreach ($g in $selected | Group-Object Key) {
             $copies = @($g.Group | Sort-Object Rel)
             [pscustomobject]@{ Extension = $copies[0].Extension; Name = $copies[0].Name; Copies = $copies }
@@ -212,8 +269,7 @@ foreach ($v in $Vendor) {
         foreach ($c in $contents | Sort-Object Extension, Name, { $_.Copies[0].Rel }) {
             $source = Join-Path $payloadRoot $c.Copies[0].Rel
             foreach ($copy in $c.Copies) {
-                $dir = Split-Path $copy.Rel -Parent
-                $destDir = if ($dir) { "{app}\$dir" } else { '{app}' }
+                $destDir = Resolve-DestDir $copy.Rel $ModelsDestination
                 $isHostExe = $copy.Extension -eq '.exe'
                 $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
                 $flags = 'ignoreversion'
@@ -253,7 +309,11 @@ foreach ($v in $Vendor) {
     & $iscc @arguments $issFile
     if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed for mode '$v' (exit $LASTEXITCODE)." }
 
-    $baseName = if ($v -eq 'all') { "WinSight-$version-x64-setup" } else { "WinSight-$version-x64-$v-setup" }
+    $baseName = switch ($v) {
+        'all'      { "WinSight-$version-x64-setup" }
+        'app-only' { "WinSight-$version-x64-app-setup" }
+        default    { "WinSight-$version-x64-$v-setup" }
+    }
     $installer = Get-ChildItem -LiteralPath $OutputDirectory -Filter "$baseName.exe" | Select-Object -First 1
     if (-not $installer) { throw "The $v installer was not produced." }
     $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

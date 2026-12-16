@@ -5,21 +5,26 @@ namespace WinSight.App.Services;
 
 public sealed class SingleInstanceService : IDisposable
 {
+    public const string GlobalShutdownEventName = @"Local\WinSight_Shutdown";
+
     private readonly Mutex mutex;
     private readonly EventWaitHandle showEvent;
     private readonly EventWaitHandle toggleEvent;
+    private readonly EventWaitHandle shutdownEvent;
     private readonly ManualResetEvent stopEvent = new(false);
     private readonly Thread listenerThread;
     private bool disposed;
 
     public event Action? ShowRequested;
     public event Action? ToggleRequested;
+    public event Action? ShutdownRequested;
 
-    private SingleInstanceService(Mutex mutex, EventWaitHandle showEvent, EventWaitHandle toggleEvent)
+    private SingleInstanceService(Mutex mutex, EventWaitHandle showEvent, EventWaitHandle toggleEvent, EventWaitHandle shutdownEvent)
     {
         this.mutex = mutex;
         this.showEvent = showEvent;
         this.toggleEvent = toggleEvent;
+        this.shutdownEvent = shutdownEvent;
 
         listenerThread = new Thread(ListenForSignals)
         {
@@ -36,6 +41,25 @@ public sealed class SingleInstanceService : IDisposable
         return Convert.ToHexString(bytes)[..12];
     }
 
+    public static bool TrySignalShutdown()
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(GlobalShutdownEventName, out var evt))
+                return false;
+            using (evt)
+            {
+                return evt.Set();
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool TryAcquire(string dataDir, bool isToggle, out SingleInstanceService? service)
     {
         var hash = ComputeDataDirHash(dataDir);
@@ -45,6 +69,7 @@ public sealed class SingleInstanceService : IDisposable
 
         var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
         var toggleEvt = new EventWaitHandle(false, EventResetMode.AutoReset, toggleEventName);
+        var shutdownEvt = new EventWaitHandle(false, EventResetMode.AutoReset, GlobalShutdownEventName);
 
         // Do not swallow exceptions during mutex creation; true failures must not disguise as a secondary instance.
         Mutex mutex;
@@ -67,6 +92,7 @@ public sealed class SingleInstanceService : IDisposable
                 {
                     showEvt.Dispose();
                     toggleEvt.Dispose();
+                    shutdownEvt.Dispose();
                 }
 
                 service = null;
@@ -77,16 +103,18 @@ public sealed class SingleInstanceService : IDisposable
         {
             showEvt.Dispose();
             toggleEvt.Dispose();
+            shutdownEvt.Dispose();
             throw;
         }
 
-        service = new SingleInstanceService(mutex, showEvt, toggleEvt);
+        try { shutdownEvt.Reset(); } catch { }
+        service = new SingleInstanceService(mutex, showEvt, toggleEvt, shutdownEvt);
         return true;
     }
 
     private void ListenForSignals()
     {
-        var handles = new WaitHandle[] { stopEvent, showEvent, toggleEvent };
+        var handles = new WaitHandle[] { stopEvent, showEvent, toggleEvent, shutdownEvent };
         while (true)
         {
             int index;
@@ -111,6 +139,11 @@ public sealed class SingleInstanceService : IDisposable
             {
                 ToggleRequested?.Invoke();
             }
+            else if (index == 3)
+            {
+                ShutdownRequested?.Invoke();
+                break;
+            }
         }
     }
 
@@ -132,5 +165,6 @@ public sealed class SingleInstanceService : IDisposable
         stopEvent.Dispose();
         showEvent.Dispose();
         toggleEvent.Dispose();
+        shutdownEvent.Dispose();
     }
 }

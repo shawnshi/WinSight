@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using WinSight.Cli;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Runtime;
@@ -17,13 +18,14 @@ try
     if (args.Length == 0 || args[0] is "help" or "--help")
     {
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
-            + "Commands: configure, status, search, index, model-info, backfill, retry-failed, diagnostics, migrate-schema6\n"
+            + "Commands: configure, status, search, index, model-info, backfill, retry-failed, maintain, perf-gate, diagnostics, migrate-schema6\n"
             + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH). configure: --root PATH [--root PATH] [--code-root PATH]\n"
             + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
+            + "perf-gate: [--app-dir DIR] [--mode hybrid|keyword] [--iterations N] [--preview-samples N] [--out FILE.json] [--queries-file FILE.json] [--thresholds-file FILE.json] [--strict].\n"
             + "backfill: [--limit N] generates missing embeddings for indexed segments.\n"
             + "diagnostics: [--out FILE.zip] writes a redacted support bundle (logs, settings, file listing; no documents).\n"
-            + "Only explicit index/model-info/backfill/semantic requests start the inference host; no personal roots are inferred.");
+            + "Only explicit index/model-info/backfill/semantic/hybrid requests start the inference host; no personal roots are inferred.");
         return 0;
     }
     var command = args[0];
@@ -32,7 +34,7 @@ try
     {
         var key = args[i];
         if (!key.StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"Unexpected argument {key}.");
-        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" ? "true"
+        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" or "--strict" ? "true"
             : ++i < args.Length ? args[i] : throw new ArgumentException($"Missing value for {key}.");
         if (!options.TryGetValue(key, out var values)) options[key] = values = [];
         values.Add(value);
@@ -44,6 +46,7 @@ try
         "index" => ["--data-dir", "--root", "--code", "--force"],
         "status" or "model-info" => ["--data-dir"],
         "maintain" => ["--data-dir", "--sq4", "--no-vacuum"],
+        "perf-gate" => ["--data-dir", "--app-dir", "--models", "--mode", "--iterations", "--preview-samples", "--out", "--queries-file", "--thresholds-file", "--strict"],
         "backfill" => ["--data-dir", "--limit"],
         "retry-failed" => ["--data-dir", "--app-dir"],
         "diagnostics" => ["--data-dir", "--out"],
@@ -74,8 +77,10 @@ try
         Console.WriteLine(JsonSerializer.Serialize(new { bundle }, json));
         return 0;
     }
-    bool readOnlyCommand = command is "status" or "search" or "model-info";
-    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, ApplicationDirectory: One("--app-dir"), EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand), stop.Token);
+    bool readOnlyCommand = command is "status" or "search" or "model-info" or "perf-gate";
+    var cliAppDir = One("--app-dir");
+    var cliModelDir = command == "perf-gate" && One("--models") is { } pgModels ? ValidateCliPath(pgModels, "--models") : null;
+    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, ApplicationDirectory: cliAppDir, EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand, ModelDirectory: cliModelDir), stop.Token);
     object response;
     switch (command)
     {
@@ -151,6 +156,23 @@ try
                 stop.Token);
             response = new { ok = maintReports.All(r => r.QuickCheckOk), reports = maintReports, status = await backend.GetStatusAsync(stop.Token) };
             break;
+        case "perf-gate":
+            var pgMode = (One("--mode") ?? "hybrid").ToLowerInvariant();
+            if (pgMode is not ("hybrid" or "keyword"))
+                throw new ArgumentException("--mode for perf-gate must be hybrid or keyword.");
+            var pgIterations = 2;
+            if (One("--iterations") is { } pgIterText && (!int.TryParse(pgIterText, out pgIterations) || pgIterations is < 1 or > 20))
+                throw new ArgumentException("--iterations must be an integer in 1..20.");
+            var pgSamples = 8;
+            if (One("--preview-samples") is { } pgSampleText && (!int.TryParse(pgSampleText, out pgSamples) || pgSamples is < 0 or > 25))
+                throw new ArgumentException("--preview-samples must be an integer in 0..25.");
+            var pgOut = One("--out") is { } rawOut ? ValidateCliPath(rawOut, "--out") : null;
+            var pgQueries = One("--queries-file") is { } rawQ ? ValidateCliPath(rawQ, "--queries-file") : null;
+            var pgThresholds = One("--thresholds-file") is { } rawT ? ValidateCliPath(rawT, "--thresholds-file") : null;
+            var pgOpts = new PerfGateOptions(pgMode, pgIterations, pgSamples, pgOut, pgQueries, pgThresholds, options.ContainsKey("--strict"));
+            var (pgReport, pgExitCode) = await PerfGateRunner.RunAsync(backend, data, cliAppDir, pgOpts, json, stop.Token);
+            Console.WriteLine(JsonSerializer.Serialize(pgReport, json));
+            return pgExitCode;
         default: throw new ArgumentException("Unsupported command.");
     }
     Console.WriteLine(JsonSerializer.Serialize(response, json));

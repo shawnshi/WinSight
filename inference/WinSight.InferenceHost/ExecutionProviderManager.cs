@@ -717,7 +717,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         {
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var stageRoot = !string.IsNullOrWhiteSpace(localAppData) && !localAppData.Contains(' ')
-                ? Path.Combine(localAppData, "WinSight", "vaip_cache_stage")
+                ? Path.Combine(localAppData, "WinSight", "Cache", "Vaip")
                 : Path.Combine(Path.GetTempPath(), "WinSight_vaip_cache_stage");
             if (!stageRoot.Contains(' ') && !ModelManifest.HasReparseAncestor(stageRoot))
             {
@@ -761,7 +761,7 @@ internal sealed class ExecutionProviderManager : IDisposable
 
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var stageRoot = !string.IsNullOrWhiteSpace(localAppData) && !localAppData.Contains(' ')
-            ? Path.Combine(localAppData, "WinSight", "vaip_cache_stage")
+            ? Path.Combine(localAppData, "WinSight", "Cache", "Vaip")
             : Path.Combine(Path.GetTempPath(), "WinSight_vaip_cache_stage");
 
         if (stageRoot.Contains(' ') || ModelManifest.HasReparseAncestor(stageRoot))

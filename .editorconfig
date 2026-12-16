@@ -1,0 +1,11 @@
+root = true
+
+[*]
+charset = utf-8
+indent_style = space
+
+[*.{cs,rs}]
+indent_size = 4
+
+[*.{xml,xaml,csproj,props,targets,json,yml,yaml}]
+indent_size = 2

@@ -166,7 +166,7 @@ try {
         $expectedSdk = $null
         $expectedRollForward = $null
         $expectedAllowPre = $null
-        foreach ($sdkPath in @('desktop/global.json','inference/global.json')) {
+        foreach ($sdkPath in @('global.json')) {
             $sdk = Get-Content -LiteralPath (Join-Path $workspace $sdkPath) -Raw | ConvertFrom-Json
             $verProp = if ($sdk.sdk) { $sdk.sdk.PSObject.Properties['version'] } else { $null }
             $rfProp = if ($sdk.sdk) { $sdk.sdk.PSObject.Properties['rollForward'] } else { $null }

@@ -12,7 +12,7 @@ using WinSight.Infrastructure.Storage;
 namespace WinSight.Infrastructure.Runtime;
 
 public sealed record DesktopOptions(string DataDirectory, string? ApplicationDirectory = null,
-    bool EnableBackgroundIndexing = true, bool ReadOnly = false)
+    bool EnableBackgroundIndexing = true, bool ReadOnly = false, string? ModelDirectory = null)
 {
 internal Func<bool>? IsOnAcPower { get; init; }
 
@@ -64,6 +64,8 @@ private string? backgroundError;
 private int stopping;
 
 private readonly string applicationDirectory;
+
+private readonly string? modelDirectoryOverride;
 
 private readonly string dataDirectory;
 
@@ -122,6 +124,7 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
     {
         dataDirectory = Path.GetFullPath(options.DataDirectory);
         applicationDirectory = Path.GetFullPath(options.ApplicationDirectory ?? AppContext.BaseDirectory);
+        modelDirectoryOverride = string.IsNullOrWhiteSpace(options.ModelDirectory) ? null : Path.GetFullPath(options.ModelDirectory);
         settingsStore = store;
         enableBackgroundIndexing = options.EnableBackgroundIndexing;
         readOnlyRepositories = options.ReadOnly;

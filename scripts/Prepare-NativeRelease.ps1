@@ -461,10 +461,17 @@ try {
     Copy-Item (Join-Path $root 'native/winsight-tokenizer/licenses') (Join-Path $tokenizerNotices 'texts') -Recurse
     Copy-Item (Join-Path $root 'native/winsight-tokenizer/source-provenance.json') $tokenizerNotices
 
+    # 0. Create lightweight CLI shim wrappers in app/bin/ so PATH only exposes user-facing entrypoints
+    #    instead of 100+ internal DLLs and WinMD projections in the installation root.
+    $appRoot = Join-Path $stage 'app'
+    $binOut = Join-Path $appRoot 'bin'
+    New-Item -ItemType Directory -Path $binOut -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $binOut 'winsight-native.cmd') -Value "@echo off`r`n`"%~dp0..\winsight-native.exe`" %*`r`n" -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $binOut 'winsight-mcp.cmd') -Value "@echo off`r`n`"%~dp0..\bridge\winsight-mcp.exe`" %*`r`n" -Encoding ascii
+
     # Layer 1 + Layer 2 Payload Slimming:
     # 1. Remove unused language satellite folders (keep zh-CN, zh-TW, en-US)
-    $appRoot = Join-Path $stage 'app'
-    $keepDirs = @('zh-cn', 'zh-tw', 'en-us', 'assets', 'bridge', 'foundry', 'inference', 'licenses', 'microsoft.ui.xaml', 'models', 'runtime', 'runtimes', 'views')
+    $keepDirs = @('zh-cn', 'zh-tw', 'en-us', 'assets', 'bin', 'bridge', 'foundry', 'inference', 'licenses', 'microsoft.ui.xaml', 'models', 'runtime', 'runtimes', 'views')
     Get-ChildItem -LiteralPath $appRoot -Directory | Where-Object { $keepDirs -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force
     }
@@ -539,6 +546,15 @@ try {
         }
     }
 
+    # 4b. Remove unused document-extraction dependencies from bridge/ (winsight-mcp reads SQLite only and never extracts Office/PDF files)
+    $unusedBridgePatterns = @('DocumentFormat.OpenXml*.dll', 'UglyToad.PdfPig*.dll', 'System.IO.Packaging.dll')
+    $bridgeDir = Join-Path $appRoot 'bridge'
+    foreach ($pat in $unusedBridgePatterns) {
+        Get-ChildItem -LiteralPath $bridgeDir -File -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force
+        }
+    }
+
     # 5. Remove unused DirectML.dll from optional foundry/ host (DirectML GPU runs in inference/)
     if (Test-Path -LiteralPath (Join-Path $appRoot 'foundry/DirectML.dll')) {
         Remove-Item -LiteralPath (Join-Path $appRoot 'foundry/DirectML.dll') -Force
@@ -580,6 +596,15 @@ try {
     # 7. Smoke-test the slimmed shared runtime: a broken layout makes the apphost exit before managed code runs.
     & (Join-Path $appRoot 'winsight-native.exe') --help *> (Join-Path $logs 'smoke.cli.log')
     if ($LASTEXITCODE -ne 0) { throw "Shared runtime smoke test failed for winsight-native.exe (exit $LASTEXITCODE); see logs/smoke.cli.log." }
+    $bridgeSmokeLog = Join-Path $logs 'smoke.bridge.log'
+    & (Join-Path $appRoot 'bridge/winsight-mcp.exe') --help *> $bridgeSmokeLog
+    $bridgeExit = $LASTEXITCODE
+    $bridgeText = if (Test-Path -LiteralPath $bridgeSmokeLog) { Get-Content -LiteralPath $bridgeSmokeLog -Raw } else { '' }
+    if ($bridgeExit -ne 2 -or $bridgeText -notmatch '\[winsight-mcp\]') {
+        throw "Shared runtime smoke test failed for winsight-mcp.exe (exit $bridgeExit); see logs/smoke.bridge.log."
+    }
+    & cmd.exe /c "`"$(Join-Path $appRoot 'bin/winsight-native.cmd')`" --help" *> (Join-Path $logs 'smoke.cli-shim.log')
+    if ($LASTEXITCODE -ne 0) { throw "CLI bin shim smoke test failed for bin/winsight-native.cmd (exit $LASTEXITCODE); see logs/smoke.cli-shim.log." }
     & (Join-Path $appRoot 'inference/WinSight.InferenceHost.exe') environment *> (Join-Path $logs 'smoke.inference.log')
     if ($LASTEXITCODE -ne 0) { throw "Shared runtime smoke test failed for WinSight.InferenceHost.exe (exit $LASTEXITCODE); see logs/smoke.inference.log." }
 

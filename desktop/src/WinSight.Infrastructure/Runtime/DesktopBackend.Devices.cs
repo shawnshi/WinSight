@@ -277,7 +277,7 @@ public async Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancell
                 ? embeddingFactory()
                 : new InferenceHostClient(
                     settings.InferenceExecutable ?? ResolveInferenceExecutable(),
-                    settings.ModelDirectory ?? ResolveModelDirectory(),
+                    settings.ModelDirectory ?? modelDirectoryOverride ?? ResolveModelDirectory(),
                     settings.ManifestPath ?? ResolveManifestPath(),
                     settings.Accelerator);
         }
@@ -302,9 +302,11 @@ public async Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancell
     private string ResolveModelDirectory()
     {
         var defaultModels = Path.Combine(applicationDirectory, "models");
-        if (Directory.Exists(defaultModels)) return defaultModels;
+        if (WinSightPaths.HasPopulatedModels(defaultModels)) return defaultModels;
+        var sharedModels = WinSightPaths.SharedModelsDirectory;
+        if (WinSightPaths.HasPopulatedModels(sharedModels)) return sharedModels;
         const string installedModels = @"C:\Program Files\WinSight\models";
-        if (Directory.Exists(installedModels)) return installedModels;
+        if (WinSightPaths.HasPopulatedModels(installedModels)) return installedModels;
         var devModels = Path.GetFullPath(Path.Combine(applicationDirectory, "..", "..", "..", "..", "..", "..", "models"));
         if (Directory.Exists(devModels)) return devModels;
         return defaultModels;

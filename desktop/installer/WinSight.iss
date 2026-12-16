@@ -1,7 +1,8 @@
-; WinSight installer for Windows 11 / Windows 10 (x64)
+; WinSight installer for Windows 11 (x64)
 ; Canonical mainline Inno Setup 6/7 installer script.
 ; Default installation directory: C:\Program Files\WinSight (64-bit Program Files).
-; User data (index, settings, logs) lives under %LOCALAPPDATA%\WinSight\NativePreview\.
+; User data (index, settings, logs) lives under %LOCALAPPDATA%\WinSight\Data\ (or legacy NativePreview\ on upgrade).
+; Disposable caches live under %LOCALAPPDATA%\WinSight\Cache\.
 ; Build via scripts/Build-NativeInstaller.ps1.
 
 #ifndef PayloadDir
@@ -19,15 +20,18 @@
 #elif Vendor == "intel"
   #define VendorLabel "Intel (OpenVINO)"
   #define SetupBaseName "WinSight-" + AppVersion + "-x64-intel-setup"
+#elif Vendor == "app-only"
+  #define VendorLabel "程序增量更新 (App Only)"
+  #define SetupBaseName "WinSight-" + AppVersion + "-x64-app-setup"
 #else
   #define VendorLabel "全平台通用 (Shape B)"
   #define SetupBaseName "WinSight-" + AppVersion + "-x64-setup"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.5.14"
+  #define AppVersion "1.5.15"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.5.14.0"
+  #define NumericVersion "1.5.15.0"
 #endif
 #ifndef OutputDir
   #define OutputDir "."
@@ -39,6 +43,9 @@ AppName=WinSight
 AppVersion={#AppVersion}
 VersionInfoVersion={#NumericVersion}
 AppPublisher=WinSight
+AppPublisherURL=https://github.com/shawnshi/WinSight
+AppSupportURL=https://github.com/shawnshi/WinSight/issues
+AppUpdatesURL=https://github.com/shawnshi/WinSight/releases
 DefaultDirName={autopf64}\WinSight
 DefaultGroupName=WinSight
 DisableProgramGroupPage=yes
@@ -46,6 +53,7 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.22000
 SetupIconFile=..\..\Resources\AppIcon\WinSight.ico
 UninstallDisplayName=WinSight
 UninstallDisplayIcon={app}\WinSight.App.exe
@@ -92,6 +100,12 @@ Name: "addtopath"; Description: "将 WinSight 工具添加至系统 PATH 环境�
 Name: "{autoprograms}\WinSight"; Filename: "{app}\WinSight.App.exe"
 Name: "{autodesktop}\WinSight"; Filename: "{app}\WinSight.App.exe"; Tasks: desktopicon
 
+[Registry]
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\WinSight.App.exe"; ValueType: string; ValueData: "{app}\WinSight.App.exe"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\WinSight.App.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\winsight-native.exe"; ValueType: string; ValueData: "{app}\winsight-native.exe"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\winsight-native.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
 [Run]
 Filename: "{app}\WinSight.App.exe"; Description: "启动 WinSight (Start WinSight)"; Flags: nowait postinstall skipifsilent runascurrentuser
 
@@ -105,6 +119,7 @@ const
   REG_EXPAND_SZ = 2;
   KEY_QUERY_VALUE = $0001;
   KEY_WOW64_64KEY = $0100;
+  EVENT_MODIFY_STATE = $0002;
   ERROR_SUCCESS = 0;
 
 type
@@ -116,6 +131,12 @@ function RegQueryValueExW(hKey: TRegHandle; lpValueName: string; lpReserved: DWO
   external 'RegQueryValueExW@advapi32.dll stdcall';
 function RegCloseKey(hKey: TRegHandle): Integer;
   external 'RegCloseKey@advapi32.dll stdcall';
+function OpenEventW(dwDesiredAccess: Cardinal; bInheritHandle: Boolean; lpName: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
 
 function GetRegValueType(const RootKey: Integer; const SubKey, ValueName, CurrentVal: String): Cardinal;
 var
@@ -210,13 +231,15 @@ end;
 
 procedure AddToPath();
 var
-  AppDir, NormAppDir, OldPath, NewPath, TargetKey, Rest, Segment: String;
+  AppDir, BinDir, NormAppDir, NormBinDir, OldPath, NewPath, TargetKey, Rest, Segment, Rebuilt: String;
   RootKey, SepPos: Integer;
   ValType: Cardinal;
   AlreadyPresent: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
+  BinDir := AddBackslash(AppDir) + 'bin';
   NormAppDir := RemoveBackslashUnlessRoot(AppDir);
+  NormBinDir := RemoveBackslashUnlessRoot(BinDir);
   if IsAdminInstallMode then
   begin
     RootKey := HKEY_LOCAL_MACHINE;
@@ -232,49 +255,59 @@ begin
   begin
     ValType := GetRegValueType(RootKey, TargetKey, 'Path', OldPath);
     AlreadyPresent := False;
+    Rebuilt := '';
     Rest := OldPath;
     while Length(Rest) > 0 do
     begin
       SepPos := Pos(';', Rest);
       if SepPos > 0 then
       begin
-        Segment := Copy(Rest, 1, SepPos - 1);
+        Segment := Trim(Copy(Rest, 1, SepPos - 1));
         Delete(Rest, 1, SepPos);
       end
       else
       begin
-        Segment := Rest;
+        Segment := Trim(Rest);
         Rest := '';
       end;
-      Segment := RemoveBackslashUnlessRoot(Trim(Segment));
-      if (Length(Segment) > 0) and (CompareText(Segment, NormAppDir) = 0) then
-      begin
+      if Length(Segment) = 0 then
+        Continue;
+      // Migrate away from exposing app root (160+ DLLs) on PATH in favor of app\bin
+      if CompareText(RemoveBackslashUnlessRoot(Segment), NormAppDir) = 0 then
+        Continue;
+      if CompareText(RemoveBackslashUnlessRoot(Segment), NormBinDir) = 0 then
         AlreadyPresent := True;
-        Break;
-      end;
+      if Length(Rebuilt) > 0 then
+        Rebuilt := Rebuilt + ';' + Segment
+      else
+        Rebuilt := Segment;
     end;
     if not AlreadyPresent then
     begin
-      if (Length(OldPath) > 0) and (OldPath[Length(OldPath)] <> ';') then
-        NewPath := OldPath + ';' + AppDir
+      if Length(Rebuilt) > 0 then
+        NewPath := Rebuilt + ';' + NormBinDir
       else
-        NewPath := OldPath + AppDir;
+        NewPath := NormBinDir;
       WritePathValue(RootKey, TargetKey, NewPath, ValType);
-    end;
+    end
+    else if Rebuilt <> OldPath then
+      WritePathValue(RootKey, TargetKey, Rebuilt, ValType);
   end
   else
-    RegWriteExpandStringValue(RootKey, TargetKey, 'Path', AppDir);
+    RegWriteExpandStringValue(RootKey, TargetKey, 'Path', NormBinDir);
 end;
 
 procedure RemoveFromPath();
 var
-  AppDir, NormAppDir, CurrentPath, TargetKey, Rest, Segment, Rebuilt: String;
+  AppDir, BinDir, NormAppDir, NormBinDir, CurrentPath, TargetKey, Rest, Segment, Rebuilt: String;
   RootKey, SepPos: Integer;
   ValType: Cardinal;
   Removed: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
+  BinDir := AddBackslash(AppDir) + 'bin';
   NormAppDir := RemoveBackslashUnlessRoot(AppDir);
+  NormBinDir := RemoveBackslashUnlessRoot(BinDir);
   if IsAdminInstallMode then
   begin
     RootKey := HKEY_LOCAL_MACHINE;
@@ -307,7 +340,8 @@ begin
       end;
       if Length(Segment) = 0 then
         Continue;
-      if CompareText(RemoveBackslashUnlessRoot(Segment), NormAppDir) = 0 then
+      if (CompareText(RemoveBackslashUnlessRoot(Segment), NormBinDir) = 0) or
+         (CompareText(RemoveBackslashUnlessRoot(Segment), NormAppDir) = 0) then
       begin
         Removed := True;
         Continue;
@@ -325,8 +359,31 @@ end;
 procedure StopHeadlessWinSightProcesses();
 var
   TaskKillPath: String;
-  ResultCode: Integer;
+  ShutdownEvt, ProbeEvt: THandle;
+  ResultCode, WaitedMs: Integer;
 begin
+  { Signal running WinSight.App instances to flush SQLite WAL and exit cleanly before forced fallback. }
+  ShutdownEvt := OpenEventW(EVENT_MODIFY_STATE, False, 'Local\WinSight_Shutdown');
+  if ShutdownEvt <> 0 then
+  begin
+    SetEvent(ShutdownEvt);
+    CloseHandle(ShutdownEvt);
+    Log('Signaled Local\WinSight_Shutdown; waiting up to 4000 ms for graceful exit.');
+    WaitedMs := 0;
+    while WaitedMs < 4000 do
+    begin
+      Sleep(200);
+      WaitedMs := WaitedMs + 200;
+      ProbeEvt := OpenEventW(EVENT_MODIFY_STATE, False, 'Local\WinSight_Shutdown');
+      if ProbeEvt = 0 then
+      begin
+        Log('WinSight.App exited gracefully in ' + IntToStr(WaitedMs) + ' ms.');
+        Break;
+      end;
+      CloseHandle(ProbeEvt);
+    end;
+  end;
+
   TaskKillPath := ExpandConstant('{sys}\taskkill.exe');
   if FileExists(TaskKillPath) then
   begin
@@ -410,11 +467,21 @@ begin
 
   if CurUninstallStep = usPostUninstall then
   begin
-    DataDir := ExpandConstant('{localappdata}\WinSight\NativePreview');
+    { Disposable runtime caches can always be pruned safely on uninstall. }
+    DelTree(ExpandConstant('{localappdata}\WinSight\Cache'), True, True, True);
+    DelTree(ExpandConstant('{localappdata}\WinSight\ThumbCache'), True, True, True);
+    DelTree(ExpandConstant('{localappdata}\WinSight\WebView2Preview'), True, True, True);
+    DelTree(ExpandConstant('{localappdata}\WinSight\vaip_cache_stage'), True, True, True);
+
+    DataDir := ExpandConstant('{localappdata}\WinSight\Data');
     { Index, settings and logs belong to the user: preserve on silent uninstalls and ask interactively }
-    if DirExists(DataDir) and not UninstallSilent then
-      if MsgBox('是否同时删除 WinSight 的本地索引数据库、配置文件与日志？' + #13#10 + DataDir,
+    if (DirExists(DataDir) or DirExists(ExpandConstant('{localappdata}\WinSight\NativePreview'))) and not UninstallSilent then
+      if MsgBox('是否同时删除 WinSight 的本地索引数据库、配置文件与日志？' + #13#10 + ExpandConstant('{localappdata}\WinSight'),
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
         DelTree(DataDir, True, True, True);
+        DelTree(ExpandConstant('{localappdata}\WinSight\NativePreview'), True, True, True);
+        RemoveDir(ExpandConstant('{localappdata}\WinSight'));
+      end;
   end;
 end;
