@@ -61,10 +61,10 @@ public sealed class QuickSearchViewModel : ObservableObject
         bool SemanticAvailable);
 
     /// <summary>Quiet period after the last keystroke before lexical search starts; keeps fast typing responsive with minimal churn.</summary>
-    public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(35);
+    public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(25);
 
     /// <summary>Extra quiet window after lexical hits render before firing the ONNX semantic pass.</summary>
-    public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.FromMilliseconds(110);
+    public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.FromMilliseconds(30);
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
     private ObservableCollection<SearchHitGroup> hitGroups = [];
@@ -419,6 +419,9 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             if (searchDebounce > TimeSpan.Zero) await Task.Delay(searchDebounce, ct);
 
+            if (selectedMode != SearchMode.Keyword)
+                backend.PrefetchQueryEmbedding(q, code: string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase));
+
             // Phase 1: lexical index only (skipped in pure Semantic mode).
             SearchResponse? fast = null;
             if (selectedMode != SearchMode.Semantic)
@@ -467,11 +470,11 @@ public sealed class QuickSearchViewModel : ObservableObject
                     await Task.Delay(SemanticRefinementDelay, ct);
             }
 
-            // Phase 2: hybrid or pure semantic ranking replaces the provisional list.
+            // Phase 2: fast hybrid or semantic pass (skipping cold/slow rerank so results render immediately).
             SearchResponse full;
             try
             {
-                full = await backend.SearchAsync(new SearchRequest(q, Limit: 60, Mode: selectedMode, Kind: kind, MinScore: 0.25), ct);
+                full = await backend.SearchAsync(new SearchRequest(q, Limit: 60, Mode: selectedMode, Kind: kind, MinScore: 0.25, SkipReranker: true), ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && keywordShown)
             {
@@ -507,6 +510,52 @@ public sealed class QuickSearchViewModel : ObservableObject
                 ? UiText.NoResult
                 : UiText.Completed(full.Hits.Count, FileCount(full.Hits), firstMs, full.Elapsed.TotalMilliseconds, keywordOnly: !full.SemanticAvailable && full.Hits.All(h => h.MatchType == "keyword"));
             ViewState = Hits.Count == 0 ? SearchViewState.NoResults : SearchViewState.Results;
+            if (Interlocked.Read(ref querySequence) == seq)
+                IsLoading = false;
+
+            // Phase 3: zero-re-search direct neural rerank refinement on Phase-2 hydrated hits.
+            if (full.SemanticAvailable && full.Hits.Count >= 2)
+            {
+                try
+                {
+                    var reranked = await backend.RefineHitsWithRerankerAsync(
+                        q,
+                        full.Hits,
+                        filters: null,
+                        code: string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase),
+                        ct);
+                    if (IsStale(seq, ct) || reranked is null || reranked.Hits.Count == 0) return;
+
+                    var existingByKey = new Dictionary<string, SearchItemViewModel>(Hits.Count, StringComparer.Ordinal);
+                    foreach (var item in Hits) existingByKey.TryAdd(RowIdentityKey(item), item);
+                    var (candidateRows, _) = BuildRowsAndGroups(reranked.Hits, existingByKey, q, kind);
+                    var candidateKeys = candidateRows.Select(RowKey).ToArray();
+                    if (candidateKeys.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
+                        return;
+
+                    if (userNavigatedSinceQuery && SelectedIndex > 0)
+                    {
+                        pendingSemanticResult = new PendingSemanticSnapshot(
+                            reranked.Hits, reranked.Notice ?? full.Notice, q, kind, firstMs, full.Elapsed.TotalMilliseconds + reranked.Elapsed.TotalMilliseconds, reranked.SemanticAvailable);
+                        OnPropertyChanged(nameof(HasPendingSemanticRefinement));
+                        OnPropertyChanged(nameof(PendingSemanticText));
+                        return;
+                    }
+
+                    ApplyHits(reranked.Hits, preserveSelection: true, q, kind);
+                    SetNotice(reranked.Notice ?? full.Notice);
+                    StatusText = UiText.Completed(reranked.Hits.Count, FileCount(reranked.Hits), firstMs, full.Elapsed.TotalMilliseconds + reranked.Elapsed.TotalMilliseconds,
+                        keywordOnly: !reranked.SemanticAvailable && reranked.Hits.All(h => h.MatchType == "keyword"));
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Keep fast Phase-2 Hybrid hits if optional background rerank fails.
+                }
+            }
         }
         catch (OperationCanceledException)
         {
@@ -698,13 +747,8 @@ public sealed class QuickSearchViewModel : ObservableObject
             var folders = SynthesizeMatchingFolders(hits, rawQuery);
             if (folders.Count > 0)
             {
-                var topName = primaries[0].FileName;
-                var terms = rawQuery.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(t => !t.Contains(':', StringComparison.Ordinal)).ToArray();
-                bool topMatchesAll = terms.Length > 0 && terms.All(t => topName.Contains(t, StringComparison.OrdinalIgnoreCase));
-                string firstLeaf = Path.GetFileName(folders[0].Path);
-                bool promoteFolder = string.Equals(firstLeaf, rawQuery.Trim(), StringComparison.OrdinalIgnoreCase)
-                    || (terms.Length >= 2 && !topMatchesAll);
+                bool promoteFolder = WinSight.Infrastructure.Search.BestMatchEvaluator.ShouldPromoteSynthesizedFolder(
+                    folders[0].Path, primaries[0].Hit, rawQuery);
 
                 var folderVms = folders.Select(f => ReuseOrCreate(f, null, false)).ToList();
                 if (promoteFolder) primaries.InsertRange(0, folderVms);
@@ -714,7 +758,9 @@ public sealed class QuickSearchViewModel : ObservableObject
 
         if (primaries.Count == 0) return ([], []);
 
-        primaries[0].IsBestMatch = true;
+        bool promoteBest = WinSight.Infrastructure.Search.BestMatchEvaluator.ShouldPromoteBestMatch(
+            primaries.Select(p => p.Hit).ToArray(), rawQuery);
+        primaries[0].IsBestMatch = promoteBest;
         var builtGroups = new List<SearchHitGroup>();
 
         void AppendWithChildren(List<SearchItemViewModel> target, SearchItemViewModel p)
@@ -726,12 +772,17 @@ public sealed class QuickSearchViewModel : ObservableObject
 
         if (effectiveKind is null && primaries.Count > 1)
         {
-            var bestItems = new List<SearchItemViewModel>();
-            AppendWithChildren(bestItems, primaries[0]);
-            builtGroups.Add(new SearchHitGroup("best", "最佳匹配", null, bestItems));
+            int bucketStart = 0;
+            if (promoteBest)
+            {
+                var bestItems = new List<SearchItemViewModel>();
+                AppendWithChildren(bestItems, primaries[0]);
+                builtGroups.Add(new SearchHitGroup("best", "最佳匹配", null, bestItems));
+                bucketStart = 1;
+            }
 
             var buckets = new Dictionary<string, (string Key, string DrillKind, List<SearchItemViewModel> Items)>(StringComparer.Ordinal);
-            for (int i = 1; i < primaries.Count; i++)
+            for (int i = bucketStart; i < primaries.Count; i++)
             {
                 var (key, title, drill) = BucketFor(primaries[i]);
                 if (!buckets.TryGetValue(title, out var entry))
@@ -750,7 +801,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             var flatItems = new List<SearchItemViewModel>(primaries.Count * 2);
             foreach (var p in primaries) AppendWithChildren(flatItems, p);
             var (_, singleTitle, _) = BucketFor(primaries[0]);
-            var groupTitle = effectiveKind is null ? "最佳匹配" : singleTitle;
+            var groupTitle = effectiveKind is null ? (promoteBest ? "最佳匹配" : singleTitle) : singleTitle;
             builtGroups.Add(new SearchHitGroup(effectiveKind ?? "all", groupTitle, null, flatItems));
         }
 

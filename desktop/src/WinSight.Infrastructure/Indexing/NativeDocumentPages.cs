@@ -14,17 +14,35 @@ internal sealed class NativeDocumentPages
 {
     private readonly NativeMediaProcessClient? client;
     private readonly bool scanOnlyVisualMode;
+    private readonly bool pdfPigFallbackOnly;
     internal const int MinNativeTextCharsPerPage = 80;
     internal const int MaxSmartVisualPages = 4;
     internal const int MaxPages = 32;
     internal const int MaxEdge = 1600;
 
-    internal NativeDocumentPages(NativeMediaProcessClient? client) : this(client, scanOnlyVisualMode: false) { }
+    internal bool IsFallbackOnly => pdfPigFallbackOnly;
 
-    internal NativeDocumentPages(NativeMediaProcessClient? client, bool scanOnlyVisualMode)
+    internal NativeDocumentPages(NativeMediaProcessClient? client) : this(client, scanOnlyVisualMode: false, pdfPigFallbackOnly: false) { }
+
+    internal NativeDocumentPages(NativeMediaProcessClient? client, bool scanOnlyVisualMode, bool pdfPigFallbackOnly = false)
     {
         this.client = client;
         this.scanOnlyVisualMode = scanOnlyVisualMode;
+        this.pdfPigFallbackOnly = pdfPigFallbackOnly;
+    }
+
+    internal static bool NeedsPdfPigFallback(string? info)
+    {
+        if (string.IsNullOrWhiteSpace(info)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(info);
+            return doc.RootElement.TryGetProperty("pdfpig_fallback", out var value) && value.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     internal static string Revision => $"pdf-page-visual-ocr-v1:{OcrIdentity.ExtractionRevision}:pages{MaxPages}:edge{MaxEdge}";
@@ -55,6 +73,9 @@ internal sealed class NativeDocumentPages
         if (textResult.Segments.Any(s => s.Excerpt?.Contains("PRIVATE KEY-----", StringComparison.Ordinal) == true))
             return new([], "skipped", "PDF text contains private-key material; content was not indexed.");
         var rasterPages = metadata["raster_pages"]?.AsArray().Select(p => p!.GetValue<int>()).ToHashSet() ?? [];
+        bool pdfPigFallback = metadata["pdfpig_fallback"]?.GetValue<bool>() == true;
+        if (pdfPigFallbackOnly && !pdfPigFallback)
+            return textResult;
         bool textLimited = metadata["text_limits_reached"]?.GetValue<bool>() == true;
         bool textSampledForBackfill = textResult.Detail is { } textDetail
             && (textDetail.Contains(FilePolicy.SampledInlineBackfillDetail, StringComparison.Ordinal)
@@ -269,6 +290,12 @@ internal sealed class NativeDocumentPages
                     try
                     {
                         page = await client.RenderPdfPageAsync(new(path, number, MaxEdge), token).ConfigureAwait(false);
+                        if (pdfPigFallback && number == 1 && page.PageCount > 0)
+                        {
+                            pages = page.PageCount;
+                            targetPages = Math.Min(pages, MaxPages);
+                            metadata["pages"] = pages;
+                        }
                         if (page.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
                         var fields = body.SelectMany(s => s.Source?.Fields ?? []).Distinct().ToList();
                         IReadOnlyList<OcrTextRegion> regions = [];
@@ -350,6 +377,8 @@ internal sealed class NativeDocumentPages
                     catch (NativeDocumentEmbeddingException) { throw; }
                     catch (Exception error) when (error is IOException or InvalidDataException or JsonException or ArgumentException or NotSupportedException)
                     {
+                        if (pdfPigFallback && number == 1 && segments.Count == 0 && pendingPages.Count == 0)
+                            throw new InvalidDataException("Corrupted PDF: unreadable by both PdfPig and Windows PDFium.", error);
                         if (pendingPages.Count > 0)
                         {
                             try { await FlushBatchAsync(token).ConfigureAwait(false); }

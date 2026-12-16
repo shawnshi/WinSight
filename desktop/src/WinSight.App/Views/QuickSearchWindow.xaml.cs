@@ -29,6 +29,7 @@ public sealed partial class QuickSearchWindow : Window
     private int lastWindowWidthDip;
     private int lastWindowHeightDip;
     private ParsedSpreadsheetTable? currentQuickTable;
+    private readonly SandboxedWebPreviewHost quickWebPreview = new();
     private const int CapsuleWidthDip = 720;
     private const int ExpandedWidthDip = 1000;
     private const int ExpandedHeightDip = 640;
@@ -130,6 +131,7 @@ public sealed partial class QuickSearchWindow : Window
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
             cts.Dispose();
         }
+        quickWebPreview.Dispose(QuickWebHost);
         Close();
     }
 
@@ -481,6 +483,7 @@ public sealed partial class QuickSearchWindow : Window
             QuickDocumentRasterImage.Source = null;
             QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
         }
+        quickWebPreview.Hide(QuickWebHost);
         currentQuickTable = null;
         if (QuickSpreadsheetCard != null)
             QuickSpreadsheetCard.Visibility = Visibility.Collapsed;
@@ -561,6 +564,44 @@ public sealed partial class QuickSearchWindow : Window
                         QuickExcerptScroll.Visibility = string.IsNullOrWhiteSpace(QuickCanvasExcerptBlock?.Text)
                             ? Visibility.Collapsed
                             : Visibility.Visible;
+                    }
+                }
+                else
+                {
+                    bool showedWeb = false;
+                    if (RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path) && File.Exists(selected.Path))
+                    {
+                        bool dark = RootGrid.ActualTheme == ElementTheme.Dark;
+                        string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, ViewModel.Query, ct);
+                        if (!ct.IsCancellationRequested && webHtml is not null
+                            && await quickWebPreview.ShowHtmlAsync(QuickWebHost, webHtml, dark, ct))
+                        {
+                            showedWeb = true;
+                            if (QuickWebHost != null) QuickWebHost.Visibility = Visibility.Visible;
+                            if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
+                            if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
+                            if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
+                            if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Collapsed;
+                            CompositionMotionHelper.PlaySubtleFadeSlide(QuickDocumentCanvas, 4f);
+                        }
+                    }
+                    if (!showedWeb)
+                    {
+                        string displayExcerpt = !string.IsNullOrWhiteSpace(preview.Excerpt)
+                            ? preview.Excerpt
+                            : (selected.CanvasExcerptText ?? string.Empty);
+                        if (!string.IsNullOrWhiteSpace(displayExcerpt))
+                        {
+                            if (QuickCanvasExcerptBlock != null)
+                            {
+                                QuickCanvasExcerptBlock.Text = displayExcerpt;
+                                TextHighlightHelper.ApplyTextHighlighters(QuickCanvasExcerptBlock, ViewModel.Query);
+                            }
+                            if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
+                            if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Visible;
+                            if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
+                            if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
+                        }
                     }
                 }
             }

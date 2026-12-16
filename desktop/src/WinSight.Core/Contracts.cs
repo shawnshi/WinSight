@@ -5,7 +5,7 @@ public enum IndexingControlState { Running, Pausing, Paused }
 public sealed class IndexingPausedException() : InvalidOperationException("Indexing is paused or pausing.");
 public sealed record SearchRequest(string Query, int Limit = 200, SearchMode Mode = SearchMode.Hybrid,
     string? Kind = null, string? Root = null, IReadOnlyList<SearchField>? Filters = null,
-    double MinScore = 0.0);
+    double MinScore = 0.0, bool SkipReranker = false);
 public sealed record SearchHit(long FileId, string Path, string Kind, double Score, string MatchType,
     string? Excerpt = null, double? Location = null, double? LocationEnd = null, string? SegmentKind = null,
     SourceAnchor? Source = null, IReadOnlyList<string>? Channels = null, long? FileSize = null, double? ModifiedTime = null)
@@ -382,6 +382,8 @@ public interface IHostRerankClient
 {
     bool SupportsRerank { get; }
     Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default);
+    Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, CancellationToken cancellationToken = default) =>
+        RerankAsync(query, candidates, cancellationToken).ContinueWith<double[]?>(static t => t.GetAwaiter().GetResult(), TaskContinuationOptions.ExecuteSynchronously);
 }
 
 public interface ISearchReranker
@@ -394,6 +396,8 @@ public interface ISearchReranker
 public interface ISearchBackend
 {
     Task<SearchResponse> SearchAsync(SearchRequest request, CancellationToken cancellationToken = default);
+    Task<SearchResponse?> RefineHitsWithRerankerAsync(string query, IReadOnlyList<SearchHit> hits, IReadOnlyList<SearchField>? filters = null, bool code = false, CancellationToken cancellationToken = default) =>
+        Task.FromResult<SearchResponse?>(null);
     Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default);
     void RecordHitInteraction(string path, string? query = null, double weight = 1.0) { }
     Task<ISourcePreview> PreviewSourceAsync(SearchHit hit, bool code = false, CancellationToken cancellationToken = default) =>
@@ -402,6 +406,7 @@ public interface ISearchBackend
         PreviewSourceAsync(hit, code, cancellationToken);
     bool HasCachedPreview(SearchHit hit, int? overridePage = null) => false;
     void PrefetchPreview(SearchHit hit, int? overridePage = null, bool code = false) { }
+    void PrefetchQueryEmbedding(string query, bool code = false) { }
     Task<SourceNavigationResult> NavigateSourceAsync(SearchHit hit, bool code = false, CancellationToken cancellationToken = default) =>
         Task.FromException<SourceNavigationResult>(new NotSupportedException("Precise source navigation is unavailable in this backend."));
 }

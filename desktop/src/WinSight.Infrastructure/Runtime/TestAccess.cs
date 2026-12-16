@@ -7,4 +7,5 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("WinSight.MediaIndexing.Tests")]
 [assembly: InternalsVisibleTo("WinSight.DocumentSearch.Tests")]
 [assembly: InternalsVisibleTo("WinSight.Bridge.Tests")]
+[assembly: InternalsVisibleTo("WinSight.Storage.Tests")]
 [assembly: InternalsVisibleTo("winsight-mcp")]

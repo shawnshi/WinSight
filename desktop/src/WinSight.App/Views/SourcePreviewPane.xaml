@@ -118,6 +118,12 @@
                         </ScrollViewer>
                     </Border>
 
+                    <!-- Sandboxed WebView2 Rich Preview Host (.html/.htm/.md/.markdown) -->
+                    <Border x:Name="WebPreviewHost" Visibility="Collapsed"
+                            Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1" CornerRadius="8" MinHeight="360" MaxHeight="760" Height="520" Padding="1"/>
+
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>

@@ -29,6 +29,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     private readonly TimeSpan startupTimeout, requestTimeout;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly SemaphoreSlim interactiveGate = new(1, 1);
+    private readonly SemaphoreSlim rerankGate = new(1, 1);
     private readonly object queryCacheLock = new();
     private readonly Dictionary<(string ProfileId, string Prompt), LinkedListNode<(string ProfileId, string Prompt, float[] Vector)>> queryCacheMap = new();
     private readonly LinkedList<(string ProfileId, string Prompt, float[] Vector)> queryCacheLru = new();
@@ -237,6 +238,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     }
 
     public async Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default)
+        => (await RerankAsync(query, candidates, allowColdLoad: true, cancellationToken).ConfigureAwait(false)) ?? Array.Empty<double>();
+
+    public async Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
@@ -253,8 +257,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         var curSession = session;
         if (curSession is { DualLaneReady: true })
         {
-            if (!await interactiveGate.WaitAsync(requestTimeout, cancellationToken).ConfigureAwait(false))
-                throw new TimeoutException("Interactive inference queue wait timed out.");
+            if (!await rerankGate.WaitAsync(requestTimeout, cancellationToken).ConfigureAwait(false))
+                throw new TimeoutException("Rerank queue wait timed out.");
             var gateTransferred = false;
             try
             {
@@ -262,7 +266,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                 if (curSession is not null && curSession.DualLaneReady)
                 {
                     var reqId = Interlocked.Increment(ref nextId);
-                    var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray });
+                    var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad });
                     if (payload.Length > MaxLineBytes)
                         throw new ArgumentException("Rerank request exceeds the bounded JSONL size.");
 
@@ -281,7 +285,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                         {
                             if (t.IsCompletedSuccessfully) t.Result.Dispose();
                             else { _ = t.Exception; Reset(abandonedSession); }
-                            interactiveGate.Release();
+                            rerankGate.Release();
                         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         throw;
                     }
@@ -298,7 +302,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             }
             finally
             {
-                if (!gateTransferred) interactiveGate.Release();
+                if (!gateTransferred) rerankGate.Release();
             }
         }
 
@@ -307,7 +311,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             if (!SupportsRerank)
                 throw new PreWireValidationException(new NotSupportedException("Host does not advertise rerank capability."));
             var reqId = Interlocked.Increment(ref nextId);
-            var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray });
+            var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad });
             if (payload.Length > MaxLineBytes)
                 throw new PreWireValidationException(new ArgumentException("Rerank request exceeds the bounded JSONL size."));
             using var reply = await ExchangeBytesAsync(payload, reqId, token).ConfigureAwait(false);
@@ -315,9 +319,11 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         }, cancellationToken, start: true, interactive: true).ConfigureAwait(false);
     }
 
-    private static double[] ReadRerankScores(JsonElement root, int expectedCount)
+    private static double[]? ReadRerankScores(JsonElement root, int expectedCount)
     {
         Require(Flag(root, "ok"), "Host rerank request failed.");
+        if (root.TryGetProperty("skipped_cold", out var scEl) && scEl.ValueKind == JsonValueKind.True)
+            return null;
         var scoresEl = Field(root, "scores", JsonValueKind.Array);
         Require(scoresEl.GetArrayLength() == expectedCount, "Host rerank score count mismatch.");
         var scores = new double[expectedCount];

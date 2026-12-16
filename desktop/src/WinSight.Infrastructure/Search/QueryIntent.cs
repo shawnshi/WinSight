@@ -24,7 +24,8 @@ public sealed record QueryIntentProfile(
     double TitleBonusWeight,
     double ConsensusBonusWeight,
     double FrecencyWeight,
-    double RecencyWeight);
+    double RecencyWeight,
+    double RrfK = 60.0);
 
 public static partial class QueryIntentClassifier
 {
@@ -66,7 +67,8 @@ public static partial class QueryIntentClassifier
                 TitleBonusWeight: 0.35,
                 ConsensusBonusWeight: 0.08,
                 FrecencyWeight: 0.10,
-                RecencyWeight: 0.02);
+                RecencyWeight: 0.02,
+                RrfK: 30.0);
         }
 
         bool isSentenceOrQuestion = IsNaturalLanguageIntent(text, lexicalCount, hasCjk);
@@ -84,7 +86,8 @@ public static partial class QueryIntentClassifier
                 TitleBonusWeight: 0.18,
                 ConsensusBonusWeight: 0.08,
                 FrecencyWeight: 0.05,
-                RecencyWeight: 0.02);
+                RecencyWeight: 0.02,
+                RrfK: 30.0);
         }
 
         if (isSentenceOrQuestion)
@@ -99,9 +102,10 @@ public static partial class QueryIntentClassifier
                 PhraseBonusWeight: 0.24,
                 CoverageBonusWeight: 0.28,
                 TitleBonusWeight: 0.16,
-                ConsensusBonusWeight: 0.18,
+                ConsensusBonusWeight: 0.24,
                 FrecencyWeight: 0.10,
-                RecencyWeight: 0.04);
+                RecencyWeight: 0.04,
+                RrfK: 55.0);
         }
 
         if (lexicalCount <= 1)
@@ -118,7 +122,8 @@ public static partial class QueryIntentClassifier
                 TitleBonusWeight: 0.26,
                 ConsensusBonusWeight: 0.12,
                 FrecencyWeight: 0.09,
-                RecencyWeight: 0.03);
+                RecencyWeight: 0.03,
+                RrfK: 45.0);
         }
 
         return new QueryIntentProfile(
@@ -130,10 +135,11 @@ public static partial class QueryIntentClassifier
             MinCoverage: 0.50,
             PhraseBonusWeight: 0.30,
             CoverageBonusWeight: 0.25,
-            TitleBonusWeight: 0.20,
-            ConsensusBonusWeight: 0.15,
+            TitleBonusWeight: 0.24,
+            ConsensusBonusWeight: 0.25,
             FrecencyWeight: 0.07,
-            RecencyWeight: 0.03);
+            RecencyWeight: 0.03,
+            RrfK: 50.0);
     }
 
     private static bool IsPathOrFilenameIntent(string text, IReadOnlyList<SearchField>? filters, int lexicalCount)

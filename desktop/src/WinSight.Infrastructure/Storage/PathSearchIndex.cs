@@ -1,6 +1,8 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using WinSight.Core;
 using WinSight.Infrastructure.Search;
 
@@ -12,10 +14,15 @@ namespace WinSight.Infrastructure.Storage;
 /// </summary>
 internal sealed class PathSearchIndex
 {
+    private const uint PathBinMagic = 0x42505357; // "WSPB"
+    private const uint PathBinEndMagic = 0x45425057; // "WPBE"
+    private const int PathBinVersion = 1;
+
     internal readonly record struct FileEntry(
         IndexedFile File,
         string FileName,
-        string NormFileNameLower);
+        string NormFileNameLower,
+        int DirIndex);
 
     internal readonly record struct DirEntry(
         string Dir,
@@ -30,6 +37,10 @@ internal sealed class PathSearchIndex
         private readonly ulong[] keys;
         private readonly int[] offsets;
         private readonly int[] postings;
+
+        internal ulong[] Keys => keys;
+        internal int[] Offsets => offsets;
+        internal int[] Postings => postings;
 
         internal CompactPostingTable(ulong[] keys, int[] offsets, int[] postings)
         {
@@ -150,16 +161,19 @@ internal sealed class PathSearchIndex
         }
 
         var rawFiles = new IndexedFile[n];
+        var fileDirIds = new int[n];
         int fIdx = 0;
         foreach (var kv in headers)
         {
             var f = kv.Value;
             string dir = Path.GetDirectoryName(f.Path) ?? "";
+            int dirId = -1;
             if (dir.Length > 0)
             {
-                int dirId = GetOrAddDir(dir, f.ModifiedTime, walkAncestors: true);
+                dirId = GetOrAddDir(dir, f.ModifiedTime, walkAncestors: true);
                 dirDirectLists[dirId].Add(fIdx);
             }
+            fileDirIds[fIdx] = dirId;
             rawFiles[fIdx] = f;
             fIdx++;
         }
@@ -183,8 +197,8 @@ internal sealed class PathSearchIndex
         {
             var dPath = dirPaths[d];
             string leaf = Path.GetFileName(dPath);
-            string normDir = dPath.Length == 0 ? "" : SearchText.Normalize(dPath).ToLowerInvariant();
-            string normLeaf = leaf.Length == 0 ? "" : SearchText.Normalize(leaf).ToLowerInvariant();
+            string normDir = dPath.Length == 0 ? "" : SearchText.NormalizeLowerFast(dPath);
+            string normLeaf = leaf.Length == 0 ? "" : SearchText.NormalizeLowerFast(leaf);
             dirEntries[d] = new DirEntry(dPath, normDir, normLeaf, dirMaxMtime[d], dirOffsets[d], dirDirectLists[d].Count);
         }
         if (dirCount >= 256)
@@ -196,10 +210,10 @@ internal sealed class PathSearchIndex
         {
             var f = rawFiles[i];
             string fileName = Path.GetFileName(f.Path);
-            string normLower = fileName.Length == 0 ? "" : SearchText.Normalize(fileName).ToLowerInvariant();
+            string normLower = fileName.Length == 0 ? "" : SearchText.NormalizeLowerFast(fileName);
             if (string.Equals(normLower, fileName, StringComparison.Ordinal))
                 normLower = fileName;
-            fileEntries[i] = new FileEntry(f, fileName, normLower);
+            fileEntries[i] = new FileEntry(f, fileName, normLower, fileDirIds[i]);
         }
         if (n >= 2048)
             Parallel.For(0, n, BuildFileEntry);
@@ -212,16 +226,16 @@ internal sealed class PathSearchIndex
             if (count < 2048)
             {
                 var map = new Dictionary<ulong, List<int>>(Math.Max(64, count));
-                var keys = new HashSet<ulong>();
+                ulong[] scratch = new ulong[256];
                 int totalRefs = 0;
                 for (int i = 0; i < count; i++)
                 {
-                    keys.Clear();
-                    ExtractGramKeys(selector(i), keys);
-                    foreach (ulong k in keys)
+                    int uniqueCount = ExtractSortedUniqueGramKeys(selector(i), ref scratch);
+                    for (int k = 0; k < uniqueCount; k++)
                     {
-                        if (!map.TryGetValue(k, out var list))
-                            map[k] = list = new List<int>(4);
+                        ulong key = scratch[k];
+                        if (!map.TryGetValue(key, out var list))
+                            map[key] = list = new List<int>(4);
                         list.Add(i);
                         totalRefs++;
                     }
@@ -253,15 +267,15 @@ internal sealed class PathSearchIndex
                 int end = Math.Min(count, start + chunk);
                 if (start >= end) return;
                 var localMap = new Dictionary<ulong, List<int>>(Math.Max(64, (end - start) * 2));
-                var keys = new HashSet<ulong>();
+                ulong[] scratch = new ulong[256];
                 for (int i = start; i < end; i++)
                 {
-                    keys.Clear();
-                    ExtractGramKeys(selector(i), keys);
-                    foreach (ulong k in keys)
+                    int uniqueCount = ExtractSortedUniqueGramKeys(selector(i), ref scratch);
+                    for (int k = 0; k < uniqueCount; k++)
                     {
-                        if (!localMap.TryGetValue(k, out var list))
-                            localMap[k] = list = new List<int>(4);
+                        ulong key = scratch[k];
+                        if (!localMap.TryGetValue(key, out var list))
+                            localMap[key] = list = new List<int>(4);
                         list.Add(i);
                     }
                 }
@@ -324,27 +338,45 @@ internal sealed class PathSearchIndex
 
     private static bool IsCjkChar(char c) => c is >= '\u3040' and <= '\u9fff' or >= '\uf900' and <= '\ufaff' or >= '\uac00' and <= '\ud7af';
 
-    private static void ExtractGramKeys(string normLower, HashSet<ulong> keys)
+    private static int ExtractSortedUniqueGramKeys(string normLower, ref ulong[] buffer)
     {
         int len = normLower.Length;
+        if (len == 0) return 0;
+        int maxKeys = len * 3;
+        if (buffer.Length < maxKeys)
+            buffer = new ulong[Math.Max(maxKeys, buffer.Length * 2)];
+        int count = 0;
         for (int i = 0; i < len; i++)
         {
             char c0 = normLower[i];
             if (IsCjkChar(c0))
             {
-                keys.Add(TagUnigram | c0);
+                buffer[count++] = TagUnigram | c0;
                 if (i + 1 < len)
                 {
                     char c1 = normLower[i + 1];
-                    keys.Add(TagBigram | ((ulong)c0 << 16) | c1);
+                    buffer[count++] = TagBigram | ((ulong)c0 << 16) | c1;
                 }
             }
             if (i + 2 < len)
             {
-                ulong tri = TagTrigram | ((ulong)c0 << 32) | ((ulong)normLower[i + 1] << 16) | normLower[i + 2];
-                keys.Add(tri);
+                buffer[count++] = TagTrigram | ((ulong)c0 << 32) | ((ulong)normLower[i + 1] << 16) | normLower[i + 2];
             }
         }
+        if (count <= 1) return count;
+        Array.Sort(buffer, 0, count);
+        int unique = 1;
+        ulong prev = buffer[0];
+        for (int i = 1; i < count; i++)
+        {
+            ulong cur = buffer[i];
+            if (cur != prev)
+            {
+                buffer[unique++] = cur;
+                prev = cur;
+            }
+        }
+        return unique;
     }
 
     private static bool TryPickBestKeyForTerm(string termLower, in CompactPostingTable postings, out int bestStart, out int bestLen)
@@ -632,6 +664,8 @@ internal sealed class PathSearchIndex
         var lowerTerms = new string[terms.Length];
         for (int i = 0; i < terms.Length; i++) lowerTerms[i] = terms[i].ToLowerInvariant();
         string normPlanLower = normPlanText.ToLowerInvariant();
+        string normPlanCompact = SearchText.CollapseCjkSpaces(normPlanLower);
+        bool hasCompactPlan = normPlanCompact.Length > 0 && !string.Equals(normPlanCompact, normPlanLower, StringComparison.Ordinal);
 
         bool ContainsTermsLower(string normLower)
         {
@@ -646,7 +680,8 @@ internal sealed class PathSearchIndex
                 }
             }
             if (all) return true;
-            return normPlanLower.Length > 0 && normLower.Contains(normPlanLower, StringComparison.Ordinal);
+            return (normPlanLower.Length > 0 && normLower.Contains(normPlanLower, StringComparison.Ordinal))
+                || (hasCompactPlan && normLower.Contains(normPlanCompact, StringComparison.Ordinal));
         }
 
         static ReadOnlySpan<char> NormStemSpan(string normFileNameLower)
@@ -661,8 +696,11 @@ internal sealed class PathSearchIndex
             if (normPlanLower.Length == 0) return 3;
             var planSpan = normPlanLower.AsSpan();
             if (normStemLower.Equals(planSpan, StringComparison.Ordinal)) return 0;
+            if (hasCompactPlan && normStemLower.Equals(normPlanCompact.AsSpan(), StringComparison.Ordinal)) return 0;
             if (normStemLower.StartsWith(planSpan, StringComparison.Ordinal)) return 1;
+            if (hasCompactPlan && normStemLower.StartsWith(normPlanCompact.AsSpan(), StringComparison.Ordinal)) return 1;
             if (normStemLower.Contains(planSpan, StringComparison.Ordinal)) return 2;
+            if (hasCompactPlan && normStemLower.Contains(normPlanCompact.AsSpan(), StringComparison.Ordinal)) return 2;
             return 3;
         }
 
@@ -677,9 +715,9 @@ internal sealed class PathSearchIndex
             int tier = 3;
             if (normPlanLower.Length > 0)
             {
-                tier = d.NormLeafLower.Equals(normPlanLower, StringComparison.Ordinal) ? 0
-                    : d.NormLeafLower.Contains(normPlanLower, StringComparison.Ordinal) ? 1
-                    : d.NormDirLower.Contains(normPlanLower, StringComparison.Ordinal) ? 2 : 3;
+                tier = (d.NormLeafLower.Equals(normPlanLower, StringComparison.Ordinal) || (hasCompactPlan && d.NormLeafLower.Equals(normPlanCompact, StringComparison.Ordinal))) ? 0
+                    : (d.NormLeafLower.Contains(normPlanLower, StringComparison.Ordinal) || (hasCompactPlan && d.NormLeafLower.Contains(normPlanCompact, StringComparison.Ordinal))) ? 1
+                    : (d.NormDirLower.Contains(normPlanLower, StringComparison.Ordinal) || (hasCompactPlan && d.NormDirLower.Contains(normPlanCompact, StringComparison.Ordinal))) ? 2 : 3;
             }
             dirMatchedMap[dIdx] = (tier, d.Dir.Length);
         }
@@ -739,8 +777,26 @@ internal sealed class PathSearchIndex
                 }
                 if (anyInName)
                 {
-                    string normPath = SearchText.Normalize(fe.File.Path).ToLowerInvariant();
-                    nameHit = ContainsTermsLower(normPath);
+                    if (fe.DirIndex >= 0 && normPlanLower.IndexOfAny(['\\', '/']) < 0)
+                    {
+                        string normDir = dirs[fe.DirIndex].NormDirLower;
+                        bool all = true;
+                        for (int t = 0; t < lowerTerms.Length; t++)
+                        {
+                            if (!fe.NormFileNameLower.Contains(lowerTerms[t], StringComparison.Ordinal)
+                                && !normDir.Contains(lowerTerms[t], StringComparison.Ordinal))
+                            {
+                                all = false;
+                                break;
+                            }
+                        }
+                        nameHit = all || (normPlanLower.Length > 0 && (fe.NormFileNameLower.Contains(normPlanLower, StringComparison.Ordinal) || normDir.Contains(normPlanLower, StringComparison.Ordinal)));
+                    }
+                    else
+                    {
+                        string normPath = SearchText.NormalizeLowerFast(fe.File.Path);
+                        nameHit = ContainsTermsLower(normPath);
+                    }
                 }
             }
             if (!nameHit) return;
@@ -865,5 +921,257 @@ internal sealed class PathSearchIndex
             cmp = a.DirLength.CompareTo(b.DirLength);
             return cmp != 0 ? cmp : a.File.Id.CompareTo(b.File.Id);
         });
+    }
+
+    internal bool TrySavePathBin(string path, string filesFingerprint)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(filesFingerprint)) return false;
+        string? dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir)) return false;
+        string tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
+            {
+                bw.Write(PathBinMagic);
+                bw.Write(PathBinVersion);
+                bw.Write(filesFingerprint);
+                bw.Write(files.Length);
+                bw.Write(dirs.Length);
+                bw.Write(dirDirectFileIndices.Length);
+                bw.Write(fileNamePostings.Keys.Length);
+                bw.Write(fileNamePostings.Postings.Length);
+                bw.Write(dirPostings.Keys.Length);
+                bw.Write(dirPostings.Postings.Length);
+
+                for (int i = 0; i < files.Length; i++)
+                {
+                    ref readonly var fe = ref files[i];
+                    var f = fe.File;
+                    bw.Write(f.Id);
+                    bw.Write(f.Path);
+                    bw.Write(f.Kind);
+                    bw.Write(f.Size);
+                    bw.Write(f.ModifiedTime);
+                    bw.Write(f.State);
+                    if (f.Detail is not null)
+                    {
+                        bw.Write(true);
+                        bw.Write(f.Detail);
+                    }
+                    else
+                    {
+                        bw.Write(false);
+                    }
+                    bw.Write(fe.FileName);
+                    bw.Write(fe.NormFileNameLower);
+                    bw.Write(fe.DirIndex);
+                }
+
+                for (int d = 0; d < dirs.Length; d++)
+                {
+                    ref readonly var de = ref dirs[d];
+                    bw.Write(de.Dir);
+                    bw.Write(de.NormDirLower);
+                    bw.Write(de.NormLeafLower);
+                    bw.Write(de.MaxMtime);
+                    bw.Write(de.DirectFileStart);
+                    bw.Write(de.DirectFileCount);
+                }
+
+                WriteInt32Array(bw, dirDirectFileIndices);
+                WriteUInt64Array(bw, fileNamePostings.Keys);
+                WriteInt32Array(bw, fileNamePostings.Offsets);
+                WriteInt32Array(bw, fileNamePostings.Postings);
+                WriteUInt64Array(bw, dirPostings.Keys);
+                WriteInt32Array(bw, dirPostings.Offsets);
+                WriteInt32Array(bw, dirPostings.Postings);
+                bw.Write(PathBinEndMagic);
+                bw.Flush();
+            }
+            File.Move(tmp, path, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            return false;
+        }
+    }
+
+    internal static bool TryLoadPathBin(
+        string path,
+        string expectedFingerprint,
+        out Dictionary<long, IndexedFile>? headers,
+        out PathSearchIndex? index)
+    {
+        headers = null;
+        index = null;
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(expectedFingerprint) || !File.Exists(path))
+            return false;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536);
+            long fileLen = fs.Length;
+            if (fileLen < 36) return false;
+            using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: false);
+            if (br.ReadUInt32() != PathBinMagic) return false;
+            if (br.ReadInt32() != PathBinVersion) return false;
+            string fp = br.ReadString();
+            if (!string.Equals(fp, expectedFingerprint, StringComparison.Ordinal)) return false;
+
+            int fileCount = br.ReadInt32();
+            int dirCount = br.ReadInt32();
+            int dirDirectTotal = br.ReadInt32();
+            int fnKeyCount = br.ReadInt32();
+            int fnPostingsTotal = br.ReadInt32();
+            int dirKeyCount = br.ReadInt32();
+            int dirPostingsTotal = br.ReadInt32();
+
+            if (fileCount < 0 || dirCount < 0 || dirDirectTotal < 0 || fnKeyCount < 0 || fnPostingsTotal < 0 || dirKeyCount < 0 || dirPostingsTotal < 0)
+                return false;
+            long minArrayBytes = (long)dirDirectTotal * sizeof(int)
+                + (long)fnKeyCount * sizeof(ulong) + (long)(fnKeyCount + 1) * sizeof(int) + (long)fnPostingsTotal * sizeof(int)
+                + (long)dirKeyCount * sizeof(ulong) + (long)(dirKeyCount + 1) * sizeof(int) + (long)dirPostingsTotal * sizeof(int);
+            if (minArrayBytes > fileLen) return false;
+
+            var fileEntries = new FileEntry[fileCount];
+            var hdrDict = new Dictionary<long, IndexedFile>(fileCount);
+            var emptySegments = Array.Empty<IndexSegment>();
+            for (int i = 0; i < fileCount; i++)
+            {
+                long id = br.ReadInt64();
+                string fPath = br.ReadString();
+                string kind = br.ReadString();
+                long size = br.ReadInt64();
+                double mtime = br.ReadDouble();
+                string state = br.ReadString();
+                string? detail = br.ReadBoolean() ? br.ReadString() : null;
+                string fileName = br.ReadString();
+                string normFn = br.ReadString();
+                int dirIndex = br.ReadInt32();
+                if (dirIndex < -1 || dirIndex >= dirCount) return false;
+                var f = new IndexedFile(id, fPath, kind, size, mtime, state, detail, null, emptySegments);
+                fileEntries[i] = new FileEntry(f, fileName, normFn, dirIndex);
+                hdrDict[id] = f;
+            }
+
+            var dirEntries = new DirEntry[dirCount];
+            for (int d = 0; d < dirCount; d++)
+            {
+                string dir = br.ReadString();
+                string normDir = br.ReadString();
+                string normLeaf = br.ReadString();
+                double maxMtime = br.ReadDouble();
+                int directStart = br.ReadInt32();
+                int directCount = br.ReadInt32();
+                if (directStart < 0 || directCount < 0 || (long)directStart + directCount > dirDirectTotal)
+                    return false;
+                dirEntries[d] = new DirEntry(dir, normDir, normLeaf, maxMtime, directStart, directCount);
+            }
+
+            var directIndices = ReadInt32Array(br, dirDirectTotal);
+            for (int i = 0; i < directIndices.Length; i++)
+                if ((uint)directIndices[i] >= (uint)fileCount) return false;
+
+            var fnKeys = ReadUInt64Array(br, fnKeyCount);
+            var fnOffsets = ReadInt32Array(br, fnKeyCount + 1);
+            var fnPostings = ReadInt32Array(br, fnPostingsTotal);
+            if (!ValidatePostingTable(fnKeys, fnOffsets, fnPostings, fileCount)) return false;
+
+            var dKeys = ReadUInt64Array(br, dirKeyCount);
+            var dOffsets = ReadInt32Array(br, dirKeyCount + 1);
+            var dPostings = ReadInt32Array(br, dirPostingsTotal);
+            if (!ValidatePostingTable(dKeys, dOffsets, dPostings, dirCount)) return false;
+
+            if (br.ReadUInt32() != PathBinEndMagic) return false;
+
+            headers = hdrDict;
+            index = new PathSearchIndex(
+                fileEntries,
+                dirEntries,
+                directIndices,
+                new CompactPostingTable(fnKeys, fnOffsets, fnPostings),
+                new CompactPostingTable(dKeys, dOffsets, dPostings));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException or InvalidDataException or OverflowException)
+        {
+            headers = null;
+            index = null;
+            return false;
+        }
+    }
+
+    private static bool ValidatePostingTable(ulong[] keys, int[] offsets, int[] postings, int entryCount)
+    {
+        if (offsets.Length != keys.Length + 1 || offsets[0] != 0 || offsets[^1] != postings.Length)
+            return false;
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (i > 0 && keys[i] <= keys[i - 1]) return false;
+            if (offsets[i + 1] < offsets[i]) return false;
+        }
+        for (int i = 0; i < postings.Length; i++)
+        {
+            if ((uint)postings[i] >= (uint)entryCount) return false;
+        }
+        return true;
+    }
+
+    private static void WriteInt32Array(BinaryWriter bw, int[] arr)
+    {
+        if (arr.Length == 0) return;
+        if (BitConverter.IsLittleEndian)
+            bw.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
+        else
+            for (int i = 0; i < arr.Length; i++) bw.Write(arr[i]);
+    }
+
+    private static void WriteUInt64Array(BinaryWriter bw, ulong[] arr)
+    {
+        if (arr.Length == 0) return;
+        if (BitConverter.IsLittleEndian)
+            bw.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
+        else
+            for (int i = 0; i < arr.Length; i++) bw.Write(arr[i]);
+    }
+
+    private static int[] ReadInt32Array(BinaryReader br, int count)
+    {
+        var arr = new int[count];
+        if (count == 0) return arr;
+        ReadExactFromBinaryReader(br, MemoryMarshal.AsBytes(arr.AsSpan()));
+        if (!BitConverter.IsLittleEndian)
+        {
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = BinaryPrimitives.ReverseEndianness(arr[i]);
+        }
+        return arr;
+    }
+
+    private static ulong[] ReadUInt64Array(BinaryReader br, int count)
+    {
+        var arr = new ulong[count];
+        if (count == 0) return arr;
+        ReadExactFromBinaryReader(br, MemoryMarshal.AsBytes(arr.AsSpan()));
+        if (!BitConverter.IsLittleEndian)
+        {
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = BinaryPrimitives.ReverseEndianness(arr[i]);
+        }
+        return arr;
+    }
+
+    private static void ReadExactFromBinaryReader(BinaryReader br, Span<byte> buffer)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int n = br.Read(buffer[offset..]);
+            if (n == 0) throw new EndOfStreamException();
+            offset += n;
+        }
     }
 }

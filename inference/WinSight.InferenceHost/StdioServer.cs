@@ -134,6 +134,7 @@ internal static class StdioServer
         ShmRing? shm = null;
         var bulkChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var rerankChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
 
         Task bulkWorker = Task.Run(async () =>
         {
@@ -144,7 +145,7 @@ internal static class StdioServer
                     var req = work.Doc.RootElement;
                     if (work.Op == "trim")
                     {
-                        int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10));
+                        int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10), preserveInteractiveText: true);
                         evicted += reranker.TrimIdle(TimeSpan.FromSeconds(10));
                         Emit(new { id = work.Id, ok = true, evicted });
                     }
@@ -190,23 +191,35 @@ internal static class StdioServer
             {
                 try
                 {
-                    if (work.Op == "rerank")
+                    var activeShm = Volatile.Read(ref shm);
+                    if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
+                    try
                     {
-                        RerankBatch(reranker, work.Doc.RootElement, work.Id);
+                        EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", activeShm, fastInteractiveLane: true);
                     }
-                    else
+                    finally
                     {
-                        var activeShm = Volatile.Read(ref shm);
-                        if (activeShm is not null && !activeShm.TryAddRef()) activeShm = null;
-                        try
-                        {
-                            EmbedBatch(engine, work.Doc.RootElement, work.Id, "text", activeShm, fastInteractiveLane: true);
-                        }
-                        finally
-                        {
-                            activeShm?.Release();
-                        }
+                        activeShm?.Release();
                     }
+                }
+                catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+                {
+                    Emit(new { id = work.Id, ok = false, error = error.Message });
+                }
+                finally
+                {
+                    work.Doc.Dispose();
+                }
+            }
+        });
+
+        Task rerankWorker = Task.Run(async () =>
+        {
+            await foreach (var work in rerankChannel.Reader.ReadAllAsync())
+            {
+                try
+                {
+                    RerankBatch(reranker, work.Doc.RootElement, work.Id);
                 }
                 catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                 {
@@ -260,7 +273,8 @@ internal static class StdioServer
                         case "quit":
                             bulkChannel.Writer.TryComplete();
                             interactiveChannel.Writer.TryComplete();
-                            Task.WhenAll(bulkWorker, interactiveWorker).GetAwaiter().GetResult();
+                            rerankChannel.Writer.TryComplete();
+                            Task.WhenAll(bulkWorker, interactiveWorker, rerankWorker).GetAwaiter().GetResult();
                             Emit(new { id, ok = true });
                             return 0;
                         case "info":
@@ -296,7 +310,7 @@ internal static class StdioServer
                             dispatched = true;
                             break;
                         case "rerank":
-                            interactiveChannel.Writer.TryWrite((document, id, "rerank"));
+                            rerankChannel.Writer.TryWrite((document, id, "rerank"));
                             dispatched = true;
                             break;
                         case "image" or "audio":
@@ -323,7 +337,8 @@ internal static class StdioServer
         {
             bulkChannel.Writer.TryComplete();
             interactiveChannel.Writer.TryComplete();
-            try { Task.WhenAll(bulkWorker, interactiveWorker).GetAwaiter().GetResult(); } catch { }
+            rerankChannel.Writer.TryComplete();
+            try { Task.WhenAll(bulkWorker, interactiveWorker, rerankWorker).GetAwaiter().GetResult(); } catch { }
             shm?.Dispose();
             reranker.Dispose();
             engine.Dispose();
@@ -364,7 +379,13 @@ internal static class StdioServer
                 throw new ArgumentException("Each candidate must be a string.");
             candidates[i++] = item.GetString()!;
         }
-        var scores = reranker.Score(query, candidates);
+        bool allowColdLoad = !request.TryGetProperty("allow_cold_load", out var aclEl) || aclEl.ValueKind != JsonValueKind.False;
+        var scores = reranker.Score(query, candidates, allowColdLoad);
+        if (scores is null)
+        {
+            Emit(new { id, ok = true, skipped_cold = true, scores = Array.Empty<double>() });
+            return;
+        }
         Emit(new { id, ok = true, scores });
     }
 

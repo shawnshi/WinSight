@@ -286,6 +286,18 @@ internal sealed unsafe class CompactVectorIndex
             (ulong*)(basePtr + ivfClusterBinOffset + (long)pos * BinaryByteCount);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal byte* GetMetaPtr(int index) =>
+            basePtr + metaOffset + (long)index * PackedMetaStride;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal byte* GetSq4VectorPtr(int index) =>
+            basePtr + vectorsOffset + (long)index * (StoredDimension >> 1);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal byte* GetVectorPtr(int index) =>
+            basePtr + vectorsOffset + (long)index * StoredDimension;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal VectorMeta GetMeta(int index)
         {
             byte* p = basePtr + metaOffset + (long)index * PackedMetaStride;
@@ -318,9 +330,36 @@ internal sealed unsafe class CompactVectorIndex
             long required = checked(fileSlotsOffset + (long)prevEnd * sizeof(int));
             if (fileLen < required) return false;
             int* slots = (int*)(basePtr + fileSlotsOffset);
-            for (int s = 0; s < prevEnd; s++)
+            if (prevEnd >= 250_000)
             {
-                if ((uint)slots[s] >= (uint)VectorCount) return false;
+                nint slotsAddr = (nint)slots;
+                int vCount = VectorCount;
+                int bad = 0;
+                const int block = 65536;
+                int numBlocks = (prevEnd + block - 1) / block;
+                Parallel.For(0, numBlocks, b =>
+                {
+                    if (Volatile.Read(ref bad) != 0) return;
+                    int* p = (int*)slotsAddr;
+                    int s = b * block;
+                    int e = Math.Min(prevEnd, s + block);
+                    for (int i = s; i < e; i++)
+                    {
+                        if ((uint)p[i] >= (uint)vCount)
+                        {
+                            Volatile.Write(ref bad, 1);
+                            return;
+                        }
+                    }
+                });
+                if (bad != 0) return false;
+            }
+            else
+            {
+                for (int s = 0; s < prevEnd; s++)
+                {
+                    if ((uint)slots[s] >= (uint)VectorCount) return false;
+                }
             }
             return true;
         }
@@ -431,6 +470,9 @@ internal sealed unsafe class CompactVectorIndex
         var created = new Lazy<PathSearchIndex>(() => PathSearchIndex.Build(files), LazyThreadSafetyMode.ExecutionAndPublication);
         return Interlocked.CompareExchange(ref pathIndex, created, null) ?? created;
     }
+
+    internal void SetSharedPathIndex(Lazy<PathSearchIndex> shared) =>
+        Interlocked.CompareExchange(ref pathIndex, shared, null);
 
     internal void ReleaseMmap()
     {
@@ -1776,13 +1818,41 @@ internal sealed unsafe class CompactVectorIndex
                         return false;
                     }
                 }
-                for (int pos = 0; pos < count; pos++)
+                if (count >= 250_000)
                 {
-                    int g = store.GetIvfSlotGlobalIndex(pos);
-                    if ((uint)g >= (uint)count)
+                    int bad = 0;
+                    const int block = 65536;
+                    int numBlocks = (count + block - 1) / block;
+                    Parallel.For(0, numBlocks, b =>
+                    {
+                        if (Volatile.Read(ref bad) != 0) return;
+                        int s = b * block;
+                        int e = Math.Min(count, s + block);
+                        for (int pos = s; pos < e; pos++)
+                        {
+                            if ((uint)store.GetIvfSlotGlobalIndex(pos) >= (uint)count)
+                            {
+                                Volatile.Write(ref bad, 1);
+                                return;
+                            }
+                        }
+                    });
+                    if (bad != 0)
                     {
                         store.Release();
                         return false;
+                    }
+                }
+                else
+                {
+                    for (int pos = 0; pos < count; pos++)
+                    {
+                        int g = store.GetIvfSlotGlobalIndex(pos);
+                        if ((uint)g >= (uint)count)
+                        {
+                            store.Release();
+                            return false;
+                        }
                     }
                 }
             }
@@ -2238,6 +2308,46 @@ internal sealed unsafe class CompactVectorIndex
         {
             int q = (int)MathF.Round(scratch[i] * invScale);
             dest[i] = (sbyte)Math.Clamp(q, -127, 127);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32MemoryRangeEntry
+    {
+        public nint VirtualAddress;
+        public nuint NumberOfBytes;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PrefetchVirtualMemory(
+        nint hProcess,
+        nuint NumberOfEntries,
+        Win32MemoryRangeEntry[] VirtualAddresses,
+        uint Flags);
+
+    internal static void PrefetchRanges(ReadOnlySpan<(nint Address, nuint Bytes)> ranges)
+    {
+        if (!OperatingSystem.IsWindows() || ranges.Length == 0) return;
+        try
+        {
+            var entries = new Win32MemoryRangeEntry[ranges.Length];
+            for (int i = 0; i < ranges.Length; i++)
+            {
+                entries[i] = new Win32MemoryRangeEntry
+                {
+                    VirtualAddress = ranges[i].Address,
+                    NumberOfBytes = ranges[i].Bytes
+                };
+            }
+            _ = PrefetchVirtualMemory(GetCurrentProcess(), (nuint)entries.Length, entries, 0);
+        }
+        catch
+        {
+            // Best-effort OS page prefetch hint.
         }
     }
 

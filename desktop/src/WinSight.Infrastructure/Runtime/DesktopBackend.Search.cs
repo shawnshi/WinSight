@@ -37,12 +37,12 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             readerLease = EnterReader();
             clock = System.Diagnostics.Stopwatch.StartNew();
             SearchService.DiagnosticLog ??= AppLog.Info;
-            var stores = await GetRepositoriesAsync(cancellationToken);
+            var targetRepo = await GetRepositoryAsync(codeQuery, cancellationToken);
             var embeddingService = request.Mode == SearchMode.Keyword ? null : GetEmbeddings();
             ISearchReranker? reranker = embeddingService is InferenceHostClient hostClient
                 ? new InferenceHostReranker(hostClient)
                 : null;
-            service = new SearchService(stores[codeQuery ? 1 : 0], embeddingService,
+            service = new SearchService(targetRepo, embeddingService,
                 CreateAuthorizer(codeQuery), frecencyStore, reranker);
         }
         catch
@@ -60,6 +60,46 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         }
     }
 
+    public async Task<SearchResponse?> RefineHitsWithRerankerAsync(
+        string query,
+        IReadOnlyList<SearchHit> hits,
+        IReadOnlyList<SearchField>? filters = null,
+        bool code = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(query) || hits is null || hits.Count < 2)
+            return null;
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
+        cancellationToken = linked.Token;
+
+        ReaderLease? readerLease = null;
+        ISearchReranker? reranker = null;
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var embeddings = GetEmbeddings();
+            if (embeddings is not InferenceHostClient hostClient || !hostClient.SupportsRerank)
+                return null;
+            reranker = new InferenceHostReranker(hostClient);
+            readerLease = EnterReader();
+        }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
+        }
+        finally { lifecycle.Release(); }
+
+        using (readerLease)
+        {
+            var clock = Stopwatch.StartNew();
+            var refined = await SearchService.RefineHitsWithRerankerAsync(query, hits, reranker, filters, cancellationToken).ConfigureAwait(false);
+            return refined is null ? null : refined with { Elapsed = clock.Elapsed };
+        }
+    }
+
     public void RecordHitInteraction(string path, string? query = null, double weight = 1.0)
     {
         if (disposed || stopping != 0 || string.IsNullOrWhiteSpace(path)) return;
@@ -67,7 +107,59 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         frecencyStore.RecordInteraction(path, query, weight);
     }
 
+    public void PrefetchQueryEmbedding(string query, bool code = false)
+    {
+        if (disposed || stopping != 0 || string.IsNullOrWhiteSpace(query)) return;
+        var trimmed = query.Trim();
+        if (trimmed.Length == 0) return;
+        string prompt = (code ? "task: code retrieval | query: " : "task: search result | query: ") + trimmed;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (disposed || stopping != 0) return;
+                var embeddings = GetEmbeddings();
+                _ = await embeddings.EmbedInteractiveAsync([new("text", prompt)], lifetimeStop.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort speculative prefetch; foreground search handles diagnostics or fallback.
+            }
+        });
+    }
+
 private string IndexDirectory => settings.IndexDirectory ?? Path.Combine(dataDirectory, "index");
+
+private async Task<IIndexRepository> GetRepositoryAsync(bool code, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        await repositoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
+            var existing = code ? codeRepository : docRepository;
+            if (existing is not null) return existing;
+            Directory.CreateDirectory(IndexDirectory);
+            var dbPath = Path.Combine(IndexDirectory, code ? "code.sqlite" : "index.sqlite");
+            var repo = new SqliteIndexRepository(dbPath, readOnly: readOnlyRepositories);
+            try
+            {
+                await repo.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await repo.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+            if (code) codeRepository = repo;
+            else docRepository = repo;
+            repositories.Clear();
+            if (docRepository is not null) repositories.Add(docRepository);
+            if (codeRepository is not null) repositories.Add(codeRepository);
+            return repo;
+        }
+        finally { repositoryGate.Release(); }
+    }
 
 private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(CancellationToken cancellationToken)
     {
@@ -76,24 +168,42 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
         try
         {
             ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
-            if (repositories.Count != 0) return repositories.ToArray();
+            if (docRepository is not null && codeRepository is not null)
+                return new[] { docRepository, codeRepository };
             Directory.CreateDirectory(IndexDirectory);
-            var created = new List<IIndexRepository>();
+            var created = new List<IIndexRepository>(2);
             try
             {
-                foreach (var file in new[] { "index.sqlite", "code.sqlite" })
+                if (docRepository is null)
                 {
-                    var dbPath = Path.Combine(IndexDirectory, file);
-                    var repository = new SqliteIndexRepository(dbPath, readOnly: readOnlyRepositories);
-                    created.Add(repository);
-                    await repository.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                    var repo = new SqliteIndexRepository(Path.Combine(IndexDirectory, "index.sqlite"), readOnly: readOnlyRepositories);
+                    created.Add(repo);
+                    await repo.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                    docRepository = repo;
                 }
-                repositories.AddRange(created);
-                return repositories.ToArray();
+                if (codeRepository is null)
+                {
+                    var repo = new SqliteIndexRepository(Path.Combine(IndexDirectory, "code.sqlite"), readOnly: readOnlyRepositories);
+                    created.Add(repo);
+                    await repo.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                    codeRepository = repo;
+                }
+                repositories.Clear();
+                repositories.Add(docRepository);
+                repositories.Add(codeRepository);
+                return new[] { docRepository, codeRepository };
             }
             catch
             {
-                foreach (var repository in created) await repository.DisposeAsync().ConfigureAwait(false);
+                foreach (var repository in created)
+                {
+                    if (ReferenceEquals(repository, docRepository)) docRepository = null;
+                    if (ReferenceEquals(repository, codeRepository)) codeRepository = null;
+                    await repository.DisposeAsync().ConfigureAwait(false);
+                }
+                repositories.Clear();
+                if (docRepository is not null) repositories.Add(docRepository);
+                if (codeRepository is not null) repositories.Add(codeRepository);
                 throw;
             }
         }

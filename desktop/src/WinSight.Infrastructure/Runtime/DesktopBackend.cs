@@ -86,6 +86,8 @@ private int activeNewFileIndexWaiting;
 private readonly Func<bool> isOnAcPower;
 
 private readonly List<IIndexRepository> repositories = [];
+private IIndexRepository? docRepository;
+private IIndexRepository? codeRepository;
 
 private IEmbeddingService? embeddings;
 
@@ -289,7 +291,10 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         || current.InstallExecutionProviders != updated.InstallExecutionProviders;
 
 // Memory pressure must free model, vector and preview caches, not merely halve concurrency.
-    private async Task ReleaseCachesForMemoryPressureAsync(CancellationToken cancellationToken)
+    private Task ReleaseCachesForMemoryPressureAsync(CancellationToken cancellationToken) =>
+        ReleaseCachesForMemoryPressureAsync(cancellationToken, keepMmapVectorCache: true);
+
+    private async Task ReleaseCachesForMemoryPressureAsync(CancellationToken cancellationToken, bool keepMmapVectorCache)
     {
         IIndexRepository[] openStores;
         IEmbeddingService? currentEmbeddings;
@@ -315,7 +320,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         {
             if (store is SqliteIndexRepository sqlite)
             {
-                try { sqlite.TrimMemory(); }
+                try { sqlite.TrimMemory(keepMmapVectorCache); }
                 catch (ObjectDisposedException) { }
             }
         }
@@ -335,7 +340,7 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
     public async Task TrimIdleMemoryAsync(CancellationToken cancellationToken = default)
     {
         if (stopping != 0 || disposed) return;
-        await ReleaseCachesForMemoryPressureAsync(cancellationToken).ConfigureAwait(false);
+        await ReleaseCachesForMemoryPressureAsync(cancellationToken, keepMmapVectorCache: true).ConfigureAwait(false);
     }
 
 private async Task DisposeRepositoriesCoreAsync()
@@ -352,6 +357,8 @@ private async Task DisposeRepositoriesCoreAsync()
         finally
         {
             repositories.Clear();
+            docRepository = null;
+            codeRepository = null;
         }
         if (failures.Count != 0) throw new AggregateException("Repository cleanup failed.", failures);
     }

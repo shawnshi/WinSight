@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,57 @@ internal static partial class SearchText
     private static readonly HashSet<string> Stopwords = new(("a an the of in on at to for with and or my me that this these those from about where what which who when is was are were be it its some any find show file files photo photos picture image images screenshot screenshots video videos pdf document documents recording " +
         "এবং ও এই সেই একটি আমার থেকে জন্য সাথে মধ্যে কোথায় কোন কী কি যে ছবি স্ক্রিনশট ভিডিও ফাইল পিডিএফ " +
         "في من على الى عن مع هذا هذه ذلك التي الذي اين ما صورة صور لقطة شاشة فيديو ملف مستند").Split(' '), StringComparer.Ordinal);
+
+    internal static bool IsStopword(string term) => Stopwords.Contains(term);
+
+    internal static string CollapseCjkSpaces(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return text;
+
+        static bool IsCjk(char ch) => ch is >= '\u3400' and <= '\u9FFF';
+
+        int len = text.Length;
+        bool needsCollapse = false;
+        for (int i = 0; i < len; i++)
+        {
+            if (text[i] is ' ' or '\t')
+            {
+                bool prevCjk = i > 0 && IsCjk(text[i - 1]);
+                int j = i + 1;
+                while (j < len && text[j] is ' ' or '\t') j++;
+                bool nextCjk = j < len && IsCjk(text[j]);
+                if (prevCjk || nextCjk)
+                {
+                    needsCollapse = true;
+                    break;
+                }
+                i = j - 1;
+            }
+        }
+        if (!needsCollapse)
+            return text;
+
+        var sb = new System.Text.StringBuilder(len);
+        for (int i = 0; i < len; i++)
+        {
+            char ch = text[i];
+            if (ch is ' ' or '\t')
+            {
+                bool prevCjk = sb.Length > 0 && IsCjk(sb[sb.Length - 1]);
+                int j = i + 1;
+                while (j < len && text[j] is ' ' or '\t') j++;
+                bool nextCjk = j < len && IsCjk(text[j]);
+                if (prevCjk || nextCjk)
+                {
+                    i = j - 1;
+                    continue;
+                }
+            }
+            sb.Append(ch);
+        }
+        return sb.ToString();
+    }
 
     internal static readonly IReadOnlyDictionary<string, string> KindWords = new Dictionary<string, string>
     {
@@ -31,11 +83,195 @@ internal static partial class SearchText
     };
 
     private static readonly ConcurrentDictionary<string, string> NormalizedShortCache = new(StringComparer.Ordinal);
+    private const int NormalizedShortCacheLimit = 8_192;
+
+    private static class BmpTables
+    {
+        internal static readonly char[] SimplifiedMap;
+        internal static readonly char[] SimplifiedLowerMap;
+        internal static readonly ulong[] NeedsSlowPathBitmap;
+
+        static BmpTables()
+        {
+            var simMap = new char[65536];
+            var simLowMap = new char[65536];
+            var slowBits = new ulong[1024];
+
+            static void MarkSlow(ulong[] bits, int ch) => bits[ch >> 6] |= 1UL << (ch & 63);
+
+            for (int c = 0; c < 128; c++)
+            {
+                simMap[c] = (char)c;
+                simLowMap[c] = c is >= 'A' and <= 'Z' ? (char)(c + 32) : (char)c;
+            }
+
+            // Collect CJK chars that survive FormKC as single BMP char for one-shot LCMapStringEx batch call
+            var cjkCoords = new List<int>(28000);
+            var cjkChars = new List<char>(28000);
+            Span<char> oneChar = stackalloc char[1];
+
+            for (int c = 128; c < 65536; c++)
+            {
+                char ch = (char)c;
+                simMap[c] = ch;
+                simLowMap[c] = ch;
+
+                if (char.IsSurrogate(ch)
+                    || c is 0x00AD or >= 0x061C and <= 0x0671 or >= 0x200B and <= 0x2069 or 0xFEFF
+                    || c is >= 0x1100 and <= 0x11FF or >= 0x3130 and <= 0x318F or >= 0xA960 and <= 0xA97F or >= 0xD7B0 and <= 0xD7FF)
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+
+                var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+                if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+
+                oneChar[0] = ch;
+                string norm;
+                try
+                {
+                    norm = new string(oneChar).Normalize(NormalizationForm.FormKC);
+                }
+                catch (ArgumentException)
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+                if (norm.Length != 1)
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+
+                char mid = norm[0];
+                if (char.IsSurrogate(mid)
+                    || mid is '\u00AD' or >= '\u061C' and <= '\u0671' or >= '\u200B' and <= '\u2069' or '\uFEFF'
+                    || mid is >= '\u1100' and <= '\u11FF' or >= '\u3130' and <= '\u318F' or >= '\uA960' and <= '\uA97F' or >= '\uD7B0' and <= '\uD7FF')
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+
+                var midCat = CharUnicodeInfo.GetUnicodeCategory(mid);
+                if (midCat is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+                {
+                    MarkSlow(slowBits, c);
+                    continue;
+                }
+
+                simMap[c] = mid;
+                if (OperatingSystem.IsWindows() && IsBmpCjk(mid))
+                {
+                    cjkCoords.Add(c);
+                    cjkChars.Add(mid);
+                }
+            }
+
+            if (OperatingSystem.IsWindows() && cjkChars.Count > 0)
+            {
+                const uint simplifiedChinese = 0x02000000;
+                char[] srcArr = cjkChars.ToArray();
+                char[] dstArr = new char[srcArr.Length];
+                unsafe
+                {
+                    fixed (char* srcPtr = srcArr)
+                    fixed (char* dstPtr = dstArr)
+                    {
+                        int written = LCMapStringEx("zh-CN", simplifiedChinese, srcPtr, srcArr.Length, dstPtr, dstArr.Length, 0, 0, 0);
+                        if (written == srcArr.Length)
+                        {
+                            for (int i = 0; i < srcArr.Length; i++)
+                            {
+                                char mapped = dstArr[i];
+                                int origCode = cjkCoords[i];
+                                if (char.IsSurrogate(mapped)
+                                    || mapped is '\u00AD' or >= '\u061C' and <= '\u0671' or >= '\u200B' and <= '\u2069' or '\uFEFF')
+                                {
+                                    MarkSlow(slowBits, origCode);
+                                }
+                                else
+                                {
+                                    simMap[origCode] = mapped;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // Fallback per-char if batch length ever differs
+                            foreach (int origCode in cjkCoords)
+                            {
+                                char mid = simMap[origCode];
+                                string s = SimplifyChinese(mid.ToString());
+                                if (s.Length != 1 || char.IsSurrogate(s[0]))
+                                    MarkSlow(slowBits, origCode);
+                                else
+                                    simMap[origCode] = s[0];
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int c = 128; c < 65536; c++)
+            {
+                if ((slowBits[c >> 6] & (1UL << (c & 63))) != 0) continue;
+                char mapped = simMap[c];
+                char low = char.ToLowerInvariant(mapped);
+                // Guard rare 1->2 char lowercase expansions like U+0130 (Turkish İ)
+                if (mapped == '\u0130')
+                {
+                    MarkSlow(slowBits, c);
+                }
+                else
+                {
+                    simLowMap[c] = low;
+                }
+            }
+
+            SimplifiedMap = simMap;
+            SimplifiedLowerMap = simLowMap;
+            NeedsSlowPathBitmap = slowBits;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsBmpCjk(char c) =>
+            c is >= '\u3040' and <= '\u30FF' or >= '\u3400' and <= '\u9FFF' or >= '\uAC00' and <= '\uD7AF' or >= '\uF900' and <= '\uFAFF';
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool NeedsSlowPath(char c) =>
+            (NeedsSlowPathBitmap[c >> 6] & (1UL << (c & 63))) != 0;
+    }
 
     internal static string Normalize(string text)
     {
         if (string.IsNullOrEmpty(text)) return text;
         if (Ascii.IsValid(text)) return text;
+
+        var slowBits = BmpTables.NeedsSlowPathBitmap;
+        var map = BmpTables.SimplifiedMap;
+        bool anyChanged = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if ((slowBits[c >> 6] & (1UL << (c & 63))) != 0)
+                goto SlowPath;
+            if (map[c] != c)
+                anyChanged = true;
+        }
+        if (!anyChanged) return text;
+        return string.Create(text.Length, text, static (dst, src) =>
+        {
+            var m = BmpTables.SimplifiedMap;
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = m[src[i]];
+        });
+
+    SlowPath:
         if (text.Length <= 256 && NormalizedShortCache.TryGetValue(text, out var cached))
             return cached;
         var original = text;
@@ -75,12 +311,44 @@ internal static partial class SearchText
             result = output.ToString();
         }
 
-        if (original.Length <= 256)
+        if (original.Length <= 256 && NormalizedShortCache.Count < NormalizedShortCacheLimit)
         {
-            if (NormalizedShortCache.Count >= 4_096) NormalizedShortCache.Clear();
-            NormalizedShortCache[original] = result;
+            NormalizedShortCache.TryAdd(original, result);
         }
         return result;
+    }
+
+    internal static string NormalizeLowerFast(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        if (Ascii.IsValid(text))
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] is >= 'A' and <= 'Z')
+                    return text.ToLowerInvariant();
+            }
+            return text;
+        }
+
+        var slowBits = BmpTables.NeedsSlowPathBitmap;
+        var lowMap = BmpTables.SimplifiedLowerMap;
+        bool anyChanged = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if ((slowBits[c >> 6] & (1UL << (c & 63))) != 0)
+                return Normalize(text).ToLowerInvariant();
+            if (lowMap[c] != c)
+                anyChanged = true;
+        }
+        if (!anyChanged) return text;
+        return string.Create(text.Length, text, static (dst, src) =>
+        {
+            var m = BmpTables.SimplifiedLowerMap;
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = m[src[i]];
+        });
     }
 
     internal static void ClearCaches() => NormalizedShortCache.Clear();

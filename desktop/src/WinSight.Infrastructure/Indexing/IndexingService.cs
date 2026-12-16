@@ -102,7 +102,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!visited.Add(file.Path)) continue;
                 previous.TryGetValue(file.Path, out var old);
-                bool stablePolicyPartial = !request.Code && file.Kind == "pdf" && documentPages is not null
+                bool stablePolicyPartial = !request.Code && file.Kind == "pdf" && documentPages is { IsFallbackOnly: false }
                     && old is { State: "partial" } && NativeDocumentPages.IsStablePolicyPartial(old.Info);
                 bool reusablePresentation = !request.Code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null
                     && old is { State: "partial" } && NativePresentationPages.ReusePartial(old.Info, request.AllowPowerPointAutomation);
@@ -110,7 +110,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     && (!IsNativeMedia(file, request.Code) || file.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(old.Info))
                     && (request.Code || file.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(old.Info))
                     && HasCurrentUnchangedInfo(file.Path, request.Code, old.Info, docOpts)
-                    && (request.Code || file.Kind != "pdf" || documentPages is null || NativeDocumentPages.IsCurrent(old.Info))
+                    && (request.Code || file.Kind != "pdf" || documentPages is not { IsFallbackOnly: false } || NativeDocumentPages.IsCurrent(old.Info))
                     && (request.Code || FilePolicy.Extension(file.Path) != "pptx" || presentationPages is null || NativePresentationPages.IsCurrent(old.Info)))
                 {
                     completed++;
@@ -159,7 +159,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
 
                 bool isComplex = IsNativeMedia(file, request.Code)
-                    || (!request.Code && file.Kind == "pdf" && documentPages is not null)
+                    || (!request.Code && file.Kind == "pdf" && documentPages is { IsFallbackOnly: false })
                     || (!request.Code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null && request.AllowPowerPointAutomation);
                 if (isComplex)
                     complexItems.Add((file.Path, item.Root, file, row));
@@ -407,7 +407,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     && (!IsNativeMedia(candidate, code) || (candidate.Size <= ContentExtractor.MaxBytes && HasCurrentMediaRevision(oldFile.Info)))
                     && (code || candidate.Kind is not ("image" or "screenshot") || NativeImageExtraction.IsCurrent(oldFile.Info))
                     && HasCurrentUnchangedInfo(candidate.Path, code, oldFile.Info, docOpts)
-                    && (code || candidate.Kind != "pdf" || documentPages is null || NativeDocumentPages.IsCurrent(oldFile.Info))
+                    && (code || candidate.Kind != "pdf" || documentPages is not { IsFallbackOnly: false } || NativeDocumentPages.IsCurrent(oldFile.Info))
                     && (code || FilePolicy.Extension(candidate.Path) != "pptx" || presentationPages is null || NativePresentationPages.IsCurrent(oldFile.Info)))
                 {
                     unchangedPaths.Add(normPath);
@@ -420,7 +420,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (oldFile is not { State: "pending" } || oldFile.Size != candidate.Size || Math.Abs(oldFile.ModifiedTime - candidate.Mtime) >= 0.002)
                     pendingMarkers.Add(row);
                 bool isComplex = IsNativeMedia(candidate, code)
-                    || (!code && candidate.Kind == "pdf" && documentPages is not null);
+                    || (!code && candidate.Kind == "pdf" && documentPages is { IsFallbackOnly: false });
                 if (isComplex)
                     complexItems.Add((normPath, root, candidate, row));
                 else
@@ -1145,14 +1145,12 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (metadata.RootElement.TryGetProperty("nativeVisualEligible", out var eligible) && eligible.ValueKind == JsonValueKind.True)
                     result = result with { State = "done", Detail = null };
             }
-            var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, reusedCount) =
-                PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap, priorVectors);
-            if (early is not null)
+            async Task<ExtractionResult> AttachEarlySnapshotAsync(ExtractionResult target)
             {
                 if (includeSourceSnapshot
-                    && early.State is "skipped" or "partial"
-                    && early.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
-                    && early.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
+                    && target.State is "done" or "skipped" or "partial"
+                    && target.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true
+                    && target.Detail?.Contains("private key", StringComparison.OrdinalIgnoreCase) != true
                     && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 })
                 {
                     try
@@ -1167,15 +1165,37 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                             lease.Stream.Position = 0;
                             skippedHash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false)).ToLowerInvariant();
                         }
-                        var metaObj = early.Info is not null
-                            ? JsonNode.Parse(early.Info)!.AsObject()
+                        var metaObj = target.Info is not null
+                            ? JsonNode.Parse(target.Info)!.AsObject()
                             : new JsonObject { ["title"] = Path.GetFileNameWithoutExtension(file.Path) };
                         metaObj["sourceSha256V1"] = skippedHash;
-                        early = early with { Info = metaObj.ToJsonString() };
+                        target = target with { Info = metaObj.ToJsonString() };
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
                 }
+                return target;
+            }
+            if (!code && file.Kind == "pdf" && documentPages is { IsFallbackOnly: true } && NativeDocumentPages.NeedsPdfPigFallback(result.Info))
+            {
+                var fallbackTitle = FilePolicy.ResolveEmbeddingTitle(file.Path, code, result.Info);
+                ExtractionResult fallbackResult;
+                try
+                {
+                    fallbackResult = await documentPages.AppendAsync(file.Path, fallbackTitle, result, embeddings, info, token).ConfigureAwait(false);
+                }
+                catch (NativeDocumentEmbeddingException error)
+                {
+                    throw new EmbeddingDependencyException(error, error.Message);
+                }
+                fallbackResult = await AttachEarlySnapshotAsync(fallbackResult).ConfigureAwait(false);
+                return new(normPath, root, file, row, fallbackResult, [], fallbackResult.State, fallbackResult.Detail, fallbackResult.Info, [], false, false, false, null);
+            }
+            var (early, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, reusedCount) =
+                PrepareExtractedSegments(file, result, code, embeddings, info, inlineEmbeddingCap, priorVectors);
+            if (early is not null)
+            {
+                early = await AttachEarlySnapshotAsync(early).ConfigureAwait(false);
                 return new(normPath, root, file, row, early, [], early.State, early.Detail, early.Info, [], false, false, false, null);
             }
 

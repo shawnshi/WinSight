@@ -35,7 +35,9 @@ public sealed partial class SearchPage : Page
     private ParsedSpreadsheetTable? currentHeroTable;
     private bool heroPreferTextView;
     private bool heroHasRaster;
+    private bool heroHasWeb;
     private bool heroHasText;
+    private readonly SandboxedWebPreviewHost heroWebPreview = new();
     private bool previewZenMode;
 
     /// <summary>Hosts that drive the page headlessly (tests) turn the one-time tip off.</summary>
@@ -214,19 +216,32 @@ public sealed partial class SearchPage : Page
     private void UpdateHeroViewModeControls()
     {
         if (HeroViewModePanel is null || HeroRasterModeBtn is null || HeroTextModeBtn is null) return;
-        bool bothAvailable = heroHasRaster && heroHasText;
+        bool bothAvailable = (heroHasRaster || heroHasWeb) && heroHasText;
         HeroViewModePanel.Visibility = bothAvailable ? Visibility.Visible : Visibility.Collapsed;
+        HeroRasterModeBtn.Content = heroHasWeb && !heroHasRaster ? "渲染" : "页图";
         HeroRasterModeBtn.IsChecked = !heroPreferTextView;
         HeroTextModeBtn.IsChecked = heroPreferTextView;
 
         if (bothAvailable)
         {
-            if (DocumentRasterBorder != null)
-                DocumentRasterBorder.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
-            if (DocumentExcerptScroll != null)
-                DocumentExcerptScroll.Visibility = heroPreferTextView ? Visibility.Visible : Visibility.Collapsed;
-            if (HeroFitModeBtn != null)
-                HeroFitModeBtn.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+            if (heroHasWeb && !heroHasRaster)
+            {
+                if (DocumentWebHost != null)
+                    DocumentWebHost.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+                if (DocumentExcerptScroll != null)
+                    DocumentExcerptScroll.Visibility = heroPreferTextView ? Visibility.Visible : Visibility.Collapsed;
+                if (HeroFitModeBtn != null)
+                    HeroFitModeBtn.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                if (DocumentRasterBorder != null)
+                    DocumentRasterBorder.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+                if (DocumentExcerptScroll != null)
+                    DocumentExcerptScroll.Visibility = heroPreferTextView ? Visibility.Visible : Visibility.Collapsed;
+                if (HeroFitModeBtn != null)
+                    HeroFitModeBtn.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+            }
         }
     }
 
@@ -234,7 +249,8 @@ public sealed partial class SearchPage : Page
     {
         heroPreferTextView = false;
         UpdateHeroViewModeControls();
-        FitDocumentRasterToViewport();
+        if (heroHasWeb && !heroHasRaster) SizeDocumentWebHost();
+        else FitDocumentRasterToViewport();
     }
 
     private void OnHeroTextModeClick(object sender, RoutedEventArgs e)
@@ -286,6 +302,8 @@ public sealed partial class SearchPage : Page
 
         currentHeroTable = null;
         heroHasRaster = false;
+        heroHasWeb = false;
+        heroWebPreview.Hide(DocumentWebHost);
         heroHasText = !string.IsNullOrWhiteSpace(selected?.CanvasExcerptText);
         if (HeroSpreadsheetCard != null) HeroSpreadsheetCard.Visibility = Visibility.Collapsed;
         if (HeroViewModePanel != null) HeroViewModePanel.Visibility = Visibility.Collapsed;
@@ -482,6 +500,35 @@ public sealed partial class SearchPage : Page
                     {
                         CanvasExcerptBlock.Text = preview.Excerpt;
                         ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
+                        heroHasText = true;
+                    }
+                    if (!overridePage.HasValue
+                        && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
+                        && File.Exists(selected.Path))
+                    {
+                        bool dark = ActualTheme == ElementTheme.Dark;
+                        string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, ViewModel.Query, ct);
+                        if (!ct.IsCancellationRequested && webHtml is not null
+                            && await heroWebPreview.ShowHtmlAsync(DocumentWebHost, webHtml, dark, ct))
+                        {
+                            heroHasWeb = true;
+                            if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
+                            if (DocumentWebHost != null) DocumentWebHost.Visibility = heroPreferTextView ? Visibility.Collapsed : Visibility.Visible;
+                            if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = heroPreferTextView ? Visibility.Visible : Visibility.Collapsed;
+                            if (!preview.SourceCurrent && HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
+                            {
+                                HeroPreviewNoticeText.Text = preview.Notice;
+                                HeroPreviewNotice.Visibility = Visibility.Visible;
+                            }
+                            SizeDocumentWebHost();
+                            UpdateHeroViewModeControls();
+                            CompositionMotionHelper.PlaySubtleFadeSlide(DocumentWebHost, 4f);
+                        }
+                    }
+                    if (!heroHasWeb && !string.IsNullOrWhiteSpace(CanvasExcerptBlock?.Text))
+                    {
+                        if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
+                        if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Visible;
                     }
                     if (HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
                     {
@@ -583,7 +630,23 @@ public sealed partial class SearchPage : Page
             _ = UiErrorGuard.RunSafeAsync(() => LoadHeroStageAsync(selected, heroCurrentPage + 1), "SearchPage.OnHeroNextPageClick", ShowPreviewError);
     }
 
-    private void OnDetailScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
+    private void OnDetailScrollSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        FitDocumentRasterToViewport();
+        SizeDocumentWebHost();
+    }
+
+    private void SizeDocumentWebHost()
+    {
+        if (DocumentWebHost is null || DocumentWebHost.Visibility != Visibility.Visible) return;
+        double detailHeight = DetailScroll?.ActualHeight > 0
+            ? DetailScroll.ActualHeight
+            : Math.Max(420, (ResultsCard?.ActualHeight ?? 700) - 160);
+        double reserved = HeroPreviewNotice?.Visibility == Visibility.Visible ? 96 : 64;
+        double height = Math.Clamp(detailHeight - reserved, 360, 760);
+        if (Math.Abs(DocumentWebHost.Height - height) > 0.5)
+            DocumentWebHost.Height = height;
+    }
     private void OnDocumentRasterScrollSizeChanged(object sender, SizeChangedEventArgs e) => FitDocumentRasterToViewport();
 
     private void OnHeroFitModeToggleClick(object sender, RoutedEventArgs e)
@@ -1312,8 +1375,11 @@ public sealed partial class SearchPage : Page
         await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPreviewCloseRequested", ShowPreviewError);
     private async void OnPreviewPaneClosed(SplitView sender, object args) =>
         await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: true), "SearchPage.OnPreviewPaneClosed", ShowPreviewError);
-    private async void OnPageUnloaded(object sender, RoutedEventArgs e) =>
+    private async void OnPageUnloaded(object sender, RoutedEventArgs e)
+    {
+        heroWebPreview.Dispose(DocumentWebHost);
         await UiErrorGuard.RunSafeAsync(() => ClosePreviewAsync(restoreFocus: false), "SearchPage.OnPageUnloaded");
+    }
     internal bool IsPreviewOpen => PreviewHost.IsPaneOpen;
     internal SourcePreviewPane PreviewControl => SourcePreview;
 

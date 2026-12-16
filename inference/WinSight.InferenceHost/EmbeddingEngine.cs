@@ -1364,9 +1364,9 @@ internal sealed class EmbeddingEngine : IDisposable
         }
     }
 
-    internal int TrimIdle(TimeSpan idleThreshold)
+    internal int TrimIdle(TimeSpan idleThreshold, bool preserveInteractiveText = false)
     {
-        int evicted = providers.TrimIdleSessions(idleThreshold);
+        int evicted = providers.TrimIdleSessions(idleThreshold, preserveInteractiveText);
         if (evicted > 0) ReleaseScratchBuffers();
         return evicted;
     }

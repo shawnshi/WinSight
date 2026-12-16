@@ -3033,6 +3033,460 @@ await Test("STAGED-VECBIN-V5-SQ4-SIMD-AND-ANN-RECALL", async () =>
     Check(recallSum / 10.0 >= 0.98, $"Expected v5 SQ4 SemanticCompactAnn Top-10 recall >= 0.98, got {recallSum / 10.0:F4}.");
 });
 
+await Test("PERF-19-NORMALIZE-BMP-LUT-PARITY", async () =>
+{
+    string[] samples =
+    [
+        "",
+        "plain ascii 123",
+        "Hospital Information System",
+        "Ｈｏｓｐｉｔａｌ　ＡＢＣ１２３",
+        "電子病歷六級評審標準",
+        "电子病历六级评审标准",
+        "Café Résumé naïve",
+        "   tab\tnewline\n  spaces  ",
+        "🏥 医疗 AI 𠀀",
+        "DRG/DIP 醫保支付改革_2026.PDF"
+    ];
+    foreach (string s in samples)
+    {
+        string expectedLower = SearchText.Normalize(s).ToLowerInvariant();
+        string actualLower = SearchText.NormalizeLowerFast(s);
+        Check(string.Equals(actualLower, expectedLower, StringComparison.Ordinal),
+            $"NormalizeLowerFast parity mismatch for '{s}': expected '{expectedLower}', got '{actualLower}'.");
+    }
+    string caseNorm = SearchText.Normalize("Ｈｏｓｐｉｔａｌ電子");
+    Check(string.Equals(caseNorm, "Hospital电子", StringComparison.Ordinal),
+        $"Normalize must preserve casing while folding width/Trad->Simp: got '{caseNorm}'.");
+    await Task.CompletedTask;
+});
+
+await Test("PERF-20-PATHBIN-ROUNDTRIP-AND-STALE-FALLBACK", async () =>
+{
+    var dbPath = Db("perf20_pathbin");
+    var pathBinPath = dbPath + ".pathbin";
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.UpsertFileAsync(SampleFile("C:/perf20/sub1/电子病历_v2.pdf", "electronic medical record level 6"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf20/sub2/EMR_Architecture.docx", "hospital architecture notes"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf20/sub2/his_spec.md", "his technical specification"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf20/readme.txt", "general readme"));
+
+    bool warmed = await repo.WarmSearchCachesIfReadyAsync();
+    Check(warmed, "WarmSearchCachesIfReadyAsync should succeed on populated repository.");
+    Check(File.Exists(pathBinPath), "WarmSearchCachesIfReadyAsync should persist .pathbin sidecar.");
+
+    using (var snap = await repo.ReadCompactSearchSnapshotAsync("", null, null, vectors: false, words: false, limit: 10, CancellationToken.None, allHeaders: true))
+    {
+        var built = PathSearchIndex.Build(snap.Headers);
+        string fp = "synthetic-fp-v1";
+        string tmpBin = dbPath + ".roundtrip.pathbin";
+        Check(built.TrySavePathBin(tmpBin, fp), "TrySavePathBin must succeed.");
+        Check(PathSearchIndex.TryLoadPathBin(tmpBin, fp, out var loadedHeaders, out var loadedIdx)
+              && loadedHeaders is { Count: 4 } && loadedIdx is not null,
+            "TryLoadPathBin must load round-tripped headers and index.");
+
+        var plan = new DocumentSearchQuery("电子病历", null);
+        var fn1 = new List<(IndexedFile File, string Name, int Tier, int Length)>();
+        var dir1 = new List<(IndexedFile File, int Tier, int DirLength)>();
+        built.QueryFilenamesAndFolders(snap.Headers, true, ["电子病历"], "电子病历", plan, fn1, dir1, CancellationToken.None);
+
+        var fn2 = new List<(IndexedFile File, string Name, int Tier, int Length)>();
+        var dir2 = new List<(IndexedFile File, int Tier, int DirLength)>();
+        loadedIdx!.QueryFilenamesAndFolders(loadedHeaders!, true, ["电子病历"], "电子病历", plan, fn2, dir2, CancellationToken.None);
+
+        Check(fn1.Count == 1 && fn2.Count == 1 && fn1[0].File.Id == fn2[0].File.Id,
+            $"PathBin query parity mismatch: built={fn1.Count}, loaded={fn2.Count}.");
+
+        // Wrong fingerprint must cleanly reject stale .pathbin
+        Check(!PathSearchIndex.TryLoadPathBin(tmpBin, "wrong-fp", out _, out _),
+            "Stale fingerprint must reject .pathbin.");
+
+        // Corrupt binary file must gracefully reject without throwing
+        byte[] bytes = File.ReadAllBytes(tmpBin);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(tmpBin, bytes);
+        Check(!PathSearchIndex.TryLoadPathBin(tmpBin, fp, out _, out _),
+            "Corrupt .pathbin header must reject cleanly.");
+    }
+
+    // Corrupt live .pathbin + add new file, then verify ReadOnly search falls back and finds the 5th file
+    File.WriteAllBytes(pathBinPath, [0x01, 0x02, 0x03, 0x04]);
+    await repo.UpsertFileAsync(SampleFile("C:/perf20/sub3/新增加评审文件.docx", "newly added review doc"));
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    var svc = new SearchService(ro, null, _ => true);
+    var res = await svc.SearchAsync(new("新增加评审", Limit: 10, Mode: SearchMode.Keyword));
+    Check(res.Hits.Any(h => h.Path.EndsWith("新增加评审文件.docx", StringComparison.OrdinalIgnoreCase)),
+        "ReadOnly SearchService must recover from corrupt/stale .pathbin and find updated files.");
+});
+
+await Test("PERF-21-FINDWORDS-TIERED-COVERAGE-PARITY", async () =>
+{
+    var dbPath = Db("perf21_findwords");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.UpsertFileAsync(SampleFile("C:/perf21/all4.txt", "电子病历 六级 评审 标准 全院临床数据中心规范"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf21/three4.txt", "电子病历 六级 评审 核心制度与追踪方法"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf21/two4.txt", "电子病历 六级 建设规划草案"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf21/one4.txt", "电子病历 基础模板说明"));
+    await repo.UpsertFileAsync(SampleFile("C:/perf21/noise.txt", "电子病历 病历 病历 医院 医院 系统"));
+
+    var svc = new SearchService(repo, null, _ => true);
+    var res = await svc.SearchAsync(new("电子病历 六级 评审 标准", Limit: 10, Mode: SearchMode.Keyword));
+    Check(res.Hits.Count >= 3, $"Expected >= 3 keyword hits, got {res.Hits.Count}.");
+    Check(res.Hits[0].Path.EndsWith("all4.txt", StringComparison.OrdinalIgnoreCase),
+        $"Expected all4.txt ranked #1, got {res.Hits[0].Path}.");
+    int threeIdx = res.Hits.ToList().FindIndex(h => h.Path.EndsWith("three4.txt", StringComparison.OrdinalIgnoreCase));
+    int oneIdx = res.Hits.ToList().FindIndex(h => h.Path.EndsWith("one4.txt", StringComparison.OrdinalIgnoreCase));
+    Check(threeIdx > 0 && threeIdx <= 2, $"Expected three4.txt in top 3 (idx={threeIdx}).");
+    Check(oneIdx == -1 || threeIdx < oneIdx, "Higher term coverage doc must outrank 1-term doc.");
+});
+
+await Test("PERF-22-POST-FUSION-HYDRATION-PARITY", async () =>
+{
+    var dbPath = Db("perf22_hydration");
+    var rng = new Random(20261217);
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repo.SetMetaAsync("vector_encoding", "int8");
+
+    float[] Perturbed(int axis, double noiseScale)
+    {
+        var v = new float[CompactVectorIndex.Dimension];
+        v[axis] = 1f;
+        for (int i = 0; i < 64; i++) v[i] += (float)((rng.NextDouble() * 2 - 1) * noiseScale);
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++) sq += (double)v[i] * v[i];
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+
+    for (int i = 0; i < 120; i++)
+    {
+        var vec = i < 30 ? Perturbed(0, 0.02) : Perturbed((i % 10) + 1, 0.2);
+        await repo.UpsertFileAsync(new(0, $"C:/perf22/doc_{i:D3}.txt", "doc", 100, i + 1, "done", null, null,
+            [new("chunk", "text", 1, 2, $"Unique hydrated excerpt for document {i:D3}", vec)]));
+    }
+    Check(await repo.RefreshVecBinAsync(forceStreaming: true, forceV4: false, useSq4: true),
+        "RefreshVecBinAsync must succeed for PERF-22.");
+
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    var emb = new FakeEmbedding { Vector = Unit(0) };
+
+    var svcNoRerank = new SearchService(ro, emb, _ => true);
+    var resFast = await svcNoRerank.SearchAsync(new("document", Limit: 5, Mode: SearchMode.Hybrid, SkipReranker: true));
+    Check(resFast.Hits.Count == 5, $"Expected 5 fast hybrid hits, got {resFast.Hits.Count}.");
+    foreach (var h in resFast.Hits)
+    {
+        Check(!string.IsNullOrWhiteSpace(h.Excerpt) && h.Excerpt.Contains("Unique hydrated excerpt", StringComparison.Ordinal),
+            $"Hit {h.Path} was not properly hydrated: '{h.Excerpt}'.");
+        Check(string.Equals(h.SegmentKind, "chunk", StringComparison.Ordinal),
+            $"Hit {h.Path} kept placeholder SegmentKind='{h.SegmentKind}'.");
+    }
+
+    string nlTarget = (await svcNoRerank.SearchAsync(new("如何评估文档相关性？", Limit: 25, Mode: SearchMode.Hybrid, SkipReranker: true))).Hits[4].Path;
+    var svcRerank = new SearchService(ro, emb, _ => true, null, new PreferFileReranker(nlTarget));
+    var resFull = await svcRerank.SearchAsync(new("如何评估文档相关性？", Limit: 25, Mode: SearchMode.Hybrid, SkipReranker: false));
+    Check(resFull.Hits.Count == 25, $"Expected 25 reranked hybrid hits, got {resFull.Hits.Count}.");
+    Check(string.Equals(resFull.Hits[0].Path, nlTarget, StringComparison.OrdinalIgnoreCase),
+        $"SkipReranker=false must allow reranker promotion to #1 ({nlTarget}); got {resFull.Hits[0].Path}.");
+    foreach (var h in resFull.Hits)
+    {
+        Check(!string.IsNullOrWhiteSpace(h.Excerpt) && h.Excerpt.Contains("Unique hydrated excerpt", StringComparison.Ordinal),
+            $"Limit=25 hit {h.Path} missing hydrated excerpt.");
+    }
+});
+
+await Test("PERF-24-LEXBIN-SINGLE-AND-BMW-CONJUNCTION-PARITY", async () =>
+{
+    var dbPath = Db("perf24_lexbin");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+
+    var batch = new List<IndexedFile>(160);
+    for (int i = 0; i < 160; i++)
+    {
+        string body = (i % 5) switch
+        {
+            0 => $"医院 信息 系统 医院 医院 核心架构 第{i}章 emr api",
+            1 => $"医院 管理 规范 与 门诊 排班 模板 第{i}节 emr",
+            2 => $"信息 平台 接口 医院 系统 标准 文档 第{i}页 api",
+            3 => $"医院 信息 系统 质控闭环 专项 评估 第{i}条 emr api",
+            _ => $"财务 审计 与 后勤 物资 报表 第{i}份"
+        };
+        batch.Add(SampleFile($"C:/perf24/doc_{i:D3}.txt", body));
+    }
+    await repo.UpsertFilesBatchAsync(batch);
+
+    var baselineSvc = new SearchService(repo, null, _ => true);
+    string[] queries = ["医院", "emr", "医院 信息 系统", "emr api", "医院 质控闭环"];
+    var expectedTop10 = new Dictionary<string, string[]>(StringComparer.Ordinal);
+    foreach (string q in queries)
+    {
+        var r = await baselineSvc.SearchAsync(new(q, Limit: 10, Mode: SearchMode.Keyword));
+        expectedTop10[q] = r.Hits.Select(h => h.Path).ToArray();
+        Check(expectedTop10[q].Length > 0, $"Baseline query '{q}' unexpectedly empty.");
+    }
+
+    Check(await repo.RefreshLexBinAsync(minDf: 25), "RefreshLexBinAsync(minDf: 25) must build .lexbin.");
+    Check(File.Exists(dbPath + ".lexbin"), ".lexbin file must exist after RefreshLexBinAsync.");
+    Check(repo.HasWarmLexBin(), "Repository must warm-pin .lexbin after RefreshLexBinAsync.");
+
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    using (var lease = ro.TryPinLexBin(out var lex))
+    {
+        Check(lease is not null && lex is not null, "ReadOnly repository must open .lexbin.");
+        Check(lex!.ContainsTerm(LexBinIndex.ColGroupSeg, "医院"), ".lexbin must index high-DF CJK seg term '医院'.");
+        Check(lex.ContainsTerm(LexBinIndex.ColGroupNameBody, "emr"), ".lexbin must index high-DF ASCII term 'emr'.");
+
+        var singleHits = lex.QuerySingleTerm(LexBinIndex.ColGroupSeg, "医院", 20);
+        Check(singleHits.Count == 20, $"Expected 20 single-term hits, got {singleHits.Count}.");
+        for (int i = 1; i < singleHits.Count; i++)
+            Check(singleHits[i - 1].PositiveBm25 >= singleHits[i].PositiveBm25, "Single-term Top-K must be sorted descending.");
+
+        var bmwHits = lex.QueryConjunctionBmw(
+            [(LexBinIndex.ColGroupSeg, "医院"), (LexBinIndex.ColGroupSeg, "信息"), (LexBinIndex.ColGroupSeg, "系统")], 50);
+        Check(bmwHits.Count >= 32, $"Expected >= 32 BMW conjunction hits, got {bmwHits.Count}.");
+    }
+
+    var roSvc = new SearchService(ro, null, _ => true);
+    foreach (string q in queries)
+    {
+        var actual = await roSvc.SearchAsync(new(q, Limit: 10, Mode: SearchMode.Keyword));
+        var actualPaths = actual.Hits.Select(h => h.Path).ToArray();
+        var expSet = expectedTop10[q].ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int overlap = actualPaths.Count(expSet.Contains);
+        Check(actualPaths.Length == expectedTop10[q].Length && overlap == expSet.Count,
+            $".lexbin Top-10 parity mismatch for '{q}': overlap={overlap}/{expSet.Count}.");
+    }
+});
+
+await Test("PERF-25-LEXBIN-DELTA-TOMBSTONE-AND-STALE-RECOVERY", async () =>
+{
+    var dbPath = Db("perf25_delta");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+
+    var initFiles = new List<IndexedFile>(60);
+    for (int i = 0; i < 60; i++)
+        initFiles.Add(SampleFile($"C:/perf25/base_{i:D2}.txt", "医院 信息 系统 基础 建设 档案"));
+    await repo.UpsertFilesBatchAsync(initFiles);
+    Check(await repo.RefreshLexBinAsync(minDf: 15), "Initial .lexbin build must succeed.");
+
+    // Delete two base files and add two new files with much stronger TF on 医院/信息/系统
+    await repo.DeleteFileAsync("C:/perf25/base_00.txt");
+    await repo.DeleteFileAsync("C:/perf25/base_01.txt");
+    await repo.UpsertFilesBatchAsync(
+    [
+        SampleFile("C:/perf25/new_boost_1.txt", "医院 信息 系统 医院 信息 系统 核心 规范"),
+        SampleFile("C:/perf25/new_boost_2.txt", "医院 信息 系统 医院 信息 系统")
+    ]);
+
+    var svc = new SearchService(repo, null, _ => true);
+    var kwDirect = await repo.KeywordSearchAsync("医院 信息 系统", 10);
+    Check(kwDirect.Take(2).All(k => k.FileId > 60),
+        $"Delta keyword hits must rank newly inserted rows top-2, got [{string.Join(",", kwDirect.Take(3).Select(k => $"{k.FileId}:{k.Rank:G4}"))}].");
+    var deltaRes = await svc.SearchAsync(new("医院 信息 系统", Limit: 10, Mode: SearchMode.Keyword));
+    Check(deltaRes.Hits.Any(h => h.Path.EndsWith("new_boost_1.txt", StringComparison.OrdinalIgnoreCase)),
+        $"Delta merge must surface newly added high-scoring file, got [{string.Join(", ", deltaRes.Hits.Select(h => Path.GetFileName(h.Path) + "=" + h.Score.ToString("F4")))}].");
+    Check(!deltaRes.Hits.Any(h => h.Path.EndsWith("base_00.txt", StringComparison.OrdinalIgnoreCase)
+                               || h.Path.EndsWith("base_01.txt", StringComparison.OrdinalIgnoreCase)),
+        "Tombstone filter must exclude deleted files present in base .lexbin.");
+
+    // Corrupt .lexbin after evicting cache and confirm silent fallback to native FTS5
+    repo.TrimMemory();
+    File.WriteAllBytes(dbPath + ".lexbin", [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+    Check(!LexBinIndex.TryOpen(dbPath + ".lexbin", out _), "Corrupt .lexbin must fail TryOpen cleanly.");
+    var fallbackRes = await svc.SearchAsync(new("医院 信息 系统", Limit: 10, Mode: SearchMode.Keyword));
+    Check(fallbackRes.Hits.Any(h => h.Path.EndsWith("new_boost_1.txt", StringComparison.OrdinalIgnoreCase)),
+        "Corrupt .lexbin must gracefully fall back to native FTS5.");
+});
+
+await Test("PERF-26-LEXBIN-MMAP-LIFECYCLE-AND-ORPHAN-SWEEP", async () =>
+{
+    var dbPath = Db("perf26_lifecycle");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var files = Enumerable.Range(0, 40)
+        .Select(i => SampleFile($"C:/perf26/f_{i:D2}.txt", "医院 信息 系统 规范"))
+        .ToArray();
+    await repo.UpsertFilesBatchAsync(files);
+    Check(await repo.RefreshLexBinAsync(minDf: 10), "RefreshLexBinAsync must succeed.");
+    Check(repo.HasWarmLexBin(), "Expected warm .lexbin after refresh.");
+
+    repo.TrimMemory(keepMmapVectorCache: true);
+    Check(repo.HasWarmLexBin(), "TrimMemory(keepMmapVectorCache: true) must preserve .lexbin cache.");
+
+    repo.TrimMemory();
+    Check(!repo.HasWarmLexBin(), "TrimMemory() must release .lexbin cache.");
+    File.Delete(dbPath + ".lexbin");
+    Check(!File.Exists(dbPath + ".lexbin"), "Releasing .lexbin via TrimMemory() must close OS mmap handles cleanly.");
+
+    string orphanTmp = dbPath + ".lexbin.deadbeef.tmp";
+    File.WriteAllBytes(orphanTmp, [1, 2, 3]);
+    File.SetLastWriteTimeUtc(orphanTmp, DateTime.UtcNow.AddHours(-2));
+    int swept = SqliteIndexRepository.SweepOrphanVecBinScratchFiles(root);
+    Check(swept >= 1 && !File.Exists(orphanTmp), $"SweepOrphanVecBinScratchFiles must clean orphan .lexbin.*.tmp (swept={swept}).");
+});
+
+await Test("BESTMATCH-01-STAGE2-SORT-BEFORE-RERANK-AND-UNIQUE-FILES", async () =>
+{
+    var candidates = new List<Stage2Rescorer.RescoreInput>();
+    for (int i = 0; i < 5; i++)
+        candidates.Add(new Stage2Rescorer.RescoreInput(100L, $"C:/notes/generic_dup.txt", "doc", $"generic note chunk {i}", "chunk", 100, 0.62, false, true));
+    for (int i = 0; i < 6; i++)
+        candidates.Add(new Stage2Rescorer.RescoreInput(101L + i, $"C:/notes/other_{i}.txt", "doc", $"background topic {i}", "chunk", 100, 0.61, false, true));
+    candidates.Add(new Stage2Rescorer.RescoreInput(200L, "C:/docs/医院信息系统概论.docx", "doc", "医院信息系统概论核心章节与总体框架", "chunk", 200, 0.54, true, true));
+
+    long[]? capturedIds = null;
+    var captureReranker = new CapturePreferReranker(200L, ids => capturedIds = ids);
+    var lexTokens = new[] { "医院", "信息", "系统", "概论" };
+    var intent = QueryIntentClassifier.Classify("如何设计医院信息系统概论框架？", null, lexTokens);
+
+    var rescored = await Stage2Rescorer.RescoreAsync(
+        candidates, "如何设计医院信息系统概论框架？", lexTokens, intent, null, captureReranker);
+
+    Check(capturedIds is not null && capturedIds.Length <= Stage2Rescorer.RerankerTopK,
+        $"Expected <= {Stage2Rescorer.RerankerTopK} reranked inputs, got {capturedIds?.Length}.");
+    Check(capturedIds!.Distinct().Count() == capturedIds!.Length,
+        $"Reranker inputs must have unique FileIds, got [{string.Join(",", capturedIds)}].");
+    Check(capturedIds.Contains(200L),
+        $"Stage-2 sort-first must promote matching doc (200) into Reranker window from index 11, got [{string.Join(",", capturedIds)}].");
+    Check(rescored[11] > rescored[0],
+        $"Expected reranked exact-title doc (200) to outscore generic doc (100): {rescored[11]:F4} vs {rescored[0]:F4}.");
+});
+
+await Test("BESTMATCH-02-RERANKER-CALIBRATION-AND-SNIPPET", async () =>
+{
+    var lowSpread = Stage2Rescorer.ComputeCalibratedRerankFactors([0.01, 0.02, 0.03, 0.05]);
+    Check(lowSpread.All(f => f >= 0.92 && f <= 1.08),
+        $"Low-spread unit scores must be damped within [0.92,1.08], got [{string.Join(",", lowSpread.Select(x => x.ToString("F3")))}].");
+
+    var clearWinner = Stage2Rescorer.ComputeCalibratedRerankFactors([0.58, 0.04, 0.02]);
+    Check(clearWinner[0] > clearWinner[1] * 1.8,
+        $"Clear reranker winner must dominate decoy, got [{string.Join(",", clearWinner.Select(x => x.ToString("F3")))}].");
+
+    var rawMock = Stage2Rescorer.ComputeCalibratedRerankFactors([10.0, 0.1]);
+    Check(rawMock[0] > rawMock[1] * 2.0, "Unbounded reranker mock scores must retain discrimination.");
+
+    var formatted = InferenceHostReranker.FormatCandidateText(
+        "DRG 支付改革",
+        new RerankCandidate(1L, @"D:\docs\policy\医保分析.pdf", "doc",
+            new string('A', 220) + "DRG 支付改革对医院绩效的核心影响" + new string('B', 120), "chunk", 1.0));
+    Check(formatted.Contains("policy/医保分析.pdf", StringComparison.Ordinal)
+          && formatted.Contains("DRG 支付改革对医院绩效的核心影响", StringComparison.Ordinal),
+        $"Expected dir/file prefix and query-centered snippet, got: {formatted}");
+});
+
+await Test("BESTMATCH-03-SCORE-PRESERVING-AND-CROSS-MODAL-PRIOR", async () =>
+{
+    var dbPath = Db("bestmatch03");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+
+    var vecMatch = new float[768];
+    vecMatch[0] = 0.85f; vecMatch[1] = MathF.Sqrt(1f - 0.85f * 0.85f);
+    var batch = new List<IndexedFile>();
+    for (int i = 0; i < 20; i++)
+    {
+        float c = i == 0 ? 0.85f : 0.25f;
+        var v = new float[768]; v[0] = c; v[1] = MathF.Sqrt(1f - c * c);
+        batch.Add(SampleFile($"C:/bm03/text_{i:D2}.docx", i == 0 ? "医院信息系统架构设计说明书" : $"普通文本背景 {i}") with
+        {
+            Segments = [new("chunk", "text", i + 1, null, i == 0 ? "医院信息系统架构设计说明书" : $"普通文本背景 {i}", v)]
+        });
+        batch.Add(SampleFile($"C:/bm03/img_{i:D2}.png", i == 0 ? "医院信息系统架构图" : $"随机图片 {i}") with
+        {
+            Kind = "image",
+            Segments = [new("chunk", "image", 1, null, i == 0 ? "医院信息系统架构图" : $"随机图片 {i}", v, new(new("image", 1), "page-visual"))]
+        });
+    }
+    await repo.UpsertFilesBatchAsync(batch);
+
+    var emb = new FakeEmbedding { Vector = Unit(0) };
+    var svc = new SearchService(repo, emb);
+    var textRes = await svc.SearchAsync(new SearchRequest("医院信息系统架构", Limit: 10, Mode: SearchMode.Hybrid));
+    Check(textRes.Hits.Count >= 2 && textRes.Hits[0].Path.EndsWith("text_00.docx", StringComparison.OrdinalIgnoreCase),
+        $"Non-media query should prefer matching document over image: got {textRes.Hits.FirstOrDefault()?.Path}");
+});
+
+await Test("BESTMATCH-04-VERSION-AND-CROSS-DIR-DEDUP", () =>
+{
+    var spaceVer = DocumentVersionGrouper.ExtractFamily(@"D:\docs\医院建设方案 V3 0.docx");
+    Check(spaceVer.CanonicalStem == "医院建设方案" && spaceVer.HasVersionOrCopySuffix,
+        $"Expected space-separated version normalized to 医院建设方案, got '{spaceVer.CanonicalStem}' ({spaceVer.HasVersionOrCopySuffix}).");
+
+    var prefRevA = DocumentVersionGrouper.ExtractFamily(@"D:\docs\【第四次】【含项目折扣变化分析】核心系统规划清单_20250117.xlsx");
+    var prefRevB = DocumentVersionGrouper.ExtractFamily(@"D:\docs\核心系统规划清单.xlsx");
+    Check(prefRevA.CanonicalStem == prefRevB.CanonicalStem && prefRevA.VersionRank > prefRevB.VersionRank,
+        $"Expected prefix revision folding match: A='{prefRevA.CanonicalStem}'({prefRevA.VersionRank}) vs B='{prefRevB.CanonicalStem}'({prefRevB.VersionRank}).");
+
+    var dupInput = new[]
+    {
+        (Id: 1L, Path: @"D:\OneDrive\90-99 归档\报告.pdf", Size: 204800L, Score: 0.94, Mtime: 100.0),
+        (Id: 2L, Path: @"D:\OneDrive\11. 活跃交付\报告.pdf", Size: 204800L, Score: 0.91, Mtime: 200.0),
+        (Id: 3L, Path: @"D:\OneDrive\11. 活跃交付\独立文件.pdf", Size: 102400L, Score: 0.88, Mtime: 150.0)
+    };
+    var folded = DocumentVersionGrouper.ApplyCrossDirectoryDuplicateFolding(
+        dupInput, x => x.Id, x => x.Path, x => x.Size, x => x.Score, x => x.Mtime, disableFolding: false);
+    Check(folded.Count == 3 && folded[0].Id == 2L && folded[1].Id == 3L && folded[2].Id == 1L,
+        $"Expected active duplicate (#2) to replace archived copy (#1) and demote #1 to tail, got [{string.Join(",", folded.Select(x => x.Id))}].");
+    return Task.CompletedTask;
+});
+
+await Test("BESTMATCH-05-EVALUATOR-CONFIDENCE-GATES", () =>
+{
+    var exactHits = new[]
+    {
+        new SearchHit(1L, @"D:\docs\医院信息系统概论.pptx", "doc", 0.78, "hybrid"),
+        new SearchHit(2L, @"D:\docs\其他文档.pptx", "doc", 0.74, "hybrid")
+    };
+    Check(BestMatchEvaluator.ShouldPromoteBestMatch(exactHits, "医院信息系统概论"),
+        "Exact title match must promote BestMatch.");
+
+    var tieHits = new[]
+    {
+        new SearchHit(1L, @"D:\docs\背景资料A.pptx", "doc", 0.60, "keyword"),
+        new SearchHit(2L, @"D:\docs\背景资料B.pptx", "doc", 0.59, "keyword")
+    };
+    Check(!BestMatchEvaluator.ShouldPromoteBestMatch(tieHits, "医院 信息"),
+        "Ambiguous low-margin keyword tie must NOT promote BestMatch.");
+
+    Check(BestMatchEvaluator.ShouldPromoteSynthesizedFolder(@"D:\OneDrive\电子病历六级", exactHits[0], "电子病历六级"),
+        "Exact folder leaf match should promote when top file stem differs.");
+    Check(!BestMatchEvaluator.ShouldPromoteSynthesizedFolder(@"D:\OneDrive\医学信息", exactHits[0], "医院 信息 系统"),
+        "Partial multi-term folder must NOT hijack top document.");
+    Check(SearchText.CollapseCjkSpaces("医院 信息 系统") == "医院信息系统"
+          && SearchText.CollapseCjkSpaces("DRG 医保 支付") == "DRG医保支付"
+          && SearchText.CollapseCjkSpaces("hospital information") == "hospital information",
+        "CollapseCjkSpaces must collapse CJK-adjacent spaces while preserving Latin spacing.");
+    return Task.CompletedTask;
+});
+
+await Test("BESTMATCH-06-PHASE3-ZERO-IO-REFINEMENT", async () =>
+{
+    int calls = 0;
+    var trackingReranker = new CapturePreferReranker(2L, _ => calls++);
+    var sampleHits = new[]
+    {
+        new SearchHit(1L, @"D:\docs\doc1.docx", "doc", 0.82, "hybrid", "医院信息管理一般描述", FileSize: 1000, ModifiedTime: 100),
+        new SearchHit(2L, @"D:\docs\doc2.docx", "doc", 0.79, "hybrid", "医院信息系统架构分层设计", FileSize: 2000, ModifiedTime: 200)
+    };
+
+    var skipped = await SearchService.RefineHitsWithRerankerAsync("doc1.docx", sampleHits, trackingReranker);
+    Check(skipped is null && calls == 0, $"Exact filename query must skip direct refinement in zero calls (calls={calls}).");
+
+    var refined = await SearchService.RefineHitsWithRerankerAsync("如何设计医院信息系统架构？", sampleHits, trackingReranker);
+    Check(refined is not null && calls == 1 && refined.Hits[0].FileId == 2L,
+        $"Expected zero-I/O direct refinement to promote FileId=2 via reranker, got top={refined?.Hits.FirstOrDefault()?.FileId}, calls={calls}.");
+});
+
 await InvariantRegressionCases.RunAsync(root, Test);
 
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
@@ -3145,6 +3599,17 @@ sealed class PreferFileReranker(string preferredPath) : ISearchReranker
     public Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default)
         => Task.FromResult<double[]?>(candidates.Select(c =>
             string.Equals(c.Path, preferredPath, StringComparison.OrdinalIgnoreCase) ? 10.0 : 0.1).ToArray());
+}
+
+sealed class CapturePreferReranker(long preferredFileId, Action<long[]> onScore) : ISearchReranker
+{
+    public bool IsAvailable => true;
+    public Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default)
+    {
+        onScore(candidates.Select(c => c.FileId).ToArray());
+        return Task.FromResult<double[]?>(candidates.Select(c =>
+            c.FileId == preferredFileId ? 0.92 : 0.12).ToArray());
+    }
 }
 
 sealed class ThrowingReranker : ISearchReranker

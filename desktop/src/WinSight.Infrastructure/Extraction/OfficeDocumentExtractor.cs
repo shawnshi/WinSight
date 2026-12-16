@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.ExceptionServices;
@@ -23,6 +24,18 @@ internal static partial class OfficeDocumentExtractor
 
     private sealed class OfficeNodeLimitReachedException : Exception;
 
+    private static InvalidDataException PolicyRejection(string message)
+    {
+        var ex = new InvalidDataException(message);
+        ex.Data["WinSight.Policy"] = true;
+        return ex;
+    }
+
+    private static bool IsZipContainerCorruption(InvalidDataException ex) =>
+        !ex.Data.Contains("WinSight.Policy")
+        && (string.Equals(ex.Source, "System.IO.Compression", StringComparison.Ordinal)
+            || ex.TargetSite?.DeclaringType?.Assembly == typeof(ZipArchive).Assembly);
+
     internal static string Identity(DocumentExtractionOptions options) =>
         $"{Revision};comments={options.IncludeWordComments};headers={options.IncludeWordHeadersFooters}";
 
@@ -41,7 +54,41 @@ internal static partial class OfficeDocumentExtractor
         try
         {
             var output = new Collector(token);
-            int? sourceUnits = ReadSinglePassPackage(packageStream, extension, options, output, token);
+            int? sourceUnits;
+            try
+            {
+                sourceUnits = ReadSinglePassPackage(packageStream, extension, options, output, token);
+            }
+            catch (InvalidDataException ex) when (IsZipContainerCorruption(ex) && packageStream.CanSeek)
+            {
+                packageStream.Position = 0;
+                if (!TryRecoverDamagedZipPackage(packageStream, extension, out var repairedZip, out int recoveredXmlCount, token)
+                    || repairedZip is null)
+                {
+                    throw;
+                }
+                using (repairedZip)
+                {
+                    var recoveredOutput = new Collector(token);
+                    int? recoveredUnits = ReadSinglePassPackage(repairedZip, extension, options, recoveredOutput, token);
+                    if (recoveredOutput.Secret) return new([], "skipped", "Content holds a private key or NUL characters.");
+                    if (recoveredOutput.Segments.Count == 0)
+                        throw new InvalidDataException("Corrupted/truncated Office package: archive structure damaged with no recoverable text parts.");
+                    recoveredOutput.Omit($"Recovered from damaged/truncated Office ZIP archive ({recoveredXmlCount} XML parts).");
+                    return new(recoveredOutput.Segments, "partial",
+                        string.Join(" ", recoveredOutput.Problems.Order()),
+                        JsonSerializer.Serialize(new
+                        {
+                            title,
+                            sourceRevision = Identity(options),
+                            segments = recoveredOutput.Segments.Count,
+                            sourceUnits = recoveredUnits,
+                            recoveredDamagedArchive = true,
+                            nativeVisualEligible = extension == "pptx",
+                            visualCoverage = extension == "pptx" ? "not-rendered; text/tables/notes only" : "not-applicable"
+                        }));
+                }
+            }
             if (output.Secret) return new([], "skipped", "Content holds a private key or NUL characters.");
             return new(output.Segments, output.Partial ? "partial" : output.Segments.Count == 0 ? "skipped" : "done",
                 output.Partial ? string.Join(" ", output.Problems.Order()) : output.Segments.Count == 0 ? "No searchable Office text." : null,
@@ -71,7 +118,7 @@ internal static partial class OfficeDocumentExtractor
         CancellationToken token)
     {
         using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
-        if (zip.Entries.Count > 10000) throw new InvalidDataException("Office package exceeds 10000 entries.");
+        if (zip.Entries.Count > 10000) throw PolicyRejection("Office package exceeds 10000 entries.");
 
         long declaredExpanded = 0, declaredMedia = 0, nodes = 0;
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -90,26 +137,26 @@ internal static partial class OfficeDocumentExtractor
         foreach (var entry in zip.Entries)
         {
             token.ThrowIfCancellationRequested();
-            if (entry.Length < 0) throw new InvalidDataException("Office package has negative entry length.");
+            if (entry.Length < 0) throw PolicyRejection("Office package has negative entry length.");
             if (IsMediaEntry(entry.FullName))
             {
                 if (entry.Length > ZipBombCheckBytes && (entry.CompressedLength == 0 || entry.Length > entry.CompressedLength * 100L))
-                    throw new InvalidDataException("Office package media entry exceeds safe decompression ratio.");
+                    throw PolicyRejection("Office package media entry exceeds safe decompression ratio.");
                 declaredMedia = checked(declaredMedia + entry.Length);
                 if (declaredMedia > MaxMediaExpandedBytes)
-                    throw new InvalidDataException("Office package media exceeds 512 MiB expanded.");
+                    throw PolicyRejection("Office package media exceeds 512 MiB expanded.");
             }
             else
             {
                 if (entry.Length > ZipBombCheckBytes && (entry.CompressedLength == 0 || entry.Length > entry.CompressedLength * 250L))
-                    throw new InvalidDataException("Office XML part exceeds safe decompression ratio.");
+                    throw PolicyRejection("Office XML part exceeds safe decompression ratio.");
                 declaredExpanded = checked(declaredExpanded + entry.Length);
             }
             if (declaredExpanded > MaxPackageBytes || !names.Add(entry.FullName) || entry.FullName.Length > 1024
                 || entry.FullName.Split('/').Contains("..") || entry.FullName.Contains('\\') || entry.FullName.StartsWith('/'))
-                throw new InvalidDataException("Office package has ambiguous entries or exceeds 512 MiB expanded.");
+                throw PolicyRejection("Office package has ambiguous entries or exceeds 512 MiB expanded.");
             if (entry.FullName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Macro-bearing packages are not supported.");
+                throw PolicyRejection("Macro-bearing packages are not supported.");
 
             if (!entry.FullName.EndsWith('/'))
                 entriesByPath.TryAdd(UnescapePath(entry.FullName), entry);
@@ -343,7 +390,7 @@ internal static partial class OfficeDocumentExtractor
 
                 var entryName = UnescapePath(entry.FullName);
                 if (entryName.Split('/').Contains(".."))
-                    throw new InvalidDataException("Office package entry contains traversal sequence.");
+                    throw PolicyRejection("Office package entry contains traversal sequence.");
 
                 if (IsMediaEntry(entryName) && !IsPackageXmlPart(entry))
                 {
@@ -426,7 +473,7 @@ internal static partial class OfficeDocumentExtractor
             if (seg == ".") continue;
             if (seg == "..")
             {
-                if (stack.Count == 0) throw new InvalidDataException("Office relationship target escapes package root.");
+                if (stack.Count == 0) throw PolicyRejection("Office relationship target escapes package root.");
                 stack.Pop();
                 continue;
             }
@@ -2122,6 +2169,320 @@ internal static partial class OfficeDocumentExtractor
             if (name is not null && values[i].Length <= 256) fields.Add(new(name, values[i]));
         }
         return (string.Join(" | ", text), fields);
+    }
+
+    private static bool TryRecoverDamagedZipPackage(
+        Stream sourceStream,
+        string extension,
+        out MemoryStream? repairedZip,
+        out int recoveredXmlCount,
+        CancellationToken token)
+    {
+        repairedZip = null;
+        recoveredXmlCount = 0;
+
+        const long MaxRecoverySourceBytes = 256L << 20;
+        const int MaxRecoveredPartBytes = 32 << 20;
+        const long MaxTotalRecoveredBytes = 128L << 20;
+        if (sourceStream.Length <= 30 || sourceStream.Length > MaxRecoverySourceBytes)
+            return false;
+
+        int sourceLen = checked((int)sourceStream.Length);
+        byte[] raw = GC.AllocateUninitializedArray<byte>(sourceLen);
+        int readTotal = 0;
+        while (readTotal < sourceLen)
+        {
+            token.ThrowIfCancellationRequested();
+            int n = sourceStream.Read(raw, readTotal, sourceLen - readTotal);
+            if (n <= 0) break;
+            readTotal += n;
+        }
+        if (readTotal <= 30) return false;
+
+        ReadOnlySpan<byte> lfhSig = [0x50, 0x4B, 0x03, 0x04];
+        var recoveredParts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        long totalRecoveredBytes = 0;
+        int headersVisited = 0;
+        int searchPos = 0;
+
+        while (searchPos + 30 <= readTotal && headersVisited < 10_000)
+        {
+            token.ThrowIfCancellationRequested();
+            int rel = raw.AsSpan(searchPos, readTotal - searchPos).IndexOf(lfhSig);
+            if (rel < 0) break;
+            int idx = searchPos + rel;
+            searchPos = idx + 4;
+            if (idx + 30 > readTotal) break;
+
+            headersVisited++;
+            ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(idx + 6, 2));
+            ushort method = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(idx + 8, 2));
+            uint compSize = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(idx + 18, 4));
+            ushort fnLen = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(idx + 26, 2));
+            ushort extraLen = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(idx + 28, 2));
+
+            int fnStart = idx + 30;
+            int dataStart = fnStart + fnLen + extraLen;
+            if (fnLen is 0 or > 512 || dataStart > readTotal) continue;
+
+            string entryName;
+            try { entryName = Encoding.UTF8.GetString(raw, fnStart, fnLen); }
+            catch { continue; }
+
+            if (entryName.EndsWith('/') || entryName.Length > 1024
+                || entryName.Split('/').Contains("..") || entryName.Contains('\\') || entryName.StartsWith('/')
+                || entryName.EndsWith("vbaProject.bin", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (recoveredParts.ContainsKey(entryName) || !IsRecoverableOfficeXmlPath(entryName))
+                continue;
+            if (method is not 0 and not 8 || (flags & 0x0001) != 0) // Skip encrypted or unsupported compression
+                continue;
+
+            int compressedSliceLen;
+            bool hasDeclaredSize = compSize > 0 && (flags & 0x0008) == 0;
+            if (hasDeclaredSize)
+            {
+                if (compSize > MaxRecoverySourceBytes || dataStart + (long)compSize > readTotal)
+                {
+                    if (method != 8) continue;
+                    compressedSliceLen = Math.Min(readTotal - dataStart, MaxRecoveredPartBytes);
+                }
+                else
+                {
+                    compressedSliceLen = (int)compSize;
+                }
+            }
+            else
+            {
+                if (method != 8) continue;
+                compressedSliceLen = Math.Min(readTotal - dataStart, MaxRecoveredPartBytes);
+            }
+            if (compressedSliceLen <= 0) continue;
+
+            byte[]? xmlBytes = TryDecompressXmlEntry(raw, dataStart, compressedSliceLen, method, MaxRecoveredPartBytes, token);
+            if (xmlBytes is null || xmlBytes.Length == 0 || !IsWellFormedRecoverableXml(xmlBytes))
+                continue;
+            if (totalRecoveredBytes + xmlBytes.Length > MaxTotalRecoveredBytes)
+                break;
+
+            recoveredParts[entryName] = xmlBytes;
+            totalRecoveredBytes += xmlBytes.Length;
+        }
+
+        int contentCount = recoveredParts.Keys.Count(IsContentXmlPart);
+        if (contentCount == 0)
+            return false;
+
+        recoveredXmlCount = recoveredParts.Count;
+        SynthesizeMissingControlParts(extension, recoveredParts);
+
+        var ms = new MemoryStream();
+        using (var outZip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var kv in recoveredParts.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                var entry = outZip.CreateEntry(kv.Key, CompressionLevel.NoCompression);
+                using var es = entry.Open();
+                es.Write(kv.Value, 0, kv.Value.Length);
+            }
+        }
+        ms.Position = 0;
+        repairedZip = ms;
+        return true;
+    }
+
+    private static bool IsRecoverableOfficeXmlPath(string entryName)
+    {
+        if (entryName.Equals("[Content_Types].xml", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("_rels/.rels", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!entryName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+            && !entryName.EndsWith(".rels", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return entryName.StartsWith("word/", StringComparison.OrdinalIgnoreCase)
+            || entryName.StartsWith("ppt/slides/", StringComparison.OrdinalIgnoreCase)
+            || entryName.StartsWith("ppt/notesSlides/", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("ppt/presentation.xml", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("ppt/_rels/presentation.xml.rels", StringComparison.OrdinalIgnoreCase)
+            || entryName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("xl/workbook.xml", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("xl/_rels/workbook.xml.rels", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("xl/styles.xml", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsContentXmlPart(string entryName) =>
+        entryName.Equals("word/document.xml", StringComparison.OrdinalIgnoreCase)
+        || entryName.Equals("word/header1.xml", StringComparison.OrdinalIgnoreCase)
+        || (entryName.StartsWith("ppt/slides/slide", StringComparison.OrdinalIgnoreCase) && entryName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+        || (entryName.StartsWith("ppt/notesSlides/notesSlide", StringComparison.OrdinalIgnoreCase) && entryName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+        || (entryName.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase) && entryName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+        || entryName.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase);
+
+    private static byte[]? TryDecompressXmlEntry(
+        byte[] source,
+        int offset,
+        int sliceLen,
+        ushort method,
+        int maxOutputBytes,
+        CancellationToken token)
+    {
+        if (method == 0)
+        {
+            if (sliceLen > maxOutputBytes) return null;
+            var copy = new byte[sliceLen];
+            Buffer.BlockCopy(source, offset, copy, 0, sliceLen);
+            return copy;
+        }
+
+        try
+        {
+            using var inMs = new MemoryStream(source, offset, sliceLen, writable: false);
+            using var deflate = new DeflateStream(inMs, CompressionMode.Decompress, leaveOpen: true);
+            using var outMs = new MemoryStream();
+            var buf = ArrayPool<byte>.Shared.Rent(16384);
+            try
+            {
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int read = deflate.Read(buf, 0, buf.Length);
+                    if (read <= 0) break;
+                    if (outMs.Length + read > maxOutputBytes) return null;
+                    outMs.Write(buf, 0, read);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+            return outMs.ToArray();
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or EndOfStreamException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsWellFormedRecoverableXml(byte[] xmlBytes)
+    {
+        try
+        {
+            using var ms = new MemoryStream(xmlBytes, writable: false);
+            using var scrubbed = new XmlControlScrubStream(ms);
+            using var reader = XmlReader.Create(scrubbed, new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = MaxXmlPartBytes,
+                CheckCharacters = false
+            });
+            int elems = 0;
+            while (reader.Read())
+            {
+                if (reader.Depth > 128) return false;
+                if (reader.NodeType == XmlNodeType.Element) elems++;
+            }
+            return elems > 0;
+        }
+        catch (Exception ex) when (ex is XmlException or InvalidDataException or DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    private static void SynthesizeMissingControlParts(string extension, Dictionary<string, byte[]> parts)
+    {
+        if (!parts.ContainsKey("[Content_Types].xml"))
+        {
+            parts["[Content_Types].xml"] = Encoding.UTF8.GetBytes(
+                """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""");
+        }
+
+        string mainTarget = extension switch
+        {
+            "docx" => "word/document.xml",
+            "pptx" => "ppt/presentation.xml",
+            "xlsx" => "xl/workbook.xml",
+            _ => string.Empty
+        };
+
+        if (!string.IsNullOrEmpty(mainTarget) && !parts.ContainsKey("_rels/.rels"))
+        {
+            parts["_rels/.rels"] = Encoding.UTF8.GetBytes(
+                $"""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{mainTarget}"/></Relationships>""");
+        }
+
+        if (extension == "pptx")
+        {
+            var slideKeys = parts.Keys
+                .Where(k => k.StartsWith("ppt/slides/slide", StringComparison.OrdinalIgnoreCase) && k.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                .Select(k => (Key: k, Num: SlideXmlRegex().Match(Path.GetFileName(k)) is { Success: true } m && int.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : int.MaxValue))
+                .OrderBy(x => x.Num).ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (!parts.ContainsKey("ppt/presentation.xml") || !parts.ContainsKey("ppt/_rels/presentation.xml.rels"))
+            {
+                var presSb = new StringBuilder("""<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>""");
+                var relsSb = new StringBuilder("""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""");
+                for (int i = 0; i < slideKeys.Count; i++)
+                {
+                    string rid = $"rId{i + 1}";
+                    uint sldId = (uint)(256 + i);
+                    string target = slideKeys[i].Key.StartsWith("ppt/", StringComparison.OrdinalIgnoreCase)
+                        ? slideKeys[i].Key[4..]
+                        : "/" + slideKeys[i].Key;
+                    presSb.Append($"""<p:sldId id="{sldId}" r:id="{rid}"/>""");
+                    relsSb.Append($"""<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="{target}"/>""");
+                }
+                presSb.Append("</p:sldIdLst></p:presentation>");
+                relsSb.Append("</Relationships>");
+                parts.TryAdd("ppt/presentation.xml", Encoding.UTF8.GetBytes(presSb.ToString()));
+                parts.TryAdd("ppt/_rels/presentation.xml.rels", Encoding.UTF8.GetBytes(relsSb.ToString()));
+            }
+
+            foreach (var s in slideKeys)
+            {
+                if (s.Num == int.MaxValue) continue;
+                string notesPath = $"ppt/notesSlides/notesSlide{s.Num}.xml";
+                string slideRels = $"ppt/slides/_rels/slide{s.Num}.xml.rels";
+                if (parts.ContainsKey(notesPath) && !parts.ContainsKey(slideRels))
+                {
+                    parts[slideRels] = Encoding.UTF8.GetBytes(
+                        $"""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide{s.Num}.xml"/></Relationships>""");
+                }
+            }
+        }
+        else if (extension == "xlsx")
+        {
+            if (!parts.ContainsKey("xl/workbook.xml") || !parts.ContainsKey("xl/_rels/workbook.xml.rels"))
+            {
+                var sheetKeys = parts.Keys
+                    .Where(k => k.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase) && k.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                    .Select(k => (Key: k, Num: SheetXmlRegex().Match(Path.GetFileName(k)) is { Success: true } m && int.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : int.MaxValue))
+                    .OrderBy(x => x.Num).ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var wbSb = new StringBuilder("""<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>""");
+                var relsSb = new StringBuilder("""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""");
+                for (int i = 0; i < sheetKeys.Count; i++)
+                {
+                    string rid = $"rId{i + 1}";
+                    string target = sheetKeys[i].Key.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)
+                        ? sheetKeys[i].Key[3..]
+                        : "/" + sheetKeys[i].Key;
+                    wbSb.Append($"""<sheet name="Sheet{i + 1}" sheetId="{i + 1}" r:id="{rid}"/>""");
+                    relsSb.Append($"""<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>""");
+                }
+                wbSb.Append("</sheets></workbook>");
+                relsSb.Append("</Relationships>");
+                parts.TryAdd("xl/workbook.xml", Encoding.UTF8.GetBytes(wbSb.ToString()));
+                parts.TryAdd("xl/_rels/workbook.xml.rels", Encoding.UTF8.GetBytes(relsSb.ToString()));
+            }
+        }
     }
 
     private sealed class Collector(CancellationToken token)

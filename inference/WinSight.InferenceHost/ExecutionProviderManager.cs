@@ -1984,7 +1984,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         return new GraphResult(tensor.ToArray(), tensor.Dimensions.ToArray());
     }
 
-    internal int TrimIdleSessions(TimeSpan idleThreshold)
+    internal int TrimIdleSessions(TimeSpan idleThreshold, bool preserveInteractiveText = false)
     {
         int evicted = 0;
         var now = DateTime.UtcNow;
@@ -2016,7 +2016,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             bool isPrimaryTextGraph = string.Equals(graph, primaryTextGraph, StringComparison.Ordinal)
                 || (primaryTextGraph is null && slot.ReInitFactory is null
                     && graph is "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_q4.onnx");
-            if (isPrimaryTextGraph && idleThreshold > TimeSpan.Zero && (slot.ReInitFactory is null || (now - slot.LastUsedUtc) < TimeSpan.FromMinutes(5)))
+            if (isPrimaryTextGraph && idleThreshold > TimeSpan.Zero && (preserveInteractiveText || slot.ReInitFactory is null || (now - slot.LastUsedUtc) < TimeSpan.FromMinutes(10)))
                 continue;
             lock (slot.Gate)
             {

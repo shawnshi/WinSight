@@ -151,7 +151,7 @@ public string RebuildStatus => rebuildStatus;
         bool pages = request.GeneratePageImages && mediaClient is not null;
         var builder = new IndexingService(staging, new ContentExtractor(mediaClient), model,
             request.Code || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-            request.Code || !pages ? null : new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true),
+            request.Code || mediaClient is null ? null : new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages),
             request.Code || !pages ? null : new NativePresentationPages(mediaClient!),
             allowDeferredStages: !pages);
         await builder.IndexAsync(request, progress, token).ConfigureAwait(false);
@@ -464,6 +464,7 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             var nextIdleBackfillRetryUtc = DateTimeOffset.MinValue;
             var nextIdleVacuumRetryUtc = DateTimeOffset.MinValue;
             var nextVecBinUpgradeRetryUtc = DateTimeOffset.MinValue;
+            var nextLexBinRetryUtc = DateTimeOffset.MinValue;
             try
             {
                 using var timer = new PeriodicTimer(maintenancePoll);
@@ -520,6 +521,20 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                         {
                             nextVecBinUpgradeRetryUtc = DateTimeOffset.UtcNow.AddMinutes(5);
                             AppLog.Warn("Idle .vecbin v3 upgrade tick failed; backing off 5 minutes.", ex);
+                        }
+                    }
+
+                    if (!indexing.HasWork && DateTimeOffset.UtcNow >= nextLexBinRetryUtc)
+                    {
+                        try
+                        {
+                            int rebuilt = await RunIdleLexBinMaintenanceCoreAsync(lifetimeStop.Token).ConfigureAwait(false);
+                            nextLexBinRetryUtc = DateTimeOffset.UtcNow.AddMinutes(rebuilt > 0 ? 15 : 5);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            nextLexBinRetryUtc = DateTimeOffset.UtcNow.AddMinutes(15);
+                            AppLog.Warn("Idle .lexbin maintenance tick failed; backing off 15 minutes.", ex);
                         }
                     }
 
@@ -630,6 +645,32 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 Interlocked.Exchange(ref nextIdleVecBinRefreshAllowedUtcTicks, DateTimeOffset.UtcNow.Add(FailedVecBinRefreshBackoff).UtcTicks);
                 AppLog.Warn($"Idle .vecbin maintenance skipped ({reason}, locked or concurrent write); deferring.");
                 break;
+            }
+        }
+        return refreshed;
+    }
+
+    internal async Task<int> RunIdleLexBinMaintenanceCoreAsync(CancellationToken cancellationToken = default)
+    {
+        if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
+            || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            return 0;
+
+        using var runLock = AcquireRunLock();
+        if (runLock is null)
+            return 0;
+
+        var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+        int refreshed = 0;
+        foreach (var repo in repos)
+        {
+            if (repo is not SqliteIndexRepository sqliteRepo) continue;
+            if (!await sqliteRepo.InspectLexBinIdleMaintenanceNeededAsync(cancellationToken).ConfigureAwait(false))
+                continue;
+            if (await sqliteRepo.RefreshLexBinAsync(cancellationToken: cancellationToken).ConfigureAwait(false))
+            {
+                AppLog.Info($"Idle maintenance refreshed .lexbin: {sqliteRepo.DatabasePath}.lexbin");
+                refreshed++;
             }
         }
         return refreshed;

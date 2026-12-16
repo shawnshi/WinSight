@@ -16,7 +16,8 @@ internal sealed class RerankerEngine : IDisposable
     internal const int MaxCandidatesPerRequest = 30;
     private const int CrossEncoderBatchSize = 8;
     private const uint MicrosoftBasicRenderVendorId = 0x1414;
-    private static readonly TimeSpan IdleEvictionThreshold = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan IdleEvictionThreshold = TimeSpan.FromMinutes(10);
+    private static readonly int[] ListwiseSeqLenBuckets = { 160, 224, 320, 384, 512, 640 };
 
     private readonly object gate = new();
     private readonly string? modelPath;
@@ -51,6 +52,7 @@ internal sealed class RerankerEngine : IDisposable
     private string resolvedOutputName;
     private string? activeProviderName;
     private int sessionLoadedFlag;
+    private int warmupStarted;
     private long lastUsedTick = long.MinValue;
     private bool disposed;
 
@@ -267,7 +269,39 @@ internal sealed class RerankerEngine : IDisposable
         }
     }
 
-    internal double[] Score(string query, IReadOnlyList<string> candidates)
+    internal void BeginBackgroundWarmup()
+    {
+        if (disposed || !IsAvailable || IsLoaded)
+            return;
+        if (Interlocked.CompareExchange(ref warmupStarted, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                lock (gate)
+                {
+                    if (disposed || !IsAvailable) return;
+                    EnsureLoadedLocked();
+                    Volatile.Write(ref lastUsedTick, Environment.TickCount64);
+                }
+            }
+            catch
+            {
+                // Best-effort warmup; next explicit cold-load call can retry or fall back.
+            }
+            finally
+            {
+                Volatile.Write(ref warmupStarted, 0);
+            }
+        });
+    }
+
+    internal double[] Score(string query, IReadOnlyList<string> candidates) =>
+        Score(query, candidates, allowColdLoad: true)!;
+
+    internal double[]? Score(string query, IReadOnlyList<string> candidates, bool allowColdLoad)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (!IsAvailable)
@@ -277,9 +311,20 @@ internal sealed class RerankerEngine : IDisposable
         if (candidates.Count == 0 || candidates.Count > MaxCandidatesPerRequest)
             throw new ArgumentOutOfRangeException(nameof(candidates), $"candidates must contain 1..{MaxCandidatesPerRequest} items.");
 
+        if (!allowColdLoad && !IsLoaded)
+        {
+            BeginBackgroundWarmup();
+            return null;
+        }
+
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (!allowColdLoad && session is null)
+            {
+                BeginBackgroundWarmup();
+                return null;
+            }
             EnsureLoadedLocked();
             Volatile.Write(ref lastUsedTick, Environment.TickCount64);
 
@@ -323,9 +368,10 @@ internal sealed class RerankerEngine : IDisposable
             for (int i = 0; i < batchCount; i++)
                 totalWrapperTokens += 1 + headerPrefixes[i].Length + 2 + newlineTokens.Length; // [im_start] + header + [embed, im_end] + \n
 
-            int perDocBudget = Math.Clamp((promptCap - totalWrapperTokens) / Math.Max(1, batchCount), 16, 128);
+            int effectivePromptCap = Math.Min(promptCap, batchCount <= 6 ? 320 : 512);
+            int perDocBudget = Math.Clamp((effectivePromptCap - totalWrapperTokens) / Math.Max(1, batchCount), 12, 128);
 
-            var seq = new List<long>(Math.Min(promptCap, 768));
+            var seq = new List<long>(Math.Min(effectivePromptCap, 768));
             var anchors = new long[batchCount + 1];
 
             seq.AddRange(headerTokens);
@@ -352,16 +398,24 @@ internal sealed class RerankerEngine : IDisposable
             seq.AddRange(newlineTokens);
             seq.AddRange(assistantSuffixTokens);
 
-            int seqLen = seq.Count;
+            int realSeqLen = seq.Count;
+            int seqLen = BucketListwiseSeqLen(realSeqLen);
             var idsBuf = ArrayPool<long>.Shared.Rent(seqLen);
             var maskBuf = ArrayPool<long>.Shared.Rent(seqLen);
             var posBuf = ArrayPool<long>.Shared.Rent(seqLen);
             try
             {
                 seq.CopyTo(idsBuf, 0);
-                Array.Fill(maskBuf, 1L, 0, seqLen);
-                for (int t = 0; t < seqLen; t++)
+                Array.Fill(maskBuf, 1L, 0, realSeqLen);
+                for (int t = 0; t < realSeqLen; t++)
                     posBuf[t] = t;
+                if (seqLen > realSeqLen)
+                {
+                    int padLen = seqLen - realSeqLen;
+                    Array.Fill(idsBuf, padTokenId, realSeqLen, padLen);
+                    Array.Fill(maskBuf, 0L, realSeqLen, padLen);
+                    Array.Fill(posBuf, 0L, realSeqLen, padLen);
+                }
 
                 var inputs = new List<NamedOnnxValue>(4)
                 {
@@ -375,7 +429,9 @@ internal sealed class RerankerEngine : IDisposable
                 using var results = session!.Run(inputs, new[] { resolvedOutputName });
                 var outTensor = results[0].AsTensor<float>();
                 var dims = outTensor.Dimensions;
-                var flat = outTensor.ToArray();
+                ReadOnlySpan<float> flat = outTensor is DenseTensor<float> denseOut
+                    ? denseOut.Buffer.Span
+                    : outTensor.ToArray();
                 int numAnchors = dims.Length >= 2 ? dims[1] : anchors.Length;
                 int hiddenDim = dims.Length >= 3 ? dims[2] : flat.Length / Math.Max(1, numAnchors);
 
@@ -409,7 +465,17 @@ internal sealed class RerankerEngine : IDisposable
         return scores;
     }
 
-    private static double VectorNorm(float[] buffer, int offset, int length)
+    private static int BucketListwiseSeqLen(int realSeqLen)
+    {
+        for (int i = 0; i < ListwiseSeqLenBuckets.Length; i++)
+        {
+            if (realSeqLen <= ListwiseSeqLenBuckets[i])
+                return ListwiseSeqLenBuckets[i];
+        }
+        return realSeqLen;
+    }
+
+    private static double VectorNorm(ReadOnlySpan<float> buffer, int offset, int length)
     {
         double sum = 0.0;
         for (int i = 0; i < length; i++)

@@ -1120,6 +1120,65 @@ await Test("P2-RERANKER-V35-LIVE-DIRECTML listwise sibling discovery, EN/ZH rank
         if (!proc.WaitForExit(3000)) { try { proc.Kill(entireProcessTree: true); } catch { } }
     }
 });
+await Test("PERF-23-RERANKER-BUCKETED-DIRECTML-PARITY", async () =>
+{
+    var hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Release/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    var modelDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/RyzenAI"));
+    var rerankerManifest = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/reranker-v3.5-ONNX/reranker-manifest.json"));
+    if (!Directory.Exists(modelDir) || !File.Exists(rerankerManifest))
+    {
+        const string progModels = @"C:\Program Files\WinSight\models";
+        if (Directory.Exists(Path.Combine(progModels, "RyzenAI"))
+            && File.Exists(Path.Combine(progModels, "reranker-v3.5-ONNX", "reranker-manifest.json")))
+        {
+            modelDir = Path.Combine(progModels, "RyzenAI");
+            rerankerManifest = Path.Combine(progModels, "reranker-v3.5-ONNX", "reranker-manifest.json");
+        }
+    }
+    var manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/model-manifest.json"));
+    if (!File.Exists(hostExe) || !Directory.Exists(modelDir) || !File.Exists(manifestPath) || !File.Exists(rerankerManifest))
+    {
+        Console.WriteLine("SKIP PERF-23-RERANKER-BUCKETED-DIRECTML-PARITY (InferenceHost or reranker models absent).");
+        return;
+    }
+
+    await using var client = new InferenceHostClient(hostExe, modelDir, manifestPath, "auto",
+        TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(120));
+    _ = await client.GetInfoAsync();
+    Check(client.SupportsRerank, "Expected SupportsRerank=true.");
+
+    string[] shortCands =
+    [
+        "cafeteria_menu.txt | Cafeteria weekly menu: noodles and fruit salad.",
+        "emr_grade6.pdf | 电子病历系统功能应用水平六级评审标准要求全院级临床数据中心与闭环管理。",
+        "firewall_acl.cfg | Inbound TCP port 445 firewall rule for guest VLAN.",
+        "clinic_audit.docx | 三级医院电子病历六级评审临床决策支持核查要点。",
+        "printer_log.txt | Floor 3 spooler driver reinstall procedure.",
+        "green_tea.md | Green tea catechins and EGCG provide antioxidant cardiovascular benefits."
+    ];
+
+    // 1. Cold check with allowColdLoad=false must return null rapidly and kick off background warmup
+    var swColdSkip = Stopwatch.StartNew();
+    var skipped = await client.RerankAsync("电子病历六级评审标准", shortCands, allowColdLoad: false);
+    swColdSkip.Stop();
+    Check(skipped is null, "Expected allowColdLoad=false on cold reranker to return null (skipped_cold).");
+    Check(swColdSkip.Elapsed.TotalMilliseconds < 1000.0,
+        $"allowColdLoad=false cold check took {swColdSkip.Elapsed.TotalMilliseconds:F1}ms, expected < 1000ms.");
+
+    // 2. Warm call with explicit allowColdLoad=true + verify bucketed steady-state ranking and latency
+    _ = await client.RerankAsync("电子病历六级评审标准", shortCands, allowColdLoad: true);
+    var swWarm = Stopwatch.StartNew();
+    var zhScores = await client.RerankAsync("电子病历六级评审标准", shortCands, allowColdLoad: false);
+    swWarm.Stop();
+    Check(zhScores is { Length: 6 } && zhScores.All(double.IsFinite), "Warm allowColdLoad=false must return 6 finite scores.");
+    int bestZh = Array.IndexOf(zhScores!, zhScores!.Max());
+    Check(bestZh is 1 or 3, $"Expected relevant ZH doc index 1 or 3 at #1, got {bestZh}.");
+
+    var enScores = await client.RerankAsync("benefits of green tea polyphenols", shortCands, allowColdLoad: false);
+    Check(enScores is { Length: 6 } && Array.IndexOf(enScores!, enScores!.Max()) == 5,
+        $"Expected green tea doc index 5 at #1, got {Array.IndexOf(enScores!, enScores!.Max())}.");
+    Console.WriteLine($"INFO PERF-23 coldSkipMs={swColdSkip.Elapsed.TotalMilliseconds:F1}ms warmTop6Ms={swWarm.Elapsed.TotalMilliseconds:F1}ms bestZh={bestZh}");
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

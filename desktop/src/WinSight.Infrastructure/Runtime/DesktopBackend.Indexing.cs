@@ -146,7 +146,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     : FilePolicy.InlineEmbeddingCap;
                 var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
                     defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                    pages ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true) : null,
+                    !approved.Code && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages) : null,
                     pages ? new NativePresentationPages(mediaClient!) : null,
                     allowDeferredStages: !pages,
                     reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null,
@@ -633,7 +633,7 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                         new ContentExtractor(isCode ? null : mediaClient),
                         info is null ? null : model,
                         isCode || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                        pages ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true) : null,
+                        !isCode && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages) : null,
                         pages ? new NativePresentationPages(mediaClient!) : null,
                         allowDeferredStages: !pages,
                         reportMissingMediaAsPartial: !isCode && !defer && mediaClient is null,

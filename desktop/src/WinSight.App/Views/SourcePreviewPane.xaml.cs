@@ -23,6 +23,7 @@ public sealed partial class SourcePreviewPane : UserControl
     private int currentPixelHeight;
     private bool fitToPage = true;
     private readonly List<Rectangle> rectangles = [];
+    private readonly SandboxedWebPreviewHost webPreview = new();
     private string[] currentOcrTexts = [];
     private bool[] currentRegionMatched = [];
     private static readonly FontFamily ReadingFont = new("Segoe UI Variable Text, Microsoft YaHei UI");
@@ -77,6 +78,20 @@ public sealed partial class SourcePreviewPane : UserControl
                 RasterImage.Source = bitmap;
                 RasterArea.Visibility = Visibility.Visible;
                 PreviewToolbar.Visibility = Visibility.Visible;
+            }
+            else if (!overridePage.HasValue
+                && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
+                && File.Exists(selected.Path))
+            {
+                bool dark = ActualTheme == ElementTheme.Dark;
+                string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, model.Query, token);
+                if (epoch != generation) return;
+                if (webHtml is not null && await webPreview.ShowHtmlAsync(WebPreviewHost, webHtml, dark, token))
+                {
+                    if (epoch != generation) return;
+                    WebPreviewHost.Visibility = Visibility.Visible;
+                    FitRasterToViewport();
+                }
             }
             UpdatePageStepper();
             DrawRegions(loaded, showRegions: !overridePage.HasValue || overridePage.Value == (selected.Hit.Source?.Location.Page ?? 1));
@@ -325,6 +340,7 @@ public sealed partial class SourcePreviewPane : UserControl
     {
         ++generation; request?.Cancel(); request?.Dispose(); request = null; var old = preview; preview = null;
         if (ZenToggleBtn != null) ZenToggleBtn.IsChecked = false;
+        webPreview.Dispose(WebPreviewHost);
         ResetRaster(); LoadingRing.IsActive = false; LoadingRing.Visibility = Visibility.Collapsed;
         viewModel = null; item = null;
         if (old is not null) await old.DisposeAsync();
@@ -333,6 +349,7 @@ public sealed partial class SourcePreviewPane : UserControl
     private void ResetRaster()
     {
         ExactOpen.IsEnabled = false; RasterImage.Source = null; RasterArea.Visibility = Visibility.Collapsed;
+        webPreview.Hide(WebPreviewHost);
         PreviewToolbar.Visibility = Visibility.Collapsed; PageStepperPanel.Visibility = Visibility.Collapsed;
         if (CopyAllOcrBtn != null) CopyAllOcrBtn.Visibility = Visibility.Collapsed;
         currentOcrTexts = []; currentRegionMatched = [];
@@ -347,11 +364,12 @@ public sealed partial class SourcePreviewPane : UserControl
 
     private void FitRasterToViewport()
     {
-        if (RasterArea is null || PreviewScroll is null) return;
+        if (PreviewScroll is null) return;
         if (PreviewScroll.ActualHeight > 0)
         {
             double height = Math.Clamp(PreviewScroll.ActualHeight * 0.72, 320, 760);
-            if (Math.Abs(RasterArea.Height - height) > .5) RasterArea.Height = height;
+            if (RasterArea is not null && Math.Abs(RasterArea.Height - height) > .5) RasterArea.Height = height;
+            if (WebPreviewHost is not null && Math.Abs(WebPreviewHost.Height - height) > .5) WebPreviewHost.Height = height;
         }
     }
 

@@ -547,6 +547,137 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
     await File.WriteAllBytesAsync(encryptedPdf, Encoding.ASCII.GetBytes(pdfBuilder.ToString()));
     var encryptedPdfResult = await extractor.ExtractAsync(encryptedPdf, false);
     Check("Encrypted PDF is skipped cleanly", encryptedPdfResult.State == "skipped" && encryptedPdfResult.Detail!.Contains("password-protected"));
+
+    // 6. Truncated OOXML (.pptx without EOCD) recovers intact slide XML parts as partial.
+    var intactSlidePptx = Package("recover-slide.pptx", new()
+    {
+        ["[Content_Types].xml"] = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>""",
+        ["_rels/.rels"] = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>""",
+        ["ppt/presentation.xml"] = """<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>""",
+        ["ppt/_rels/presentation.xml.rels"] = """<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>""",
+        ["ppt/slides/slide1.xml"] = """<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Recovered 电子病历六级 Clinical Summary</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"""
+    });
+    var rawSlideBytes = await File.ReadAllBytesAsync(intactSlidePptx);
+    int cdOffset = rawSlideBytes.AsSpan().IndexOf("PK\x01\x02"u8);
+    var truncatedSlidePptx = Path.Combine(root, "truncated-recoverable.pptx");
+    await File.WriteAllBytesAsync(truncatedSlidePptx, rawSlideBytes.AsSpan(0, cdOffset).ToArray());
+    var recoveredSlide = await extractor.ExtractAsync(truncatedSlidePptx, false);
+    Check("Truncated PPTX recovers slide text as partial",
+        recoveredSlide.State == "partial"
+        && (recoveredSlide.Detail?.Contains("damaged/truncated", StringComparison.OrdinalIgnoreCase) ?? false)
+        && recoveredSlide.Segments.Any(s => s.Excerpt?.Contains("电子病历六级") == true));
+
+    // 7. Truncated empty OOXML (only [Content_Types].xml, no EOCD) rejects as InvalidDataException.
+    var emptyPkg = Package("recover-empty.pptx", new()
+    {
+        ["[Content_Types].xml"] = """<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"""
+    });
+    var emptyRaw = await File.ReadAllBytesAsync(emptyPkg);
+    int emptyCd = emptyRaw.AsSpan().IndexOf("PK\x01\x02"u8);
+    var truncatedEmptyPptx = Path.Combine(root, "truncated-empty.pptx");
+    await File.WriteAllBytesAsync(truncatedEmptyPptx, emptyRaw.AsSpan(0, emptyCd).ToArray());
+    await Reject("Truncated empty PPTX fails with InvalidDataException", truncatedEmptyPptx, typeof(InvalidDataException));
+
+    // 8. Corrupted PDFs (all-zero, missing %PDF header, truncated without %%EOF) rethrow PdfDocumentFormatException honestly.
+    var allZeroPdf = Path.Combine(root, "all-zero.pdf");
+    await File.WriteAllBytesAsync(allZeroPdf, new byte[4096]);
+    await Reject("All-zero PDF fails with PdfDocumentFormatException", allZeroPdf, typeof(UglyToad.PdfPig.Core.PdfDocumentFormatException));
+
+    var noHdrPdf = Path.Combine(root, "no-header.pdf");
+    var zeroPrefix = new byte[4096];
+    zeroPrefix[4000] = 0x41;
+    await File.WriteAllBytesAsync(noHdrPdf, zeroPrefix);
+    await Reject("Missing %PDF header PDF fails with PdfDocumentFormatException", noHdrPdf, typeof(UglyToad.PdfPig.Core.PdfDocumentFormatException));
+
+    var noEofPdf = Path.Combine(root, "truncated-no-eof.pdf");
+    await File.WriteAllBytesAsync(noEofPdf, Encoding.ASCII.GetBytes("%PDF-1.6\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"));
+    await Reject("Truncated no-EOF PDF fails with PdfDocumentFormatException", noEofPdf, typeof(UglyToad.PdfPig.Core.PdfDocumentFormatException));
+
+    // 9. Valid-framed PDF whose page content stream triggers page-level PdfDocumentFormatException emits pdfpig_fallback=true,
+    //    and NativeDocumentPages(pdfPigFallbackOnly: true) acts as a no-op on normal non-fallback PDF results.
+    var pageErrorPdf = Path.Combine(root, "page-error-fallback.pdf");
+    var pe = new StringBuilder();
+    pe.Append("%PDF-1.5\n");
+    int po1 = Encoding.ASCII.GetByteCount(pe.ToString());
+    pe.Append("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    int po2 = Encoding.ASCII.GetByteCount(pe.ToString());
+    pe.Append("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    int po3 = Encoding.ASCII.GetByteCount(pe.ToString());
+    pe.Append("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n");
+    int po4 = Encoding.ASCII.GetByteCount(pe.ToString());
+    pe.Append("4 0 obj\n12345\nstream\nBT\nendstream\nendobj\n");
+    int pxref = Encoding.ASCII.GetByteCount(pe.ToString());
+    pe.Append($"xref\n0 5\n0000000000 65535 f \n{po1:D10} 00000 n \n{po2:D10} 00000 n \n{po3:D10} 00000 n \n{po4:D10} 00000 n \n");
+    pe.Append($"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{pxref}\n%%EOF\n");
+    await File.WriteAllBytesAsync(pageErrorPdf, Encoding.ASCII.GetBytes(pe.ToString()));
+    var pageErrorResult = await extractor.ExtractAsync(pageErrorPdf, false);
+    Check("Framed PDF with page-level PdfDocumentFormatException triggers pdfpig_fallback",
+        pageErrorResult.State == "partial" && NativeDocumentPages.NeedsPdfPigFallback(pageErrorResult.Info));
+
+    var fallbackOnlyPages = new NativeDocumentPages(null, scanOnlyVisualMode: true, pdfPigFallbackOnly: true);
+    var normalPdfResult = new ExtractionResult(
+        [new("page", "text", 1, null, "normal pdf body text")],
+        "done",
+        null,
+        JsonSerializer.Serialize(new { title = "Normal", pages = 1, pdfpig_fallback = false }));
+    var fallbackNoOp = await fallbackOnlyPages.AppendAsync(pageErrorPdf, "Normal", normalPdfResult, fake, await fake.GetInfoAsync(), CancellationToken.None);
+    Check("NativeDocumentPages fallback-only mode is a no-op on normal PDFs",
+        ReferenceEquals(fallbackNoOp, normalPdfResult) && !NativeDocumentPages.NeedsPdfPigFallback(normalPdfResult.Info));
+
+    // 10. MarkdownHtmlRenderer + HTML sanitizer + GB18030/UTF-8 decoding checks.
+    const string sampleMd = """
+        ---
+        title: 智慧医院方案
+        ---
+        # 一级标题 <script>alert(1)</script>
+
+        正文 **加粗关键字** 与 `code_var_name` 以及 [安全链接](https://example.com)。
+
+        | 系统 | 状态 |
+        | :--- | :--- |
+        | HIS | 已上线 |
+
+        - [x] 已完成对接
+        - [ ] 待验收
+
+        ```csharp
+        var x = "<div>raw</div>";
+        ```
+        """;
+    string renderedMdLight = WinSight.App.Services.MarkdownHtmlRenderer.RenderMarkdownToHtmlDocument(sampleMd, darkTheme: false, highlightQuery: "关键字");
+    string renderedMdDark = WinSight.App.Services.MarkdownHtmlRenderer.RenderMarkdownToHtmlDocument(sampleMd, darkTheme: true, highlightQuery: "关键字");
+    Check("Markdown renderer renders headings, tables, tasks, code, highlight, and escapes XSS",
+        renderedMdLight.Contains("<h1>", StringComparison.Ordinal)
+        && renderedMdLight.Contains("<table>", StringComparison.Ordinal)
+        && renderedMdLight.Contains("<code>code_var_name</code>", StringComparison.Ordinal)
+        && renderedMdLight.Contains("<mark>关键字</mark>", StringComparison.Ordinal)
+        && renderedMdLight.Contains("default-src 'none'", StringComparison.Ordinal)
+        && !renderedMdLight.Contains("<script>alert(1)</script>", StringComparison.Ordinal)
+        && renderedMdLight.Contains("&lt;script&gt;alert(1)&lt;/script&gt;", StringComparison.Ordinal)
+        && renderedMdDark.Contains("color-scheme: dark", StringComparison.Ordinal));
+
+    const string dirtyHtml = "<html><head><style>.x{color:red}</style><script>fetch('https://evil.example')</script><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"></head><body onload=\"evil()\"><iframe src=\"https://evil.example\"></iframe><p onclick=\"bad()\">医保合规报告正文</p><a href=\"javascript:alert(2)\">点击</a></body></html>";
+    string cleanHtml = WinSight.App.Services.MarkdownHtmlRenderer.PrepareSandboxedLocalHtml(dirtyHtml, darkTheme: false);
+    Check("Sandboxed HTML sanitizer strips active scripts/frames/handlers and injects strict CSP",
+        cleanHtml.Contains("医保合规报告正文", StringComparison.Ordinal)
+        && cleanHtml.Contains("default-src 'none'", StringComparison.Ordinal)
+        && !cleanHtml.Contains("<script", StringComparison.OrdinalIgnoreCase)
+        && !cleanHtml.Contains("<iframe", StringComparison.OrdinalIgnoreCase)
+        && !cleanHtml.Contains("onload=", StringComparison.OrdinalIgnoreCase)
+        && !cleanHtml.Contains("onclick=", StringComparison.OrdinalIgnoreCase)
+        && !cleanHtml.Contains("http-equiv=\"refresh\"", StringComparison.OrdinalIgnoreCase)
+        && !cleanHtml.Contains("javascript:alert", StringComparison.OrdinalIgnoreCase));
+
+    Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    Encoding gb18030 = Encoding.GetEncoding(54936);
+    byte[] gbBytes = gb18030.GetBytes("# 卫宁健康与熙牛医疗对比\n电子病历五级评审");
+    string decodedGb = WinSight.App.Services.MarkdownHtmlRenderer.DecodeFileBytes(gbBytes);
+    string decodedUtf8 = WinSight.App.Services.MarkdownHtmlRenderer.DecodeFileBytes("\uFEFF# 中文UTF8标题"u8.ToArray());
+    Check("MarkdownHtmlRenderer decodes both GB18030 and UTF-8 BOM cleanly without mojibake",
+        decodedGb.Contains("卫宁健康与熙牛医疗对比", StringComparison.Ordinal)
+        && decodedGb.Contains("电子病历五级评审", StringComparison.Ordinal)
+        && !decodedGb.Contains('\uFFFD')
+        && decodedUtf8.Contains("# 中文UTF8标题", StringComparison.Ordinal));
 }
 var result = new { scope = "synthetic Office + real SQLite/index/search; fake vectors only; no OCR/model/Office process execution", passed = checks.Count, failed = 0, checks };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));

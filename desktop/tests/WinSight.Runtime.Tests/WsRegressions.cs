@@ -275,6 +275,78 @@ internal static class WsRegressions
             }
         });
 
+        await test("PREVIEW-HTML-MD-DECODE-AND-LIVE-DRIFT", async () =>
+        {
+            string hpDir = Path.Combine(root, "html-md-preview");
+            string hpData = Path.Combine(hpDir, "data");
+            string hpDocs = Path.Combine(hpDir, "docs");
+            Directory.CreateDirectory(hpData);
+            Directory.CreateDirectory(hpDocs);
+            await new JsonSettingsStore(Path.Combine(hpData, "settings.json")).SaveAsync(new AppSettings
+            {
+                Folders = [hpDocs],
+                Skipped = [],
+                CodeFolders = [],
+                CodeSkipped = [],
+                SkipTypes = [],
+                IndexDirectory = Path.Combine(hpDir, "idx"),
+                BackgroundIndexingEnabled = false,
+                Theme = "Default",
+                DeferComplexParse = true,
+                GeneratePageImages = false
+            });
+
+            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+            System.Text.Encoding gb18030 = System.Text.Encoding.GetEncoding(54936);
+            string htmlPath = FilePolicy.Normalize(Path.Combine(hpDocs, "report.html"));
+            string mdGbPath = FilePolicy.Normalize(Path.Combine(hpDocs, "gb-note.md"));
+            await File.WriteAllTextAsync(htmlPath,
+                "<!doctype html><html><head><style>body{font-size:14px;}</style><script>console.log(1)</script></head><body><h1>查重对比报告</h1><p>临床路径电子病历分析正文</p></body></html>",
+                System.Text.Encoding.UTF8);
+            await File.WriteAllBytesAsync(mdGbPath, gb18030.GetBytes("# 医院数字化规划\n医保飞检与合规运营要点\n"));
+
+            await using (var hpRepo = new SqliteIndexRepository(Path.Combine(hpDir, "idx", "index.sqlite")))
+            {
+                await hpRepo.InitializeAsync();
+                var htmlInfo = new FileInfo(htmlPath);
+                await hpRepo.UpsertFileAsync(new(0, htmlPath, "doc", htmlInfo.Length, (htmlInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds,
+                    "done", null, "{\"title\":\"report\"}", [new("chunk", "text", 1, null, "查重对比报告 临床路径电子病历分析正文", null)]));
+                var mdInfo = new FileInfo(mdGbPath);
+                await hpRepo.UpsertFileAsync(new(0, mdGbPath, "doc", mdInfo.Length, (mdInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds,
+                    "done", null, "{\"title\":\"gb-note\"}", [new("chunk", "text", 1, null, "医院数字化规划 医保飞检与合规运营要点", null)]));
+            }
+
+            await using var hpBackend = await DesktopBackend.CreateAsync(new DesktopOptions(hpData, EnableBackgroundIndexing: false));
+            var htmlHits = await hpBackend.SearchAsync(new SearchRequest("临床路径", Mode: SearchMode.Keyword));
+            Require(htmlHits.Hits.Count >= 1, "Expected report.html hit.");
+            await using (var htmlPrev = await hpBackend.PreviewSourceAsync(htmlHits.Hits[0]))
+            {
+                Require(htmlPrev.SourceCurrent
+                    && htmlPrev.Excerpt.Contains("临床路径电子病历分析正文", StringComparison.Ordinal)
+                    && !htmlPrev.Excerpt.Contains("font-size:14px", StringComparison.Ordinal),
+                    $"HTML preview must extract readable body text without raw CSS noise. Excerpt={htmlPrev.Excerpt}");
+            }
+
+            var mdHits = await hpBackend.SearchAsync(new SearchRequest("医保飞检", Mode: SearchMode.Keyword));
+            Require(mdHits.Hits.Count >= 1, "Expected gb-note.md hit.");
+            await using (var mdPrev = await hpBackend.PreviewSourceAsync(mdHits.Hits[0]))
+            {
+                Require(mdPrev.SourceCurrent
+                    && mdPrev.Excerpt.Contains("医院数字化规划", StringComparison.Ordinal)
+                    && !mdPrev.Excerpt.Contains('\uFFFD'),
+                    $"GB18030 Markdown preview must decode cleanly without mojibake. Excerpt={mdPrev.Excerpt}");
+            }
+
+            // Editing Markdown on disk: SourceCurrent must still be false, yet live updated disk content loads cleanly.
+            await File.WriteAllBytesAsync(mdGbPath, gb18030.GetBytes("# 医院数字化规划\n新增 DRG 结算审查章节\n"));
+            await using (var mdDrifted = await hpBackend.PreviewSourceAsync(mdHits.Hits[0]))
+            {
+                Require(!mdDrifted.SourceCurrent
+                    && mdDrifted.Excerpt.Contains("新增 DRG 结算审查章节", StringComparison.Ordinal),
+                    $"Drifted Markdown must flag SourceCurrent=false while showing updated disk preview. Excerpt={mdDrifted.Excerpt}");
+            }
+        });
+
         await test("INDEX-P0-P2-UNCHANGED-SHORTCIRCUIT-AND-IDLE-BACKFILL", async () =>
         {
             string idxDir = Path.Combine(root, "idx-p0-p2-runtime");

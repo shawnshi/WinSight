@@ -565,6 +565,7 @@ public sealed partial class DesktopBackend
             pin=SafeFile.Open(source.File.Path);
             string docExt = FilePolicy.Extension(source.File.Path);
             bool allowLiveDocRaster = docExt is "pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
+            bool allowLivePlainText = PlainTextPreviewExtensions.Contains(docExt) || code;
             bool isRasterPreviewType = allowLiveDocRaster || source.File.Kind is "image" or "screenshot";
             ResolvePreviewTarget(source.File.Path, source.Anchor?.Location, hit.Location, overridePage,
                 out var resolvedExt, out int resolvedTargetPage, out int? resolvedTargetParagraph, out string? resolvedTargetSheet);
@@ -594,9 +595,9 @@ public sealed partial class DesktopBackend
             string? staleNotice = null;
             try
             {
-            if (allowLiveDocRaster || earlyCurrent)
+            if (allowLiveDocRaster || allowLivePlainText || earlyCurrent)
             {
-                if (isRasterPreviewType)
+                if (isRasterPreviewType && (allowLiveDocRaster || earlyCurrent))
                 {
                     var extension = resolvedExt;
                     int targetPage = resolvedTargetPage;
@@ -846,23 +847,39 @@ public sealed partial class DesktopBackend
                         ? "已载入视频索引画面与字幕片段；点击“打开文件”播放视频。"
                         : "已载入音频索引转录片段；点击“打开文件”播放音频。";
                 }
-                else
+                else if (!isRasterPreviewType)
                 {
-                    // 针对纯文本、Markdown、代码文件等，仅在安全文本扩展名或显式代码视图下从磁盘读取前部文本，避免将二进制旧格式读成乱码
-                    if ((PlainTextPreviewExtensions.Contains(docExt) || code) && pin.Stream is not null && pin.Stream.CanRead)
+                    // 针对纯文本、Markdown、HTML、代码文件等，在安全文本扩展名或显式代码视图下读取并智能解码前部文本，避免 GB18030 乱码或原始 HTML CSS 噪声
+                    if (allowLivePlainText && pin.Stream is not null && pin.Stream.CanRead)
                     {
                         try
                         {
-                            pin.Stream.Position = 0;
-                            using var textReader = new StreamReader(pin.Stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
-                            var textBuf = new char[24576];
-                            int readChars = await textReader.ReadAsync(textBuf, token);
-                            pin.Stream.Position = 0;
-                            if (readChars > 0 && !textBuf.AsSpan(0, readChars).Contains('\0'))
+                            if (!code && docExt is "html" or "htm")
                             {
-                                sourceText = new string(textBuf, 0, readChars);
-                                notice = $"文本 / Markdown 即时预览（已载入前 {readChars} 字符）；支持鼠标选中与复制。";
-                                readPlainTextFromDisk = true;
+                                string? rawHtml = await ReadDecodedPreviewTextAsync(pin.Stream, 262144, 131072, token).ConfigureAwait(false);
+                                if (!string.IsNullOrEmpty(rawHtml))
+                                {
+                                    string stripped = NormalizeHtmlPreviewText(ContentExtractor.HtmlText(rawHtml));
+                                    sourceText = !string.IsNullOrWhiteSpace(stripped)
+                                        ? ContentExtractor.Prefix(stripped, 24576)
+                                        : ContentExtractor.Prefix(rawHtml, 24576);
+                                    notice = !string.IsNullOrWhiteSpace(stripped)
+                                        ? "HTML 即时预览（已提取正文）；支持切换渲染视图与选中复制。"
+                                        : $"HTML 原文预览（已载入前 {sourceText.Length} 字符）；支持切换渲染视图。";
+                                    readPlainTextFromDisk = true;
+                                }
+                            }
+                            else
+                            {
+                                string? decoded = await ReadDecodedPreviewTextAsync(pin.Stream, 98304, 24576, token).ConfigureAwait(false);
+                                if (!string.IsNullOrEmpty(decoded))
+                                {
+                                    sourceText = decoded;
+                                    notice = docExt is "md" or "markdown"
+                                        ? $"Markdown 即时预览（已载入前 {decoded.Length} 字符）；支持渲染视图与选中复制。"
+                                        : $"文本即时预览（已载入前 {decoded.Length} 字符）；支持鼠标选中与复制。";
+                                    readPlainTextFromDisk = true;
+                                }
                             }
                         }
                         catch { /* fallback to indexed excerpt */ }
@@ -879,17 +896,22 @@ public sealed partial class DesktopBackend
                 if (!postCurrent)
                 {
                     if (!code) TrySchedulePreviewSelfHeal(source.File.Path);
+                    bool livePlainTextShown = allowLivePlainText && readPlainTextFromDisk;
                     staleNotice = source.File.State == "pending"
-                        ? (allowLiveDocRaster
-                            ? "源文件正在排队更新索引；已为您呈现最新只读页面。"
+                        ? (allowLiveDocRaster || livePlainTextShown
+                            ? "源文件正在排队更新索引；已为您呈现最新只读预览。"
                             : "源文件正在排队更新索引；精确导航将在同步后恢复。")
                         : verification == SourceVerification.MissingFingerprint
                             ? (allowLiveDocRaster
                                 ? "旧索引缺少指纹，已呈现只读页面；后台正在自动补齐指纹以恢复精确导航。"
-                                : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。")
+                                : livePlainTextShown
+                                    ? "源文件已加载最新只读预览；后台正在同步索引。"
+                                    : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。")
                             : (allowLiveDocRaster
                                 ? "源文件已更新，已呈现最新只读页面；精确导航与 OCR 框将在后台同步索引后恢复。"
-                                : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。");
+                                : livePlainTextShown
+                                    ? "源文件已更新，已呈现最新只读预览；后台正在同步索引。"
+                                    : "源文件指纹已变更或不匹配。光栅视图与精确导航已停用；请重新索引该文件。");
                     if (!notice.Contains("加密", StringComparison.Ordinal))
                         notice = staleNotice;
                 }
@@ -942,6 +964,90 @@ public sealed partial class DesktopBackend
             sourcePreviews[snapshot.Id]=snapshot;artifact=null;return snapshot;
         }
         finally{try{if(artifact is not null)await artifact.DisposeAsync();}finally{pin?.Dispose();}}
+    }
+
+    private static async Task<string?> ReadDecodedPreviewTextAsync(Stream stream, int maxBytes, int maxChars, CancellationToken token)
+    {
+        stream.Position = 0;
+        var buffer = new byte[maxBytes];
+        int totalRead = 0;
+        while (totalRead < maxBytes)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(totalRead, maxBytes - totalRead), token).ConfigureAwait(false);
+            if (n <= 0) break;
+            totalRead += n;
+        }
+        stream.Position = 0;
+        if (totalRead == 0) return null;
+
+        ReadOnlySpan<byte> span = buffer.AsSpan(0, totalRead);
+        bool eofReached = totalRead < maxBytes;
+
+        // UTF-16 LE / BE BOM
+        if (totalRead >= 2 && ((span[0] == 0xFF && span[1] == 0xFE) || (span[0] == 0xFE && span[1] == 0xFF)))
+        {
+            Encoding utf16 = span[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
+            var payload = span[2..];
+            int evenLen = payload.Length & ~1;
+            string text = utf16.GetString(payload[..evenLen]);
+            if (text.Contains('\0')) return null;
+            return text.Length > maxChars ? ContentExtractor.Prefix(text, maxChars) : text;
+        }
+
+        // UTF-8 BOM
+        if (totalRead >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+            span = span[3..];
+
+        if (span.Length == 0 || span.Contains((byte)0)) return null;
+
+        string? decoded = TryDecodeWithStrictDecoder(new UTF8Encoding(false, true), span, eofReached);
+        if (decoded is null && LegacyText.LooksLikeGb18030(span) && LegacyText.TryGetEncoding(54936, strict: true) is { } gb)
+            decoded = TryDecodeWithStrictDecoder(gb, span, eofReached);
+        decoded ??= Encoding.Latin1.GetString(span);
+
+        if (decoded.Contains('\0')) return null;
+        return decoded.Length > maxChars ? ContentExtractor.Prefix(decoded, maxChars) : decoded;
+    }
+
+    private static string? TryDecodeWithStrictDecoder(Encoding encoding, ReadOnlySpan<byte> bytes, bool flush)
+    {
+        try
+        {
+            var decoder = encoding.GetDecoder();
+            int charCount = decoder.GetCharCount(bytes, flush);
+            var chars = new char[charCount];
+            int written = decoder.GetChars(bytes, chars, flush);
+            return new string(chars, 0, written);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    private static string NormalizeHtmlPreviewText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        var lines = text.Split('\n');
+        var sb = new StringBuilder(Math.Min(text.Length, 32768));
+        bool lastBlank = false;
+        foreach (var raw in lines)
+        {
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0)
+            {
+                if (!lastBlank && sb.Length > 0)
+                {
+                    sb.AppendLine();
+                    lastBlank = true;
+                }
+                continue;
+            }
+            if (sb.Length > 0 && !lastBlank) sb.AppendLine();
+            sb.Append(trimmed);
+            lastBlank = false;
+        }
+        return sb.ToString().Trim();
     }
     public async Task<SourceNavigationResult> NavigateSourceAsync(SearchHit hit,bool code=false,CancellationToken cancellationToken=default)
     {

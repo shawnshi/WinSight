@@ -22,8 +22,11 @@ public static partial class DocumentVersionGrouper
     [GeneratedRegex(@"[\s_\-\.]*(?:终稿|最终版|最终稿|定稿|发布版|正式版|审定版|final|release)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
     private static partial Regex FinalSuffixRegex();
 
-    [GeneratedRegex(@"[\s_\-\.]*(?:v|ver|rev|r)\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
+    [GeneratedRegex(@"[\s_\-\.]*(?:v|ver|rev|r)\s*(\d+)(?:[\.\s](\d+))?(?:[\.\s](\d+))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
     private static partial Regex NumberedVersionSuffixRegex();
+
+    [GeneratedRegex(@"^[\s]*[【\[](?:第([一二三四五六七八九十\d]+)[次版稿轮]|(修订版?|修改版?)|(初稿|草稿)|(终稿|定稿)|含[^】\]]{1,24})[】\]]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
+    private static partial Regex PrefixRevisionRegex();
 
     [GeneratedRegex(@"[\s_\-\.]*第?(\d+|[一二三四五六七八九十]+)[版稿]$|[\s_\-\.]*(?:修改版|修订版|修改稿|修订稿)\s*(\d*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
     private static partial Regex ChineseRevisionSuffixRegex();
@@ -44,6 +47,21 @@ public static partial class DocumentVersionGrouper
 
         int rank = 0;
         bool stripped = false;
+
+        for (int pPass = 0; pPass < 3; pPass++)
+        {
+            var pm = PrefixRevisionRegex().Match(stem);
+            if (!pm.Success) break;
+            var afterPrefix = stem[pm.Length..].TrimStart(' ', '_', '-', '.');
+            if (afterPrefix.Length < 4) break;
+            stem = afterPrefix;
+            stripped = true;
+            if (pm.Groups[1].Success) rank += 2 + Math.Min(ParseRevisionToken(pm.Groups[1].Value), 50);
+            else if (pm.Groups[2].Success) rank += 3;
+            else if (pm.Groups[3].Success) rank -= 10;
+            else if (pm.Groups[4].Success) rank += 50;
+            else rank += 1;
+        }
 
         for (int pass = 0; pass < 4; pass++)
         {
@@ -200,6 +218,143 @@ public static partial class DocumentVersionGrouper
             var fam = infos[i];
             if (!string.IsNullOrEmpty(fam.CanonicalStem)
                 && selectedPrimaryByFamily.TryGetValue((fam.ParentDir, fam.CanonicalStem, fam.Extension), out int primaryIdx))
+            {
+                if (emittedPrimaryIdx.Add(primaryIdx))
+                    primaries.Add(orderedCandidates[primaryIdx]);
+                if (i != primaryIdx)
+                    primaries.Add(orderedCandidates[i]);
+            }
+            else
+            {
+                primaries.Add(orderedCandidates[i]);
+            }
+        }
+
+        if (demoted.Count == 0) return primaries;
+        primaries.AddRange(demoted);
+        return primaries;
+    }
+
+    public static IReadOnlyList<T> ApplyCrossDirectoryDuplicateFolding<T>(
+        IReadOnlyList<T> orderedCandidates,
+        Func<T, long> getFileId,
+        Func<T, string> getPath,
+        Func<T, long> getFileSize,
+        Func<T, double> getScore,
+        Func<T, double> getModifiedTime,
+        bool disableFolding)
+    {
+        if (disableFolding || orderedCandidates.Count <= 1)
+            return orderedCandidates;
+
+        var groupIndices = new Dictionary<string, List<int>>(orderedCandidates.Count, StringComparer.OrdinalIgnoreCase);
+        var paths = new string[orderedCandidates.Count];
+        var sizes = new long[orderedCandidates.Count];
+        for (int i = 0; i < orderedCandidates.Count; i++)
+        {
+            string p = getPath(orderedCandidates[i]);
+            long sz = getFileSize(orderedCandidates[i]);
+            paths[i] = p;
+            sizes[i] = sz;
+            if (sz <= 0) continue;
+            string name = Path.GetFileName(p);
+            if (string.IsNullOrEmpty(name)) continue;
+            if (!groupIndices.TryGetValue(name, out var list))
+                groupIndices[name] = list = [];
+            list.Add(i);
+        }
+
+        var isDemoted = new bool[orderedCandidates.Count];
+        var selectedPrimaryByGroup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var kv in groupIndices)
+        {
+            var rawIndices = kv.Value;
+            if (rawIndices.Count < 2) continue;
+
+            long leaderSize = sizes[rawIndices[0]];
+            var indices = new List<int>(rawIndices.Count);
+            foreach (int idx in rawIndices)
+            {
+                long sz = sizes[idx];
+                if (Math.Abs(sz - leaderSize) <= Math.Max(sz, leaderSize) * 0.05)
+                    indices.Add(idx);
+            }
+            if (indices.Count < 2) continue;
+
+            var distinctFiles = new HashSet<long>();
+            var distinctDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (int idx in indices)
+            {
+                distinctFiles.Add(getFileId(orderedCandidates[idx]));
+                distinctDirs.Add(Path.GetDirectoryName(paths[idx]) ?? string.Empty);
+            }
+            if (distinctFiles.Count < 2 || distinctDirs.Count < 2) continue;
+
+            double topGroupScore = getScore(orderedCandidates[indices[0]]);
+            int bestIdx = indices[0];
+            double bestAuth = Stage2Rescorer.ComputePathAuthority(paths[bestIdx], string.Empty, false);
+            for (int j = 1; j < indices.Count; j++)
+            {
+                int idx = indices[j];
+                double score = getScore(orderedCandidates[idx]);
+                if (score < topGroupScore * 0.92) break;
+
+                double auth = Stage2Rescorer.ComputePathAuthority(paths[idx], string.Empty, false);
+                int cmpAuth = auth.CompareTo(bestAuth);
+                if (cmpAuth > 0)
+                {
+                    bestIdx = idx;
+                    bestAuth = auth;
+                    continue;
+                }
+                if (cmpAuth < 0) continue;
+
+                int cmpScore = score.CompareTo(getScore(orderedCandidates[bestIdx]));
+                if (cmpScore > 0)
+                {
+                    bestIdx = idx;
+                    continue;
+                }
+                if (cmpScore < 0) continue;
+
+                int cmpMtime = getModifiedTime(orderedCandidates[idx]).CompareTo(getModifiedTime(orderedCandidates[bestIdx]));
+                if (cmpMtime > 0 || (cmpMtime == 0 && paths[idx].Length < paths[bestIdx].Length))
+                    bestIdx = idx;
+            }
+
+            long primaryFileId = getFileId(orderedCandidates[bestIdx]);
+            selectedPrimaryByGroup[kv.Key] = bestIdx;
+            foreach (int idx in indices)
+            {
+                if (getFileId(orderedCandidates[idx]) != primaryFileId)
+                    isDemoted[idx] = true;
+            }
+        }
+
+        if (selectedPrimaryByGroup.Count == 0)
+            return orderedCandidates;
+
+        var primaries = new List<T>(orderedCandidates.Count);
+        var demoted = new List<T>();
+        var emittedPrimaryIdx = new HashSet<int>();
+
+        for (int i = 0; i < orderedCandidates.Count; i++)
+        {
+            long sz = sizes[i];
+            string name = sz > 0 ? Path.GetFileName(paths[i]) : string.Empty;
+            bool hasGroup = sz > 0 && !string.IsNullOrEmpty(name) && selectedPrimaryByGroup.TryGetValue(name, out int pIdx)
+                && Math.Abs(sz - sizes[pIdx]) <= Math.Max(sz, sizes[pIdx]) * 0.05;
+
+            if (isDemoted[i])
+            {
+                if (hasGroup && selectedPrimaryByGroup.TryGetValue(name, out int winIdx) && emittedPrimaryIdx.Add(winIdx))
+                    primaries.Add(orderedCandidates[winIdx]);
+                demoted.Add(orderedCandidates[i]);
+                continue;
+            }
+
+            if (hasGroup && selectedPrimaryByGroup.TryGetValue(name, out int primaryIdx))
             {
                 if (emittedPrimaryIdx.Add(primaryIdx))
                     primaries.Add(orderedCandidates[primaryIdx]);

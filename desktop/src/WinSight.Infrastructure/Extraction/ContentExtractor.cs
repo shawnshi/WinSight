@@ -299,6 +299,19 @@ public sealed partial class ContentExtractor : IContentExtractor
         {
             return new([], "skipped", "The PDF is password-protected; its text cannot be indexed.");
         }
+        catch (UglyToad.PdfPig.Core.PdfDocumentFormatException)
+        {
+            if (!HasValidPdfFraming(pdfBytes))
+                throw;
+
+            return CreatePdfPigFallbackResult(
+                Path.GetFileNameWithoutExtension(path),
+                pages: 1,
+                shortPages: 1,
+                failedPages: 0,
+                textLimited: false,
+                "PdfPig could not parse PDF structure; delegating to native PDF renderer/OCR.");
+        }
         using var _ = pdf;
         var segments = new List<IndexSegment>();
         var pageLimit = Math.Min(pdf.NumberOfPages, MaxSegments);
@@ -338,7 +351,22 @@ public sealed partial class ContentExtractor : IContentExtractor
             if (chars >= MaxCharacters) { textLimited |= i < pdf.NumberOfPages; partial |= textLimited; break; }
         }
         if (pageLimit > 0 && failedPages == pageLimit && segments.Count == 0 && firstPageError is not null)
+        {
+            if (firstPageError is UglyToad.PdfPig.Core.PdfDocumentFormatException && HasValidPdfFraming(pdfBytes))
+            {
+                var pdfTitle = string.IsNullOrWhiteSpace(pdf.Information.Title)
+                    ? Path.GetFileNameWithoutExtension(path)
+                    : pdf.Information.Title;
+                return CreatePdfPigFallbackResult(
+                    pdfTitle,
+                    pages: pdf.NumberOfPages,
+                    shortPages: pageLimit,
+                    failedPages: failedPages,
+                    textLimited: textLimited,
+                    "PdfPig could not parse PDF page content; delegating to native PDF renderer/OCR.");
+            }
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstPageError).Throw();
+        }
         var detail = partial
             ? $"Text-only PDF: {noText} short/scan pages need rendering/OCR; limits {MaxSegments} pages/{MaxCharacters} characters. Text order/layout may differ from PDFium."
               + (failedPages > 0 ? $" ({failedPages} unreadable pages skipped.)" : "")
@@ -347,6 +375,29 @@ public sealed partial class ContentExtractor : IContentExtractor
             detail,
             JsonSerializer.Serialize(new { title = string.IsNullOrWhiteSpace(pdf.Information.Title) ? Path.GetFileNameWithoutExtension(path) : pdf.Information.Title, pages = pdf.NumberOfPages, short_pages = noText, failed_pages = failedPages, text_limits_reached = textLimited, raster_pages = rasterPages }));
     }
+
+    private static bool HasValidPdfFraming(byte[] pdfBytes)
+    {
+        if (pdfBytes.Length == 0 || !pdfBytes.AsSpan().ContainsAnyExcept((byte)0))
+            return false;
+        int headerSearchLen = Math.Min(pdfBytes.Length, 1024);
+        int tailLen = Math.Min(pdfBytes.Length, 4096);
+        return pdfBytes.AsSpan(0, headerSearchLen).IndexOf("%PDF-"u8) >= 0
+            && pdfBytes.AsSpan(pdfBytes.Length - tailLen, tailLen).LastIndexOf("%%EOF"u8) >= 0;
+    }
+
+    private static ExtractionResult CreatePdfPigFallbackResult(string title, int pages, int shortPages, int failedPages, bool textLimited, string detail) =>
+        new([], "partial", detail,
+            JsonSerializer.Serialize(new
+            {
+                title,
+                pages,
+                short_pages = shortPages,
+                failed_pages = failedPages,
+                text_limits_reached = textLimited,
+                raster_pages = Array.Empty<int>(),
+                pdfpig_fallback = true
+            }));
 
     private static async Task<ExtractionResult> ReadNotebookAsync(Stream stream, string path, CancellationToken token)
     {
@@ -544,7 +595,7 @@ public sealed partial class ContentExtractor : IContentExtractor
         return (result, start < text.Length);
     }
 
-    private static string HtmlText(string html)
+    internal static string HtmlText(string html)
     {
         html = HtmlScriptRegex().Replace(html, " ");
         html = HtmlStyleRegex().Replace(html, " ");

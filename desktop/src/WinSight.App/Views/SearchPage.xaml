@@ -839,6 +839,12 @@
                                                            Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
                                             </ScrollViewer>
 
+                                            <Border x:Name="DocumentWebHost" Grid.Row="2" CornerRadius="6"
+                                                    Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
+                                                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                                                    BorderThickness="1" MinHeight="360" Height="560"
+                                                    Visibility="Collapsed"/>
+
                                             <Border x:Name="DocumentRasterBorder" Grid.Row="2" CornerRadius="6"
                                                     Background="{ThemeResource ControlAltFillColorSecondaryBrush}"
                                                     Visibility="Collapsed">
