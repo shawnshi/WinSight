@@ -263,6 +263,11 @@ internal static class PerfGateRunner
             }
         }
         CollectCandidates(kwWarmResp.Hits);
+        for (int wi = 1; wi < queries.SingleTerm.Length; wi++)
+        {
+            var extraWarm = await backend.SearchAsync(new SearchRequest(queries.SingleTerm[wi], Limit: 50, Mode: SearchMode.Keyword), ct).ConfigureAwait(false);
+            CollectCandidates(extraWarm.Hits);
+        }
 
         if (runHybrid)
         {

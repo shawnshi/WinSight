@@ -67,6 +67,7 @@ public sealed class QuickSearchViewModel : ObservableObject
     public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.FromMilliseconds(30);
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
+    public event Action? ActivityOccurred;
     private ObservableCollection<SearchHitGroup> hitGroups = [];
     public ObservableCollection<SearchHitGroup> HitGroups
     {
@@ -258,6 +259,7 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             if (SetProperty(ref selectedIndex, value))
             {
+                if (value >= 0) ActivityOccurred?.Invoke();
                 OnPropertyChanged(nameof(SelectedItem));
             }
         }
@@ -409,6 +411,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             return;
         }
 
+        ActivityOccurred?.Invoke();
         IsLoading = true;
         StatusText = UiText.Searching;
         if (Hits.Count == 0) ViewState = SearchViewState.Searching;
@@ -422,9 +425,10 @@ public sealed class QuickSearchViewModel : ObservableObject
             if (selectedMode != SearchMode.Keyword)
                 backend.PrefetchQueryEmbedding(q, code: string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase));
 
-            // Phase 1: lexical index only (skipped in pure Semantic mode).
+            // Phase 1: lexical index only (skipped in pure Semantic mode, and bypassed on long natural-language
+            // queries in Hybrid mode so high-DF lexical FTS joins cannot stall Phase 2 vector/fusion delivery).
             SearchResponse? fast = null;
-            if (selectedMode != SearchMode.Semantic)
+            if (selectedMode != SearchMode.Semantic && !SearchPhasePolicy.ShouldSkipBlockingKeywordPhase(q, selectedMode))
             {
                 try
                 {
@@ -506,6 +510,7 @@ public sealed class QuickSearchViewModel : ObservableObject
 
             ApplyHits(full.Hits, preserveSelection: keywordShown, q, kind);
             SetNotice(full.Notice);
+            if (!keywordShown) firstMs = full.Elapsed.TotalMilliseconds;
             StatusText = full.Hits.Count == 0
                 ? UiText.NoResult
                 : UiText.Completed(full.Hits.Count, FileCount(full.Hits), firstMs, full.Elapsed.TotalMilliseconds, keywordOnly: !full.SemanticAvailable && full.Hits.All(h => h.MatchType == "keyword"));

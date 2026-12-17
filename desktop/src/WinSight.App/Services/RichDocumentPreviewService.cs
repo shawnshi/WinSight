@@ -86,6 +86,9 @@ public sealed class SandboxedWebPreviewHost
     private WebView2? webView;
     private bool initialized;
     private bool unavailable;
+    private DateTime lastUsedUtc = DateTime.MinValue;
+
+    public bool IsActive => webView is not null;
 
     private static Task<CoreWebView2Environment?> GetSharedEnvironmentAsync()
     {
@@ -163,6 +166,7 @@ public sealed class SandboxedWebPreviewHost
                 ? CoreWebView2PreferredColorScheme.Dark
                 : CoreWebView2PreferredColorScheme.Light;
 
+            lastUsedUtc = DateTime.UtcNow;
             webView.NavigateToString(html);
             return true;
         }
@@ -183,6 +187,17 @@ public sealed class SandboxedWebPreviewHost
     {
         if (hostBorder is not null)
             hostBorder.Visibility = Visibility.Collapsed;
+    }
+
+    public bool ReleaseIfIdle(Border? hostBorder, TimeSpan idleThreshold, bool force = false)
+    {
+        if (webView is null) return false;
+        if (force || hostBorder is null || hostBorder.Visibility != Visibility.Visible || (DateTime.UtcNow - lastUsedUtc) >= idleThreshold)
+        {
+            Dispose(hostBorder);
+            return true;
+        }
+        return false;
     }
 
     public void Dispose(Border? hostBorder)

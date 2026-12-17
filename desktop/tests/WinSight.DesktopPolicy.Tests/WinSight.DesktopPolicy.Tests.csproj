@@ -11,6 +11,7 @@
     <Compile Include="../../src/WinSight.App/Services/NativeMethods.cs" Link="Services/NativeMethods.cs" />
     <Compile Include="../../src/WinSight.App/Services/HotkeyService.cs" Link="Services/HotkeyService.cs" />
     <Compile Include="../../src/WinSight.App/Services/CommandLineParser.cs" Link="Services/CommandLineParser.cs" />
+    <Compile Include="../../src/WinSight.App/Services/SearchPhasePolicy.cs" Link="Services/SearchPhasePolicy.cs" />
     <Compile Include="../../src/WinSight.App/Services/SingleInstanceService.cs" Link="Services/SingleInstanceService.cs" />
     <Compile Include="../../src/WinSight.App/Services/TrayIconRegistration.cs" Link="Services/TrayIconRegistration.cs" />
     <Compile Include="../../src/WinSight.App/Services/ThumbnailDiskCache.cs" Link="Services/ThumbnailDiskCache.cs" />

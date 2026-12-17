@@ -10,6 +10,7 @@ using WinRT.Interop;
 using WinSight.App.Services;
 using WinSight.App.ViewModels;
 using WinSight.Core;
+using WinSight.Core.Diagnostics;
 
 namespace WinSight.App.Views;
 
@@ -26,6 +27,10 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<string, Page> cachedPages = new(StringComparer.Ordinal);
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer statusPollTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer trayIdleTrimTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer visibleIdleTrimTimer;
+    private DateTime lastInteractionUtc = DateTime.UtcNow;
+    private bool visibleIdleTrimmed;
+    private int idleTrimInFlight;
     private bool isExiting;
 
     public IntPtr WindowHandle => windowHandle;
@@ -98,8 +103,24 @@ public sealed partial class MainWindow : Window
         trayIdleTrimTimer.Tick += (_, _) =>
         {
             if (!isExiting && !appWindow.IsVisible)
-                _ = backend.TrimIdleMemoryAsync();
+                _ = TriggerIdleTrimAsync(forceWebView: true);
         };
+
+        visibleIdleTrimTimer = DispatcherQueue.CreateTimer();
+        visibleIdleTrimTimer.Interval = TimeSpan.FromSeconds(60);
+        visibleIdleTrimTimer.IsRepeating = true;
+        visibleIdleTrimTimer.Tick += (_, _) =>
+        {
+            if (!isExiting && appWindow.IsVisible && !visibleIdleTrimmed
+                && (DateTime.UtcNow - lastInteractionUtc) >= TimeSpan.FromMinutes(5))
+            {
+                visibleIdleTrimmed = true;
+                _ = TriggerIdleTrimAsync(forceWebView: false);
+            }
+        };
+        visibleIdleTrimTimer.Start();
+
+        Activated += (_, _) => RecordUserActivity();
 
         // Navigate to search page initially
         NavigateTo("search");
@@ -224,6 +245,7 @@ public sealed partial class MainWindow : Window
     public void Quit()
     {
         trayIdleTrimTimer.Stop();
+        visibleIdleTrimTimer.Stop();
         statusPollTimer.Stop();
         SaveWindowPlacement();
         isExiting = true;
@@ -233,8 +255,43 @@ public sealed partial class MainWindow : Window
     public void ShowAndActivate()
     {
         trayIdleTrimTimer.Stop();
+        RecordUserActivity();
         appWindow.Show();
         Activate();
+    }
+
+    internal void RecordUserActivity()
+    {
+        lastInteractionUtc = DateTime.UtcNow;
+        visibleIdleTrimmed = false;
+    }
+
+    internal void ReleaseIdleUiResources(TimeSpan webViewIdleThreshold, bool forceWebView = false)
+    {
+        if (isExiting) return;
+        if (cachedPages.TryGetValue("search", out var page) && page is SearchPage sp)
+            sp.ReleaseIdleResources(webViewIdleThreshold, forceWebView);
+    }
+
+    private async Task TriggerIdleTrimAsync(bool forceWebView)
+    {
+        if (isExiting || Interlocked.CompareExchange(ref idleTrimInFlight, 1, 0) != 0) return;
+        try
+        {
+            ReleaseIdleUiResources(forceWebView ? TimeSpan.Zero : TimeSpan.FromMinutes(5), forceWebView);
+            SearchItemViewModel.ClearThumbnailCache();
+            await backend.TrimIdleMemoryAsync();
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            NativeMethods.TrimCurrentProcessWorkingSet();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppLog.Warn("MainWindow.TriggerIdleTrimAsync failed", ex);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref idleTrimInFlight, 0);
+        }
     }
 
     public void ApplyTheme(string theme)
@@ -315,13 +372,14 @@ public sealed partial class MainWindow : Window
 
     public void NavigateTo(string tag, string? initialQuery = null, string? initialKind = null)
     {
+        RecordUserActivity();
         SyncNavSelection(tag);
 
         if (!cachedPages.TryGetValue(tag, out var page))
         {
             page = tag switch
             {
-                "search" => new SearchPage(backend, settings, dataDirectory, layoutStore),
+                "search" => CreateSearchPage(),
                 "folders" => CreateFoldersPage(),
                 "storage" => new StorageModelPage(backend, settings, windowHandle),
                 "mcp" => new McpConsolePage(backend),
@@ -341,6 +399,13 @@ public sealed partial class MainWindow : Window
         {
             ContentFrame.Content = page;
         }
+    }
+
+    private SearchPage CreateSearchPage()
+    {
+        var sp = new SearchPage(backend, settings, dataDirectory, layoutStore);
+        sp.ViewModel.ActivityOccurred += RecordUserActivity;
+        return sp;
     }
 
     private FoldersPage CreateFoldersPage()

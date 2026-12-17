@@ -306,6 +306,96 @@ internal sealed unsafe class LexBinIndex : IDisposable
     internal bool TryGetTerm(byte colGroup, string term, out TermEntry entry) =>
         directory.TryGetValue((colGroup, term), out entry!);
 
+    internal int GetTermDf(byte colGroup, string term) =>
+        directory.TryGetValue((colGroup, term), out var entry) ? entry.Df : 0;
+
+    /// <summary>
+    /// Intersects a high-DF term's 128-doc LEB128 blocks in memory against a pre-sorted segment ID list,
+    /// skipping full SQLite FTS5 posting scans during multi-term Coverage computation.
+    /// </summary>
+    internal void IntersectSegIds(
+        byte colGroup,
+        string term,
+        long[] sortedSegIds,
+        Action<long> onHit,
+        CancellationToken ct = default)
+    {
+        if (sortedSegIds.Length == 0 || !directory.TryGetValue((colGroup, term), out var entry) || entry.BlockCount <= 0)
+            return;
+
+        if (!TryPinMmap(out var lease) || lease is null)
+            return;
+
+        using (lease)
+        {
+            BlockHeader* blocks = (BlockHeader*)(basePtr + entry.BlocksOffset);
+            int blockCount = entry.BlockCount;
+            long lastBlockMax = Unsafe.ReadUnaligned<BlockHeader>(blocks + (blockCount - 1)).MaxSegId;
+
+            int sIdx = 0;
+            int sLen = sortedSegIds.Length;
+            int bIdx = 0;
+
+            while (sIdx < sLen && bIdx < blockCount)
+            {
+                ct.ThrowIfCancellationRequested();
+                long target = sortedSegIds[sIdx];
+                if (target > lastBlockMax)
+                    break;
+
+                // Binary search first block with MaxSegId >= target in [bIdx, blockCount).
+                int lo = bIdx;
+                int hi = blockCount - 1;
+                while (lo < hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    long midMax = Unsafe.ReadUnaligned<BlockHeader>(blocks + mid).MaxSegId;
+                    if (midMax < target)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                bIdx = lo;
+
+                BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + bIdx);
+                long blockMax = hdr.MaxSegId;
+                long prevSeg = bIdx == 0 ? 0L : Unsafe.ReadUnaligned<BlockHeader>(blocks + (bIdx - 1)).MaxSegId;
+                byte* p = basePtr + entry.PostingsOffset + hdr.PayloadRelOffset;
+                int count = hdr.Count;
+
+                for (int i = 0; i < count; i++)
+                {
+                    ulong delta = 0;
+                    int shift = 0;
+                    while (true)
+                    {
+                        byte b = *p++;
+                        delta |= (ulong)(b & 0x7F) << shift;
+                        if ((b & 0x80) == 0)
+                            break;
+                        shift += 7;
+                    }
+                    prevSeg += (long)delta;
+                    p++; // skip impactQ byte
+
+                    while (sIdx < sLen && sortedSegIds[sIdx] < prevSeg)
+                        sIdx++;
+                    if (sIdx < sLen && sortedSegIds[sIdx] == prevSeg)
+                    {
+                        onHit(prevSeg);
+                        sIdx++;
+                    }
+                    if (sIdx >= sLen)
+                        break;
+                }
+
+                while (sIdx < sLen && sortedSegIds[sIdx] <= blockMax)
+                    sIdx++;
+                bIdx++;
+            }
+        }
+    }
+
     internal List<(long SegId, double PositiveBm25)> QuerySingleTerm(byte colGroup, string term, int cap)
     {
         var results = new List<(long SegId, double PositiveBm25)>();

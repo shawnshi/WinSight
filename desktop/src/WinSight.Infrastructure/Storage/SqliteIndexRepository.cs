@@ -5524,11 +5524,105 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
                 if (!usedPairwiseFastPath)
                 {
-                    using var cmd = Command(db, tx, BuildUnifiedFtsSql(),
-                        ("$literals", literalJson), ("$q", string.Join(" OR ", allCombinedPatterns)), ("$kind", kind), ("$root", normalizedRoot), ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"), ("$scopedFids", (object?)scopedFidsJson ?? DBNull.Value), ("$cap", candCap));
-                    using var rows = cmd.ExecuteReader();
-                    byte orFlags = (byte)(segPatterns.Length == 0 ? 1 : patterns.Length == 0 ? 2 : 0);
-                    Collect(rows, orFlags, termCount == 1 ? 1UL : 0UL, useMinRankOnMerge: true);
+                    bool usedSelectiveOr = false;
+                    if (termCount >= 6 && literals.Length == 0 && identifier == null)
+                    {
+                        var rankedTerms = new (int Ord, int Df, int Len, string Pattern, byte Flag)[termCount];
+                        for (int i = 0; i < patterns.Length; i++)
+                        {
+                            int df = lexBin is not null && !patterns[i].EndsWith('*')
+                                ? lexBin.GetTermDf(LexBinIndex.ColGroupNameBody, latinTerms[i])
+                                : 0;
+                            rankedTerms[i] = (i, df, latinTerms[i].Length, ftsPatterns[i], 1);
+                        }
+                        for (int i = 0; i < segPatterns.Length; i++)
+                        {
+                            int ord = patterns.Length + i;
+                            string cjkRaw = lexical.Cjk[i];
+                            int df = lexBin is not null && !segPatterns[i].StartsWith('(')
+                                ? lexBin.GetTermDf(LexBinIndex.ColGroupSeg, cjkRaw)
+                                : 0;
+                            rankedTerms[ord] = (ord, df, cjkRaw.Length, ftsSegPatterns[i], 2);
+                        }
+                        Array.Sort(rankedTerms, static (a, b) =>
+                        {
+                            int aHigh = a.Df > 0 ? 1 : 0;
+                            int bHigh = b.Df > 0 ? 1 : 0;
+                            int cmp = aHigh.CompareTo(bHigh);
+                            if (cmp != 0) return cmp;
+                            cmp = a.Df.CompareTo(b.Df);
+                            if (cmp != 0) return cmp;
+                            return b.Len.CompareTo(a.Len);
+                        });
+                        int selectiveGoal = Math.Min(tierTarget, Math.Max(limit, 24));
+                        int topPairTerms = Math.Min(4, termCount);
+                        int pairCap = Math.Clamp(limit * 3, 120, 400);
+                        int pairsRun = 0;
+                        bool pairDone = false;
+                        for (int i = 0; i < topPairTerms - 1 && !pairDone; i++)
+                        {
+                            for (int j = i + 1; j < topPairTerms; j++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                ulong pairMask = (rankedTerms[i].Ord < 64 ? 1UL << rankedTerms[i].Ord : 0UL)
+                                    | (rankedTerms[j].Ord < 64 ? 1UL << rankedTerms[j].Ord : 0UL);
+                                byte pairFlags = (byte)(rankedTerms[i].Flag | rankedTerms[j].Flag);
+                                using var pairCmd = Command(db, tx, BuildUnifiedFtsSql(),
+                                    ("$literals", literalJson),
+                                    ("$q", rankedTerms[i].Pattern + " AND " + rankedTerms[j].Pattern),
+                                    ("$kind", kind),
+                                    ("$root", normalizedRoot),
+                                    ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"),
+                                    ("$scopedFids", (object?)scopedFidsJson ?? DBNull.Value),
+                                    ("$cap", pairCap));
+                                using var pairRows = pairCmd.ExecuteReader();
+                                Collect(pairRows, pairFlags == 3 ? (byte)0 : pairFlags, pairMask, useMinRankOnMerge: true);
+                                pairsRun++;
+                                if (pairsRun >= 3 && EligibleCandidateCount() >= selectiveGoal)
+                                {
+                                    usedSelectiveOr = true;
+                                    pairDone = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!usedSelectiveOr && EligibleCandidateCount() >= selectiveGoal)
+                            usedSelectiveOr = true;
+                        if (!usedSelectiveOr)
+                        {
+                            int subsetCount = Math.Min(4, termCount);
+                            var subsetPatterns = new string[subsetCount];
+                            byte subsetFlags = 0;
+                            for (int i = 0; i < subsetCount; i++)
+                            {
+                                subsetPatterns[i] = rankedTerms[i].Pattern;
+                                subsetFlags |= rankedTerms[i].Flag;
+                            }
+                            using var subCmd = Command(db, tx, BuildUnifiedFtsSql(),
+                                ("$literals", literalJson),
+                                ("$q", string.Join(" OR ", subsetPatterns)),
+                                ("$kind", kind),
+                                ("$root", normalizedRoot),
+                                ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"),
+                                ("$scopedFids", (object?)scopedFidsJson ?? DBNull.Value),
+                                ("$cap", candCap));
+                            using var subRows = subCmd.ExecuteReader();
+                            Collect(subRows, subsetFlags == 3 ? (byte)0 : subsetFlags, 0UL, useMinRankOnMerge: true);
+                            if (EligibleCandidateCount() >= selectiveGoal)
+                                usedSelectiveOr = true;
+                            else
+                                ResetCollected();
+                        }
+                    }
+
+                    if (!usedSelectiveOr)
+                    {
+                        using var cmd = Command(db, tx, BuildUnifiedFtsSql(),
+                            ("$literals", literalJson), ("$q", string.Join(" OR ", allCombinedPatterns)), ("$kind", kind), ("$root", normalizedRoot), ("$prefix", normalizedRoot == null ? null : normalizedRoot + "/"), ("$scopedFids", (object?)scopedFidsJson ?? DBNull.Value), ("$cap", candCap));
+                        using var rows = cmd.ExecuteReader();
+                        byte orFlags = (byte)(segPatterns.Length == 0 ? 1 : patterns.Length == 0 ? 2 : 0);
+                        Collect(rows, orFlags, termCount == 1 ? 1UL : 0UL, useMinRankOnMerge: true);
+                    }
                 }
             }
         }
@@ -5586,32 +5680,118 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             if (needCoverageIds.Count > 0)
             {
+            bool lexFreshForCov = false;
+            long[]? sortedLexCovIds = null;
+            string? deltaCandIdsJson = null;
+            if (unifiedFts && lexBin is not null)
+            {
+                long dbLexEpoch = ReadLexEpoch(db, tx);
+                long dbMaxSegId = Convert.ToInt64(Scalar(db, tx, "SELECT COALESCE(MAX(id),0) FROM segments") ?? 0L);
+                lexFreshForCov = dbLexEpoch >= lexBin.LexEpoch
+                    && dbMaxSegId >= lexBin.MaxIndexedSegId
+                    && (dbMaxSegId - lexBin.MaxIndexedSegId) <= LexBinIndex.MaxDeltaSegSpan;
+                if (lexFreshForCov)
+                {
+                    var lexIds = new List<long>(needCoverageIds.Count);
+                    var deltaIds = new List<long>();
+                    long maxLexSeg = lexBin.MaxIndexedSegId;
+                    foreach (long id in needCoverageIds)
+                    {
+                        if (id <= maxLexSeg) lexIds.Add(id);
+                        else deltaIds.Add(id);
+                    }
+                    sortedLexCovIds = lexIds.ToArray();
+                    Array.Sort(sortedLexCovIds);
+                    if (deltaIds.Count > 0)
+                        deltaCandIdsJson = JsonSerializer.Serialize(deltaIds);
+                }
+            }
             var candIdsJson = JsonSerializer.Serialize(needCoverageIds);
-            void Coverage(string table, string pattern, ulong termBit, byte flagBit = 0)
+            List<(long SegId, string Excerpt, string FileName)>? candTextCache = null;
+            List<(long SegId, string Excerpt, string FileName)> EnsureCandidateTextCache()
+            {
+                if (candTextCache is not null) return candTextCache;
+                candTextCache = new List<(long, string, string)>(needCoverageIds.Count);
+                using var txtCmd = Command(db, tx,
+                    "SELECT s.id, s.excerpt, f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id IN (SELECT value FROM json_each($candIds))",
+                    ("$candIds", candIdsJson));
+                using var txtRows = txtCmd.ExecuteReader();
+                while (txtRows.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string excerpt = Text(txtRows, 1) ?? string.Empty;
+                    string fileName = txtRows.IsDBNull(2) ? string.Empty : Path.GetFileName(txtRows.GetString(2));
+                    candTextCache.Add((txtRows.GetInt64(0), excerpt, fileName));
+                }
+                return candTextCache;
+            }
+            void MarkCoverageHit(long segId, ulong termBit, byte flagBit)
+            {
+                ref var seg = ref CollectionsMarshal.GetValueRefOrNullRef(segmentInfo, segId);
+                if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref seg))
+                {
+                    seg.TermMask |= termBit;
+                    seg.Flags |= flagBit;
+                }
+            }
+            void Coverage(string table, string pattern, ulong termBit, byte flagBit = 0, byte lexColGroup = 0, string? lexRawTerm = null)
             {
                 ct.ThrowIfCancellationRequested();
+                if (lexFreshForCov && lexBin is not null && lexColGroup != 0 && lexRawTerm is not null
+                    && !pattern.EndsWith('*') && !pattern.StartsWith('(')
+                    && lexBin.ContainsTerm(lexColGroup, lexRawTerm))
+                {
+                    if (sortedLexCovIds is { Length: > 0 })
+                    {
+                        lexBin.IntersectSegIds(lexColGroup, lexRawTerm, sortedLexCovIds,
+                            sid => MarkCoverageHit(sid, termBit, flagBit), ct);
+                    }
+                    if (deltaCandIdsJson is null)
+                        return;
+                    using var deltaCmd = Command(db, tx, $"SELECT rowid FROM {table} WHERE {table} MATCH $q AND rowid IN (SELECT value FROM json_each($candIds))",
+                        ("$q", pattern), ("$candIds", deltaCandIdsJson));
+                    using var deltaRows = deltaCmd.ExecuteReader();
+                    while (deltaRows.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        MarkCoverageHit(deltaRows.GetInt64(0), termBit, flagBit);
+                    }
+                    return;
+                }
+                if (unifiedFts && termCount >= 6 && literals.Length == 0 && needCoverageIds.Count <= 2000
+                    && lexColGroup == LexBinIndex.ColGroupSeg && lexRawTerm is not null && !pattern.StartsWith('('))
+                {
+                    foreach (var (segId, excerpt, fileName) in EnsureCandidateTextCache())
+                    {
+                        if (excerpt.Contains(lexRawTerm, StringComparison.OrdinalIgnoreCase)
+                            || fileName.Contains(lexRawTerm, StringComparison.OrdinalIgnoreCase))
+                        {
+                            MarkCoverageHit(segId, termBit, flagBit);
+                        }
+                    }
+                    return;
+                }
                 using var cmd = Command(db, tx, $"SELECT rowid FROM {table} WHERE {table} MATCH $q AND rowid IN (SELECT value FROM json_each($candIds))",
                     ("$q", pattern), ("$candIds", candIdsJson));
                 using var rows = cmd.ExecuteReader();
                 while (rows.Read())
                 {
                     ct.ThrowIfCancellationRequested();
-                    ref var seg = ref CollectionsMarshal.GetValueRefOrNullRef(segmentInfo, rows.GetInt64(0));
-                    if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref seg))
-                    {
-                        seg.TermMask |= termBit;
-                        seg.Flags |= flagBit;
-                    }
+                    MarkCoverageHit(rows.GetInt64(0), termBit, flagBit);
                 }
             }
             if (unifiedFts)
             {
                 for (int i = 0; i < ftsPatterns.Length; i++)
-                    Coverage("fts", ftsPatterns[i], i < 64 ? 1UL << i : 1UL << 63, 1);
+                {
+                    string? rawLat = i < latinTerms.Length && !patterns[i].EndsWith('*') ? latinTerms[i] : null;
+                    Coverage("fts", ftsPatterns[i], i < 64 ? 1UL << i : 1UL << 63, 1, LexBinIndex.ColGroupNameBody, rawLat);
+                }
                 for (int i = 0; i < ftsSegPatterns.Length; i++)
                 {
                     int bitIdx = patterns.Length + i;
-                    Coverage("fts", ftsSegPatterns[i], bitIdx < 64 ? 1UL << bitIdx : 1UL << 63, 2);
+                    string? rawCjk = i < lexical.Cjk.Length && !segPatterns[i].StartsWith('(') ? lexical.Cjk[i] : null;
+                    Coverage("fts", ftsSegPatterns[i], bitIdx < 64 ? 1UL << bitIdx : 1UL << 63, 2, LexBinIndex.ColGroupSeg, rawCjk);
                 }
             }
             else

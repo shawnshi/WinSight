@@ -439,26 +439,43 @@ await Test("PATHS-01-DATA-AND-CACHE-CONVENTIONS", () =>
 await Test("SINGLE-INSTANCE-01-GRACEFUL-SHUTDOWN-SIGNAL", async () =>
 {
     var tempData = Path.Combine(Path.GetTempPath(), "winsight-shutdown-test-" + Guid.NewGuid().ToString("N"));
+    var testShutdownName = @"Local\WinSight_Shutdown_Test_" + Guid.NewGuid().ToString("N");
     Directory.CreateDirectory(tempData);
     try
     {
-        Check(SingleInstanceService.TryAcquire(tempData, isToggle: false, out var instance) && instance is not null,
+        Check(SingleInstanceService.TryAcquire(tempData, isToggle: false, out var instance, testShutdownName) && instance is not null,
             "Failed to acquire primary SingleInstanceService.");
         using (var acquired = instance!)
         {
             var shutdownSignaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             acquired.ShutdownRequested += () => shutdownSignaled.TrySetResult();
 
-            Check(SingleInstanceService.TrySignalShutdown(), "TrySignalShutdown did not find GlobalShutdownEventName.");
+            Check(SingleInstanceService.TrySignalShutdown(testShutdownName), "TrySignalShutdown did not find scoped shutdown event.");
             await shutdownSignaled.Task.WaitAsync(TimeSpan.FromSeconds(2));
         }
 
-        Check(!SingleInstanceService.TrySignalShutdown(), "Shutdown event handle must be released on Dispose.");
+        Check(!SingleInstanceService.TrySignalShutdown(testShutdownName), "Shutdown event handle must be released on Dispose.");
     }
     finally
     {
         try { if (Directory.Exists(tempData)) Directory.Delete(tempData, recursive: true); } catch { }
     }
+});
+await Test("QUICKSEARCH-01-LONG-SENTENCE-PHASE1-BYPASS", () =>
+{
+    Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("医院", SearchMode.Hybrid), "Single term should run Phase 1.");
+    Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("电子病历 六级", SearchMode.Hybrid), "2-term query should run Phase 1.");
+    Check(SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("公立医院高质量发展与电子病历应用水平分级评价实施方案", SearchMode.Hybrid),
+        "Long Chinese natural-language query (>=14 chars) in Hybrid mode should bypass blocking Phase 1.");
+    Check(SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("how to optimize clinical workflow quality", SearchMode.Hybrid),
+        "5+ English words in Hybrid mode should bypass blocking Phase 1.");
+    Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("公立医院高质量发展与电子病历应用水平分级评价实施方案", SearchMode.Keyword),
+        "Keyword mode must never skip Phase 1.");
+    Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("kind:pdf 公立医院高质量发展与电子病历应用水平分级评价", SearchMode.Hybrid),
+        "Structured queries with ':' should retain progressive Phase 1.");
+    Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("\"公立医院高质量发展\" AND 评估方案说明", SearchMode.Hybrid),
+        "Quoted queries should retain progressive Phase 1.");
+    return Task.CompletedTask;
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;

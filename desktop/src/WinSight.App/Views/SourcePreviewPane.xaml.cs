@@ -346,6 +346,12 @@ public sealed partial class SourcePreviewPane : UserControl
         if (old is not null) await old.DisposeAsync();
     }
 
+    internal void ReleaseIdleResources(TimeSpan webViewIdleThreshold, bool forceWebView = false)
+    {
+        webPreview.ReleaseIfIdle(WebPreviewHost, webViewIdleThreshold, forceWebView);
+        if (forceWebView) RasterImage.Source = null;
+    }
+
     private void ResetRaster()
     {
         ExactOpen.IsEnabled = false; RasterImage.Source = null; RasterArea.Visibility = Visibility.Collapsed;

@@ -41,13 +41,13 @@ public sealed class SingleInstanceService : IDisposable
         return Convert.ToHexString(bytes)[..12];
     }
 
-    public static bool TrySignalShutdown()
+    public static bool TrySignalShutdown(string? shutdownEventName = GlobalShutdownEventName)
     {
-        if (!OperatingSystem.IsWindows())
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(shutdownEventName))
             return false;
         try
         {
-            if (!EventWaitHandle.TryOpenExisting(GlobalShutdownEventName, out var evt))
+            if (!EventWaitHandle.TryOpenExisting(shutdownEventName, out var evt))
                 return false;
             using (evt)
             {
@@ -60,7 +60,11 @@ public sealed class SingleInstanceService : IDisposable
         }
     }
 
-    public static bool TryAcquire(string dataDir, bool isToggle, out SingleInstanceService? service)
+    public static bool TryAcquire(
+        string dataDir,
+        bool isToggle,
+        out SingleInstanceService? service,
+        string? shutdownEventName = GlobalShutdownEventName)
     {
         var hash = ComputeDataDirHash(dataDir);
         var mutexName = $"WinSight_NativePreview_{hash}";
@@ -69,7 +73,10 @@ public sealed class SingleInstanceService : IDisposable
 
         var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
         var toggleEvt = new EventWaitHandle(false, EventResetMode.AutoReset, toggleEventName);
-        var shutdownEvt = new EventWaitHandle(false, EventResetMode.AutoReset, GlobalShutdownEventName);
+        var effectiveShutdownName = string.IsNullOrWhiteSpace(shutdownEventName)
+            ? $"WinSight_NativePreview_{hash}_Shutdown"
+            : shutdownEventName;
+        var shutdownEvt = new EventWaitHandle(false, EventResetMode.AutoReset, effectiveShutdownName);
 
         // Do not swallow exceptions during mutex creation; true failures must not disguise as a secondary instance.
         Mutex mutex;

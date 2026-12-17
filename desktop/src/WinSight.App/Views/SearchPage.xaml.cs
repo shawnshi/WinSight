@@ -1383,6 +1383,17 @@ public sealed partial class SearchPage : Page
     internal bool IsPreviewOpen => PreviewHost.IsPaneOpen;
     internal SourcePreviewPane PreviewControl => SourcePreview;
 
+    internal void ReleaseIdleResources(TimeSpan webViewIdleThreshold, bool forceWebView = false)
+    {
+        heroWebPreview.ReleaseIfIdle(DocumentWebHost, webViewIdleThreshold, forceWebView);
+        SourcePreview?.ReleaseIdleResources(webViewIdleThreshold, forceWebView);
+        if (forceWebView)
+        {
+            if (HeroPreviewImage != null) HeroPreviewImage.Source = null;
+            if (DocumentRasterImage != null) DocumentRasterImage.Source = null;
+        }
+    }
+
     public Visibility VisibleIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
     public string NoResultsTitle(string query) =>

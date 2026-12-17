@@ -135,6 +135,18 @@ public sealed partial class QuickSearchWindow : Window
         Close();
     }
 
+    internal void ReleaseIdleResources(TimeSpan webViewIdleThreshold, bool forceWebView = false)
+    {
+        if (isExiting) return;
+        bool force = forceWebView || !appWindow.IsVisible;
+        quickWebPreview.ReleaseIfIdle(QuickWebHost, webViewIdleThreshold, force);
+        if (force)
+        {
+            if (QuickDocumentRasterImage != null) QuickDocumentRasterImage.Source = null;
+            if (QuickHeroImage != null) QuickHeroImage.Source = null;
+        }
+    }
+
     private void CenterOnActiveMonitor()
     {
         DisplayArea? displayArea = null;

@@ -3487,6 +3487,52 @@ await Test("BESTMATCH-06-PHASE3-ZERO-IO-REFINEMENT", async () =>
         $"Expected zero-I/O direct refinement to promote FileId=2 via reranker, got top={refined?.Hits.FirstOrDefault()?.FileId}, calls={calls}.");
 });
 
+await Test("PERF-27-LEXBIN-INTERSECT-AND-LONG-SENTENCE-SELECTIVE-OR", async () =>
+{
+    var dbPath = Db("perf27_lexbin_intersect");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+
+    var batch = new List<IndexedFile>(160);
+    for (int i = 0; i < 160; i++)
+    {
+        string body = i switch
+        {
+            // Target doc containing rare terms ("量子诊断", "智控引擎") plus common terms
+            42 => "医院 信息 系统 方案 管理 量子诊断 智控引擎 实施 指南",
+            // Partial overlap doc with rare term ("量子诊断")
+            77 => "医院 方案 量子诊断 标准 规范",
+            // High-DF noise documents
+            _ when i % 2 == 0 => $"医院 信息 系统 方案 管理 建设 标准 规范 第{i}章",
+            _ => $"医院 质量 管理 方案 评估 第{i}节"
+        };
+        batch.Add(SampleFile($"C:/perf27/doc_{i:D3}.txt", body));
+    }
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 25), "RefreshLexBinAsync must build .lexbin.");
+
+    await using var ro = new SqliteIndexRepository(dbPath, readOnly: true);
+    await ro.InitializeAsync();
+    using (var lease = ro.TryPinLexBin(out var lex))
+    {
+        Check(lease is not null && lex is not null, "ReadOnly repository must open .lexbin.");
+        Check(lex!.GetTermDf(LexBinIndex.ColGroupSeg, "医院") >= 100, "High-DF term DF must be reported.");
+        Check(lex.GetTermDf(LexBinIndex.ColGroupSeg, "量子诊断") == 0, "Rare term DF must be 0.");
+
+        var topHospital = lex.QuerySingleTerm(LexBinIndex.ColGroupSeg, "医院", 20).Select(x => x.SegId).ToArray();
+        var probeIds = topHospital.Concat([10_000_000L]).Distinct().Order().ToArray();
+        var intersected = new List<long>();
+        lex.IntersectSegIds(LexBinIndex.ColGroupSeg, "医院", probeIds, sid => intersected.Add(sid));
+        Check(intersected.Count == topHospital.Length,
+            $"IntersectSegIds expected {topHospital.Length} matches, got {intersected.Count}.");
+    }
+
+    var svc = new SearchService(ro, null, _ => true);
+    var res = await svc.SearchAsync(new("医院 信息 系统 方案 管理 量子诊断 智控引擎", Limit: 10, Mode: SearchMode.Keyword));
+    Check(res.Hits.Count >= 1 && res.Hits[0].Path.EndsWith("doc_042.txt", StringComparison.OrdinalIgnoreCase),
+        $"Selective-OR + LexBin Coverage must rank doc_042.txt first, got: {res.Hits.FirstOrDefault()?.Path}");
+});
+
 await InvariantRegressionCases.RunAsync(root, Test);
 
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");

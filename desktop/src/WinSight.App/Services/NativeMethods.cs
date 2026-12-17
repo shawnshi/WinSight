@@ -266,6 +266,24 @@ internal static class NativeMethods
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
+    [DllImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+
+    public static void TrimCurrentProcessWorkingSet()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            _ = SetProcessWorkingSetSize(GetCurrentProcess(), (nint)(-1), (nint)(-1));
+        }
+        catch { }
+    }
+
     public static void ApplyRoundedWindowCorners(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return;

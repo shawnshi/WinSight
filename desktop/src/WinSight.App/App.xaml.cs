@@ -59,7 +59,16 @@ public partial class App : Application
             ApplyAutostart(settings.OpenAtLogin);
             if (backend is DesktopBackend concrete)
             {
-                concrete.MemoryPressureReleased += SearchItemViewModel.ClearThumbnailCache;
+                concrete.MemoryPressureReleased += () =>
+                {
+                    SearchItemViewModel.ClearThumbnailCache();
+                    dispatcherQueue?.TryEnqueue(() =>
+                    {
+                        mainWindow?.ReleaseIdleUiResources(TimeSpan.FromMinutes(2), forceWebView: false);
+                        quickSearchWindow?.ReleaseIdleResources(TimeSpan.FromMinutes(1), forceWebView: false);
+                        NativeMethods.TrimCurrentProcessWorkingSet();
+                    });
+                };
                 concrete.SettingsSaved += saved =>
                 {
                     settings = saved;
