@@ -2,10 +2,14 @@ using System.Runtime.InteropServices;
 
 namespace WinSight.InferenceHost;
 
-// Windows SDK 10.0.26100 wincodec.h ABI. WIC is only the decoder; resize is not delegated to WIC.
+// Windows SDK 10.0.26100 wincodec.h ABI. Supports optional WIC Fant scaler before format conversion.
 internal static class MediaWic
 {
-    internal static MediaRgb Read(string path)
+    internal static MediaRgb Read(string path) => ReadCore(path, maxEdge: 0);
+
+    internal static MediaRgb ReadScaled(string path, int maxEdge) => ReadCore(path, maxEdge);
+
+    private static MediaRgb ReadCore(string path, int maxEdge)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("WIC requires Windows.");
@@ -15,6 +19,7 @@ internal static class MediaWic
         IFactory? factory = null;
         IDecoder? decoder = null;
         IFrame? frame = null;
+        IScaler? scaler = null;
         IConverter? converter = null;
         try
         {
@@ -28,16 +33,30 @@ internal static class MediaWic
             frame.GetSize(out uint width, out uint height);
             if (width == 0 || height == 0 || width > 32768 || height > 32768 || (ulong)width * height > 40_000_000)
                 throw new InvalidDataException("Image exceeds the 32768-side / 40 megapixel decode bound.");
+            ushort orientation = Orientation(frame);
+            uint outW = width;
+            uint outH = height;
+            IBitmapSource source = (IBitmapSource)frame;
+            if (maxEdge > 0 && Math.Max(width, height) > maxEdge)
+            {
+                double scale = maxEdge / (double)Math.Max(width, height);
+                outW = (uint)Math.Max(1, (int)Math.Round(width * scale));
+                outH = (uint)Math.Max(1, (int)Math.Round(height * scale));
+                factory.CreateBitmapScaler(out scaler);
+                scaler.Initialize(source, outW, outH, 3); // WICBitmapInterpolationModeFant = 3
+                source = (IBitmapSource)scaler;
+            }
             factory.CreateFormatConverter(out converter);
             Guid rgb = new("6fddc324-4e03-4bfe-b185-3d77768dc90d");
-            converter.Initialize(frame, ref rgb, 0, IntPtr.Zero, 0, 0);
-            var data = new byte[checked((int)(width * height * 3))];
-            converter.CopyPixels(IntPtr.Zero, checked(width * 3), (uint)data.Length, data);
-            return Orient(new MediaRgb(data, (int)width, (int)height), Orientation(frame));
+            converter.Initialize(source, ref rgb, 0, IntPtr.Zero, 0, 0);
+            var data = new byte[checked((int)(outW * outH * 3))];
+            converter.CopyPixels(IntPtr.Zero, checked(outW * 3), (uint)data.Length, data);
+            return Orient(new MediaRgb(data, (int)outW, (int)outH), orientation);
         }
         finally
         {
             if (converter is not null) Marshal.FinalReleaseComObject(converter);
+            if (scaler is not null) Marshal.FinalReleaseComObject(scaler);
             if (frame is not null) Marshal.FinalReleaseComObject(frame);
             if (decoder is not null) Marshal.FinalReleaseComObject(decoder);
             if (factory is not null) Marshal.FinalReleaseComObject(factory);
@@ -122,6 +141,21 @@ internal static class MediaWic
         void UnusedEncoder();
         void UnusedPalette();
         void CreateFormatConverter(out IConverter converter);
+        void CreateBitmapScaler(out IScaler scaler);
+    }
+
+    [ComImport, Guid("00000120-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IBitmapSource { }
+
+    [ComImport, Guid("00000302-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IScaler
+    {
+        void UnusedSize();
+        void UnusedPixelFormat();
+        void UnusedResolution();
+        void UnusedPalette();
+        void UnusedCopyPixels();
+        void Initialize([MarshalAs(UnmanagedType.Interface)] IBitmapSource source, uint width, uint height, uint mode);
     }
 
     [ComImport, Guid("9edde9e7-8dee-47ea-99df-e6faf2ed44bf"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -159,7 +193,7 @@ internal static class MediaWic
         void UnusedResolution();
         void UnusedPalette();
         void CopyPixels(IntPtr rect, uint stride, uint size, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] byte[] pixels);
-        void Initialize(IFrame source, ref Guid format, uint dither, IntPtr palette, double alphaThreshold, uint paletteTranslate);
+        void Initialize([MarshalAs(UnmanagedType.Interface)] IBitmapSource source, ref Guid format, uint dither, IntPtr palette, double alphaThreshold, uint paletteTranslate);
     }
 
     [ComImport, Guid("30989668-e1c9-4597-b395-458eedb808df"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

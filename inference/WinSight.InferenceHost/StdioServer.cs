@@ -134,7 +134,8 @@ internal static class StdioServer
         ShmRing? shm = null;
         var bulkChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        var rerankChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var rerankChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, long Seq, long ReceivedTick)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        long latestRerankSeq = 0;
 
         Task bulkWorker = Task.Run(async () =>
         {
@@ -145,8 +146,16 @@ internal static class StdioServer
                     var req = work.Doc.RootElement;
                     if (work.Op == "trim")
                     {
+                        int rerankerIdleSeconds = 600;
+                        if (req.TryGetProperty("reranker_idle_seconds", out var risEl)
+                            && risEl.ValueKind == JsonValueKind.Number
+                            && risEl.TryGetInt32(out int parsedRis)
+                            && parsedRis >= 0)
+                        {
+                            rerankerIdleSeconds = parsedRis;
+                        }
                         int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10), preserveInteractiveText: true);
-                        evicted += reranker.TrimIdle(TimeSpan.FromSeconds(10));
+                        evicted += reranker.TrimIdle(TimeSpan.FromSeconds(rerankerIdleSeconds));
                         Emit(new { id = work.Id, ok = true, evicted });
                     }
                     else
@@ -219,7 +228,13 @@ internal static class StdioServer
             {
                 try
                 {
-                    RerankBatch(reranker, work.Doc.RootElement, work.Id);
+                    if (work.Seq < Volatile.Read(ref latestRerankSeq))
+                    {
+                        reranker.RecordSupersededDrop();
+                        Emit(new { id = work.Id, ok = true, skipped_superseded = true, scores = Array.Empty<double>() });
+                        continue;
+                    }
+                    RerankBatch(reranker, work.Doc.RootElement, work.Id, work.ReceivedTick);
                 }
                 catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                 {
@@ -310,7 +325,9 @@ internal static class StdioServer
                             dispatched = true;
                             break;
                         case "rerank":
-                            rerankChannel.Writer.TryWrite((document, id, "rerank"));
+                            long rrSeq = Interlocked.Increment(ref latestRerankSeq);
+                            long receivedTick = Environment.TickCount64;
+                            rerankChannel.Writer.TryWrite((document, id, rrSeq, receivedTick));
                             dispatched = true;
                             break;
                         case "image" or "audio":
@@ -357,7 +374,7 @@ internal static class StdioServer
         rerank = reranker.IsAvailable
     };
 
-    private static void RerankBatch(RerankerEngine reranker, JsonElement request, object? id)
+    private static void RerankBatch(RerankerEngine reranker, JsonElement request, object? id, long receivedTick)
     {
         if (!reranker.IsAvailable)
             throw new NotSupportedException("Cross-encoder reranker model is not installed.");
@@ -380,32 +397,79 @@ internal static class StdioServer
             candidates[i++] = item.GetString()!;
         }
         bool allowColdLoad = !request.TryGetProperty("allow_cold_load", out var aclEl) || aclEl.ValueKind != JsonValueKind.False;
-        var scores = reranker.Score(query, candidates, allowColdLoad);
-        if (scores is null)
+        bool allowWarmup = !request.TryGetProperty("allow_warmup", out var awEl) || awEl.ValueKind != JsonValueKind.False;
+        long? deadlineTickMs = null;
+        if (request.TryGetProperty("timeout_ms", out var tmEl)
+            && tmEl.ValueKind == JsonValueKind.Number
+            && tmEl.TryGetInt32(out int timeoutMs)
+            && timeoutMs > 0)
+        {
+            deadlineTickMs = receivedTick + timeoutMs;
+        }
+        var outcome = reranker.ScoreWithOutcome(query, candidates, allowColdLoad, allowWarmup, deadlineTickMs);
+        if (outcome.SkipReason == "deadline")
+        {
+            Emit(new { id, ok = true, skipped_deadline = true, scores = Array.Empty<double>() });
+            return;
+        }
+        if (outcome.SkipReason is not null || outcome.Scores is null)
         {
             Emit(new { id, ok = true, skipped_cold = true, scores = Array.Empty<double>() });
             return;
         }
-        Emit(new { id, ok = true, scores });
+        Emit(new { id, ok = true, scores = outcome.Scores });
     }
 
-    private static object Info(EmbeddingEngine engine, RerankerEngine reranker, double loadSeconds, bool textOnly) => new
+    private static object Info(EmbeddingEngine engine, RerankerEngine reranker, double loadSeconds, bool textOnly)
     {
-        model = ModelManifest.Repository, revision = ModelManifest.Revision,
-        runtime = "windows-ml-ort-" + OrtEnv.Instance().GetVersionString(), dtype = "q4", quantization_profile = engine.QuantizationProfile, dim = EmbeddingEngine.Dimension,
-        text_only = textOnly,
-        graph_capabilities = new[] { "text", "vision_features", "audio_features" },
-        media_preprocessor = MediaPreprocessor.ProfileVersion, validation = "unverified-source-integration", profile_id = engine.Profile,
-        input_contract = "raw-text-v1: callers supply query/document task prompts; no implicit truncation",
-        requested_provider = engine.RequestedProvider,
-        provider_downloads_allowed = engine.ProviderDownloadsAllowed,
-        backend_status = engine.ProviderStatus,
-        performance_profile_id = engine.PerformanceProfile,
-        // Sessions are lazy: startup time is not a measured model-load time.
-        load_seconds = (double?)null, startup_seconds = loadSeconds,
-        sessions_loaded = new { text = engine.TextLoaded, vision = engine.VisionLoaded, audio = engine.AudioLoaded },
-        reranker = new { available = reranker.IsAvailable, loaded = reranker.IsLoaded, provider = reranker.ActiveProviderName, architecture = reranker.Architecture }
-    };
+        using var proc = Process.GetCurrentProcess();
+        var embedTel = engine.GetTelemetrySnapshot();
+        var rerankTel = reranker.GetTelemetrySnapshot();
+        return new
+        {
+            model = ModelManifest.Repository, revision = ModelManifest.Revision,
+            runtime = "windows-ml-ort-" + OrtEnv.Instance().GetVersionString(), dtype = "q4", quantization_profile = engine.QuantizationProfile, dim = EmbeddingEngine.Dimension,
+            text_only = textOnly,
+            graph_capabilities = new[] { "text", "vision_features", "audio_features" },
+            media_preprocessor = MediaPreprocessor.ProfileVersion, validation = "unverified-source-integration", profile_id = engine.Profile,
+            input_contract = "raw-text-v1: callers supply query/document task prompts; no implicit truncation",
+            requested_provider = engine.RequestedProvider,
+            provider_downloads_allowed = engine.ProviderDownloadsAllowed,
+            backend_status = engine.ProviderStatus,
+            performance_profile_id = engine.PerformanceProfile,
+            // Sessions are lazy: startup time is not a measured model-load time.
+            load_seconds = (double?)null, startup_seconds = loadSeconds,
+            sessions_loaded = new { text = engine.TextLoaded, vision = engine.VisionLoaded, audio = engine.AudioLoaded },
+            process_working_set_bytes = proc.WorkingSet64,
+            process_private_bytes = proc.PrivateMemorySize64,
+            telemetry = new
+            {
+                text_batches = embedTel.TextBatches,
+                text_items = embedTel.TextItems,
+                text_windows = embedTel.TextWindows,
+                real_tokens = embedTel.RealTokens,
+                padded_tokens = embedTel.PaddedTokens,
+                text_wall_ms = embedTel.TextWallMs,
+                dml_windows = embedTel.DmlWindows,
+                npu_s256_windows = embedTel.NpuS256Windows,
+                npu_b4_windows = embedTel.NpuB4Windows,
+                cpu_windows = embedTel.CpuWindows
+            },
+            reranker = new
+            {
+                available = reranker.IsAvailable,
+                loaded = reranker.IsLoaded,
+                provider = reranker.ActiveProviderName,
+                architecture = reranker.Architecture,
+                cold_skips = rerankTel.ColdSkips,
+                background_warmups = rerankTel.BackgroundWarmups,
+                warm_runs = rerankTel.WarmRuns,
+                warm_wall_ms = rerankTel.WarmWallMs,
+                deadline_drops = rerankTel.DeadlineDrops,
+                superseded_drops = rerankTel.SupersededDrops
+            }
+        };
+    }
 
     private static void EmbedBatch(EmbeddingEngine engine, JsonElement request, object? id, string operation, ShmRing? shm, bool fastInteractiveLane)
     {
@@ -789,6 +853,7 @@ internal static class StdioServer
                                 for (int offset = 0; offset < audio.FrameCount; offset += 999)
                                 {
                                     int take = Math.Min(999, audio.FrameCount - offset);
+                                    if (offset > 0 && take <= 32 && slices.Count > 0) break;
                                     int validSliceFrames = 0;
                                     for (int f = 0; f < take; f++)
                                         if (audio.Mask[offset + f]) validSliceFrames++;

@@ -255,6 +255,7 @@ internal sealed class WindowsNativeMediaProcess : IDisposable
             NativeMediaOperation.ExtractLegacyText => "extract-legacy-text",
             NativeMediaOperation.InspectOcr => "inspect-ocr",
             NativeMediaOperation.RenderPdfPage => "render-pdf-page",
+            NativeMediaOperation.OcrPdfPage => "ocr-pdf-page",
             NativeMediaOperation.RenderPresentation => "render-presentation",
             NativeMediaOperation.RenderPresentationPage => "render-presentation-page",
             NativeMediaOperation.RenderWordPage => "render-word-page",
@@ -652,7 +653,7 @@ internal sealed class WindowsPersistentStdioWorker : IDisposable
     }
 }
 
-internal enum NativeMediaOperation { Extract, Inspect, Soundtrack, InspectImage, ExtractLegacyText, InspectOcr, RenderPdfPage, RenderPresentation, PowerPointServer, RenderPresentationPage, RenderWordPage, RenderExcelPage, RenderRasterPreview, OfficeNavigation, OfficeNavigationServer }
+internal enum NativeMediaOperation { Extract, Inspect, Soundtrack, InspectImage, ExtractLegacyText, InspectOcr, RenderPdfPage, OcrPdfPage, RenderPresentation, PowerPointServer, RenderPresentationPage, RenderWordPage, RenderExcelPage, RenderRasterPreview, OfficeNavigation, OfficeNavigationServer }
 
 internal sealed class MediaTerminationException(string message, Exception inner) : IOException(message, inner);
 

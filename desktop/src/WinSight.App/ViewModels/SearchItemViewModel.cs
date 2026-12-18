@@ -6,6 +6,7 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics.Imaging;
 using Windows.Storage;
 using Windows.Storage.FileProperties;
 using Windows.Storage.Streams;
@@ -46,8 +47,8 @@ public sealed class SearchItemViewModel : ObservableObject
     private static readonly Dictionary<string, LinkedListNode<(string Key, byte[]? Bytes)>> ThumbnailCacheMap = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<(string Key, byte[]? Bytes)> ThumbnailCacheLru = new();
     private static long thumbnailCacheBytes;
-    private const int MaxThumbnailCacheEntries = 256;
-    private const long MaxThumbnailCacheBytes = 24L * 1024 * 1024;
+    private const int MaxThumbnailCacheEntries = 384;
+    private const long MaxThumbnailCacheBytes = 3L * 1024 * 1024;
     private const int MaxCachedThumbnailBytes = ThumbnailDiskCache.DefaultMaxBytes;
 
     internal static void ClearThumbnailCache()
@@ -269,7 +270,7 @@ public sealed class SearchItemViewModel : ObservableObject
 
     private string BuildThumbnailCacheKey() =>
         string.Create(CultureInfo.InvariantCulture,
-            $"{Path}|{Hit.FileSize ?? -1}|{(Hit.ModifiedTime.HasValue ? Hit.ModifiedTime.Value.ToString("F3", CultureInfo.InvariantCulture) : "")}");
+            $"{Path}|{Hit.FileSize ?? -1}|{(Hit.ModifiedTime.HasValue ? Hit.ModifiedTime.Value.ToString("F3", CultureInfo.InvariantCulture) : "")}|thumb96v2");
 
     private static bool TryGetCachedThumbnail(string key, out byte[]? bytes)
     {
@@ -318,28 +319,137 @@ public sealed class SearchItemViewModel : ObservableObject
         }
     }
 
-    private static byte[]? TryReadDirectRasterBytes(string path, out bool oversizedLocalImage)
+    private static async Task<byte[]?> TryDownscaleImageStreamToThumbnailAsync(IRandomAccessStream ras, string extension, long? sourceByteLength, CancellationToken token)
     {
-        oversizedLocalImage = false;
-        const long MaxStreamedRasterBytes = 25L * 1024 * 1024;
-        const long MaxMemoryReadBytes = 4L * 1024 * 1024;
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
-        long len = fs.Length;
-        if (len <= 0 || len > MaxStreamedRasterBytes) return null;
-        if (len > MaxMemoryReadBytes)
+        try
         {
-            oversizedLocalImage = true;
+            var decoder = await BitmapDecoder.CreateAsync(ras).AsTask(token).ConfigureAwait(false);
+            uint width = decoder.PixelWidth;
+            uint height = decoder.PixelHeight;
+            if (width == 0 || height == 0) return null;
+            if (width <= 96 && height <= 96 && sourceByteLength is > 0 and <= 24 * 1024)
+            {
+                ras.Seek(0);
+                var raw = new byte[(int)sourceByteLength.Value];
+                using var netStream = ras.AsStreamForRead();
+                int total = 0;
+                while (total < raw.Length)
+                {
+                    int n = await netStream.ReadAsync(raw.AsMemory(total, raw.Length - total), token).ConfigureAwait(false);
+                    if (n == 0) break;
+                    total += n;
+                }
+                return total > 0 ? (total == raw.Length ? raw : raw[..total]) : null;
+            }
+
+            double scale = 96.0 / Math.Max(width, height);
+            uint scaledW = Math.Max(1U, (uint)Math.Round(width * scale));
+            uint scaledH = Math.Max(1U, (uint)Math.Round(height * scale));
+            bool swapped = decoder.OrientedPixelWidth != decoder.PixelWidth;
+            uint finalW = swapped ? scaledH : scaledW;
+            uint finalH = swapped ? scaledW : scaledH;
+
+            bool keepAlpha = decoder.BitmapAlphaMode != BitmapAlphaMode.Ignore
+                && (extension.Equals(".png", StringComparison.OrdinalIgnoreCase)
+                    || extension.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+                    || extension.Equals(".gif", StringComparison.OrdinalIgnoreCase));
+            BitmapAlphaMode targetAlpha = keepAlpha ? BitmapAlphaMode.Premultiplied : BitmapAlphaMode.Ignore;
+            var transform = new BitmapTransform
+            {
+                ScaledWidth = scaledW,
+                ScaledHeight = scaledH,
+                InterpolationMode = BitmapInterpolationMode.Fant
+            };
+            var pixelData = await decoder.GetPixelDataAsync(
+                BitmapPixelFormat.Bgra8,
+                targetAlpha,
+                transform,
+                ExifOrientationMode.RespectExifOrientation,
+                ColorManagementMode.DoNotColorManage).AsTask(token).ConfigureAwait(false);
+            byte[] pixels = pixelData.DetachPixelData();
+            if (pixels.Length == 0) return null;
+
+            using var outMem = new InMemoryRandomAccessStream();
+            BitmapEncoder encoder;
+            if (keepAlpha)
+            {
+                encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outMem).AsTask(token).ConfigureAwait(false);
+            }
+            else
+            {
+                var props = new BitmapPropertySet
+                {
+                    { "ImageQuality", new BitmapTypedValue(0.82f, Windows.Foundation.PropertyType.Single) }
+                };
+                try
+                {
+                    encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, outMem, props).AsTask(token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    outMem.Size = 0;
+                    encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, outMem).AsTask(token).ConfigureAwait(false);
+                }
+            }
+            encoder.SetPixelData(BitmapPixelFormat.Bgra8, targetAlpha, finalW, finalH, 96, 96, pixels);
+            await encoder.FlushAsync().AsTask(token).ConfigureAwait(false);
+            if (outMem.Size == 0 || outMem.Size > MaxCachedThumbnailBytes) return null;
+
+            outMem.Seek(0);
+            var encoded = new byte[(int)outMem.Size];
+            using var readBack = outMem.AsStreamForRead();
+            int readTotal = 0;
+            while (readTotal < encoded.Length)
+            {
+                int n = await readBack.ReadAsync(encoded.AsMemory(readTotal, encoded.Length - readTotal), token).ConfigureAwait(false);
+                if (n == 0) break;
+                readTotal += n;
+            }
+            return readTotal == encoded.Length ? encoded : null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
             return null;
         }
+    }
+
+    private static async Task<byte[]?> TryDownscaleBytesToThumbnailAsync(byte[] sourceBytes, string extension, CancellationToken token)
+    {
+        if (sourceBytes.Length == 0) return null;
+        using var mem = new InMemoryRandomAccessStream();
+        await mem.WriteAsync(sourceBytes.AsBuffer()).AsTask(token).ConfigureAwait(false);
+        mem.Seek(0);
+        return await TryDownscaleImageStreamToThumbnailAsync(mem, extension, sourceBytes.Length, token).ConfigureAwait(false);
+    }
+
+    private static async Task<(byte[]? Bytes, bool OversizedFallback)> TryCreateDirectRasterThumbnailAsync(string path, string extension, CancellationToken token)
+    {
+        const long MaxStreamedRasterBytes = 25L * 1024 * 1024;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan | FileOptions.Asynchronous);
+        long len = fs.Length;
+        if (len <= 0 || len > MaxStreamedRasterBytes) return (null, false);
+        using IRandomAccessStream ras = fs.AsRandomAccessStream();
+        var scaled = await TryDownscaleImageStreamToThumbnailAsync(ras, extension, len, token).ConfigureAwait(false);
+        if (scaled is not null)
+            return (scaled, false);
+
+        if (len > 256 * 1024)
+            return (null, true);
+
+        fs.Position = 0;
         var buf = new byte[(int)len];
         int total = 0;
         while (total < buf.Length)
         {
-            int n = fs.Read(buf, total, buf.Length - total);
+            int n = await fs.ReadAsync(buf.AsMemory(total, buf.Length - total), token).ConfigureAwait(false);
             if (n == 0) break;
             total += n;
         }
-        return total == buf.Length ? buf : buf[..total];
+        return (total == buf.Length ? buf : buf[..total], false);
     }
 
     private static byte[]? TryReadOoxmlThumbnailBytes(string path)
@@ -422,7 +532,7 @@ public sealed class SearchItemViewModel : ObservableObject
             await FastThumbnailGate.WaitAsync(token);
             try
             {
-                (bytes, isCloudPlaceholder, streamOversizedImage, fromDiskCache) = await Task.Run(() =>
+                (bytes, isCloudPlaceholder, streamOversizedImage, fromDiskCache) = await Task.Run(async () =>
                 {
                     token.ThrowIfCancellationRequested();
                     if (ThumbnailDiskCache.Default.TryGet(cacheKey, out var diskBytes))
@@ -435,7 +545,7 @@ public sealed class SearchItemViewModel : ObservableObject
 
                     if (DirectRasterExtensions.Contains(ext))
                     {
-                        var raster = TryReadDirectRasterBytes(Path, out bool oversized);
+                        var (raster, oversized) = await TryCreateDirectRasterThumbnailAsync(Path, ext, token).ConfigureAwait(false);
                         return (raster, false, oversized, false);
                     }
                     if (OoxmlThumbnailLikelyExtensions.Contains(ext))
@@ -510,6 +620,13 @@ public sealed class SearchItemViewModel : ObservableObject
             }
 
             if (bytes is null || token.IsCancellationRequested) return;
+            if (!fromDiskCache && bytes.Length > 24 * 1024 && !DirectRasterExtensions.Contains(ext))
+            {
+                var shrunk = await TryDownscaleBytesToThumbnailAsync(bytes, ext, token);
+                if (shrunk is not null)
+                    bytes = shrunk;
+            }
+            if (token.IsCancellationRequested) return;
             PutCachedThumbnail(cacheKey, bytes);
             if (!fromDiskCache && bytes.Length <= MaxCachedThumbnailBytes)
                 _ = Task.Run(() => ThumbnailDiskCache.Default.TryPut(cacheKey, bytes));

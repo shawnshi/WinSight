@@ -142,7 +142,9 @@ internal static class EpPlacementPolicy
             >= 64 => 64,
             >= 32 => 32,
             >= 16 => 16,
+            >= 8 => 8,
             >= 4 => 4,
+            >= 2 => 2,
             _ => 1
         };
     }

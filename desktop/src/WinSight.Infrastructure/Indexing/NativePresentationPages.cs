@@ -48,6 +48,10 @@ internal sealed class NativePresentationPages(NativeMediaProcessClient? client)
                 else
                 {
                     if(metadata["sourceUnits"]?.GetValue<int>()!=batch.SlideCount)throw new InvalidDataException("PPTX parsers disagree on slide count.");
+                    var imageJobs=new List<(int SlideNumber,SourceLocation Location,SearchField[] PageFields,IReadOnlyList<OcrTextRegion> Regions,EmbeddingInput Input)>();
+                    var textJobs=new List<(int SegmentIndex,int SlideNumber,EmbeddingInput Input)>();
+                    long totalChars=segments.Sum(s=>(long)(s.Excerpt?.Length??0));
+                    bool canEmbedText=info.Capabilities.Contains("text",StringComparer.OrdinalIgnoreCase);
                     foreach(var slide in batch.Slides)
                     {
                         caller.ThrowIfCancellationRequested();token.ThrowIfCancellationRequested();
@@ -67,18 +71,40 @@ internal sealed class NativePresentationPages(NativeMediaProcessClient? client)
                         var pageFields=fields.Distinct().Take(64).ToArray();if(fields.Distinct().Count()>64)problems.Add($"Slide{slide.Number}: field bound reached.");
                         for(int n=0;n<text.Segments.Count;n++)if(segments[n].Source?.Location==location&&segments[n].Source!.Channel!="notes")
                             segments[n]=segments[n] with {Source=segments[n].Source! with{Fields=pageFields,Regions=regions}};
-                        var image=await Embed(new("image",slide.ArtifactPath,280),batch,embeddings,token);
-                        if(image is null){problems.Add($"Slide{slide.Number}: visual embedding failed.");transient=true;}
-                        else{segments.Add(new("page","image",slide.Number,slide.Number,null,image, Source: new(location,"page-visual",pageFields,regions)));visual++;}
+                        imageJobs.Add((slide.Number,location,pageFields,regions,new("image",slide.ArtifactPath,280)));
                         var(chunks,cut)=ContentExtractor.Chunks(ocrText,token);if(cut)problems.Add($"Slide{slide.Number}: OCR chunks limited.");
                         foreach(var chunk in chunks)
                         {
-                            if(segments.Count>=ContentExtractor.MaxSegments||segments.Sum(s=>(long)(s.Excerpt?.Length??0))+chunk.Excerpt!.Length>ContentExtractor.MaxCharacters){problems.Add("PPTX combined text/segment bound reached.");break;}
-                            var slideSource = new SourceAnchor(location, "ocr", pageFields, regions);
-                            var prompt = FilePolicy.FormatContextualEmbeddingPrompt(title, chunk.Excerpt ?? string.Empty, "page", path, slideSource, maxNonPageChars: null);
-                            var vector=info.Capabilities.Contains("text",StringComparer.OrdinalIgnoreCase)?await Embed(new("text",prompt),batch,embeddings,token):null;
-                            if(vector is null){problems.Add($"Slide{slide.Number}: OCR text embedding failed.");transient=true;}
-                            segments.Add(chunk with{Location=slide.Number,LocationEnd=slide.Number,Vector=vector,Source=new(location,"ocr",pageFields,regions)});
+                            if(segments.Count+imageJobs.Count>=ContentExtractor.MaxSegments||totalChars+chunk.Excerpt!.Length>ContentExtractor.MaxCharacters){problems.Add("PPTX combined text/segment bound reached.");break;}
+                            var slideSource=new SourceAnchor(location,"ocr",pageFields,regions);
+                            var prompt=FilePolicy.FormatContextualEmbeddingPrompt(title,chunk.Excerpt??string.Empty,"page",path,slideSource,maxNonPageChars:null);
+                            int segIndex=segments.Count;
+                            segments.Add(chunk with{Location=slide.Number,LocationEnd=slide.Number,Vector=null,Source=new(location,"ocr",pageFields,regions)});
+                            totalChars+=chunk.Excerpt?.Length??0;
+                            if(canEmbedText)
+                                textJobs.Add((segIndex,slide.Number,new("text",prompt)));
+                            else
+                            {problems.Add($"Slide{slide.Number}: OCR text embedding failed.");transient=true;}
+                        }
+                    }
+                    if(imageJobs.Count>0)
+                    {
+                        var imgVectors=await EmbedBatch(imageJobs.Select(j=>j.Input).ToArray(),batch,embeddings,token);
+                        for(int j=0;j<imageJobs.Count;j++)
+                        {
+                            var item=imageJobs[j];
+                            if(imgVectors[j] is not {} imgVec){problems.Add($"Slide{item.SlideNumber}: visual embedding failed.");transient=true;}
+                            else{segments.Add(new("page","image",item.SlideNumber,item.SlideNumber,null,imgVec,Source:new(item.Location,"page-visual",item.PageFields,item.Regions)));visual++;}
+                        }
+                    }
+                    if(textJobs.Count>0)
+                    {
+                        var txtVectors=await EmbedBatch(textJobs.Select(j=>j.Input).ToArray(),batch,embeddings,token);
+                        for(int j=0;j<textJobs.Count;j++)
+                        {
+                            var item=textJobs[j];
+                            if(txtVectors[j] is not {} txtVec){problems.Add($"Slide{item.SlideNumber}: OCR text embedding failed.");transient=true;}
+                            else{segments[item.SegmentIndex]=segments[item.SegmentIndex] with{Vector=txtVec};}
                         }
                     }
                     if(batch.State=="partial")problems.Add($"PowerPoint rendered coverage limited ({batch.Reason}); extractable text may cover later slides.");
@@ -100,13 +126,19 @@ internal sealed class NativePresentationPages(NativeMediaProcessClient? client)
         metadata["visualCoverage"]=$"PowerPoint whole-slide PNG: {visual} slides; omitted/error coverage remains partial";
         return new(segments,problems.Count==0?"done":"partial",problems.Count==0?null:string.Join(" ",problems.Distinct()),metadata.ToJsonString());
     }
-    private static async Task<float[]?> Embed(EmbeddingInput input,NativePresentationLease batch,IEmbeddingService embeddings,CancellationToken token)
+    private static async Task<float[]?[]> EmbedBatch(IReadOnlyList<EmbeddingInput> inputs,NativePresentationLease batch,IEmbeddingService embeddings,CancellationToken token)
     {
-        IReadOnlyList<EmbeddingResult> result;
-        try{result=await embeddings.EmbedAsync([input],token);}
+        var vectors=new float[]?[inputs.Count];
+        IReadOnlyList<EmbeddingResult> results;
+        try{results=await embeddings.EmbedAsync(inputs,token);}
         catch(Exception e)when(e is not OutOfMemoryException and not StackOverflowException)
         {batch.Retain();if(e is OperationCanceledException)throw;throw new NativePresentationEmbeddingException(e);}
-        token.ThrowIfCancellationRequested();if(result.Count!=1||result[0].Error is not null||result[0].Vector is not {} vector)return null;
-        try{VectorContract.Validate(vector);return vector;}catch(InvalidDataException){return null;}
+        token.ThrowIfCancellationRequested();
+        for(int i=0;i<Math.Min(inputs.Count,results.Count);i++)
+        {
+            if(results[i].Error is not null||results[i].Vector is not {} vec)continue;
+            try{VectorContract.Validate(vec);vectors[i]=vec;}catch(InvalidDataException){}
+        }
+        return vectors;
     }
 }

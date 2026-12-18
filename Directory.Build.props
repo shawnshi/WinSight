@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Single product version and shared compiler policy across desktop, inference, CLI, bridge and tests. -->
-    <VersionPrefix>1.5.15</VersionPrefix>
+    <VersionPrefix>1.5.16</VersionPrefix>
     <VersionSuffix></VersionSuffix>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

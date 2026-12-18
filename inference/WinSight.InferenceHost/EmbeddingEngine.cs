@@ -34,7 +34,20 @@ internal sealed class EmbeddingEngine : IDisposable
         : "model_text_d256.onnx";
     private readonly bool hasRyzenFp16;
     private int bulkGpuActive;
+    private int interactivePending;
     private long lastInteractiveQueryTick = long.MinValue;
+    private static readonly bool LegacyCpuFastLaneEnabled =
+        string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_LEGACY_CPU_FASTLANE"), "1", StringComparison.Ordinal);
+    private long telemetryTextBatches;
+    private long telemetryTextItems;
+    private long telemetryTextWindows;
+    private long telemetryRealTokens;
+    private long telemetryPaddedTokens;
+    private long telemetryTextWallTicks;
+    private long telemetryDmlWindows;
+    private long telemetryNpuS256Windows;
+    private long telemetryNpuB4Windows;
+    private long telemetryCpuWindows;
     private bool disposed;
     internal string Profile { get; }
     internal bool IsModernPlatform => models.IsModernPlatform;
@@ -73,6 +86,56 @@ internal sealed class EmbeddingEngine : IDisposable
     internal object ProviderStatus => providers.Status;
     internal string? PerformanceProfile => providers.PerformanceIdentity(Profile);
     internal string? PerformanceForBatch(long expectedEpoch) => providers.PerformanceIdentity(Profile, expectedEpoch);
+
+    internal sealed record EngineTelemetrySnapshot(
+        long TextBatches,
+        long TextItems,
+        long TextWindows,
+        long RealTokens,
+        long PaddedTokens,
+        double TextWallMs,
+        long DmlWindows,
+        long NpuS256Windows,
+        long NpuB4Windows,
+        long CpuWindows);
+
+    internal EngineTelemetrySnapshot GetTelemetrySnapshot()
+    {
+        double wallMs = Interlocked.Read(ref telemetryTextWallTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        return new EngineTelemetrySnapshot(
+            Interlocked.Read(ref telemetryTextBatches),
+            Interlocked.Read(ref telemetryTextItems),
+            Interlocked.Read(ref telemetryTextWindows),
+            Interlocked.Read(ref telemetryRealTokens),
+            Interlocked.Read(ref telemetryPaddedTokens),
+            Math.Round(wallMs, 2),
+            Interlocked.Read(ref telemetryDmlWindows),
+            Interlocked.Read(ref telemetryNpuS256Windows),
+            Interlocked.Read(ref telemetryNpuB4Windows),
+            Interlocked.Read(ref telemetryCpuWindows));
+    }
+
+    private void RecordTextBatchStart() => Interlocked.Increment(ref telemetryTextBatches);
+
+    private void RecordTextItemDone(long elapsedTicks)
+    {
+        Interlocked.Increment(ref telemetryTextItems);
+        Interlocked.Add(ref telemetryTextWallTicks, elapsedTicks);
+    }
+
+    private void RecordTextWindowsStats(int count, int realTokens, int paddedTokens, string epTag)
+    {
+        Interlocked.Add(ref telemetryTextWindows, count);
+        Interlocked.Add(ref telemetryRealTokens, realTokens);
+        Interlocked.Add(ref telemetryPaddedTokens, paddedTokens);
+        switch (epTag)
+        {
+            case "dml": Interlocked.Add(ref telemetryDmlWindows, count); break;
+            case "npu_s256": Interlocked.Add(ref telemetryNpuS256Windows, count); break;
+            case "npu_b4": Interlocked.Add(ref telemetryNpuB4Windows, count); break;
+            default: Interlocked.Add(ref telemetryCpuWindows, count); break;
+        }
+    }
 
     internal static string FormatRequestedProvider(string preference) => preference switch
     {
@@ -124,7 +187,7 @@ internal sealed class EmbeddingEngine : IDisposable
     internal void BeginBulkWork(int itemCount = 1)
     {
         Interlocked.Increment(ref bulkGpuActive);
-        if (itemCount >= 8 && models.IsRyzenAI && providers.IsRyzenFp16DynamicTextActive)
+        if (LegacyCpuFastLaneEnabled && itemCount >= 8 && models.IsRyzenAI && providers.IsRyzenFp16DynamicTextActive)
         {
             string cpuGraph = SelectCpuFastLaneGraph();
             bool isLightweightQ4 = cpuGraph is "model_text_d256_q4.onnx" or "model_q4.onnx";
@@ -151,7 +214,11 @@ internal sealed class EmbeddingEngine : IDisposable
         if (HasMediaPlaceholderToken(ids))
             throw new ArgumentException("Media placeholder tokens are not valid text-only input");
 
-        return EmbedTokenizedText(ids);
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        RecordTextBatchStart();
+        var result = EmbedTokenizedText(ids);
+        RecordTextItemDone(System.Diagnostics.Stopwatch.GetTimestamp() - start);
+        return result;
     }
 
     internal float[] EmbedTextInteractiveFastLane(string input)
@@ -166,6 +233,23 @@ internal sealed class EmbeddingEngine : IDisposable
             throw new ArgumentException($"Token count must be 1..{MaxTokens}; truncation is not implicit");
         if (HasMediaPlaceholderToken(ids))
             throw new ArgumentException("Media placeholder tokens are not valid text-only input");
+
+        if (!LegacyCpuFastLaneEnabled)
+        {
+            Interlocked.Increment(ref interactivePending);
+            try
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                RecordTextBatchStart();
+                var res = EmbedTokenizedText(ids);
+                RecordTextItemDone(System.Diagnostics.Stopwatch.GetTimestamp() - start);
+                return res;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref interactivePending);
+            }
+        }
 
         if (Volatile.Read(ref bulkGpuActive) == 0 || !models.IsRyzenAI)
             return EmbedTokenizedText(ids);
@@ -295,6 +379,8 @@ internal sealed class EmbeddingEngine : IDisposable
     internal void EmbedTextBatch(string?[] rawInputs, string?[] errors, Span<byte> outputBytes, bool preferNpuQuiet = false)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
+        long batchStartTick = System.Diagnostics.Stopwatch.GetTimestamp();
+        RecordTextBatchStart();
         int count = rawInputs.Length;
         var tokenized = new long[count][];
         var pendingTexts = new List<string>(count);
@@ -456,6 +542,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 var gpuChunk = new List<int>(64);
                 while (queue.TryDequeueForGpu(out int seqBucket, gpuChunk))
                 {
+                    YieldIfInteractiveWaiting();
                     RunDynamicWindowChunk(allJobs, gpuChunk, seqBucket, jobResults, failedJobs, failedGate);
                 }
 
@@ -498,7 +585,9 @@ internal sealed class EmbeddingEngine : IDisposable
                     if (errors[i] is not null || wsAccums[i] is null) continue;
                     var vec = NormalizeInPlace(wsAccums[i]);
                     WriteVectorLittleEndian(outputBytes.Slice(i * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
+                    Interlocked.Increment(ref telemetryTextItems);
                 }
+                Interlocked.Add(ref telemetryTextWallTicks, System.Diagnostics.Stopwatch.GetTimestamp() - batchStartTick);
                 return;
             }
 
@@ -586,7 +675,9 @@ internal sealed class EmbeddingEngine : IDisposable
                     if (errors[i] is not null || pureAccums[i] is null) continue;
                     var vec = NormalizeInPlace(pureAccums[i]);
                     WriteVectorLittleEndian(outputBytes.Slice(i * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
+                    Interlocked.Increment(ref telemetryTextItems);
                 }
+                Interlocked.Add(ref telemetryTextWallTicks, System.Diagnostics.Stopwatch.GetTimestamp() - batchStartTick);
                 return;
             }
         }
@@ -604,10 +695,12 @@ internal sealed class EmbeddingEngine : IDisposable
         if (jobs.Count > 0)
         {
             var fallbackItems = new HashSet<int>();
-            // Group by sequence-length bucket so short windows avoid 256-token attention padding.
+            // Group by sequence-length bucket and sort ascending by ValidCount inside each bucket to minimize padding waste.
             foreach (var bucketGroup in jobs.GroupBy(j => BucketSeqLen(j.Window.ValidCount)))
             {
-                RunDynamicWindowBatch(bucketGroup, accums, bucketGroup.Key, fallbackItems);
+                var sorted = bucketGroup.ToArray();
+                Array.Sort(sorted, static (a, b) => a.Window.ValidCount.CompareTo(b.Window.ValidCount));
+                RunDynamicWindowBatch(sorted, accums, bucketGroup.Key, fallbackItems);
             }
             foreach (int itemIdx in fallbackItems)
             {
@@ -629,7 +722,9 @@ internal sealed class EmbeddingEngine : IDisposable
             if (errors[i] is not null || accums[i] is null) continue;
             var vec = NormalizeInPlace(accums[i]);
             WriteVectorLittleEndian(outputBytes.Slice(i * Dimension * sizeof(float), Dimension * sizeof(float)), vec);
+            Interlocked.Increment(ref telemetryTextItems);
         }
+        Interlocked.Add(ref telemetryTextWallTicks, System.Diagnostics.Stopwatch.GetTimestamp() - batchStartTick);
     }
 
     private void RunNpuBatched128(
@@ -670,6 +765,9 @@ internal sealed class EmbeddingEngine : IDisposable
                 NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask.AsMemory(0, elemCount), new[] { fixedBatch, fixedSeq }))
             };
             var res = providers.Run("model_text_b4_s128_npu_a16w8.onnx", inputs, "sentence_embedding", expectedRows: fixedBatch, allowCpuFallback: false);
+            int realB4 = 0;
+            for (int r = 0; r < validRows; r++) realB4 += Math.Min(fixedSeq, allJobs[jobIndices[r]].Window.ValidCount);
+            RecordTextWindowsStats(validRows, realB4, elemCount, "npu_b4");
             for (int r = 0; r < validRows; r++)
             {
                 var row = new float[Dimension];
@@ -702,6 +800,7 @@ internal sealed class EmbeddingEngine : IDisposable
                 NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(bMask.AsMemory(0, fixedSeq), new[] { 1, fixedSeq }))
             };
             var res = providers.Run("model_text_s256_npu_a16w8.onnx", inputs, "sentence_embedding", expectedRows: 1, allowCpuFallback: false);
+            RecordTextWindowsStats(1, Math.Min(fixedSeq, w.ValidCount), fixedSeq, "npu_s256");
             return NormalizeInPlace(res.Values);
         }
         finally
@@ -788,21 +887,30 @@ internal sealed class EmbeddingEngine : IDisposable
             try
             {
                 var dynamicGraph = models.IsRyzenAI ? RyzenDynamicTextGraph : "model_text_d256.onnx";
-                GraphResult res;
+                PooledGraphResult res;
+                bool usedCpuFallback = false;
                 try
                 {
-                    res = providers.Run(dynamicGraph, inputs, "sentence_embedding", expectedRows: paddedB, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
+                    res = providers.RunPooled(dynamicGraph, inputs, "sentence_embedding", expectedRows: paddedB, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
                 }
                 catch (Exception ex) when (dynamicGraph == "model_text_d256_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
                 {
                     Console.Error.WriteLine($"FP16 dynamic text batch fallback to FP32: {ex.GetType().Name}: {ex.Message}");
-                    res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                    res = providers.RunPooled("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                    usedCpuFallback = true;
                 }
-                for (int r = 0; r < b; r++)
+                using (res)
                 {
-                    var row = new float[Dimension];
-                    Array.Copy(res.Values, r * Dimension, row, 0, Dimension);
-                    jobResults[jobIndices[r]] = NormalizeInPlace(row);
+                    int realWs = 0;
+                    for (int r = 0; r < b; r++) realWs += Math.Min(seqLen, allJobs[jobIndices[r]].Window.ValidCount);
+                    string wsEpTag = (!usedCpuFallback && providers.HasDirectMlGraph(dynamicGraph)) ? "dml" : "cpu";
+                    RecordTextWindowsStats(b, realWs, elemCount, wsEpTag);
+                    for (int r = 0; r < b; r++)
+                    {
+                        var row = new float[Dimension];
+                        res.Values.Slice(r * Dimension, Dimension).CopyTo(row);
+                        jobResults[jobIndices[r]] = NormalizeInPlace(row);
+                    }
                 }
             }
             catch (Exception ex) when (ex is OnnxRuntimeException or InvalidDataException or IOException)
@@ -830,6 +938,13 @@ internal sealed class EmbeddingEngine : IDisposable
             System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(dest.Slice(col * sizeof(float), sizeof(float)), vector[col]);
     }
 
+    private void YieldIfInteractiveWaiting()
+    {
+        if (Volatile.Read(ref interactivePending) <= 0) return;
+        for (int spin = 0; spin < 25 && Volatile.Read(ref interactivePending) > 0; spin++)
+            Thread.Sleep(2);
+    }
+
     private void RunDynamicWindowBatch(
         IEnumerable<(int ItemIndex, TextWindowing.WindowSlice Window)> windowJobs,
         float[][] accums,
@@ -842,7 +957,13 @@ internal sealed class EmbeddingEngine : IDisposable
         int cursor = 0;
         while (cursor < items.Count)
         {
-            int take = EpPlacementPolicy.SnapDynamicBatchSize(items.Count - cursor, maxBatchSize);
+            YieldIfInteractiveWaiting();
+            long lastIq = Volatile.Read(ref lastInteractiveQueryTick);
+            bool recentInteractive = lastIq != long.MinValue && (Environment.TickCount64 - lastIq) <= 10_000;
+            int adaptiveCap = recentInteractive
+                ? (forcedSeqLen is <= 64 ? 16 : forcedSeqLen is <= 128 ? 8 : 4)
+                : maxBatchSize;
+            int take = EpPlacementPolicy.SnapDynamicBatchSize(items.Count - cursor, adaptiveCap);
             var batch = new (int ItemIndex, TextWindowing.WindowSlice Window)[take];
             for (int i = 0; i < take; i++)
                 batch[i] = items[cursor + i];
@@ -850,7 +971,13 @@ internal sealed class EmbeddingEngine : IDisposable
             if (fallbackItems is not null && batch.All(x => fallbackItems.Contains(x.ItemIndex))) continue;
             int b = batch.Length;
             int paddedB = b;
-            int seqLen = forcedSeqLen ?? BucketSeqLen(batch.Max(x => x.Window.ValidCount));
+            int batchMaxValid = 0;
+            for (int i = 0; i < b; i++)
+            {
+                if (batch[i].Window.ValidCount > batchMaxValid)
+                    batchMaxValid = batch[i].Window.ValidCount;
+            }
+            int seqLen = BucketSeqLen(batchMaxValid);
             int elemCount = paddedB * seqLen;
             var bIds = ArrayPool<long>.Shared.Rent(elemCount);
             var bMask = ArrayPool<long>.Shared.Rent(elemCount);
@@ -878,27 +1005,36 @@ internal sealed class EmbeddingEngine : IDisposable
                 try
                 {
                     var dynamicGraph = models.IsRyzenAI ? RyzenDynamicTextGraph : "model_text_d256.onnx";
-                    GraphResult res;
+                    PooledGraphResult res;
+                    bool usedCpuFallback = false;
                     try
                     {
-                        res = providers.Run(dynamicGraph, inputs, "sentence_embedding", expectedRows: paddedB, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
+                        res = providers.RunPooled(dynamicGraph, inputs, "sentence_embedding", expectedRows: paddedB, allowCpuFallback: dynamicGraph != "model_text_d256_fp16.onnx");
                     }
                     catch (Exception ex) when (dynamicGraph == "model_text_d256_fp16.onnx" && ex is OnnxRuntimeException or InvalidDataException)
                     {
                         Console.Error.WriteLine($"FP16 dynamic text batch fallback to FP32: {ex.GetType().Name}: {ex.Message}");
-                        res = providers.Run("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                        res = providers.RunPooled("model_text_d256.onnx", inputs, "sentence_embedding", expectedRows: paddedB);
+                        usedCpuFallback = true;
                     }
-                    for (int r = 0; r < b; r++)
+                    using (res)
                     {
-                        if (fallbackItems is not null && fallbackItems.Contains(batch[r].ItemIndex)) continue;
-                        var rowSpan = res.Values.AsSpan(r * Dimension, Dimension);
-                        double sum = 0;
-                        for (int c = 0; c < Dimension; c++) sum += (double)rowSpan[c] * rowSpan[c];
-                        float inv = (float)(1.0 / Math.Max(1e-12, Math.Sqrt(sum)));
-                        float weight = batch[r].Window.Weight;
-                        var accum = accums[batch[r].ItemIndex];
-                        for (int c = 0; c < Dimension; c++)
-                            accum[c] += rowSpan[c] * inv * weight;
+                        int realDyn = 0;
+                        for (int r = 0; r < b; r++) realDyn += Math.Min(seqLen, batch[r].Window.ValidCount);
+                        string dynEpTag = (!usedCpuFallback && providers.HasDirectMlGraph(dynamicGraph)) ? "dml" : "cpu";
+                        RecordTextWindowsStats(b, realDyn, elemCount, dynEpTag);
+                        for (int r = 0; r < b; r++)
+                        {
+                            if (fallbackItems is not null && fallbackItems.Contains(batch[r].ItemIndex)) continue;
+                            var rowSpan = res.Values.Slice(r * Dimension, Dimension);
+                            double sum = 0;
+                            for (int c = 0; c < Dimension; c++) sum += (double)rowSpan[c] * rowSpan[c];
+                            float inv = (float)(1.0 / Math.Max(1e-12, Math.Sqrt(sum)));
+                            float weight = batch[r].Window.Weight;
+                            var accum = accums[batch[r].ItemIndex];
+                            for (int c = 0; c < Dimension; c++)
+                                accum[c] += rowSpan[c] * inv * weight;
+                        }
                     }
                 }
                 catch (Exception ex) when (fallbackItems is not null && ex is OnnxRuntimeException or InvalidDataException or IOException)
@@ -1098,6 +1234,8 @@ internal sealed class EmbeddingEngine : IDisposable
         for (int offset = 0; offset < frameCount; offset += 999)
         {
             int take = Math.Min(999, frameCount - offset);
+            // Skip tiny trailing remainders (<=32 frames, <0.32s such as the 3-frame tail of 30s/3000-frame clips) after at least one full window to avoid +33% NPU waste.
+            if (offset > 0 && take <= 32 && totalValidFrames > 0) break;
             int validSliceFrames = 0;
             for (int f = 0; f < take; f++)
             {

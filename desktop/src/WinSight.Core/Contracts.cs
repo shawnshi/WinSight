@@ -258,7 +258,20 @@ public interface IIndexRepository : IAsyncDisposable
         ReadPendingEmbeddingSegmentsAsync(limit, cancellationToken);
     Task<int> SaveBackfilledVectorsAsync(IReadOnlyList<SegmentVectorUpdate> updates, CancellationToken cancellationToken = default) =>
         Task.FromResult(0);
+    Task<IReadOnlyDictionary<string, byte[]>> ReadEmbeddingCacheAsync(
+        string profileId, IReadOnlyList<byte[]> promptHashes, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyDictionary<string, byte[]>>(new Dictionary<string, byte[]>(StringComparer.Ordinal));
+    Task UpsertEmbeddingCacheAsync(
+        string profileId, IReadOnlyList<(byte[] PromptHash, byte[] VecBlob)> entries, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+    Task<IReadOnlyDictionary<int, CachedOcrPage>> ReadOcrCacheAsync(
+        byte[] fileSha256, string modelProfile, IReadOnlyList<int> pageIndices, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyDictionary<int, CachedOcrPage>>(new Dictionary<int, CachedOcrPage>());
+    Task UpsertOcrCacheAsync(
+        byte[] fileSha256, string modelProfile, IReadOnlyList<CachedOcrPage> entries, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
 }
+public sealed record CachedOcrPage(int PageIndex, string Text, IReadOnlyList<OcrTextRegion> Regions, bool Truncated);
 public sealed record PendingEmbeddingSegment(long Id, long FileId, string Path, string Title, string Excerpt, string Kind);
 public sealed record SegmentVectorUpdate(long Id, long FileId, float[] Vector);
 public interface IEmbeddingService : IAsyncDisposable
@@ -384,6 +397,8 @@ public interface IHostRerankClient
     Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default);
     Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, CancellationToken cancellationToken = default) =>
         RerankAsync(query, candidates, cancellationToken).ContinueWith<double[]?>(static t => t.GetAwaiter().GetResult(), TaskContinuationOptions.ExecuteSynchronously);
+    Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, int timeoutMs, CancellationToken cancellationToken = default) =>
+        RerankAsync(query, candidates, allowColdLoad, cancellationToken);
 }
 
 public interface ISearchReranker
@@ -473,6 +488,8 @@ public interface IMaintenanceBackend
 /// </summary>
 public interface IDesktopBackend : ISettingsBackend, ISearchBackend, IIndexingBackend, IModelBackend, IMcpBackend, IMaintenanceBackend, IAsyncDisposable
 {
+    void WarmupForInteractiveIntent() { }
+    void PrewarmPreviewWorker() { }
 }
 
 public static class VectorContract

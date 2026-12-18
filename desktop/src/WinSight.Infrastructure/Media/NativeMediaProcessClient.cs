@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using WinSight.Infrastructure.Extraction;
@@ -13,16 +14,37 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
     private readonly bool forceUnconfirmedTerminationForTesting;
     private readonly bool useWarmImageWorker;
     private readonly SemaphoreSlim worker = new(1, 1);
+    private readonly SemaphoreSlim warmGate = new(ResolveWarmConcurrency(), ResolveWarmConcurrency());
+    private sealed class WarmWaiterEntry
+    {
+        internal readonly TaskCompletionSource<string> Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private MediaTaskFiles? deferredCleanup;
+        internal void DeferCleanup(MediaTaskFiles files) => Interlocked.Exchange(ref deferredCleanup, files);
+        internal MediaTaskFiles? TakeDeferredCleanup() => Interlocked.Exchange(ref deferredCleanup, null);
+    }
+
+    private readonly SemaphoreSlim warmSessionGate = new(1, 1);
+    private readonly SemaphoreSlim warmWriteGate = new(1, 1);
+    private readonly ConcurrentDictionary<long, WarmWaiterEntry> warmWaiters = new();
     private readonly CancellationTokenSource shutdown = new();
     private readonly object gate = new();
     private readonly HashSet<TaskCompletionSource> operations = [];
     private readonly List<Exception> settlementErrors = [];
     private WindowsPersistentStdioWorker? warmImageWorker;
     private SafeFile? warmHostPin;
+    private Task? warmReaderTask;
+    private long warmGeneration;
     private int warmImageRequests;
     private long warmImageNextId;
     private bool disposed;
     private Task? disposal;
+
+    public static int ResolveWarmConcurrency()
+    {
+        if (int.TryParse(Environment.GetEnvironmentVariable("WINSIGHT_OCR_WORKERS"), out int explicitWorkers) && explicitWorkers >= 1)
+            return Math.Clamp(explicitWorkers, 1, 4);
+        return Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+    }
 
     internal bool HasUnsettledResources
     {
@@ -62,10 +84,13 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }, (_, output, _) => NativeMediaProtocol.ParseInspect(output, sourcePath, kind), cancellationToken);
 
     public Task<NativeImageInspection> InspectImageAsync(string sourcePath, CancellationToken cancellationToken = default) =>
+        InspectImageAsync(sourcePath, skipOcr: false, cancellationToken);
+
+    public Task<NativeImageInspection> InspectImageAsync(string sourcePath, bool skipOcr, CancellationToken cancellationToken = default) =>
         ExecuteAsync(NativeMediaOperation.InspectImage, () => ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath), () =>
         {
             sourcePath = MediaTaskFiles.LocalPath(sourcePath);
-            return MediaTaskFiles.CreateInspect(hostPath, workspacePath, sourcePath, "image");
+            return MediaTaskFiles.CreateInspect(hostPath, workspacePath, sourcePath, "image", skipOcr);
         }, (_, output, _) => NativeImageInspection.Parse(output, sourcePath), cancellationToken);
 
     /// <summary>
@@ -94,6 +119,51 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
                 request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
                 return MediaTaskFiles.CreatePdfPage(hostPath, workspacePath, request);
             }, (files, payload, token) => NativePdfPageLease.Parse(payload, request, files, token), cancellationToken);
+
+    public async Task<NativePdfOcrPageResult> OcrPdfPageAsync(NativePdfPageRequest request, string savePngMode = "always", CancellationToken cancellationToken = default)
+    {
+        if (useWarmImageWorker)
+        {
+            return await ExecuteAsync(NativeMediaOperation.OcrPdfPage, () => { ArgumentNullException.ThrowIfNull(request); request.Validate(); },
+                () =>
+                {
+                    request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
+                    return MediaTaskFiles.CreateOcrPdfPage(hostPath, workspacePath, request, savePngMode);
+                }, (files, payload, token) => NativePdfOcrPageResult.Parse(payload, request, files, token), cancellationToken).ConfigureAwait(false);
+        }
+
+        var lease = await RenderPdfPageAsync(request, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var inspection = await InspectImageAsync(lease.ArtifactPath, cancellationToken).ConfigureAwait(false);
+            bool truncated = inspection.State != "done";
+            bool keepPng = savePngMode == "always" || (savePngMode == "short_text" && inspection.OcrText.Trim().Length < 80);
+            int pageNum = lease.PageNumber;
+            int pageCount = lease.PageCount;
+            int pw = lease.PixelWidth;
+            int ph = lease.PixelHeight;
+            if (!keepPng)
+            {
+                await lease.DisposeAsync().ConfigureAwait(false);
+                lease = null!;
+            }
+            return new NativePdfOcrPageResult(
+                keepPng ? lease : null,
+                pageNum,
+                pageCount,
+                pw,
+                ph,
+                inspection.OcrText,
+                truncated,
+                inspection.OcrRegions,
+                inspection.OcrRegionsTruncated);
+        }
+        catch
+        {
+            if (lease is not null) await lease.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
 
     public Task<NativePresentationLease> RenderPresentationAsync(NativePresentationRequest request, CancellationToken cancellationToken = default) =>
         ExecuteAsync(NativeMediaOperation.RenderPresentation, () => { ArgumentNullException.ThrowIfNull(request); request.Validate(); },
@@ -178,10 +248,12 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken, deadline.Token, shutdown.Token);
         MediaTaskFiles? files = null;
         WindowsNativeMediaProcess? process = null;
+        bool useWarmStdio = useWarmImageWorker && operation is NativeMediaOperation.InspectImage or NativeMediaOperation.RenderPdfPage or NativeMediaOperation.OcrPdfPage;
+        var activeGate = useWarmStdio ? warmGate : worker;
         var acquired = false;
         try
         {
-            await worker.WaitAsync(linked.Token).ConfigureAwait(false);
+            await activeGate.WaitAsync(linked.Token).ConfigureAwait(false);
             acquired = true;
             linked.Token.ThrowIfCancellationRequested();
             lock (gate)
@@ -189,11 +261,15 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
             files = prepare();
             linked.Token.ThrowIfCancellationRequested();
             string rawOutput;
-            bool useWarmStdio = useWarmImageWorker && operation is NativeMediaOperation.InspectImage or NativeMediaOperation.RenderPdfPage;
             if (useWarmStdio)
             {
-                string opName = operation == NativeMediaOperation.RenderPdfPage ? "render-pdf-page" : "inspect-image";
-                rawOutput = await ExecuteWarmImageAsync(opName, files, linked.Token).ConfigureAwait(false);
+                string opName = operation switch
+                {
+                    NativeMediaOperation.RenderPdfPage => "render-pdf-page",
+                    NativeMediaOperation.OcrPdfPage => "ocr-pdf-page",
+                    _ => "inspect-image"
+                };
+                rawOutput = await ExecuteWarmImageAsync(opName, files, linked.Token, deadline.Token, () => files = null).ConfigureAwait(false);
             }
             else
             {
@@ -235,24 +311,15 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
             }
 
             linked.Token.ThrowIfCancellationRequested();
-            T value;
-            try
-            {
-                value = consume(files, rawOutput, linked.Token);
-            }
-            catch
-            {
-                if (useWarmStdio)
-                    await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
-                throw;
-            }
+            T value = consume(files, rawOutput, linked.Token);
             linked.Token.ThrowIfCancellationRequested();
-            bool shouldRetireWarm = warmImageRequests >= MaxWarmImageRequests;
+            bool shouldRetireWarm = useWarmStdio && Volatile.Read(ref warmImageRequests) >= MaxWarmImageRequests && warmWaiters.IsEmpty;
             MediaTaskFiles? cleanupFiles = null;
             lock (gate)
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
-                if (operation == NativeMediaOperation.InspectImage)
+                if (operation == NativeMediaOperation.InspectImage
+                    || (operation == NativeMediaOperation.OcrPdfPage && value is NativePdfOcrPageResult { PageLease: null }))
                     cleanupFiles = files;
                 files = null;
             }
@@ -295,7 +362,7 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }
         finally
         {
-            if (acquired) worker.Release();
+            if (acquired) activeGate.Release();
             lock (gate)
             {
                 operations.Remove(completion);
@@ -318,6 +385,9 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
                 await RetireWarmImageWorkerGracefullyAsync().ConfigureAwait(false);
                 shutdown.Dispose();
                 worker.Dispose();
+                warmGate.Dispose();
+                warmSessionGate.Dispose();
+                warmWriteGate.Dispose();
                 lock (gate)
                     if (settlementErrors.Count != 0)
                         throw new IOException("Media client shutdown has retained unsettled resources.", new AggregateException(settlementErrors));
@@ -326,22 +396,72 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }
     }
 
-    private async Task<string> ExecuteWarmImageAsync(string opName, MediaTaskFiles files, CancellationToken token)
+    private async Task<string> ExecuteWarmImageAsync(string opName, MediaTaskFiles files, CancellationToken token, CancellationToken deadlineToken, Action releaseFileOwnership)
     {
-        await EnsureWarmImageStartedAsync(token).ConfigureAwait(false);
-        var reqId = ++warmImageNextId;
+        WindowsPersistentStdioWorker sessionWorker;
+        long generation;
+        long reqId;
+        var entry = new WarmWaiterEntry();
+        await warmSessionGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await EnsureWarmImageStartedLockedAsync(token).ConfigureAwait(false);
+            sessionWorker = warmImageWorker!;
+            generation = Volatile.Read(ref warmGeneration);
+            reqId = Interlocked.Increment(ref warmImageNextId);
+            warmWaiters[reqId] = entry;
+        }
+        finally
+        {
+            warmSessionGate.Release();
+        }
+
         var reqBytes = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = opName, requestPath = files.RequestPath });
-        int envelopeLimit = Math.Max(maxOutputBytes * 2 + 4096, 160 * 1024);
+
+        bool writeEntered = false;
+        try
+        {
+            await warmWriteGate.WaitAsync(token).ConfigureAwait(false);
+            writeEntered = true;
+            try
+            {
+                if (!ReferenceEquals(warmImageWorker, sessionWorker))
+                    throw new IOException("Warm image worker restarted before request write.");
+                await sessionWorker.WriteLineAsync(reqBytes, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                warmWriteGate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            warmWaiters.TryRemove(reqId, out _);
+            if (writeEntered && (ex is not OperationCanceledException || deadlineToken.IsCancellationRequested || warmWaiters.IsEmpty))
+                await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
+            throw;
+        }
 
         string replyLine;
         try
         {
-            await warmImageWorker!.WriteLineAsync(reqBytes, token).ConfigureAwait(false);
-            replyLine = await warmImageWorker.ReadLineAsync(envelopeLimit, token).ConfigureAwait(false);
+            using var cancelReg = token.Register(() => entry.Tcs.TrySetCanceled(token));
+            replyLine = await entry.Tcs.Task.ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+            bool resetWorker = ex is InvalidDataException || deadlineToken.IsCancellationRequested || ex is not OperationCanceledException || warmWaiters.Count <= 1;
+            if (resetWorker)
+            {
+                warmWaiters.TryRemove(reqId, out _);
+                await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
+            }
+            else
+            {
+                // Shared worker remains alive processing this canceled request: defer TaskDirectory cleanup until reply/teardown.
+                entry.DeferCleanup(files);
+                releaseFileOwnership();
+            }
             throw;
         }
 
@@ -352,7 +472,7 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }
         catch (JsonException ex)
         {
-            await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+            await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
             throw new InvalidDataException("Warm image worker returned invalid JSON envelope.", ex);
         }
 
@@ -367,7 +487,7 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
                 || !root.TryGetProperty("ok", out var okProp)
                 || okProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
-                await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+                await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
                 throw new InvalidDataException("Malformed warm image worker response envelope.");
             }
 
@@ -381,27 +501,88 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
 
             if (!root.TryGetProperty("payload", out var payloadProp) || payloadProp.ValueKind != JsonValueKind.String)
             {
-                await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+                await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
                 throw new InvalidDataException("Warm image worker reply missing string payload.");
             }
 
             var payload = payloadProp.GetString()!;
             if (Encoding.UTF8.GetByteCount(payload) > maxOutputBytes)
             {
-                await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+                await ResetWarmImageWorkerOnFaultAsync(generation).ConfigureAwait(false);
                 throw new InvalidDataException("Media output exceeds MaxOutputBytes.");
             }
 
-            warmImageRequests++;
+            Interlocked.Increment(ref warmImageRequests);
             return payload;
         }
     }
 
-    private async Task EnsureWarmImageStartedAsync(CancellationToken token)
+    private async Task ReadWarmRepliesLoopAsync(WindowsPersistentStdioWorker targetWorker, int envelopeLimit)
     {
-        if (warmImageWorker is { IsAlive: true }) return;
+        Exception? failure = null;
+        try
+        {
+            while (true)
+            {
+                var line = await targetWorker.ReadLineAsync(envelopeLimit, CancellationToken.None).ConfigureAwait(false);
+                long replyId;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 6 });
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object
+                        || !root.TryGetProperty("id", out var idProp)
+                        || idProp.ValueKind != JsonValueKind.Number
+                        || !idProp.TryGetInt64(out replyId))
+                    {
+                        failure = new InvalidDataException("Malformed warm image worker response envelope.");
+                        break;
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    failure = new InvalidDataException("Warm image worker returned invalid JSON envelope.", ex);
+                    break;
+                }
+
+                if (warmWaiters.TryRemove(replyId, out var waiter))
+                {
+                    var deferred = waiter.TakeDeferredCleanup();
+                    if (deferred is not null)
+                    {
+                        try { deferred.Cleanup(); } catch { }
+                    }
+                    else
+                    {
+                        waiter.Tcs.TrySetResult(line);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+
+        failure ??= new IOException("Warm image worker stdout closed unexpectedly.");
+        foreach (var kv in warmWaiters.ToArray())
+        {
+            if (kv.Value.TakeDeferredCleanup() is { } deferred)
+            {
+                warmWaiters.TryRemove(kv.Key, out _);
+                try { deferred.Cleanup(); } catch { }
+                continue;
+            }
+            if (warmWaiters.TryRemove(kv.Key, out var pending))
+                pending.Tcs.TrySetException(failure);
+        }
+    }
+
+    private async Task EnsureWarmImageStartedLockedAsync(CancellationToken token)
+    {
+        if (warmImageWorker is { IsAlive: true } && warmReaderTask is { IsCompleted: false }) return;
         if (warmImageWorker is not null)
-            await ResetWarmImageWorkerOnFaultAsync().ConfigureAwait(false);
+            await ResetWarmImageWorkerLockedAsync().ConfigureAwait(false);
 
         var pin = SafeFile.Open(hostPath);
         WindowsPersistentStdioWorker? candidate = null;
@@ -422,9 +603,12 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
             {
                 throw new InvalidDataException("Warm image worker failed startup handshake.");
             }
+            int envelopeLimit = Math.Max(maxOutputBytes * 2 + 4096, 160 * 1024);
             warmImageWorker = candidate;
             warmHostPin = pin;
-            warmImageRequests = 0;
+            Volatile.Write(ref warmImageRequests, 0);
+            Interlocked.Increment(ref warmGeneration);
+            warmReaderTask = Task.Run(() => ReadWarmRepliesLoopAsync(candidate, envelopeLimit));
         }
         catch
         {
@@ -448,13 +632,29 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }
     }
 
-    private async Task ResetWarmImageWorkerOnFaultAsync()
+    private async Task ResetWarmImageWorkerOnFaultAsync(long expectedGeneration)
+    {
+        await warmSessionGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref warmGeneration) != expectedGeneration) return;
+            await ResetWarmImageWorkerLockedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            warmSessionGate.Release();
+        }
+    }
+
+    private async Task ResetWarmImageWorkerLockedAsync()
     {
         var current = warmImageWorker;
         var pin = warmHostPin;
+        var reader = warmReaderTask;
         warmImageWorker = null;
         warmHostPin = null;
-        warmImageRequests = 0;
+        warmReaderTask = null;
+        Volatile.Write(ref warmImageRequests, 0);
         if (current is null)
         {
             pin?.Dispose();
@@ -463,8 +663,13 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         try
         {
             await current.TerminateAndConfirmAsync(terminationTimeout).ConfigureAwait(false);
+            if (reader is not null)
+            {
+                try { await reader.ConfigureAwait(false); } catch { }
+            }
             current.Dispose();
             pin?.Dispose();
+            DrainDeferredWaiterCleanups();
         }
         catch (Exception termEx)
         {
@@ -473,38 +678,70 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         }
     }
 
+    private void DrainDeferredWaiterCleanups()
+    {
+        foreach (var kv in warmWaiters.ToArray())
+        {
+            if (warmWaiters.TryRemove(kv.Key, out var entry) && entry.TakeDeferredCleanup() is { } deferred)
+            {
+                try { deferred.Cleanup(); } catch { }
+            }
+        }
+    }
+
     private async Task RetireWarmImageWorkerGracefullyAsync()
     {
-        var current = warmImageWorker;
-        var pin = warmHostPin;
-        warmImageWorker = null;
-        warmHostPin = null;
-        warmImageRequests = 0;
-        if (current is null)
-        {
-            pin?.Dispose();
-            return;
-        }
+        await warmSessionGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (!warmWaiters.IsEmpty && !disposed) return;
+            var current = warmImageWorker;
+            var pin = warmHostPin;
+            var reader = warmReaderTask;
+            warmImageWorker = null;
+            warmHostPin = null;
+            warmReaderTask = null;
+            Volatile.Write(ref warmImageRequests, 0);
+            if (current is null)
+            {
+                pin?.Dispose();
+                return;
+            }
             try
             {
-                if (current.IsAlive)
+                await warmWriteGate.WaitAsync().ConfigureAwait(false);
+                try
                 {
-                    var quitBytes = JsonSerializer.SerializeToUtf8Bytes(new { id = ++warmImageNextId, op = "quit" });
-                    using var writeCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-                    await current.WriteLineAsync(quitBytes, writeCancel.Token).ConfigureAwait(false);
+                    if (current.IsAlive)
+                    {
+                        var quitBytes = JsonSerializer.SerializeToUtf8Bytes(new { id = Interlocked.Increment(ref warmImageNextId), op = "quit" });
+                        using var writeCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                        await current.WriteLineAsync(quitBytes, writeCancel.Token).ConfigureAwait(false);
+                    }
                 }
+                catch { }
+                finally
+                {
+                    warmWriteGate.Release();
+                }
+                await current.TryGracefulExitAsync(TimeSpan.FromSeconds(1), terminationTimeout).ConfigureAwait(false);
+                if (reader is not null)
+                {
+                    try { await reader.ConfigureAwait(false); } catch { }
+                }
+                current.Dispose();
+                pin?.Dispose();
+                DrainDeferredWaiterCleanups();
             }
-            catch { }
-            await current.TryGracefulExitAsync(TimeSpan.FromSeconds(1), terminationTimeout).ConfigureAwait(false);
-            current.Dispose();
-            pin?.Dispose();
+            catch (Exception termEx)
+            {
+                MediaRetention.Keep(current, pin);
+                lock (gate) settlementErrors.Add(termEx);
+            }
         }
-        catch (Exception termEx)
+        finally
         {
-            MediaRetention.Keep(current, pin);
-            lock (gate) settlementErrors.Add(termEx);
+            warmSessionGate.Release();
         }
     }
 

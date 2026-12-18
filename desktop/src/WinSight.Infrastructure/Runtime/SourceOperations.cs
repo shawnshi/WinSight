@@ -19,7 +19,27 @@ public sealed partial class DesktopBackend
     private readonly ConcurrentDictionary<Guid,PreviewSnapshot> sourcePreviews=new();
     private PreviewServerClient? previewServer;
     private string? previewServerHost;
+    private string? previewServerWorkspace;
+    private string? previewWorkspaceOverride;
     private int staleMediaSwept;
+
+    private string PreviewWorkspaceRoot => previewWorkspaceOverride ?? Path.Combine(dataDirectory, "source-preview");
+
+    internal void SetPreviewWorkspaceOverrideForBenchmark(string? directory)
+    {
+        previewWorkspaceOverride = string.IsNullOrWhiteSpace(directory) ? null : Path.GetFullPath(directory);
+        ClearPreviewMemoryCachesForBenchmark();
+    }
+
+    internal void ClearPreviewMemoryCachesForBenchmark()
+    {
+        RasterLruCache.Clear();
+        FastTextPreviewCache.Clear();
+        FastRasterPreviewCache.Clear();
+        VerifiedSourceFingerprints.Clear();
+        persistentDiskCacheIndex.Clear();
+        hydratedDiskCacheDirs.Clear();
+    }
 
     private PreviewServerClient GetPreviewServer(string hostExe, string workspace)
     {
@@ -29,7 +49,9 @@ public sealed partial class DesktopBackend
         }
         lock (previewServerLock)
         {
-            if (previewServer is not null && string.Equals(previewServerHost, hostExe, StringComparison.OrdinalIgnoreCase))
+            if (previewServer is not null
+                && string.Equals(previewServerHost, hostExe, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(previewServerWorkspace, workspace, StringComparison.OrdinalIgnoreCase))
                 return previewServer;
             if (previewServer is not null)
             {
@@ -38,6 +60,7 @@ public sealed partial class DesktopBackend
                 _ = old.DisposeAsync();
             }
             previewServerHost = hostExe;
+            previewServerWorkspace = workspace;
             previewServer = new PreviewServerClient(hostExe, workspace);
             return previewServer;
         }
@@ -113,7 +136,7 @@ public sealed partial class DesktopBackend
         catch { }
     }
 
-    private static string HashCacheKey(string key)
+    internal static string HashCacheKey(string key)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
         return Convert.ToHexString(hash.AsSpan(0, 8));
@@ -175,15 +198,28 @@ public sealed partial class DesktopBackend
     private async Task<(IndexedFile File, SourceAnchor? Anchor, string Text, AppSettings Settings)> SourceSnapshotAsync(SearchHit hit, bool code, CancellationToken token, AppSettings? verifiedSettings = null)
     {
         AppSettings fresh = verifiedSettings ?? await AuthorizePreviewSettingsAsync(hit, code, token);
-        await lifecycle.WaitAsync(token);
+        IIndexRepository repository;
+        ReaderLease? readerLease = null;
+        await lifecycle.WaitAsync(token).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(disposed || stopping != 0, this);
-            var repository = (await GetRepositoriesAsync(token))[code ? 1 : 0];
+            repository = (await GetRepositoriesAsync(token).ConfigureAwait(false))[code ? 1 : 0];
+            readerLease = EnterReader();
+        }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
+        }
+        finally { lifecycle.Release(); }
+
+        using (readerLease)
+        {
             bool includeAnchors = hit.Source is not null;
             var file = (repository is Storage.SqliteIndexRepository sqliteRepo
-                ? await sqliteRepo.GetFilePreviewSnapshotAsync(hit.Path, hit.Source?.Location, token, includeAnchors)
-                : await repository.GetFileAsync(hit.Path, token))
+                ? await sqliteRepo.GetFilePreviewSnapshotAsync(hit.Path, hit.Source?.Location, token, includeAnchors).ConfigureAwait(false)
+                : await repository.GetFileAsync(hit.Path, token).ConfigureAwait(false))
                 ?? throw new InvalidOperationException("Source result is no longer indexed.");
             if (file.Id != hit.FileId) throw new InvalidOperationException("Source result is stale; search again.");
             SourceAnchor? anchor = null; IReadOnlyList<IndexSegment> units = [];
@@ -200,7 +236,6 @@ public sealed partial class DesktopBackend
             if (text.Length > 12000) text = ContentExtractor.Prefix(text, 12000);
             return (file, anchor, text, fresh);
         }
-        finally { lifecycle.Release(); }
     }
     private sealed record CachedRasterEntry(string RasterPath, int PixelWidth, int PixelHeight, string Notice, DateTime CachedAt, int PageNumber = 1, int? TotalPages = null);
     private sealed record FastTextPreviewKey(string Path, bool Code);
@@ -217,6 +252,74 @@ public sealed partial class DesktopBackend
     private static readonly HashSet<string> PlainTextPreviewExtensions = FilePolicy.Set("txt text md markdown csv tsv log html htm json xml yaml yml toml ini cfg conf");
     private readonly ConcurrentDictionary<long, Task> activePrefetches = new();
     private long nextPrefetchId;
+    private readonly object prefetchCycleLock = new();
+    private CancellationTokenSource prefetchCycleCts = new();
+    private readonly ConcurrentDictionary<string, (string Path, int? TotalPages)> persistentDiskCacheIndex = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> hydratedDiskCacheDirs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object diskCacheHydrateLock = new();
+
+    private static string MakeDiskCacheIndexKey(string cacheDir, string cachePrefix) => $"{cacheDir}\0{cachePrefix}";
+
+    private void EnsureDiskCacheHydrated(string cacheDir)
+    {
+        if (hydratedDiskCacheDirs.ContainsKey(cacheDir)) return;
+        lock (diskCacheHydrateLock)
+        {
+            if (hydratedDiskCacheDirs.ContainsKey(cacheDir)) return;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(cacheDir, "*.png"))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(file);
+                    int marker = stem.LastIndexOf("_of_", StringComparison.Ordinal);
+                    if (marker > 0 && int.TryParse(stem[(marker + 4)..], out int parsedTotal))
+                    {
+                        string prefix = stem[..marker];
+                        int? total = parsedTotal > 0 ? parsedTotal : null;
+                        persistentDiskCacheIndex[MakeDiskCacheIndexKey(cacheDir, prefix)] = (file, total);
+                    }
+                    else if (!string.IsNullOrEmpty(stem))
+                    {
+                        persistentDiskCacheIndex.TryAdd(MakeDiskCacheIndexKey(cacheDir, stem), (file, null));
+                    }
+                }
+            }
+            catch { }
+            hydratedDiskCacheDirs[cacheDir] = 0;
+        }
+    }
+
+    internal bool TryLookupPersistentDiskCache(string cacheDir, string cachePrefix, out string? persistentRaster, out int? diskTotalPages)
+    {
+        persistentRaster = null;
+        diskTotalPages = null;
+        if (!Directory.Exists(cacheDir)) return false;
+        EnsureDiskCacheHydrated(cacheDir);
+        string indexKey = MakeDiskCacheIndexKey(cacheDir, cachePrefix);
+        if (persistentDiskCacheIndex.TryGetValue(indexKey, out var entry))
+        {
+            if (File.Exists(entry.Path))
+            {
+                persistentRaster = entry.Path;
+                diskTotalPages = entry.TotalPages;
+                return true;
+            }
+            persistentDiskCacheIndex.TryRemove(indexKey, out _);
+        }
+        return false;
+    }
+
+    private void CancelPendingPrefetches()
+    {
+        CancellationTokenSource oldCts;
+        lock (prefetchCycleLock)
+        {
+            oldCts = prefetchCycleCts;
+            prefetchCycleCts = new CancellationTokenSource();
+        }
+        try { oldCts.Cancel(); } catch { }
+        oldCts.Dispose();
+    }
 
     private enum SourceVerification { Verified, MissingFingerprint, Modified }
 
@@ -252,6 +355,11 @@ public sealed partial class DesktopBackend
 
     private async Task<long> TryGetRepoWriteSeqAsync(bool code, CancellationToken token)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) || Volatile.Read(ref stopping) != 0, this);
+        var fastRepo = code ? Volatile.Read(ref codeRepository) : Volatile.Read(ref docRepository);
+        if (fastRepo is not null)
+            return fastRepo is Storage.SqliteIndexRepository fastSqlite ? fastSqlite.PreviewInvalidationSeq : -1;
+
         await lifecycle.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -407,22 +515,50 @@ public sealed partial class DesktopBackend
         return RasterLruCache.TryGetValue(cacheKey, out var entry) && File.Exists(entry.RasterPath);
     }
 
+    private bool IsPrefetchAlreadyCached(SearchHit hit, int? overridePage, bool code)
+    {
+        if (HasCachedPreview(hit, overridePage)) return true;
+        string ext = FilePolicy.Extension(hit.Path);
+        if (!overridePage.HasValue && hit.Source is null && (PlainTextPreviewExtensions.Contains(ext) || code))
+        {
+            var tk = new FastTextPreviewKey(hit.Path, code);
+            if (FastTextPreviewCache.TryGetValue(tk, out var te) && te.FileId == hit.FileId)
+                return true;
+        }
+        if (FilePolicy.Images.Contains(ext))
+        {
+            var fk = new FastRasterPreviewKey(hit.Path, code, overridePage, hit.Source?.Location, hit.Source?.Channel, hit.Location);
+            if (FastRasterPreviewCache.TryGetValue(fk, out var fe) && fe.FileId == hit.FileId && File.Exists(fe.RasterPath))
+                return true;
+        }
+        return false;
+    }
+
     public void PrefetchPreview(SearchHit hit, int? overridePage = null, bool code = false)
     {
         if (disposed || stopping != 0 || hit is null || string.IsNullOrWhiteSpace(hit.Path)) return;
         string ext = FilePolicy.Extension(hit.Path);
-        if (ext is not ("pdf" or "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls")) return;
+        bool isOffice = ext is "pptx" or "ppt" or "docx" or "doc" or "xlsx" or "xls";
         // Never speculatively spin up Office COM automation for unselected Word/PowerPoint/Excel hits.
-        if (ext is "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls" && !overridePage.HasValue) return;
-        if (HasCachedPreview(hit, overridePage)) return;
+        if (isOffice && !overridePage.HasValue) return;
+        bool isSupported = ext == "pdf"
+            || isOffice
+            || FilePolicy.Images.Contains(ext)
+            || (!overridePage.HasValue && (PlainTextPreviewExtensions.Contains(ext) || code));
+        if (!isSupported) return;
+        if (IsPrefetchAlreadyCached(hit, overridePage, code)) return;
         CancellationTokenSource linked;
-        try
+        lock (prefetchCycleLock)
         {
-            linked = CancellationTokenSource.CreateLinkedTokenSource(lifetimeStop.Token, sourceOperationsStop.Token);
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
+            if (disposed || stopping != 0) return;
+            try
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(lifetimeStop.Token, sourceOperationsStop.Token, prefetchCycleCts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
         }
         long prefetchId = Interlocked.Increment(ref nextPrefetchId);
         var task = Task.Run(async () =>
@@ -436,8 +572,8 @@ public sealed partial class DesktopBackend
                 if (!await prefetchGate.WaitAsync(0, ct).ConfigureAwait(false)) return;
                 try
                 {
-                    if (disposed || stopping != 0 || HasCachedPreview(hit, overridePage)) return;
-                    await using var _ = await PreviewSourceCoreAsync(hit, overridePage, code, ct).ConfigureAwait(false);
+                    if (disposed || stopping != 0 || IsPrefetchAlreadyCached(hit, overridePage, code)) return;
+                    await using var _ = await PreviewSourceCoreAsync(hit, overridePage, code, ct, isPrefetch: true).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -454,11 +590,17 @@ public sealed partial class DesktopBackend
         if (task.IsCompleted) activePrefetches.TryRemove(prefetchId, out _);
     }
 
-    public Task<ISourcePreview> PreviewSourceAsync(SearchHit hit,bool code=false,CancellationToken cancellationToken=default) =>
-        PreviewSourceCoreAsync(hit, null, code, cancellationToken);
+    public Task<ISourcePreview> PreviewSourceAsync(SearchHit hit,bool code=false,CancellationToken cancellationToken=default)
+    {
+        CancelPendingPrefetches();
+        return PreviewSourceCoreAsync(hit, null, code, cancellationToken, isPrefetch: false);
+    }
 
-    public Task<ISourcePreview> PreviewSourcePageAsync(SearchHit hit, int pageNumber, bool code = false, CancellationToken cancellationToken = default) =>
-        PreviewSourceCoreAsync(hit, Math.Max(1, pageNumber), code, cancellationToken);
+    public Task<ISourcePreview> PreviewSourcePageAsync(SearchHit hit, int pageNumber, bool code = false, CancellationToken cancellationToken = default)
+    {
+        CancelPendingPrefetches();
+        return PreviewSourceCoreAsync(hit, Math.Max(1, pageNumber), code, cancellationToken, isPrefetch: false);
+    }
 
     private CancellationTokenSource LinkSourceOperationTokens(CancellationToken cancellationToken)
     {
@@ -472,7 +614,7 @@ public sealed partial class DesktopBackend
         }
     }
 
-    private async Task<ISourcePreview> PreviewSourceCoreAsync(SearchHit hit, int? overridePage, bool code, CancellationToken cancellationToken)
+    private async Task<ISourcePreview> PreviewSourceCoreAsync(SearchHit hit, int? overridePage, bool code, CancellationToken cancellationToken, bool isPrefetch = false)
     {
         using var linked = LinkSourceOperationTokens(cancellationToken);
         var token = linked.Token;
@@ -573,21 +715,26 @@ public sealed partial class DesktopBackend
             SourceVerification verification = SourceVerification.Modified;
             long diskSize = 0;
             double diskMtime = 0;
+            bool metaMatches = false;
+            if (pin.Stream is not null)
+            {
+                diskSize = pin.Stream.Length;
+                diskMtime = (File.GetLastWriteTimeUtc(pin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
+                metaMatches = diskSize == source.File.Size && Math.Abs(diskMtime - source.File.ModifiedTime) < 0.002;
+            }
             Task<(SourceVerification State, long DiskSize, double DiskMtime)>? pendingVerifyTask = null;
-            bool canOverlapVerify = allowLiveDocRaster && resolvedTargetParagraph is null && pin.Stream is not null;
+            bool canOverlapVerify = allowLiveDocRaster && pin.Stream is not null && (resolvedTargetParagraph is null || metaMatches);
             if (canOverlapVerify)
             {
-                diskSize = pin.Stream!.Length;
-                diskMtime = (File.GetLastWriteTimeUtc(pin.Stream.SafeFileHandle) - DateTime.UnixEpoch).TotalSeconds;
                 pendingVerifyTask = VerifySourceAsync(source.File, pin, code, token);
             }
             else
             {
                 (verification, diskSize, diskMtime) = await VerifySourceAsync(source.File, pin, code, token);
+                metaMatches = diskSize == source.File.Size && Math.Abs(diskMtime - source.File.ModifiedTime) < 0.002;
             }
 
             bool earlyCurrent = !canOverlapVerify && verification == SourceVerification.Verified;
-            bool metaMatches = diskSize == source.File.Size && Math.Abs(diskMtime - source.File.ModifiedTime) < 0.002;
             string? raster = null; int width = 0, height = 0; string notice = "已就绪，索引文本预览。";
             string sourceText = source.Text;
             int resolvedPageNumber = overridePage ?? 1;
@@ -621,27 +768,10 @@ public sealed partial class DesktopBackend
                     }
                     else
                     {
-                        string workspace = Path.Combine(dataDirectory, "source-preview");
+                        string workspace = PreviewWorkspaceRoot;
                         string cacheDir = Path.Combine(workspace, "cache");
                         string cachePrefix = $"{HashCacheKey(cacheKey)}_{targetPage}";
-                        string? persistentRaster = null;
-                        int? diskTotalPages = null;
-                        if (Directory.Exists(cacheDir))
-                        {
-                            persistentRaster = Directory.EnumerateFiles(cacheDir, $"{cachePrefix}_of_*.png").FirstOrDefault();
-                            if (persistentRaster is not null)
-                            {
-                                string stem = Path.GetFileNameWithoutExtension(persistentRaster);
-                                int marker = stem.LastIndexOf("_of_", StringComparison.Ordinal);
-                                if (marker >= 0 && int.TryParse(stem[(marker + 4)..], out int parsedTotal) && parsedTotal > 0)
-                                    diskTotalPages = parsedTotal;
-                            }
-                            else
-                            {
-                                var legacy = Path.Combine(cacheDir, $"{cachePrefix}.png");
-                                if (File.Exists(legacy)) persistentRaster = legacy;
-                            }
-                        }
+                        TryLookupPersistentDiskCache(cacheDir, cachePrefix, out string? persistentRaster, out int? diskTotalPages);
 
                         if (persistentRaster is not null && TryReadPngDimensions(persistentRaster, out int diskW, out int diskH))
                         {
@@ -668,14 +798,14 @@ public sealed partial class DesktopBackend
                                 {
                                     try
                                     {
-                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, targetPage, 1600), token);
+                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, targetPage, 1600), token, isPrefetch);
                                         artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
                                         notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
                                     }
                                     catch (Exception ex) when (ex is not OperationCanceledException && targetPage > 1 && ex.Message.Contains("outside the source", StringComparison.OrdinalIgnoreCase))
                                     {
                                         targetPage = 1;
-                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, 1, 1600), token);
+                                        var page = await client.RenderPdfPageAsync(new(source.File.Path, 1, 1600), token, isPrefetch);
                                         artifact = page; raster = page.ArtifactPath; width = page.PixelWidth; height = page.PixelHeight; resolvedPageNumber = page.PageNumber; totalPages = page.PageCount;
                                         notice = $"当前 PDF 第 {page.PageNumber} / {page.PageCount} 页画面；文字框标记为 OCR 提取位置。";
                                     }
@@ -684,7 +814,7 @@ public sealed partial class DesktopBackend
                                 {
                                     try
                                     {
-                                        var page = await client.RenderPresentationPageAsync(new(source.File.Path, targetPage), token);
+                                        var page = await client.RenderPresentationPageAsync(new(source.File.Path, targetPage), token, isPrefetch);
                                         artifact = page;
                                         if (page.State == "deferred") notice = $"演示文稿第 {targetPage} 页渲染已暂缓（{page.Reason}）；当前未附加 PowerPoint 自动化实例。";
                                         else if (page.Slides.SingleOrDefault() is { } slide) { raster = slide.ArtifactPath; width = slide.PixelWidth; height = slide.PixelHeight; resolvedPageNumber = slide.Number; totalPages = page.SlideCount; notice = $"当前演示文稿第 {slide.Number} / {page.SlideCount} 页实时渲染画面。"; }
@@ -711,7 +841,7 @@ public sealed partial class DesktopBackend
                                 {
                                     try
                                     {
-                                        var wordPage = await client.RenderWordPageAsync(new(source.File.Path, targetPage, 1600, targetParagraph), token);
+                                        var wordPage = await client.RenderWordPageAsync(new(source.File.Path, targetPage, 1600, targetParagraph), token, isPrefetch);
                                         artifact = wordPage; raster = wordPage.ArtifactPath; width = wordPage.PixelWidth; height = wordPage.PixelHeight;
                                         resolvedPageNumber = wordPage.PageNumber;
                                         totalPages = wordPage.PageCount > 1 ? wordPage.PageCount : null;
@@ -737,7 +867,7 @@ public sealed partial class DesktopBackend
                                 {
                                     try
                                     {
-                                        var excelPage = await client.RenderExcelPageAsync(new(source.File.Path, targetPage, 1600, targetSheet), token);
+                                        var excelPage = await client.RenderExcelPageAsync(new(source.File.Path, targetPage, 1600, targetSheet), token, isPrefetch);
                                         artifact = excelPage; raster = excelPage.ArtifactPath; width = excelPage.PixelWidth; height = excelPage.PixelHeight;
                                         totalPages = excelPage.PageCount > 1 ? excelPage.PageCount : null;
                                         notice = string.IsNullOrWhiteSpace(targetSheet)
@@ -760,7 +890,7 @@ public sealed partial class DesktopBackend
                                 }
                                 else
                                 {
-                                    var image = await client.RenderRasterPreviewAsync(new(source.File.Path), token);
+                                    var image = await client.RenderRasterPreviewAsync(new(source.File.Path), token, isPrefetch);
                                     artifact = image; raster = image.ArtifactPath; width = image.PixelWidth; height = image.PixelHeight;
                                     notice = "规范化当前图片；选框与索引 OCR 行坐标一致。";
                                 }
@@ -823,6 +953,8 @@ public sealed partial class DesktopBackend
                                     }
                                     if (File.Exists(savedDiskPath))
                                     {
+                                        persistentDiskCacheIndex[MakeDiskCacheIndexKey(cacheDir, cachePrefix)] = (savedDiskPath, totalPages);
+                                        hydratedDiskCacheDirs.TryAdd(cacheDir, 0);
                                         PutRasterCache(cacheKey, new(savedDiskPath, width, height, notice, DateTime.UtcNow, resolvedPageNumber, totalPages));
                                         raster = savedDiskPath;
                                         if (artifact is not null)
@@ -1139,6 +1271,7 @@ public sealed partial class DesktopBackend
     {
         var oldStop = Interlocked.Exchange(ref sourceOperationsStop, new());
         oldStop.Cancel();
+        CancelPendingPrefetches();
         var pendingPrefetches = activePrefetches.Values.ToArray();
         if (pendingPrefetches.Length > 0)
         {
@@ -1153,6 +1286,8 @@ public sealed partial class DesktopBackend
             FastTextPreviewCache.Clear();
             FastRasterPreviewCache.Clear();
             VerifiedSourceFingerprints.Clear();
+            persistentDiskCacheIndex.Clear();
+            hydratedDiskCacheDirs.Clear();
             PreviewServerClient? serverToDispose;
             lock (previewServerLock)
             {

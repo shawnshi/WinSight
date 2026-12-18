@@ -25,7 +25,16 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         SearchService service;
         Stopwatch clock;
         ReaderLease? readerLease = null;
-        await lifecycle.WaitAsync(cancellationToken);
+        if (SearchDiagnosticsContext.Current is { } lcTrace)
+        {
+            long tLc = Stopwatch.GetTimestamp();
+            await lifecycle.WaitAsync(cancellationToken);
+            lcTrace.LifecycleWaitMs += Stopwatch.GetElapsedTime(tLc).TotalMilliseconds;
+        }
+        else
+        {
+            await lifecycle.WaitAsync(cancellationToken);
+        }
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -75,7 +84,16 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
 
         ReaderLease? readerLease = null;
         ISearchReranker? reranker = null;
-        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (SearchDiagnosticsContext.Current is { } rrTrace)
+        {
+            long tLc = Stopwatch.GetTimestamp();
+            await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            rrTrace.LifecycleWaitMs += Stopwatch.GetElapsedTime(tLc).TotalMilliseconds;
+        }
+        else
+        {
+            await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);

@@ -34,6 +34,19 @@ public static class HarnessProgram
             return;
         }
 
+        if (args is ["--perf-e2e", var perfOut])
+        {
+            perfOut = Path.GetFullPath(perfOut);
+            global::Microsoft.UI.Xaml.Application.Start(p =>
+            {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(
+                    new global::Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(
+                        global::Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()));
+                _ = new PerfE2eHarnessApp(perfOut);
+            });
+            return;
+        }
+
         bool pauseOnly = args.Any(a => string.Equals(a, "--pause-automated", StringComparison.OrdinalIgnoreCase));
         bool pauseConsole = args.Any(a => string.Equals(a, "--pause-console", StringComparison.OrdinalIgnoreCase));
         bool console = args.Any(a => string.Equals(a, "--console", StringComparison.OrdinalIgnoreCase));

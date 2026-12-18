@@ -163,4 +163,14 @@ public sealed record RapidOcrOptions
     /// emitted at single-character granularity rather than per-word.
     /// </summary>
     public bool ReturnSingleCharBox { get; init; }
+
+    /// <summary>
+    /// Optional early-stop ceiling on recognized characters (0 = unlimited).
+    /// </summary>
+    public int MaxTextChars { get; init; }
+
+    /// <summary>
+    /// Optional early-stop ceiling on recognized blocks (0 = unlimited).
+    /// </summary>
+    public int MaxTextBlocks { get; init; }
 }

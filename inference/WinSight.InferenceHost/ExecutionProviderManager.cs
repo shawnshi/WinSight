@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -10,6 +11,19 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 namespace WinSight.InferenceHost;
 
 internal sealed record GraphResult(float[] Values, int[] Shape);
+
+internal sealed class PooledGraphResult(float[] buffer, int length, int[] shape, bool pooled) : IDisposable
+{
+    internal float[] Buffer => buffer;
+    internal int Length => length;
+    internal int[] Shape => shape;
+    internal ReadOnlySpan<float> Values => buffer.AsSpan(0, length);
+
+    public void Dispose()
+    {
+        if (pooled) ArrayPool<float>.Shared.Return(buffer);
+    }
+}
 
 internal sealed class EpStatus
 {
@@ -43,6 +57,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         internal int ActiveWarmStarted;
         internal InferenceSession? Active;
         internal OrtIoBinding? IoBinding;
+        internal RunOptions? IoRunOptions;
         internal bool IoBindingUnsupported;
         internal Func<InferenceSession>? Initializer;
         internal Func<InferenceSession>? ReInitFactory;
@@ -81,7 +96,9 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal bool HasRyzenNpuTextS256 => (ryzenNpuTextActive || ryzenNpuTextCoProcessorConfigured)
         && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
         && (slot.Active is not null || slot.Initializer is not null);
-    internal bool IsRyzenNpuQuietBackfillReady => models.IsRyzenAI && (HasRyzenNpuTextBatched128 || HasRyzenNpuTextS256);
+    internal bool IsRyzenNpuQuietBackfillReady => models.IsRyzenAI
+        && ((slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var b4) && (b4.Active is not null || b4.Initializer is not null))
+            || HasRyzenNpuTextS256);
     internal bool IsRyzenNpuVisionConfigured => ryzenNpuVisionConfigured;
     internal bool IsRyzenNpuAudioConfigured => ryzenNpuAudioConfigured;
     internal bool HasDirectMlDynamicTextSlot =>
@@ -296,16 +313,26 @@ internal sealed class ExecutionProviderManager : IDisposable
         bool preferNpu = string.Equals(preference, "npu", StringComparison.OrdinalIgnoreCase);
         bool allowNpu = preferNpu || string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase);
         bool allowOnlineCompile = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_ALLOW_ONLINE_NPU_COMPILE"), "1", StringComparison.Ordinal);
+        var coprocEnv = Environment.GetEnvironmentVariable("WINSIGHT_AUTO_NPU_TEXT_COPROC");
+        var slotPolicy = Environment.GetEnvironmentVariable("WINSIGHT_NPU_TEXT_SLOT");
+        bool allowS256Slot = slotPolicy is not null
+            ? slotPolicy.Contains("s256", StringComparison.OrdinalIgnoreCase) || string.Equals(slotPolicy, "both", StringComparison.OrdinalIgnoreCase)
+            : preferNpu || string.Equals(coprocEnv, "1", StringComparison.Ordinal);
+        bool allowB4Slot = slotPolicy is not null
+            ? slotPolicy.Contains("b4", StringComparison.OrdinalIgnoreCase) || string.Equals(slotPolicy, "both", StringComparison.OrdinalIgnoreCase)
+            : true;
+        bool autoCoProcEnabled = string.Equals(coprocEnv, "1", StringComparison.Ordinal);
         bool hasTextNpu = vitisDevice != null
+            && allowS256Slot
             && slots.ContainsKey("model_text_s256_npu_a16w8.onnx")
             && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_s256_x2") || allowOnlineCompile);
         bool hasTextNpuB4S128 = vitisDevice != null
+            && allowB4Slot
             && slots.ContainsKey("model_text_b4_s128_npu_a16w8.onnx")
             && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_b4_s128_x2") || allowOnlineCompile);
-        var coprocEnv = Environment.GetEnvironmentVariable("WINSIGHT_AUTO_NPU_TEXT_COPROC");
-        bool allowAutoNpuTextCoProc = coprocEnv is null
-            ? hasTextNpuB4S128
-            : string.Equals(coprocEnv, "1", StringComparison.Ordinal);
+        // On --device auto, keep b4_s128 in lazy standby for npu_quiet backfill without eagerly spawning s256 co-proc (+2.17 GB RAM) unless explicitly opted in.
+        bool allowAutoNpuTextCoProc = autoCoProcEnabled && (hasTextNpu || hasTextNpuB4S128);
+        bool allowAutoNpuQuietStandby = allowNpu && hasTextNpuB4S128;
         bool hasVisionNpu = vitisDevice != null
             && slots.ContainsKey("vision_pre_140.onnx")
             && slots.ContainsKey("vision_trunk_140_npu_a16w8.onnx")
@@ -366,7 +393,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             }
         }
 
-        if (hasTextNpuB4S128 && vitisDevice != null && (preferNpu || (allowNpu && allowAutoNpuTextCoProc))
+        if (hasTextNpuB4S128 && vitisDevice != null && (preferNpu || allowAutoNpuQuietStandby || (allowNpu && allowAutoNpuTextCoProc))
             && slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var npuBatched128Slot))
         {
             npuBatched128Slot.ActiveName = "VitisAI NPU (XDNA 2 X2 A16W8 B4x128: " + vitisDevice.HardwareDevice.DeviceId + ")";
@@ -381,6 +408,11 @@ internal sealed class ExecutionProviderManager : IDisposable
             ryzenNpuTextBatched128Configured = true;
         }
 
+        if (!preferNpu && !allowAutoNpuTextCoProc && hasTextNpuB4S128)
+        {
+            ryzenNpuTextBatched128Configured = false;
+        }
+
         // 1B. GPU (DirectML) 承接: auto/gpu 模式优先热加载 FP16 动态分桶文本主干（失败自动回退 FP32），npu 模式保持惰性按需加载
         if (dmlDevice != null)
         {
@@ -393,7 +425,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                     fp16DynSlot.ReInitFactory = fp16DynSlot.Initializer = () =>
                     {
                         using var dmlOpts = ModelProbe.AcceleratorOptions();
-                        dmlOpts.EnableMemoryPattern = false;
+                        dmlOpts.EnableMemoryPattern = !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_DML_MEM_PATTERN"), "0", StringComparison.Ordinal);
                         dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
                         return new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
                     };
@@ -406,7 +438,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                         Func<InferenceSession> fp16DynFactory = () =>
                         {
                             using var dmlOpts = ModelProbe.AcceleratorOptions();
-                            dmlOpts.EnableMemoryPattern = false;
+                            dmlOpts.EnableMemoryPattern = !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_DML_MEM_PATTERN"), "0", StringComparison.Ordinal);
                             dmlOpts.AppendExecutionProvider(ort, new[] { dmlDevice }, new Dictionary<string, string>());
                             return new InferenceSession(models.Graph("model_text_d256_fp16.onnx"), dmlOpts);
                         };
@@ -800,6 +832,10 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
     private static void CopyIfChanged(string source, string destination)
     {
         if (!File.Exists(source)) return;
@@ -809,6 +845,20 @@ internal sealed class ExecutionProviderManager : IDisposable
             var dstInfo = new FileInfo(destination);
             if (dstInfo.Length == srcInfo.Length && dstInfo.LastWriteTimeUtc == srcInfo.LastWriteTimeUtc)
                 return;
+        }
+        // Try zero-copy NTFS hard link first for large files (>= 1 MiB); no reparse point so HasReparseAncestor passes cleanly.
+        if (srcInfo.Length >= 1024 * 1024 && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                if (File.Exists(destination)) File.Delete(destination);
+                if (CreateHardLinkW(destination, source, IntPtr.Zero))
+                    return;
+            }
+            catch
+            {
+                // Cross-volume or policy restriction: fall back to buffered copy below.
+            }
         }
         File.Copy(source, destination, overwrite: true);
         File.SetLastWriteTimeUtc(destination, srcInfo.LastWriteTimeUtc);
@@ -1321,9 +1371,18 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     internal GraphResult Run(string graph, NamedOnnxValue[] inputs, string? output = null, int? expectedRows = null, bool allowCpuFallback = true)
     {
+        using var pooled = RunCore(graph, inputs, output, expectedRows, allowCpuFallback, usePool: false);
+        return new GraphResult(pooled.Buffer, pooled.Shape);
+    }
+
+    internal PooledGraphResult RunPooled(string graph, NamedOnnxValue[] inputs, string? output = null, int? expectedRows = null, bool allowCpuFallback = true) =>
+        RunCore(graph, inputs, output, expectedRows, allowCpuFallback, usePool: true);
+
+    private PooledGraphResult RunCore(string graph, NamedOnnxValue[] inputs, string? output, int? expectedRows, bool allowCpuFallback, bool usePool)
+    {
         var slot = slots[graph];
         var signature = Signature(graph, inputs, expectedRows);
-        GraphResult result;
+        PooledGraphResult result;
         lock (slot.Gate)
         {
             slot.LastUsedUtc = DateTime.UtcNow;
@@ -1364,9 +1423,13 @@ internal sealed class ExecutionProviderManager : IDisposable
                         && !DisableIoBinding
                         && slot.ActiveName.Contains("DirectML", StringComparison.OrdinalIgnoreCase);
                     var accelerated = useIoBinding
-                        ? ExecuteWithBinding(slot, slot.Active, inputs, activeOutput)
-                        : Execute(slot.Active, inputs, activeOutput);
-                    if (!ValidResult(graph, accelerated, expectedRows)) throw new InvalidDataException("EP output contract failed");
+                        ? ExecuteWithBinding(slot, slot.Active, inputs, activeOutput, usePool)
+                        : Execute(slot.Active, inputs, activeOutput, usePool: usePool);
+                    if (!ValidResult(graph, accelerated.Values, accelerated.Shape, expectedRows))
+                    {
+                        accelerated.Dispose();
+                        throw new InvalidDataException("EP output contract failed");
+                    }
                     StampRoute(slot, slot.ActiveName);
                     return accelerated;
                 }
@@ -1391,16 +1454,21 @@ internal sealed class ExecutionProviderManager : IDisposable
             output ??= cpu.OutputMetadata.Keys.Single();
             // WML-EP-003: count the attempted route even when execution/output validation fails.
             StampRoute(slot, "CPUExecutionProvider");
-            result = Execute(cpu, inputs, output);
+            result = Execute(cpu, inputs, output, usePool: usePool);
             // WML-EP-001: CPU retry and candidate use the same complete, input-dependent output contract.
-            if (!ValidResult(graph, result, expectedRows)) throw new InvalidDataException("CPU output contract failed");
+            if (!ValidResult(graph, result.Values, result.Shape, expectedRows))
+            {
+                result.Dispose();
+                throw new InvalidDataException("CPU output contract failed");
+            }
             if (!slot.Observed && !background.IsCompleted)
             {
                 slot.Observed = true;
                 try
                 {
                     var copy = inputs.Select(Clone).ToArray();
-                    if (!probes.TryAdd(new Probe(graph, copy, output, result, expectedRows, signature)))
+                    var refCopy = usePool ? new GraphResult(result.Values.ToArray(), result.Shape) : new GraphResult(result.Buffer, result.Shape);
+                    if (!probes.TryAdd(new Probe(graph, copy, output, refCopy, expectedRows, signature)))
                         states[graph] = "CPU: qualification queue full";
                 }
                 catch (ArgumentException error) { states[graph] = "CPU: sample unavailable: " + error.Message; }
@@ -1532,7 +1600,8 @@ internal sealed class ExecutionProviderManager : IDisposable
             Volatile.Write(ref slot.CpuReady, 1);
             output ??= cpu.OutputMetadata.Keys.Single();
             StampRoute(slot, "CPUExecutionProvider");
-            var result = Execute(cpu, inputs, output);
+            using var raw = Execute(cpu, inputs, output);
+            var result = new GraphResult(raw.Buffer, raw.Shape);
             if (!ValidResult(graph, result, expectedRows)) throw new InvalidDataException("CPU output contract failed");
             return result;
         }
@@ -1802,12 +1871,13 @@ internal sealed class ExecutionProviderManager : IDisposable
 
     private static double Median(InferenceSession session, Probe probe, RunOptions runOptions)
     {
-        _ = Execute(session, probe.Inputs, probe.Output, runOptions); // Both sides warm the same real input.
+        Execute(session, probe.Inputs, probe.Output, runOptions).Dispose(); // Both sides warm the same real input.
         var values = new double[3];
         for (var index = 0; index < values.Length; index++)
         {
             var watch = Stopwatch.StartNew();
-            var output = Execute(session, probe.Inputs, probe.Output, runOptions);
+            using var rawOut = Execute(session, probe.Inputs, probe.Output, runOptions);
+            var output = new GraphResult(rawOut.Buffer, rawOut.Shape);
             if (!ValidResult(probe.Graph, output, probe.ExpectedRows) || !Equivalent(probe.Reference, output))
                 throw new InvalidDataException("Repeated model agreement failed");
             values[index] = watch.Elapsed.TotalMilliseconds;
@@ -1816,13 +1886,19 @@ internal sealed class ExecutionProviderManager : IDisposable
         return values[1];
     }
 
-    internal static bool ValidResult(string graph, GraphResult result, int? expectedRows)
+    internal static bool ValidResult(string graph, GraphResult result, int? expectedRows) =>
+        ValidResult(graph, result.Values, result.Shape, expectedRows);
+
+    internal static bool ValidResult(string graph, ReadOnlySpan<float> values, int[] shape, int? expectedRows)
     {
-        if (!result.Values.All(float.IsFinite)) return false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!float.IsFinite(values[i])) return false;
+        }
         if (graph is "model_q4.onnx" or "model_text_s256.onnx" or "model_text_s256_npu_a16w8.onnx" or "model_text_b4_s128_npu_a16w8.onnx" or "model_text_d256_fp16.onnx" or "model_text_d256.onnx" or "model_text_q32.onnx" or "model_image_s144_fp16.onnx" or "model_image_s144.onnx" or "model_image_140.onnx" or "model_audio_10s_fp16.onnx" or "model_audio_10s.onnx")
         {
             int rows = expectedRows ?? 1;
-            if (!result.Shape.SequenceEqual(new[] { rows, 768 }) || result.Values.Length != rows * 768)
+            if (!shape.SequenceEqual(new[] { rows, 768 }) || values.Length != rows * 768)
                 return false;
             for (int r = 0; r < rows; r++)
             {
@@ -1830,7 +1906,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 int offset = r * 768;
                 for (int c = 0; c < 768; c++)
                 {
-                    double v = result.Values[offset + c];
+                    double v = values[offset + c];
                     normSq += v * v;
                 }
                 if (Math.Abs(Math.Sqrt(normSq) - 1.0) > .05)
@@ -1839,9 +1915,9 @@ internal sealed class ExecutionProviderManager : IDisposable
             return true;
         }
         if (graph == "vision_trunk_140_npu_a16w8.onnx")
-            return result.Shape.SequenceEqual(new[] { 1, 1260, 768 }) && result.Values.Length == 1260 * 768;
-        return result.Shape.Length == 2 && result.Shape[0] > 0 && result.Shape[1] == 512
-            && (!expectedRows.HasValue || result.Shape[0] == expectedRows.Value);
+            return shape.SequenceEqual(new[] { 1, 1260, 768 }) && values.Length == 1260 * 768;
+        return shape.Length == 2 && shape[0] > 0 && shape[1] == 512
+            && (!expectedRows.HasValue || shape[0] == expectedRows.Value);
     }
 
     private void StampRoute(Slot slot, string name)
@@ -1909,9 +1985,27 @@ internal sealed class ExecutionProviderManager : IDisposable
     {
         try { slot.IoBinding?.Dispose(); } catch { }
         slot.IoBinding = null;
+        try { slot.IoRunOptions?.Dispose(); } catch { }
+        slot.IoRunOptions = null;
     }
 
-    private static GraphResult ExecuteWithBinding(Slot slot, InferenceSession session, NamedOnnxValue[] inputs, string output)
+    private static long[] ToLongDims(ReadOnlySpan<int> dims) => dims.Length switch
+    {
+        1 => [dims[0]],
+        2 => [dims[0], dims[1]],
+        3 => [dims[0], dims[1], dims[2]],
+        _ => Array.ConvertAll(dims.ToArray(), static d => (long)d)
+    };
+
+    private static int[] ToIntShape(long[] dims) => dims.Length switch
+    {
+        1 => [checked((int)dims[0])],
+        2 => [checked((int)dims[0]), checked((int)dims[1])],
+        3 => [checked((int)dims[0]), checked((int)dims[1]), checked((int)dims[2])],
+        _ => Array.ConvertAll(dims, static d => checked((int)d))
+    };
+
+    private static PooledGraphResult ExecuteWithBinding(Slot slot, InferenceSession session, NamedOnnxValue[] inputs, string output, bool usePool = false)
     {
         OrtIoBinding? binding;
         try
@@ -1922,7 +2016,7 @@ internal sealed class ExecutionProviderManager : IDisposable
         {
             slot.IoBindingUnsupported = true;
             DisposeIoBinding(slot);
-            return Execute(session, inputs, output);
+            return Execute(session, inputs, output, usePool: usePool);
         }
 
         var ownedOrtValues = new List<OrtValue>(inputs.Length);
@@ -1935,19 +2029,19 @@ internal sealed class ExecutionProviderManager : IDisposable
                     DenseTensor<long> lt => OrtValue.CreateTensorValueFromMemory(
                         OrtMemoryInfo.DefaultInstance,
                         lt.Buffer,
-                        Array.ConvertAll(lt.Dimensions.ToArray(), static d => (long)d)),
+                        ToLongDims(lt.Dimensions)),
                     DenseTensor<float> ft => OrtValue.CreateTensorValueFromMemory(
                         OrtMemoryInfo.DefaultInstance,
                         ft.Buffer,
-                        Array.ConvertAll(ft.Dimensions.ToArray(), static d => (long)d)),
+                        ToLongDims(ft.Dimensions)),
                     DenseTensor<bool> bt => OrtValue.CreateTensorValueFromMemory(
                         OrtMemoryInfo.DefaultInstance,
                         bt.Buffer,
-                        Array.ConvertAll(bt.Dimensions.ToArray(), static d => (long)d)),
+                        ToLongDims(bt.Dimensions)),
                     DenseTensor<int> it => OrtValue.CreateTensorValueFromMemory(
                         OrtMemoryInfo.DefaultInstance,
                         it.Buffer,
-                        Array.ConvertAll(it.Dimensions.ToArray(), static d => (long)d)),
+                        ToLongDims(it.Dimensions)),
                     _ => throw new NotSupportedException($"Unsupported tensor type for OrtIoBinding: {input.Name}")
                 };
                 ownedOrtValues.Add(ov);
@@ -1955,19 +2049,21 @@ internal sealed class ExecutionProviderManager : IDisposable
             }
 
             binding.BindOutputToDevice(output, OrtMemoryInfo.DefaultInstance);
-            using var runOptions = new RunOptions();
+            var runOptions = slot.IoRunOptions ??= new RunOptions();
             using var boundOutputs = session.RunWithBoundResults(runOptions, binding);
             var outVal = boundOutputs[0];
-            var shape = Array.ConvertAll(outVal.GetTensorTypeAndShape().Shape, static d => checked((int)d));
-            var values = outVal.GetTensorDataAsSpan<float>().ToArray();
-            return new GraphResult(values, shape);
+            var shape = ToIntShape(outVal.GetTensorTypeAndShape().Shape);
+            var span = outVal.GetTensorDataAsSpan<float>();
+            var buf = usePool ? ArrayPool<float>.Shared.Rent(span.Length) : new float[span.Length];
+            span.CopyTo(buf);
+            return new PooledGraphResult(buf, span.Length, shape, usePool);
         }
         catch (Exception ex) when (ex is OnnxRuntimeException or NotSupportedException)
         {
             slot.IoBindingUnsupported = true;
             try { binding.ClearBoundInputs(); binding.ClearBoundOutputs(); } catch { }
             DisposeIoBinding(slot);
-            return Execute(session, inputs, output);
+            return Execute(session, inputs, output, usePool: usePool);
         }
         finally
         {
@@ -1977,11 +2073,19 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
     }
 
-    private static GraphResult Execute(InferenceSession session, NamedOnnxValue[] inputs, string output, RunOptions? options = null)
+    private static PooledGraphResult Execute(InferenceSession session, NamedOnnxValue[] inputs, string output, RunOptions? options = null, bool usePool = false)
     {
         using var results = options is null ? session.Run(inputs, new[] { output }) : session.Run(inputs, new[] { output }, options);
         var tensor = results.Single().AsTensor<float>();
-        return new GraphResult(tensor.ToArray(), tensor.Dimensions.ToArray());
+        int len = checked((int)tensor.Length);
+        var shape = tensor.Dimensions.ToArray();
+        if (!usePool) return new PooledGraphResult(tensor.ToArray(), len, shape, pooled: false);
+        var buf = ArrayPool<float>.Shared.Rent(len);
+        if (tensor is DenseTensor<float> dt)
+            dt.Buffer.Span.CopyTo(buf);
+        else
+            tensor.ToArray().AsSpan().CopyTo(buf);
+        return new PooledGraphResult(buf, len, shape, pooled: true);
     }
 
     internal int TrimIdleSessions(TimeSpan idleThreshold, bool preserveInteractiveText = false)

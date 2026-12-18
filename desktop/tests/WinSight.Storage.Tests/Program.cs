@@ -3535,6 +3535,688 @@ await Test("PERF-27-LEXBIN-INTERSECT-AND-LONG-SENTENCE-SELECTIVE-OR", async () =
 
 await InvariantRegressionCases.RunAsync(root, Test);
 
+await Test("S1-SQLITE-INTERRUPT-CANCELS-INFLIGHT-READ", async () =>
+{
+    var dbPath = Path.Combine(root, "s1_interrupt.sqlite");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.UpsertFileAsync(SampleFile("C:/docs/alpha.txt", "医疗信息化架构实施方案 alpha_token"));
+
+    using var cts = new CancellationTokenSource(40);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    bool canceled = false;
+    try
+    {
+        _ = await repo.ExecuteScalarOnReaderForTestAsync(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT SUM(x) FROM cnt",
+            cts.Token);
+    }
+    catch (OperationCanceledException)
+    {
+        canceled = true;
+    }
+    sw.Stop();
+    Check(canceled, "Slow SQLite read must be interrupted with OperationCanceledException.");
+    Check(sw.ElapsedMilliseconds < 1500, $"Interrupted read took too long to unwind: {sw.ElapsedMilliseconds}ms");
+
+    var svc = new SearchService(repo, null, _ => true);
+    var followUp = await svc.SearchAsync(new("alpha_token", Limit: 5, Mode: SearchMode.Keyword));
+    Check(followUp.Hits.Count == 1 && followUp.Hits[0].Path == "C:/docs/alpha.txt",
+        "Next query after sqlite3_interrupt must succeed without leaked interrupt.");
+});
+
+await Test("S2-SOFT-IDLE-TRIM-PRESERVES-HEADER-AND-LEXBIN", async () =>
+{
+    var dbPath = Path.Combine(root, "s2_softtrim.sqlite");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = Enumerable.Range(1, 30)
+        .Select(i => SampleFile($"C:/docs/doc_{i:D2}.txt", $"临床路径方案 第{i}版 医院管理"))
+        .ToList();
+    await repo.UpsertFilesBatchAsync(batch);
+    await repo.RefreshLexBinAsync(minDf: 10);
+
+    var svc = new SearchService(repo, null, _ => true);
+    _ = await svc.SearchAsync(new("临床路径方案", Limit: 10, Mode: SearchMode.Keyword));
+    repo.TrimMemory(keepMmapVectorCache: true);
+
+    SearchStageTrace trace;
+    using (SearchDiagnosticsContext.BeginScope(out trace))
+    {
+        var resp = await svc.SearchAsync(new("医院管理", Limit: 10, Mode: SearchMode.Keyword));
+        Check(resp.Hits.Count > 0, "Expected keyword hits after soft idle trim.");
+    }
+    Check(trace.HeaderSource == "headerCache", $"Expected HeaderSource=headerCache after soft idle trim, got {trace.HeaderSource}");
+    Check(trace.LexBinPresent, "Expected .lexbin to stay pinned across soft idle trim.");
+});
+
+await Test("S2-INCREMENTAL-HEADER-PATCH-ON-UPSERT-AND-DELETE", async () =>
+{
+    var dbPath = Path.Combine(root, "s2_headerpatch.sqlite");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.UpsertFilesBatchAsync([
+        SampleFile("C:/docs/keep.txt", "保留文档 电子病历六级"),
+        SampleFile("C:/docs/remove_me.txt", "即将删除 电子病历六级")
+    ]);
+
+    var svc = new SearchService(repo, null, _ => true);
+    var warm = await svc.SearchAsync(new("电子病历六级", Limit: 10, Mode: SearchMode.Keyword));
+    Check(warm.Hits.Count == 2, $"Expected 2 initial hits, got {warm.Hits.Count}");
+
+    await repo.UpsertFileAsync(SampleFile("C:/docs/added.txt", "新增文档 电子病历六级"));
+    await repo.DeleteFileAsync("C:/docs/remove_me.txt");
+
+    SearchStageTrace trace;
+    SearchResponse after;
+    using (SearchDiagnosticsContext.BeginScope(out trace))
+    {
+        after = await svc.SearchAsync(new("电子病历六级", Limit: 10, Mode: SearchMode.Keyword));
+    }
+    Check(trace.HeaderSource == "headerPatch", $"Expected HeaderSource=headerPatch, got {trace.HeaderSource}");
+    var paths = after.Hits.Select(h => h.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    Check(paths.Contains("C:/docs/keep.txt") && paths.Contains("C:/docs/added.txt") && !paths.Contains("C:/docs/remove_me.txt"),
+        $"Incremental patch produced unexpected paths: {string.Join(", ", paths)}");
+});
+
+await Test("S5-LEXBIN-SINGLE-GATE-UNBLOCKED", async () =>
+{
+    var dbPath = Db("s5_lexbin_gate");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = Enumerable.Range(0, 40)
+        .Select(i => SampleFile($"C:/s5/doc_{i:D2}.txt", $"emr interoperability standard alpha doc_{i}"))
+        .ToList();
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 10), "RefreshLexBinAsync(minDf: 10) must succeed.");
+
+    var svc = new SearchService(repo, null, _ => true);
+    // Warm headerCache so authorize uses warm headers (needFileJoin == false), then run single-term query.
+    _ = await svc.SearchAsync(new("alpha", Limit: 5, Mode: SearchMode.Keyword));
+    // limit=150 produces candCap=2400 > DefaultTopKCount(2000), which previously blocked single-term lexbin.
+    SearchStageTrace trace;
+    SearchResponse res;
+    using (SearchDiagnosticsContext.BeginScope(out trace))
+    {
+        res = await svc.SearchAsync(new("emr", Limit: 150, Mode: SearchMode.Keyword));
+    }
+    Check(res.Hits.Count == 40, $"Expected 40 hits, got {res.Hits.Count}.");
+    Check(!trace.LexBinSingleGateBlocked, "Single-term query with limit <= TopKCount must not be blocked.");
+    Check(trace.FindWordsBranch == "lexbin_single", $"Expected lexbin_single, got {trace.FindWordsBranch}.");
+});
+
+await Test("S5-LEXBIN-PREFIX-EXPANSION", async () =>
+{
+    var dbPath = Db("s5_lexbin_prefix");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = new List<IndexedFile>();
+    for (int i = 0; i < 30; i++)
+        batch.Add(SampleFile($"C:/s5p/a_{i:D2}.txt", "clinic records system"));
+    for (int i = 0; i < 15; i++)
+        batch.Add(SampleFile($"C:/s5p/b_{i:D2}.txt", "clinician safety protocol"));
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 10), "RefreshLexBinAsync(minDf: 10) must build prefix dictionary.");
+
+    using var lease = repo.TryPinLexBin(out var lex);
+    Check(lease is not null && lex is not null, "Must pin warm .lexbin.");
+    var expanded = lex!.ExpandPrefixTerms(LexBinIndex.ColGroupNameBody, "clin", 8);
+    Check(expanded.Count >= 2 && expanded[0] == "clinic" && expanded[1] == "clinician",
+        $"Expected ['clinic', 'clinician', ...] sorted by DF desc, got [{string.Join(", ", expanded)}].");
+});
+
+await Test("S5-LATIN-LONG-SENTENCE-COVERAGE-PARITY", async () =>
+{
+    var dbPath = Db("s5_long_latin");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = new List<IndexedFile>
+    {
+        SampleFile("C:/s5l/target.txt", "hospital electronic medical record interoperability standard evaluation implementation guide architecture"),
+        SampleFile("C:/s5l/partial.txt", "hospital electronic workflow summary"),
+        SampleFile("C:/s5l/noise.txt", "unrelated quarterly budget spreadsheet")
+    };
+    await repo.UpsertFilesBatchAsync(batch);
+
+    var svc = new SearchService(repo, null, _ => true);
+    var res = await svc.SearchAsync(new("hospital electronic medical record interoperability standard evaluation implementation guide", Limit: 10, Mode: SearchMode.Keyword));
+    Check(res.Hits.Count >= 1 && res.Hits[0].Path == "C:/s5l/target.txt",
+        $"Expected target doc first under 6+ Latin term coverage parity, got {res.Hits.FirstOrDefault()?.Path}");
+});
+
+await Test("S5-PARALLEL-P2-ANN-REUSE", async () =>
+{
+    var dbPath = Db("s5_par_p2");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    await repo.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    var batch = Enumerable.Range(0, 12)
+        .Select(i => SampleFile($"C:/s5ann/doc_{i:D2}.txt",
+            i == 3 ? "hospital architecture evaluation target" : $"background clinical summary {i}",
+            Unit(i == 3 ? 0 : 1)))
+        .ToList();
+    await repo.UpsertFilesBatchAsync(batch);
+
+    var emb = new FakeEmbedding { Vector = Unit(0) };
+    var svc = new SearchService(repo, emb, _ => true);
+    // First search populates headerCache + vectorCache cleanly.
+    var warmup = await svc.SearchAsync(new("clinical summary", Limit: 5, Mode: SearchMode.Hybrid));
+    bool canPeek = repo.TryPeekWarmVectorSnapshot(out _, out _, out _, out _, out var checkLease);
+    checkLease?.Dispose();
+    Check(warmup.SemanticAvailable && canPeek,
+        "Warm snapshot should be peekable after first hybrid query.");
+
+    // Uncached query triggers earlyEmbed + TryPeekWarmVectorSnapshot parallel ANN overlap.
+    var parallel = await svc.SearchAsync(new("hospital evaluation target", Limit: 5, Mode: SearchMode.Hybrid));
+    Check(parallel.SemanticAvailable && parallel.Hits.Count > 0 && parallel.Hits[0].Path == "C:/s5ann/doc_03.txt",
+        $"Expected doc_03.txt ranked first via parallel P2 ANN, got {parallel.Hits.FirstOrDefault()?.Path}");
+});
+
+await Test("X1-LEXBIN-V2-UINT16-AND-CJK-ONLY", async () =>
+{
+    var dbPath = Db("x1_v2_uint16");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = new List<IndexedFile>(460);
+    for (int i = 0; i < 450; i++)
+    {
+        string extra = i < 20 ? " 医院 方案" : "";
+        string repeated = i % 5 == 0 ? "clinic clinic architecture" : "clinic";
+        batch.Add(SampleFile($"C:/x1/doc_{i:D3}.txt", $"{repeated} protocol {i}{extra}"));
+    }
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 5), "RefreshLexBinAsync(minDf: 5) must build v2 .lexbin.");
+
+    using (var lease = repo.TryPinLexBin(out var lex))
+    {
+        Check(lease is not null && lex is not null, "Must open v2 .lexbin.");
+        Check(lex!.Version == LexBinIndex.CurrentVersion, $"Expected v2, got {lex.Version}.");
+        Check(lex.ContainsTerm(LexBinIndex.ColGroupNameBody, "clinic"), "Body must contain 'clinic'.");
+        Check(!lex.ContainsTerm(LexBinIndex.ColGroupSeg, "clinic"), "v2 ColGroupSeg must skip non-CJK 'clinic'.");
+        Check(lex.ContainsTerm(LexBinIndex.ColGroupSeg, "医院"), "v2 ColGroupSeg must include CJK '医院'.");
+        Check(lex.TryGetTerm(LexBinIndex.ColGroupNameBody, "clinic", out var entry) && entry.TopKLen == LexBinIndex.MidDfTopKCount,
+            $"Expected mid-df TopK={LexBinIndex.MidDfTopKCount}, got {entry?.TopKLen}.");
+
+        // cap=430 > MidDfTopKCount(400) exercises block-max scan fallback seamlessly.
+        var all430 = lex.QuerySingleTerm(LexBinIndex.ColGroupNameBody, "clinic", 430);
+        Check(all430.Count == 430, $"Expected 430 hits via block-max scan fallback, got {all430.Count}.");
+
+        // Check uint16 quantization precision vs unquantized TopK score.
+        var top50 = lex.QuerySingleTerm(LexBinIndex.ColGroupNameBody, "clinic", 50);
+        Check(top50.Count == 50, "Expected 50 TopK hits.");
+        var segs = new long[] { top50[0].SegId };
+        var zeroes = new double[] { 0.0 };
+        var decoded = lex.IntersectSegIdsWithScores(LexBinIndex.ColGroupNameBody, "clinic", segs, zeroes);
+        Check(decoded.Count == 1, "IntersectSegIdsWithScores must hit top segment.");
+        double relErr = Math.Abs(decoded[0].Score - top50[0].PositiveBm25) / Math.Max(1e-9, top50[0].PositiveBm25);
+        Check(relErr <= 1e-4, $"Expected uint16 relative error <= 1e-4, got {relErr}.");
+    }
+
+    // Corrupt truncated .lexbin must fail TryOpen cleanly and search falls back to FTS5.
+    var corruptPath = dbPath + ".corrupt.lexbin";
+    File.WriteAllBytes(corruptPath, new byte[] { 0x57, 0x53, 0x4C, 0x58, 2, 0, 0, 0, 1 });
+    Check(!LexBinIndex.TryOpen(corruptPath, out var badLex) && badLex is null, "Truncated v2 .lexbin must fail TryOpen.");
+});
+
+await Test("X2-HYBRID-INMEM-CONJUNCTION-AND-LONGSENTENCE-PARITY", async () =>
+{
+    var dbLex = Db("x2_hybrid_lex");
+    var dbFts = Db("x2_hybrid_fts");
+    await using var repoLex = new SqliteIndexRepository(dbLex);
+    await using var repoFts = new SqliteIndexRepository(dbFts);
+    await repoLex.InitializeAsync();
+    await repoFts.InitializeAsync();
+
+    // High-DF terms (>=60): 医院, 方案, 架构, clinical, governance
+    // Low-DF terms (<60): 大模型 (52), 五乙 (52), interoperability (52), review (12)
+    var baseBatch = new List<IndexedFile>(140);
+    for (int i = 0; i < 140; i++)
+    {
+        string text = i switch
+        {
+            < 12 => $"医院 方案 架构 大模型 五乙 clinical interoperability review governance target_{i:D3}",
+            < 52 => $"医院 方案 架构 大模型 五乙 clinical interoperability governance mid_{i:D3}",
+            < 60 => $"医院 方案 架构 clinical governance sub_{i:D3}",
+            _ => $"医院 方案 架构 clinical governance background_{i:D3}"
+        };
+        baseBatch.Add(SampleFile($"C:/x2/doc_{i:D3}.txt", text));
+    }
+    await repoLex.UpsertFilesBatchAsync(baseBatch);
+    await repoFts.UpsertFilesBatchAsync(baseBatch);
+    Check(await repoLex.RefreshLexBinAsync(minDf: 60), "RefreshLexBinAsync(minDf: 60) must succeed.");
+
+    // Add delta segment (rowid > MaxIndexedSegId) matching all terms with high term frequency.
+    var deltaDoc = SampleFile("C:/x2/doc_delta.txt",
+        "医院 医院 五乙 五乙 五乙 clinical clinical interoperability interoperability review delta_marker");
+    await repoLex.UpsertFilesBatchAsync([deltaDoc]);
+    await repoFts.UpsertFilesBatchAsync([deltaDoc]);
+
+    var svcLex = new SearchService(repoLex, null, _ => true);
+    var svcFts = new SearchService(repoFts, null, _ => true);
+
+    // Warm headerCache on both repos.
+    _ = await svcLex.SearchAsync(new("background", Limit: 5, Mode: SearchMode.Keyword));
+    _ = await svcFts.SearchAsync(new("background", Limit: 5, Mode: SearchMode.Keyword));
+
+    // 1) Mixed high-DF ('医院', 'clinical') + low-DF ('五乙', 'interoperability') AND (53 >= tierTarget=48) + delta inclusion.
+    SearchStageTrace tAnd;
+    SearchResponse rLexAnd;
+    using (SearchDiagnosticsContext.BeginScope(out tAnd))
+    {
+        rLexAnd = await svcLex.SearchAsync(new("医院 五乙 clinical interoperability", Limit: 60, Mode: SearchMode.Keyword));
+    }
+    var rFtsAnd = await svcFts.SearchAsync(new("医院 五乙 clinical interoperability", Limit: 60, Mode: SearchMode.Keyword));
+    Check(tAnd.FindWordsBranch == "lexbin_hybrid_and", $"Expected lexbin_hybrid_and, got {tAnd.FindWordsBranch}.");
+    Check(rLexAnd.Hits.Count == rFtsAnd.Hits.Count && rLexAnd.Hits.Any(h => h.Path == "C:/x2/doc_delta.txt"),
+        $"Mixed AND + delta parity mismatch: lex={rLexAnd.Hits.Count}, fts={rFtsAnd.Hits.Count}.");
+    for (int i = 0; i < Math.Min(20, rLexAnd.Hits.Count); i++)
+        Check(rLexAnd.Hits[i].Path == rFtsAnd.Hits[i].Path, $"Mixed AND rank {i}: lex={rLexAnd.Hits[i].Path} vs fts={rFtsAnd.Hits[i].Path}");
+
+    // 2) 6+ term long-sentence: only 13 docs match all 8 terms (< tierTarget 48), >= 53 match selective pairs.
+    SearchStageTrace tLong;
+    SearchResponse rLexLong;
+    using (SearchDiagnosticsContext.BeginScope(out tLong))
+    {
+        rLexLong = await svcLex.SearchAsync(new("医院 方案 架构 大模型 五乙 clinical interoperability review", Limit: 20, Mode: SearchMode.Keyword));
+    }
+    var rFtsLong = await svcFts.SearchAsync(new("医院 方案 架构 大模型 五乙 clinical interoperability review", Limit: 20, Mode: SearchMode.Keyword));
+    Check(tLong.FindWordsBranch == "lexbin_selective_pairs", $"Expected lexbin_selective_pairs, got {tLong.FindWordsBranch}.");
+    Check(rLexLong.Hits.Count == rFtsLong.Hits.Count && rLexLong.Hits.Count >= 12,
+        $"LongSentence parity count mismatch: lex={rLexLong.Hits.Count}, fts={rFtsLong.Hits.Count}.");
+    for (int i = 0; i < Math.Min(10, rLexLong.Hits.Count); i++)
+        Check(rLexLong.Hits[i].Path == rFtsLong.Hits[i].Path, $"LongSentence top-{i} mismatch: lex={rLexLong.Hits[i].Path} vs fts={rFtsLong.Hits[i].Path}");
+});
+
+await Test("X3-SUBQUERY-ANCHOR-EXCERPT-CACHE-INVALIDATION", async () =>
+{
+    var dbPath = Db("x3_caches");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+
+    var a1 = new SourceAnchor(new SourceLocation("pdf-page", Page: 3), "body");
+    var a2 = new SourceAnchor(new SourceLocation("pdf-page", Page: 9), "body");
+    var batch = new List<IndexedFile>();
+    for (int i = 0; i < 12; i++)
+    {
+        string text = i == 0 ? "医院 架构 五乙 v1excerpt" : $"医院 架构 background {i}";
+        batch.Add(new IndexedFile(0, $"C:/x3/doc_{i:D2}.pdf", "pdf", 100, 1, "done", null, null,
+            [new IndexSegment("chunk", "text", i == 0 ? 3 : 1, null, text, Source: i == 0 ? a1 : null)]));
+    }
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 6), "RefreshLexBinAsync(minDf: 6) must succeed.");
+
+    var svc = new SearchService(repo, null, _ => true);
+    _ = await svc.SearchAsync(new("background", Limit: 5, Mode: SearchMode.Keyword));
+
+    var r1 = await svc.SearchAsync(new("医院 五乙", Limit: 5, Mode: SearchMode.Keyword));
+    Check(r1.Hits.Count >= 1 && r1.Hits[0].Path == "C:/x3/doc_00.pdf"
+        && r1.Hits[0].Source?.Location.Page == 3
+        && (r1.Hits[0].Excerpt?.Contains("v1excerpt") ?? false),
+        $"Expected doc_00 page=3 with v1excerpt, got count={r1.Hits.Count}, path={r1.Hits.FirstOrDefault()?.Path}, page={r1.Hits.FirstOrDefault()?.Source?.Location.Page}, excerpt={r1.Hits.FirstOrDefault()?.Excerpt}");
+
+    // Repeat query hits subquery + anchor + segment row caches cleanly.
+    var r2 = await svc.SearchAsync(new("医院 五乙", Limit: 5, Mode: SearchMode.Keyword));
+    Check(r2.Hits.Count >= 1 && r2.Hits[0].Path == "C:/x3/doc_00.pdf" && r2.Hits[0].Source?.Location.Page == 3,
+        "Repeated cached query must return identical anchor.");
+
+    // Mutate file 0 -> must invalidate subquery, anchor, and segment row caches immediately.
+    await repo.UpsertFilesBatchAsync([
+        new IndexedFile(0, "C:/x3/doc_00.pdf", "pdf", 100, 2, "done", null, null,
+            [new IndexSegment("chunk", "text", 9, null, "医院 架构 五乙 v2updated", Source: a2)])
+    ]);
+    var r3 = await svc.SearchAsync(new("医院 五乙", Limit: 5, Mode: SearchMode.Keyword));
+    Check(r3.Hits.Count >= 1 && r3.Hits[0].Path == "C:/x3/doc_00.pdf"
+        && r3.Hits[0].Source?.Location.Page == 9
+        && (r3.Hits[0].Excerpt?.Contains("v2updated") ?? false),
+        $"Expected invalidated updated page=9 with v2updated, got page={r3.Hits.FirstOrDefault()?.Source?.Location.Page}, excerpt={r3.Hits.FirstOrDefault()?.Excerpt}");
+
+    await repo.DeleteFileAsync("C:/x3/doc_00.pdf");
+    var r4 = await svc.SearchAsync(new("医院 五乙", Limit: 5, Mode: SearchMode.Keyword));
+    Check(!r4.Hits.Any(h => h.Path == "C:/x3/doc_00.pdf"),
+        $"Expected doc_00.pdf absent after delete, got {r4.Hits.FirstOrDefault(h => h.Path == "C:/x3/doc_00.pdf")?.Path}");
+});
+
+await Test("X1B-PORTER-STEMMER-AND-BOUNDED-LOWDF-PULL", async () =>
+{
+    // 1. Live SQLite FTS5 Porter parity check across 110+ words
+    string[] words = [
+        "clinical", "hospital", "architecture", "decision", "governance", "evaluation", "implementation",
+        "interoperability", "transformation", "artificial", "intelligence", "enterprise", "management",
+        "systems", "supporting", "running", "studies", "babies", "ponies", "ties", "caresses", "cats",
+        "agreed", "plastered", "bled", "motoring", "conflated", "troubled", "sized", "hopping", "tanned",
+        "falling", "hissing", "fizzed", "failing", "filing", "happy", "sky", "relational", "conditional",
+        "rational", "valenci", "hesitanci", "digitizer", "conformabli", "radicalli", "differentli",
+        "vileli", "analogousli", "vietnamization", "predication", "operator", "feudalism", "decisiveness",
+        "hopefulness", "callousness", "formaliti", "sensitiviti", "sensibiliti", "triplicate", "formative",
+        "formalize", "electriciti", "electrical", "hopeful", "goodness", "revival", "allowance", "inference",
+        "airliner", "gyroscopic", "adjustable", "defensible", "irritant", "replacement", "adjustment",
+        "dependent", "adoption", "homologou", "communism", "activate", "angulariti", "homologous", "effective",
+        "bowdlerize", "probate", "rate", "cease", "controll", "roll", "generated", "generation", "medical",
+        "healthcare", "digital", "strategy", "strategic", "strategies", "analytics", "analysis", "diagnoses",
+        "diagnosis", "diagnostic", "electronic", "quality", "security", "privacy", "compliance", "semantic",
+        "embedding", "language", "workflow", "benchmark", "platforms", "integration", "patients"
+    ];
+    using (var ftsDb = Open(":memory:"))
+    {
+        Sql(ftsDb, "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61')");
+        Sql(ftsDb, "CREATE VIRTUAL TABLE v USING fts5vocab(t, row)");
+        foreach (string w in words)
+        {
+            Sql(ftsDb, "DELETE FROM t");
+            using var ins = ftsDb.CreateCommand();
+            ins.CommandText = "INSERT INTO t VALUES ($w)";
+            ins.Parameters.AddWithValue("$w", w);
+            ins.ExecuteNonQuery();
+            string sqlStem = (Scalar(ftsDb, "SELECT term FROM v LIMIT 1") as string) ?? "";
+            string csStem = Fts5PorterStemmer.StemAscii(w);
+            Check(csStem == sqlStem, $"Porter stem mismatch for '{w}': Fts5PorterStemmer='{csStem}' vs SQLite='{sqlStem}'.");
+        }
+    }
+
+    // 2. English stemmed LexBin fast path ('clinical hospital' hits stemmed 'clinic' + 'hospit' in .lexbin)
+    var dbPath = Db("x1b_porter_and_cap");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var baseBatch = Enumerable.Range(0, 65).Select(i =>
+        new IndexedFile(0, $"C:/x1b/eng_{i:D3}.txt", "doc", 64, 1, "done", null, null,
+            [new IndexSegment("chunk", "text", 1, null, $"clinical hospital architecture interoperability item {i}")])).ToArray();
+    await repo.UpsertFilesBatchAsync(baseBatch);
+    Check(await repo.RefreshLexBinAsync(minDf: 50), "RefreshLexBinAsync(minDf: 50) must succeed.");
+    await repo.WarmSearchCachesIfReadyAsync();
+
+    var svc = new SearchService(repo, null, _ => true);
+    SearchStageTrace tSingle;
+    using (SearchDiagnosticsContext.BeginScope(out tSingle))
+    {
+        var rs = await svc.SearchAsync(new("clinical", Limit: 10, Mode: SearchMode.Keyword));
+        Check(rs.Hits.Count == 10, $"Expected 10 clinical hits, got {rs.Hits.Count}.");
+    }
+    Check(tSingle.FindWordsBranch == "lexbin_single", $"Expected lexbin_single for 'clinical', got {tSingle.FindWordsBranch}.");
+
+    SearchStageTrace tAnd;
+    using (SearchDiagnosticsContext.BeginScope(out tAnd))
+    {
+        var ra = await svc.SearchAsync(new("clinical hospital", Limit: 10, Mode: SearchMode.Keyword));
+        Check(ra.Hits.Count == 10, $"Expected 10 'clinical hospital' hits, got {ra.Hits.Count}.");
+    }
+    Check(tAnd.FindWordsBranch == "lexbin_and", $"Expected lexbin_and for 'clinical hospital', got {tAnd.FindWordsBranch}.");
+
+    // 3. Bounded PullLowDfTerm safety cap: delta term exceeding MinDf + 1024 cleanly falls back to FTS5 without failing
+    var deltaBatch = Enumerable.Range(0, 1150).Select(i =>
+        new IndexedFile(0, $"C:/x1b/delta_{i:D4}.txt", "doc", 64, 2, "done", null, null,
+            [new IndexSegment("chunk", "text", 1, null, i == 0 ? "clinical overspilltoken overspilltoken overspilltoken" : $"clinical overspilltoken row {i}")])).ToArray();
+    await repo.UpsertFilesBatchAsync(deltaBatch);
+    await repo.WarmSearchCachesIfReadyAsync();
+    SearchStageTrace tCap;
+    using (SearchDiagnosticsContext.BeginScope(out tCap))
+    {
+        var rc = await svc.SearchAsync(new("clinical overspilltoken", Limit: 10, Mode: SearchMode.Keyword));
+        Check(rc.Hits.Count == 10 && rc.Hits[0].Path == "C:/x1b/delta_0000.txt",
+            $"Expected full FTS5 fallback with delta_0000 first, got count={rc.Hits.Count}, top={rc.Hits.FirstOrDefault()?.Path}");
+    }
+    Check(tCap.FindWordsBranch == "fts_and", $"Expected bounded PullLowDfTerm fallback to fts_and, got {tCap.FindWordsBranch}.");
+});
+
+await Test("X1C-LEXBIN-NON-IDEMPOTENT-PORTER-PREIMAGE", async () =>
+{
+    string[] nonIdempStems = [
+        "decis", "interoper", "enterpris", "respons", "databas", "diseas", "increas",
+        "becaus", "purpos", "signific", "financi", "profession", "overal", "consider"
+    ];
+    using (var ftsDb = Open(":memory:"))
+    {
+        Sql(ftsDb, "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61')");
+        Sql(ftsDb, "CREATE VIRTUAL TABLE v USING fts5vocab(t, row)");
+        foreach (string stem in nonIdempStems)
+        {
+            string? preimage = Fts5PorterStemmer.FindFtsQueryPreimage(stem);
+            Check(!string.IsNullOrEmpty(preimage), $"Missing preimage for stem '{stem}'.");
+            Sql(ftsDb, "DELETE FROM t");
+            using var ins = ftsDb.CreateCommand();
+            ins.CommandText = "INSERT INTO t VALUES ($w)";
+            ins.Parameters.AddWithValue("$w", preimage!);
+            ins.ExecuteNonQuery();
+            string sqlStem = (Scalar(ftsDb, "SELECT term FROM v LIMIT 1") as string) ?? "";
+            Check(sqlStem == stem, $"Preimage '{preimage}' did not stem back to '{stem}' under SQLite FTS5 (got '{sqlStem}').");
+        }
+    }
+
+    var dbLex = Db("x1c_preimage_lex");
+    var dbFts = Db("x1c_preimage_fts");
+    await using var repoLex = new SqliteIndexRepository(dbLex);
+    await using var repoFts = new SqliteIndexRepository(dbFts);
+    await repoLex.InitializeAsync();
+    await repoFts.InitializeAsync();
+
+    var docs = Enumerable.Range(0, 65).Select(i =>
+    {
+        int repeats = (i % 7) + 1;
+        string extra = string.Join(' ', Enumerable.Repeat("decision interoperability enterprise", repeats));
+        return SampleFile($"C:/x1c/doc_{i:D3}.txt",
+            $"clinical decision support interoperability enterprise response database {extra} item_{i}");
+    }).ToArray();
+    await repoLex.UpsertFilesBatchAsync(docs);
+    await repoFts.UpsertFilesBatchAsync(docs);
+    Check(await repoLex.RefreshLexBinAsync(minDf: 50), "RefreshLexBinAsync(minDf: 50) must succeed.");
+    await repoLex.WarmSearchCachesIfReadyAsync();
+    await repoFts.WarmSearchCachesIfReadyAsync();
+
+    var svcLex = new SearchService(repoLex, null, _ => true);
+    var svcFts = new SearchService(repoFts, null, _ => true);
+
+    foreach (string q in new[] { "clinical decision support", "interoperability enterprise" })
+    {
+        SearchStageTrace tr;
+        SearchResponse rl;
+        using (SearchDiagnosticsContext.BeginScope(out tr))
+        {
+            rl = await svcLex.SearchAsync(new(q, Limit: 20, Mode: SearchMode.Keyword));
+        }
+        var rf = await svcFts.SearchAsync(new(q, Limit: 20, Mode: SearchMode.Keyword));
+        Check(tr.FindWordsBranch == "lexbin_and", $"Expected lexbin_and for '{q}', got {tr.FindWordsBranch}.");
+        Check(rl.Hits.Count >= 10 && rl.Hits.Count == rf.Hits.Count,
+            $"Parity count mismatch for '{q}': lex={rl.Hits.Count} vs fts={rf.Hits.Count}.");
+        for (int i = 0; i < 10; i++)
+            Check(rl.Hits[i].Path == rf.Hits[i].Path, $"Top-{i} mismatch for '{q}': lex={rl.Hits[i].Path} vs fts={rf.Hits[i].Path}.");
+    }
+});
+
+await Test("X5-ADAPTIVE-ANN-AND-HYDRATION-ORDER", async () =>
+{
+    var dbPath = Db("x5_hydration_order");
+    await using var repo = new SqliteIndexRepository(dbPath);
+    await repo.InitializeAsync();
+    var batch = Enumerable.Range(0, 95).Select(i =>
+    {
+        var anchor = new SourceAnchor(new SourceLocation("pdf-page", Page: (i % 15) + 1), "body");
+        return new IndexedFile(0, $"C:/x5/file_{i:D3}.pdf", "pdf", 128, 100 + i, "done", null, null,
+            [new IndexSegment("page", "text", (i % 15) + 1, null, $"医院 临床 决策 支持 评分 rank_{(95 - i):D2}", Source: anchor)]);
+    }).ToArray();
+    await repo.UpsertFilesBatchAsync(batch);
+    Check(await repo.RefreshLexBinAsync(minDf: 50), "RefreshLexBinAsync(minDf: 50) must succeed.");
+    await repo.WarmSearchCachesIfReadyAsync();
+
+    var svc = new SearchService(repo, null, _ => true);
+    var res60 = await svc.SearchAsync(new("医院 临床 决策", Limit: 60, Mode: SearchMode.Keyword));
+    Check(res60.Hits.Count == 60, $"Expected 60 hits with tightened wordLimit headroom, got {res60.Hits.Count}.");
+    Check(res60.Hits.All(h => h.Source is not null && h.Source.Location.Page is >= 1 and <= 15),
+        "Every Limit=60 hit must carry its sorted file_anchors page location.");
+});
+
+await Test("X6-REDTEAM-SECURITY-AND-COHERENCE", async () =>
+{
+    // 1. Crafted overflow & out-of-bounds .lexbin headers / blocks must never throw or AV
+    var overflowPath = Path.Combine(root, "x6_overflow.lexbin");
+    var validDb = Db("x6_valid_base");
+    await using (var baseRepo = new SqliteIndexRepository(validDb))
+    {
+        await baseRepo.InitializeAsync();
+        await baseRepo.UpsertFilesBatchAsync(Enumerable.Range(0, 12).Select(i =>
+            SampleFile($"C:/x6v/d_{i:D2}.txt", "alpha beta gamma hospital")).ToArray());
+        Check(await baseRepo.RefreshLexBinAsync(minDf: 4), "Base RefreshLexBinAsync must succeed.");
+    }
+    byte[] goodBytes = File.ReadAllBytes(validDb + ".lexbin");
+
+    // 1a. footerOffset integer overflow (long.MaxValue - 4)
+    byte[] ovFooter = (byte[])goodBytes.Clone();
+    BitConverter.GetBytes(long.MaxValue - 4L).CopyTo(ovFooter, 64);
+    File.WriteAllBytes(overflowPath, ovFooter);
+    Check(!LexBinIndex.TryOpen(overflowPath, out _), "Overflow footerOffset must fail TryOpen.");
+
+    // 1b. Huge termCount DoS OOM guard
+    byte[] ovTerms = (byte[])goodBytes.Clone();
+    BitConverter.GetBytes(int.MaxValue).CopyTo(ovTerms, 40);
+    File.WriteAllBytes(overflowPath, ovTerms);
+    Check(!LexBinIndex.TryOpen(overflowPath, out _), "Excessive termCount must fail TryOpen before dict alloc.");
+
+    // 1c. Overflowing postingsByteLen in directory entry
+    long dirOff = BitConverter.ToInt64(goodBytes, 48);
+    byte[] ovPost = (byte[])goodBytes.Clone();
+    ushort firstTermLen = BitConverter.ToUInt16(ovPost, (int)dirOff + 1);
+    int firstEntryMeta = (int)dirOff + 3 + firstTermLen;
+    BitConverter.GetBytes(long.MaxValue).CopyTo(ovPost, firstEntryMeta + 52);
+    File.WriteAllBytes(overflowPath, ovPost);
+    Check(!LexBinIndex.TryOpen(overflowPath, out _), "Overflow postingsByteLen must fail TryOpen.");
+
+    // 1d. Mutated BlockHeader (Count > BlockSize and runaway LEB128) must be safely rejected without AV
+    long firstBlocksOff = BitConverter.ToInt64(goodBytes, firstEntryMeta + 36);
+    long firstPostOff = BitConverter.ToInt64(goodBytes, firstEntryMeta + 44);
+    byte[] badBlk = (byte[])goodBytes.Clone();
+    BitConverter.GetBytes((ushort)255).CopyTo(badBlk, (int)firstBlocksOff + 12); // Count = 255 > 128
+    badBlk[firstPostOff] = 0x80; // unterminated varint if ever reached
+    var badBlkPath = Path.Combine(root, "x6_bad_blk.lexbin");
+    File.WriteAllBytes(badBlkPath, badBlk);
+    if (LexBinIndex.TryOpen(badBlkPath, out var badLex) && badLex is not null)
+    {
+        using (badLex)
+        {
+            _ = badLex.QuerySingleTerm(LexBinIndex.ColGroupNameBody, "alpha", 5000);
+            _ = badLex.QueryConjunctionBmwArray([(LexBinIndex.ColGroupNameBody, "alpha"), (LexBinIndex.ColGroupNameBody, "beta")], 50);
+            badLex.IntersectSegIds(LexBinIndex.ColGroupNameBody, "alpha", [1L, 2L, 3L], _ => { });
+            _ = badLex.IntersectSegIdsWithScores(LexBinIndex.ColGroupNameBody, "alpha", [1L, 2L], [1.0, 1.0]);
+        }
+    }
+
+    // 2. External writer mutation invalidates readOnly LexHydrationCache via PRAGMA data_version
+    var extDb = Db("x6_external_coherence");
+    var extA1 = new SourceAnchor(new SourceLocation("pdf-page", Page: 4), "body");
+    var extA2 = new SourceAnchor(new SourceLocation("pdf-page", Page: 12), "body");
+    await using var writerRepo = new SqliteIndexRepository(extDb);
+    await writerRepo.InitializeAsync();
+    await writerRepo.UpsertFilesBatchAsync([
+        new IndexedFile(0, "C:/x6e/ext.pdf", "pdf", 128, 1, "done", null, null,
+            [new IndexSegment("chunk", "text", 4, null, "x6exttoken v1_external", Source: extA1)])
+    ]);
+
+    await using var roRepo = new SqliteIndexRepository(extDb, readOnly: true);
+    await roRepo.InitializeAsync();
+    await roRepo.WarmSearchCachesIfReadyAsync();
+    var roSvc = new SearchService(roRepo, null, _ => true);
+    var rExt1 = await roSvc.SearchAsync(new("x6exttoken", Limit: 5, Mode: SearchMode.Keyword));
+    Check(rExt1.Hits.Count == 1 && rExt1.Hits[0].Source?.Location.Page == 4
+        && (rExt1.Hits[0].Excerpt?.Contains("v1_external") ?? false),
+        "readOnly initial hit mismatch.");
+
+    await writerRepo.UpsertFilesBatchAsync([
+        new IndexedFile(0, "C:/x6e/ext.pdf", "pdf", 128, 2, "done", null, null,
+            [new IndexSegment("chunk", "text", 12, null, "x6exttoken v2_external", Source: extA2)])
+    ]);
+    var rExt2 = await roSvc.SearchAsync(new("x6exttoken", Limit: 5, Mode: SearchMode.Keyword));
+    Check(rExt2.Hits.Count == 1 && rExt2.Hits[0].Source?.Location.Page == 12
+        && (rExt2.Hits[0].Excerpt?.Contains("v2_external") ?? false),
+        $"readOnly cache failed to invalidate after external write: page={rExt2.Hits.FirstOrDefault()?.Source?.Location.Page}, ex={rExt2.Hits.FirstOrDefault()?.Excerpt}");
+
+    // 3. InspectLexBinIdleMaintenanceNeededAsync detects deletions (< MaxDeltaSegSpan)
+    var delDb = Db("x6_delete_detect");
+    await using var delRepo = new SqliteIndexRepository(delDb);
+    await delRepo.InitializeAsync();
+    await delRepo.UpsertFilesBatchAsync(Enumerable.Range(0, 3005).Select(i =>
+        SampleFile($"C:/x6d/f_{i:D4}.txt", "commonword token")).ToArray());
+    Check(await delRepo.RefreshLexBinAsync(), "RefreshLexBinAsync on 3005 segs must succeed.");
+    Check(!await delRepo.InspectLexBinIdleMaintenanceNeededAsync(), "Clean .lexbin must report maintenance not needed.");
+    await delRepo.DeleteFileAsync("C:/x6d/f_0000.txt");
+    Check(await delRepo.InspectLexBinIdleMaintenanceNeededAsync(), "Deleting a file must mark .lexbin idle rebuild needed.");
+});
+
+await Test("M3-EMBEDDING-CACHE-SCHEMA-AND-ROUNDTRIP preserves schema validation, profile isolation, and read-only safety", async () =>
+{
+    var cacheDb = Db("m3_embedding_cache");
+    var hashA = SHA256.HashData("prompt-alpha"u8);
+    var hashB = SHA256.HashData("prompt-beta"u8);
+    var vecA = Enumerable.Range(0, 768).Select(i => i == 0 ? 1.0f : 0.0f).ToArray();
+    var blobA = VectorContract.QuantizeInt8(vecA);
+
+    await using (var rwRepo = new SqliteIndexRepository(cacheDb))
+    {
+        await rwRepo.InitializeAsync();
+        await rwRepo.UpsertEmbeddingCacheAsync("profile-1", [(hashA, blobA)]);
+
+        var hit1 = await rwRepo.ReadEmbeddingCacheAsync("profile-1", [hashA, hashB]);
+        Check(hit1.Count == 1 && hit1.ContainsKey(Convert.ToHexString(hashA)),
+            $"Expected 1 cache hit for profile-1 hashA, got count={hit1.Count}.");
+        var decoded = VectorContract.DequantizeInt8(hit1[Convert.ToHexString(hashA)]);
+        Check(Math.Abs(decoded[0] - 1.0f) < 1e-4f, "Cached quantized vector failed round-trip parity.");
+
+        var isoMiss = await rwRepo.ReadEmbeddingCacheAsync("profile-2", [hashA]);
+        Check(isoMiss.Count == 0, "Embedding cache must be strictly scoped by profile_id.");
+    }
+
+    // Reopen ValidateSchema with embedding_cache populated & verify read-only ignores writes cleanly
+    await using (var roRepo = new SqliteIndexRepository(cacheDb, readOnly: true))
+    {
+        await roRepo.InitializeAsync();
+        var hitRo = await roRepo.ReadEmbeddingCacheAsync("profile-1", [hashA]);
+        Check(hitRo.Count == 1, "ReadOnly repo must read existing embedding_cache.");
+        await roRepo.UpsertEmbeddingCacheAsync("profile-1", [(hashB, blobA)]);
+        Check((await roRepo.ReadEmbeddingCacheAsync("profile-1", [hashB])).Count == 0,
+            "ReadOnly repo must never mutate embedding_cache.");
+    }
+
+    // Legacy Schema5 DB without embedding_cache table returns empty cleanly on readOnly
+    string legacyPath = Db("m3_legacy_no_cache");
+    CreateLegacy(legacyPath);
+    await using (var legacyRo = new SqliteIndexRepository(legacyPath, readOnly: true))
+    {
+        await legacyRo.InitializeAsync();
+        var legacyRead = await legacyRo.ReadEmbeddingCacheAsync("profile-1", [hashA]);
+        Check(legacyRead.Count == 0, "Legacy DB lacking embedding_cache table must return empty gracefully.");
+    }
+});
+
+await Test("M4-OCR-CACHE-SCHEMA-AND-ROUNDTRIP preserves schema validation, profile isolation, and read-only safety", async () =>
+{
+    var ocrDb = Db("m4_ocr_cache");
+    var fileSha = SHA256.HashData("pdf-or-image-bytes"u8);
+    var region = new OcrTextRegion(0, 0.1, 0.2, 0.5, 0.05, "临床决策支持系统");
+
+    await using (var rwRepo = new SqliteIndexRepository(ocrDb))
+    {
+        await rwRepo.InitializeAsync();
+        await rwRepo.UpsertOcrCacheAsync(fileSha, "ocr-prof-v1", [
+            new CachedOcrPage(1, "临床决策支持系统", [region], false),
+            new CachedOcrPage(2, "", [], false)
+        ]);
+
+        var hits = await rwRepo.ReadOcrCacheAsync(fileSha, "ocr-prof-v1", [1, 2, 3]);
+        Check(hits.Count == 2 && hits[1].Text == "临床决策支持系统" && hits[1].Regions.Count == 1
+            && hits[2].Text == "" && !hits.ContainsKey(3),
+            "Expected exact page-scoped ocr_cache round-trip.");
+
+        var profMiss = await rwRepo.ReadOcrCacheAsync(fileSha, "ocr-prof-v2", [1]);
+        Check(profMiss.Count == 0, "ocr_cache must be strictly isolated by model_profile.");
+    }
+
+    await using (var roRepo = new SqliteIndexRepository(ocrDb, readOnly: true))
+    {
+        await roRepo.InitializeAsync();
+        var roHits = await roRepo.ReadOcrCacheAsync(fileSha, "ocr-prof-v1", [1]);
+        Check(roHits.Count == 1, "ReadOnly repo must read existing ocr_cache.");
+        await roRepo.UpsertOcrCacheAsync(fileSha, "ocr-prof-v1", [new CachedOcrPage(3, "ignored", [], false)]);
+        Check((await roRepo.ReadOcrCacheAsync(fileSha, "ocr-prof-v1", [3])).Count == 0,
+            "ReadOnly repo must never mutate ocr_cache.");
+    }
+});
+
 Console.WriteLine($"RESULT passed={passed} failed={failed} synthetic={root}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")
 {

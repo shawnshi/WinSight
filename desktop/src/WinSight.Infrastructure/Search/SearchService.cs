@@ -105,6 +105,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 items.Add((lexSeq, headers, authorize, query, kind, root, channelLimit, code, value));
             }
         }
+
+        public void Clear()
+        {
+            lock (gate) items.Clear();
+        }
     }
     private sealed class QueryEmbeddingLruCache
     {
@@ -152,6 +157,26 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 map[key] = node;
             }
         }
+
+        public void Clear()
+        {
+            lock (gate)
+            {
+                lru.Clear();
+                map.Clear();
+            }
+        }
+    }
+
+    internal static void ClearPerQueryCachesForBenchmark(IEnumerable<IIndexRepository> repositories, IEmbeddingService? embeddings)
+    {
+        foreach (var repo in repositories)
+        {
+            if (repo is not null && LexicalChannelCaches.TryGetValue(repo, out var lexCache))
+                lexCache.Clear();
+        }
+        if (embeddings is not null && QueryEmbedCaches.TryGetValue(embeddings, out var qCache))
+            qCache.Clear();
     }
     private sealed record AuthorizedScopeCache(
         Func<string, bool> Authorize,
@@ -275,15 +300,19 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         bool needsSourceAnchors = !folderOnly && plan.Filters.Any(f => f.Name is not ("name" or "folder" or "folder1" or "folder2" or "folder3"));
         string? queryPrompt = wantSemantic ? (code ? "task: code retrieval | query: " : "task: search result | query: ") + plan.Text : null;
         bool wasWarmVec = repository is SqliteIndexRepository sqliteWarmCheck && preInfoCheck(embeddings, out var earlyPreInfo) && sqliteWarmCheck.HasWarmVectorsForProfile(earlyPreInfo.ProfileId);
+        float[]? earlyCachedVec = null;
         Task<IReadOnlyList<EmbeddingResult>>? earlyEmbedTask = null;
         if (wantSemantic && queryPrompt is not null && embeddings is not null
             && repository is SqliteIndexRepository sqliteCheck)
         {
             if (preInfoCheck(embeddings, out var preInfo))
             {
-                if ((sqliteCheck.CanStartEarlyEmbedForProfile(preInfo.ProfileId)
-                     || (!string.IsNullOrEmpty(sqliteCheck.DatabasePath) && File.Exists(sqliteCheck.DatabasePath + ".vecbin")))
-                    && !QueryEmbedCaches.GetOrCreateValue(embeddings).TryGet(preInfo.ProfileId, queryPrompt, out _))
+                if (QueryEmbedCaches.GetOrCreateValue(embeddings).TryGet(preInfo.ProfileId, queryPrompt, out var hitEarlyVec))
+                {
+                    earlyCachedVec = hitEarlyVec;
+                }
+                else if (sqliteCheck.CanStartEarlyEmbedForProfile(preInfo.ProfileId)
+                         || (!string.IsNullOrEmpty(sqliteCheck.DatabasePath) && File.Exists(sqliteCheck.DatabasePath + ".vecbin")))
                 {
                     earlyEmbedTask = embeddings.EmbedInteractiveAsync([new("text", queryPrompt)], cancellationToken);
                 }
@@ -320,10 +349,103 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 reusedLexical = cached;
         }
 
-        double snapshotMs = 0, embedMs = 0, annMs = 0, hydrateMs = 0, rerankMs = 0;
+        IReadOnlyDictionary<long, IndexedFile> ScopeAuthorizedFiles(
+            IReadOnlyDictionary<long, IndexedFile> authFiles,
+            bool allAuth,
+            Lazy<PathSearchIndex>? pathIdx)
+        {
+            if ((request.Kind is null || folderOnly) && request.Root is null)
+                return authFiles;
+            if (request.Root is not null && pathIdx is { } lazyFilterIdx)
+                return lazyFilterIdx.Value.FilterScope(authFiles, allAuth, folderOnly ? null : request.Kind, request.Root);
+
+            string? targetKind = folderOnly ? null : request.Kind;
+            string? normRoot = request.Root?.Replace('\\', '/').TrimEnd('/');
+            string? normRootSlash = normRoot is null ? null : normRoot + "/";
+            var scoped = new Dictionary<long, IndexedFile>(Math.Min(authFiles.Count, 256));
+            foreach (var f in authFiles.Values)
+            {
+                if (targetKind is not null && f.Kind != targetKind) continue;
+                if (normRoot is not null)
+                {
+                    var p = f.Path.Replace('\\', '/');
+                    if (!p.Equals(normRoot, StringComparison.OrdinalIgnoreCase) &&
+                        !p.StartsWith(normRootSlash!, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                scoped[f.Id] = f;
+            }
+            return scoped;
+        }
+
+        double snapshotMs = 0, embedMs = 0, annMs = 0, hydrateMs = 0, hydrate1Ms = 0, hydrate2Ms = 0, rerankMs = 0;
+        int hydrateSegCount = 0;
         CompactSearchSnapshot? compactSnapshot = null;
+        CompactVectorIndex.MmapLease? earlyWarmLease = null;
+        CompactVectorIndex? earlyWarmVecs = null;
+        IReadOnlyDictionary<long, IndexedFile>? earlyWarmHeaders = null;
+        string? earlyWarmProfile = null;
+        Task<(float[]? QueryVector, List<CompactChannelGroup>? Groups, double EmbedMs, double AnnMs, string? ErrorNotice)>? earlyAnnTask = null;
         try
         {
+        if ((earlyEmbedTask is not null || earlyCachedVec is not null)
+            && wantSemantic
+            && wantLexical
+            && reusedLexical is null
+            && !plan.HasFilters
+            && plan.Literals.Length == 0
+            && repository is SqliteIndexRepository sqlitePar
+            && sqlitePar.TryPeekWarmVectorSnapshot(out earlyWarmVecs, out earlyWarmHeaders, out earlyWarmProfile, out var earlyWarmPathIdx, out earlyWarmLease))
+        {
+            var warmAuth = GetAuthorizedFiles(earlyWarmHeaders!, out bool warmAllAuth);
+            var warmScopedFiles = ScopeAuthorizedFiles(warmAuth, warmAllAuth, earlyWarmPathIdx);
+            if (HasVectorsInScope(earlyWarmVecs, warmScopedFiles))
+            {
+                var capturedEmbedTask = earlyEmbedTask;
+                earlyEmbedTask = null;
+                var capturedCachedVec = earlyCachedVec;
+                var capturedVecs = earlyWarmVecs!;
+                var capturedHdrs = earlyWarmHeaders!;
+                var capturedFiles = warmScopedFiles;
+                earlyAnnTask = Task.Run(async () =>
+                {
+                    double localEmbedMs = 0;
+                    double localAnnMs = 0;
+                    float[]? qv = capturedCachedVec;
+                    try
+                    {
+                        if (qv is null && capturedEmbedTask is not null)
+                        {
+                            long tEmb0 = Stopwatch.GetTimestamp();
+                            var encoded = await capturedEmbedTask.ConfigureAwait(false);
+                            localEmbedMs = Stopwatch.GetElapsedTime(tEmb0).TotalMilliseconds;
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (encoded.Count != 1 || encoded[0].Vector is null || encoded[0].Error is not null)
+                                throw new InvalidDataException(encoded.Count == 1 ? "Query embedding failed: " + (encoded[0].Error ?? "missing vector") : "Query embedding result count is invalid.");
+                            qv = encoded[0].Vector;
+                        }
+                        VectorContract.Validate(qv!);
+                        long tAnnLocal0 = Stopwatch.GetTimestamp();
+                        var groups = SemanticCompact(capturedVecs, capturedFiles, qv!, earlyChannelLimit, cancellationToken);
+                        localAnnMs = Stopwatch.GetElapsedTime(tAnnLocal0).TotalMilliseconds;
+                        return (qv, (List<CompactChannelGroup>?)groups, localEmbedMs, localAnnMs, (string?)null);
+                    }
+                    catch (Exception error) when (request.Mode == SearchMode.Hybrid && error is InvalidDataException or IOException or InvalidOperationException or TimeoutException or NotSupportedException)
+                    {
+                        return ((float[]?)null, (List<CompactChannelGroup>?)null, localEmbedMs, localAnnMs,
+                            $"Semantic search unavailable; keyword results only. {error.GetType().Name}: {error.Message}");
+                    }
+                });
+            }
+            else
+            {
+                earlyWarmLease?.Dispose();
+                earlyWarmLease = null;
+                earlyWarmVecs = null;
+                earlyWarmHeaders = null;
+                earlyWarmProfile = null;
+            }
+        }
         long tSnap0 = Stopwatch.GetTimestamp();
         if (repository is SqliteIndexRepository sqlite)
         {
@@ -352,34 +474,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         if (compactSnapshot is not null)
         {
             var authFiles = GetAuthorizedFiles(compactSnapshot.Headers, out allAuthorized);
-            if ((request.Kind is null || folderOnly) && request.Root is null)
-            {
-                files = authFiles;
-            }
-            else if (request.Root is not null && compactSnapshot.PathIndex is { } lazyFilterIdx)
-            {
-                files = lazyFilterIdx.Value.FilterScope(authFiles, allAuthorized, folderOnly ? null : request.Kind, request.Root);
-            }
-            else
-            {
-                string? targetKind = folderOnly ? null : request.Kind;
-                string? normRoot = request.Root?.Replace('\\', '/').TrimEnd('/');
-                string? normRootSlash = normRoot is null ? null : normRoot + "/";
-                var scoped = new Dictionary<long, IndexedFile>(Math.Min(authFiles.Count, 256));
-                foreach (var f in authFiles.Values)
-                {
-                    if (targetKind is not null && f.Kind != targetKind) continue;
-                    if (normRoot is not null)
-                    {
-                        var p = f.Path.Replace('\\', '/');
-                        if (!p.Equals(normRoot, StringComparison.OrdinalIgnoreCase) &&
-                            !p.StartsWith(normRootSlash!, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                    }
-                    scoped[f.Id] = f;
-                }
-                files = scoped;
-            }
+            files = ScopeAuthorizedFiles(authFiles, allAuthorized, compactSnapshot.PathIndex);
             words = compactSnapshot.Words;
             profile = compactSnapshot.Profile;
         }
@@ -482,6 +577,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         }
 
         float[]? queryVector = null;
+        List<CompactChannelGroup>? precomputedCompactGroups = null;
         string? notice = null;
         if (wantSemantic)
         {
@@ -495,7 +591,36 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     : files.Values.Any(f => f.Segments.Any(s => s.Vector is not null));
                 if (!hasVectors) throw new InvalidOperationException("Index has no semantic vectors.");
                 var embCache = QueryEmbedCaches.GetOrCreateValue(embeddings);
-                if (embCache.TryGet(profile, queryPrompt!, out var cachedQueryVector))
+                if (earlyAnnTask is not null)
+                {
+                    var pre = await earlyAnnTask.ConfigureAwait(false);
+                    earlyAnnTask = null;
+                    embedMs = pre.EmbedMs;
+                    if (pre.ErrorNotice is not null)
+                    {
+                        queryVector = null;
+                        notice = pre.ErrorNotice;
+                    }
+                    else if (pre.QueryVector is not null)
+                    {
+                        queryVector = pre.QueryVector;
+                        VectorContract.Validate(queryVector);
+                        if (earlyCachedVec is null)
+                            embCache.Put(profile, queryPrompt!, queryVector);
+                        if (compactSnapshot is not null
+                            && pre.Groups is not null
+                            && ReferenceEquals(compactSnapshot.Vectors, earlyWarmVecs)
+                            && ReferenceEquals(compactSnapshot.Headers, earlyWarmHeaders)
+                            && string.Equals(profile, earlyWarmProfile, StringComparison.Ordinal)
+                            && !plan.HasFilters
+                            && plan.Literals.Length == 0)
+                        {
+                            precomputedCompactGroups = pre.Groups;
+                            annMs = pre.AnnMs;
+                        }
+                    }
+                }
+                else if (embCache.TryGet(profile, queryPrompt!, out var cachedQueryVector))
                 {
                     queryVector = cachedQueryVector;
                     VectorContract.Validate(queryVector);
@@ -521,6 +646,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             catch (Exception error) when (request.Mode == SearchMode.Hybrid && error is InvalidDataException or IOException or InvalidOperationException or TimeoutException or NotSupportedException)
             {
                 queryVector = null;
+                precomputedCompactGroups = null;
                 notice = $"Semantic search unavailable; keyword results only. {error.GetType().Name}: {error.Message}";
             }
         }
@@ -581,9 +707,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     allowedFileIds = filterRes.AllowedFileIds;
                 }
 
-                long tAnn0 = Stopwatch.GetTimestamp();
-                var compactGroups = SemanticCompact(compactVectors, semanticFiles, queryVector, channelLimit, cancellationToken, allowedSegmentIds, allowedFileIds: allowedFileIds);
-                annMs = Stopwatch.GetElapsedTime(tAnn0).TotalMilliseconds;
+                List<CompactChannelGroup> compactGroups;
+                if (precomputedCompactGroups is not null)
+                {
+                    compactGroups = precomputedCompactGroups;
+                }
+                else
+                {
+                    long tAnn0 = Stopwatch.GetTimestamp();
+                    compactGroups = SemanticCompact(compactVectors, semanticFiles, queryVector, channelLimit, cancellationToken, allowedSegmentIds, allowedFileIds: allowedFileIds);
+                    annMs = Stopwatch.GetElapsedTime(tAnn0).TotalMilliseconds;
+                }
                 bool useDelayedHydration = !plan.HasFilters && plan.Literals.Length == 0;
                 if (useDelayedHydration)
                 {
@@ -608,7 +742,10 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     var winnerIds = compactGroups.SelectMany(g => g.Winners.Select(w => w.SegmentId)).Distinct().ToArray();
                     long tHyd0 = Stopwatch.GetTimestamp();
                     var hydrated = await sqliteRepo.HydrateSemanticHitsAsync(winnerIds, cancellationToken, compactSnapshot.Headers).ConfigureAwait(false);
-                    hydrateMs = Stopwatch.GetElapsedTime(tHyd0).TotalMilliseconds;
+                    double hydElapsed = Stopwatch.GetElapsedTime(tHyd0).TotalMilliseconds;
+                    hydrateMs += hydElapsed;
+                    hydrate1Ms += hydElapsed;
+                    hydrateSegCount += winnerIds.Length;
                     foreach (var group in compactGroups)
                     {
                         if (group.SmallSample) notice = Append(notice, "Small-sample semantic fallback: fewer than 5 calibration source units in a channel; cosine >= 0.5.");
@@ -945,7 +1082,10 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             {
                 long tHyd0 = Stopwatch.GetTimestamp();
                 var hydrated = await delayedHydrationRepo.HydrateSemanticHitsAsync(pendingSegIds, cancellationToken, compactSnapshot?.Headers).ConfigureAwait(false);
-                hydrateMs += Stopwatch.GetElapsedTime(tHyd0).TotalMilliseconds;
+                double h1 = Stopwatch.GetElapsedTime(tHyd0).TotalMilliseconds;
+                hydrateMs += h1;
+                hydrate1Ms += h1;
+                hydrateSegCount += pendingSegIds.Count;
                 var kept = new List<Fused>(eligibleCandidates.Length);
                 for (int i = 0; i < eligibleCandidates.Length; i++)
                 {
@@ -1002,7 +1142,8 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 intent,
                 frecency,
                 request.SkipReranker ? null : reranker,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                scoreCeiling: maximum).ConfigureAwait(false);
             rerankMs = Stopwatch.GetElapsedTime(tRerank0).TotalMilliseconds;
             for (int i = 0; i < eligibleCandidates.Length; i++)
                 eligibleCandidates[i].Score = rescored[i];
@@ -1046,7 +1187,10 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             {
                 long tHyd1 = Stopwatch.GetTimestamp();
                 var extraHydrated = await delayedHydrationRepo.HydrateSemanticHitsAsync(extraSegIds, cancellationToken, compactSnapshot?.Headers).ConfigureAwait(false);
-                hydrateMs += Stopwatch.GetElapsedTime(tHyd1).TotalMilliseconds;
+                double h2 = Stopwatch.GetElapsedTime(tHyd1).TotalMilliseconds;
+                hydrateMs += h2;
+                hydrate2Ms += h2;
+                hydrateSegCount += extraSegIds.Count;
                 for (int i = diverseCandidates.Count - 1; i >= 0; i--)
                 {
                     var cand = diverseCandidates[i];
@@ -1084,12 +1228,30 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             DiagnosticLog?.Invoke(
                 $"Slow search: mode={request.Mode}; limit={request.Limit}; hits={hits.Length}; vecs={compactSnapshot?.Vectors?.Count ?? 0}; warmVec={wasWarmVec}; snapshotMs={snapshotMs:F0}; embedMs={embedMs:F0}; annMs={annMs:F0}; hydrateMs={hydrateMs:F0}; rerankMs={rerankMs:F0}; totalMs={clock.Elapsed.TotalMilliseconds:F0}");
         }
+        if (SearchDiagnosticsContext.Current is { } stTrace)
+        {
+            stTrace.LexicalChannelCacheHit = reusedLexical is not null;
+            stTrace.SnapshotMs = snapshotMs;
+            stTrace.EmbedMs = embedMs;
+            stTrace.AnnMs = annMs;
+            stTrace.Hydrate1Ms = hydrate1Ms;
+            stTrace.Hydrate2Ms = hydrate2Ms;
+            stTrace.HydrateSegCount = hydrateSegCount;
+            stTrace.RerankMs = rerankMs;
+            stTrace.TotalMs = clock.Elapsed.TotalMilliseconds;
+        }
         return new(hits, clock.Elapsed, queryVector is not null,
             degraded ? (notice is null ? "Chinese segmentation is unavailable; lexical results use the original text index only." : notice + " Chinese segmentation is unavailable; lexical results use the original text index only.") : notice,
             degraded);
         }
         finally
         {
+            if (earlyAnnTask is not null)
+            {
+                try { await earlyAnnTask.ConfigureAwait(false); }
+                catch { }
+            }
+            earlyWarmLease?.Dispose();
             compactSnapshot?.Dispose();
             if (earlyEmbedTask is not null)
                 _ = earlyEmbedTask.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
@@ -1124,6 +1286,11 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         var intent = QueryIntentClassifier.Classify(plan.Text, plan.Filters, lexicalTokens);
 
         var refined = await Stage2Rescorer.RefineDirectHitsAsync(hits, plan.Text, intent, reranker, cancellationToken).ConfigureAwait(false);
+        if (SearchDiagnosticsContext.Current is { } rrTrace)
+        {
+            rrTrace.RerankMs += clock.Elapsed.TotalMilliseconds;
+            rrTrace.TotalMs = clock.Elapsed.TotalMilliseconds;
+        }
         if (refined is null)
             return null;
 

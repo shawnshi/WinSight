@@ -44,6 +44,14 @@ internal sealed class MediaTaskFiles
                 outputDirectory = files.OutputDirectory, pageNumber = input.PageNumber, maxEdge = input.MaxEdge });
         }, PreviewMaxInputBytes);
 
+    internal static MediaTaskFiles CreateOcrPdfPage(string hostPath, string workspacePath, NativePdfPageRequest input, string savePngMode) =>
+        CreateOwned(hostPath, workspacePath, input.SourcePath, files =>
+        {
+            files.ArtifactPath = Path.Combine(files.OutputDirectory, "page.png");
+            return JsonSerializer.SerializeToUtf8Bytes(new { protocol = 1, inputPath = input.SourcePath,
+                outputDirectory = files.OutputDirectory, pageNumber = input.PageNumber, maxEdge = input.MaxEdge, savePngMode });
+        }, PreviewMaxInputBytes);
+
     internal static MediaTaskFiles CreatePresentation(string hostPath, string workspacePath, NativePresentationRequest input) =>
         CreateOwned(hostPath, workspacePath, input.SourcePath, files =>
         {
@@ -99,9 +107,11 @@ internal sealed class MediaTaskFiles
     }
     internal FileStream PresentationStream(string filename) => presentationFiles.Single(p => Path.GetFileName(p.Path) == filename).Pin.Stream!;
 
-    internal static MediaTaskFiles CreateInspect(string hostPath, string workspacePath, string sourcePath, string kind) =>
+    internal static MediaTaskFiles CreateInspect(string hostPath, string workspacePath, string sourcePath, string kind, bool skipOcr = false) =>
         CreateOwned(hostPath, workspacePath, sourcePath, _ =>
-            JsonSerializer.SerializeToUtf8Bytes(new { inputPath = sourcePath, kind }));
+            skipOcr && kind == "image"
+                ? JsonSerializer.SerializeToUtf8Bytes(new { inputPath = sourcePath, kind, skipOcr = true })
+                : JsonSerializer.SerializeToUtf8Bytes(new { inputPath = sourcePath, kind }));
 
     private static MediaTaskFiles CreateOwned(string hostPath, string workspacePath, string sourcePath,
         Func<MediaTaskFiles, byte[]> createPayload, long maxInputBytes = DefaultMaxInputBytes)

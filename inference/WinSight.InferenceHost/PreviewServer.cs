@@ -198,6 +198,7 @@ internal static class PreviewServer
         var rasterGate = new SemaphoreSlim(4, 4);
         var stdoutLock = new object();
         var inflight = new ConcurrentDictionary<long, Task>();
+        var activeTokens = new ConcurrentDictionary<long, CancellationTokenSource>();
         long seq = 0;
         long renderCount = 0;
 
@@ -219,8 +220,11 @@ internal static class PreviewServer
             if (string.IsNullOrWhiteSpace(line)) continue;
             JsonElement idClone = default;
             bool hasId = false;
+            long numericId = 0;
+            bool hasNumericId = false;
             string op;
             string requestPath;
+            bool isPrefetch = false;
             try
             {
                 using var doc = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 8 });
@@ -229,17 +233,34 @@ internal static class PreviewServer
                 {
                     idClone = idProp.Clone();
                     hasId = true;
+                    if (idProp.ValueKind == JsonValueKind.Number && idProp.TryGetInt64(out numericId))
+                        hasNumericId = true;
                 }
                 op = root.GetProperty("op").GetString() ?? "";
 
                 if (op == "quit")
                 {
+                    foreach (var cts in activeTokens.Values)
+                    {
+                        try { cts.Cancel(); } catch { }
+                    }
                     try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(3)); } catch { }
                     ctx.Dispose();
                     Emit(new { id = hasId ? (object)idClone : null, ok = true });
                     return 0;
                 }
 
+                if (op == "cancel")
+                {
+                    if (root.TryGetProperty("targetId", out var tidProp) && tidProp.TryGetInt64(out long targetId)
+                        && activeTokens.TryGetValue(targetId, out var targetCts))
+                    {
+                        try { targetCts.Cancel(); } catch { }
+                    }
+                    continue;
+                }
+
+                isPrefetch = root.TryGetProperty("prefetch", out var pfProp) && pfProp.ValueKind == JsonValueKind.True;
                 requestPath = root.GetProperty("requestPath").GetString()!;
             }
             catch (Exception ex)
@@ -249,17 +270,22 @@ internal static class PreviewServer
             }
 
             long taskKey = Interlocked.Increment(ref seq);
+            var reqCts = new CancellationTokenSource();
+            if (hasNumericId)
+                activeTokens[numericId] = reqCts;
             var task = Task.Run(async () =>
             {
                 try
                 {
+                    var reqToken = reqCts.Token;
+                    reqToken.ThrowIfCancellationRequested();
                     object result = op switch
                     {
-                        "render-pdf-page" => await DispatchPdfWarmAsync(requestPath, ctx).ConfigureAwait(false),
-                        "render-word-page" => await DispatchWordWarmAsync(requestPath, ctx).ConfigureAwait(false),
-                        "render-excel-page" => await DispatchExcelWarmAsync(requestPath, ctx).ConfigureAwait(false),
-                        "render-presentation-page" => await DispatchPresentationWarmAsync(requestPath, ctx).ConfigureAwait(false),
-                        "render-raster-preview" => await DispatchRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false),
+                        "render-pdf-page" => await DispatchPdfWarmAsync(requestPath, ctx, reqToken).ConfigureAwait(false),
+                        "render-word-page" => await DispatchWordWarmAsync(requestPath, ctx, isPrefetch, reqToken).ConfigureAwait(false),
+                        "render-excel-page" => await DispatchExcelWarmAsync(requestPath, ctx, isPrefetch, reqToken).ConfigureAwait(false),
+                        "render-presentation-page" => await DispatchPresentationWarmAsync(requestPath, ctx, isPrefetch, reqToken).ConfigureAwait(false),
+                        "render-raster-preview" => await DispatchRasterBoundedAsync(requestPath, rasterGate, reqToken).ConfigureAwait(false),
                         _ => throw new ArgumentException($"Unknown preview op: {op}")
                     };
                     var payload = JsonSerializer.Serialize(result, CamelJson);
@@ -275,6 +301,12 @@ internal static class PreviewServer
                 {
                     Emit(new { id = hasId ? (object)idClone : null, ok = false, error = $"{ex.GetType().Name}: {ex.Message}" });
                 }
+                finally
+                {
+                    if (hasNumericId)
+                        activeTokens.TryRemove(numericId, out _);
+                    reqCts.Dispose();
+                }
             });
             inflight[taskKey] = task;
             _ = task.ContinueWith(_ => inflight.TryRemove(taskKey, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -286,24 +318,24 @@ internal static class PreviewServer
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> DispatchPdfWarmAsync(string requestPath, LazyPreviewContext ctx)
-        => await RenderPdfWarmAsync(requestPath, ctx.GetPdfCache()).ConfigureAwait(false);
+    private static async Task<object> DispatchPdfWarmAsync(string requestPath, LazyPreviewContext ctx, CancellationToken ct)
+        => await RenderPdfWarmAsync(requestPath, ctx.GetPdfCache(), ct).ConfigureAwait(false);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> DispatchWordWarmAsync(string requestPath, LazyPreviewContext ctx)
-        => await RenderWordWarmAsync(requestPath, ctx.GetOfficeSta()).ConfigureAwait(false);
+    private static async Task<object> DispatchWordWarmAsync(string requestPath, LazyPreviewContext ctx, bool isPrefetch, CancellationToken ct)
+        => await RenderWordWarmAsync(requestPath, ctx.GetOfficeSta(), isPrefetch, ct).ConfigureAwait(false);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> DispatchExcelWarmAsync(string requestPath, LazyPreviewContext ctx)
-        => await RenderExcelWarmAsync(requestPath, ctx.GetOfficeSta()).ConfigureAwait(false);
+    private static async Task<object> DispatchExcelWarmAsync(string requestPath, LazyPreviewContext ctx, bool isPrefetch, CancellationToken ct)
+        => await RenderExcelWarmAsync(requestPath, ctx.GetOfficeSta(), isPrefetch, ct).ConfigureAwait(false);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> DispatchPresentationWarmAsync(string requestPath, LazyPreviewContext ctx)
-        => await ctx.GetOfficeSta().RunAsync("ppt", () => RenderPresentationWarm(requestPath)).ConfigureAwait(false);
+    private static async Task<object> DispatchPresentationWarmAsync(string requestPath, LazyPreviewContext ctx, bool isPrefetch, CancellationToken ct)
+        => await ctx.GetOfficeSta().RunAsync(isPrefetch ? "ppt:prefetch" : "ppt", () => RenderPresentationWarm(requestPath), ct, latestWins: !isPrefetch).ConfigureAwait(false);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<object> DispatchRasterBoundedAsync(string requestPath, SemaphoreSlim rasterGate)
-        => await RenderRasterBoundedAsync(requestPath, rasterGate).ConfigureAwait(false);
+    private static async Task<object> DispatchRasterBoundedAsync(string requestPath, SemaphoreSlim rasterGate, CancellationToken ct)
+        => await RenderRasterBoundedAsync(requestPath, rasterGate, ct).ConfigureAwait(false);
 
     private static byte[] ReadValidatedRequestBytes(string requestPath)
     {
@@ -315,8 +347,9 @@ internal static class PreviewServer
         return bytes;
     }
 
-    private static async Task<NativePdfPageResult> RenderPdfWarmAsync(string requestPath, PdfCacheState cache)
+    private static async Task<NativePdfPageResult> RenderPdfWarmAsync(string requestPath, PdfCacheState cache, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
@@ -333,18 +366,19 @@ internal static class PreviewServer
         if (!fi.Exists || fi.Length is <= 0 or > 256L * 1024 * 1024)
             throw new IOException("PDF source missing or exceeds 256 MiB.");
 
-        await cache.Gate.WaitAsync().ConfigureAwait(false);
+        await cache.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ct.ThrowIfCancellationRequested();
             if (fi.Length > 64L * 1024 * 1024)
             {
-                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
+                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, ct).ConfigureAwait(false);
                 try
                 {
                     if (number < 1 || number > doc.PageCount)
                         throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
                     using var largePage = doc.GetPage((uint)(number - 1));
-                    var (w, h) = await NativeMediaCommand.RenderPdfPageToOutputAsync(largePage, edge, outputPath, CancellationToken.None).ConfigureAwait(false);
+                    var (w, h) = await NativeMediaCommand.RenderPdfPageToOutputAsync(largePage, edge, outputPath, ct).ConfigureAwait(false);
                     return new(1, sourcePath, number, doc.PageCount, w, h, "winrt-pdf-dip-normalized-v1", "page.png");
                 }
                 finally
@@ -356,7 +390,7 @@ internal static class PreviewServer
             var cached = cache.TryGet(sourcePath, fi.Length, fi.LastWriteTimeUtc);
             if (cached is null)
             {
-                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, CancellationToken.None).ConfigureAwait(false);
+                var (doc, stream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(sourcePath, fi.Length, ct).ConfigureAwait(false);
                 cached = new PdfCacheState.Entry
                 {
                     Document = doc,
@@ -373,8 +407,9 @@ internal static class PreviewServer
             if (number < 1 || number > cached.Document.PageCount)
                 throw new ArgumentOutOfRangeException(nameof(number), "PDF page is outside the source.");
 
+            ct.ThrowIfCancellationRequested();
             using var page = cached.Document.GetPage((uint)(number - 1));
-            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(page, edge, outputPath, CancellationToken.None).ConfigureAwait(false);
+            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(page, edge, outputPath, ct).ConfigureAwait(false);
             return new(1, sourcePath, number, cached.Document.PageCount, width, height, "winrt-pdf-dip-normalized-v1", "page.png");
         }
         finally
@@ -383,8 +418,9 @@ internal static class PreviewServer
         }
     }
 
-    private static async Task<WordPageResult> RenderWordWarmAsync(string requestPath, WarmOfficeStaWorker sta)
+    private static async Task<WordPageResult> RenderWordWarmAsync(string requestPath, WarmOfficeStaWorker sta, bool isPrefetch, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
@@ -403,18 +439,19 @@ internal static class PreviewServer
         NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
-        var (resolvedPage, totalPages) = await sta.RunAsync("word", () => sta.ExportWordSlice(input, tempPdf, pageNumber, paragraphNumber));
+        var (resolvedPage, totalPages) = await sta.RunAsync(isPrefetch ? "word:prefetch" : "word", () => sta.ExportWordSlice(input, tempPdf, pageNumber, paragraphNumber), ct, latestWins: !isPrefetch);
 
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Word export failed to produce single-page PDF slice.");
         IDisposable? pdfStream = null;
         try
         {
+            ct.ThrowIfCancellationRequested();
             var pdfLen = new FileInfo(tempPdf).Length;
             PdfDocument pdfDoc;
-            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
+            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, ct).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Word PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
-            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
+            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, ct, createDirectory: false);
             return new WordPageResult(1, input, resolvedPage, Math.Max(totalPages, (int)pdfDoc.PageCount), (int)width, (int)height, "word-export-fixed-v1", "page.png");
         }
         finally
@@ -424,8 +461,9 @@ internal static class PreviewServer
         }
     }
 
-    private static async Task<ExcelPageResult> RenderExcelWarmAsync(string requestPath, WarmOfficeStaWorker sta)
+    private static async Task<ExcelPageResult> RenderExcelWarmAsync(string requestPath, WarmOfficeStaWorker sta, bool isPrefetch, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var bytes = ReadValidatedRequestBytes(requestPath);
         using var json = JsonDocument.Parse(bytes);
         var root = json.RootElement;
@@ -444,18 +482,19 @@ internal static class PreviewServer
         NativeMediaCommand.ValidateAncestors(output, includeLeaf: true);
 
         string tempPdf = Path.Combine(output, "slice.pdf");
-        await sta.RunAsync("excel", () => sta.ExportExcelSlice(input, tempPdf, pageNumber, sheetName));
+        await sta.RunAsync(isPrefetch ? "excel:prefetch" : "excel", () => sta.ExportExcelSlice(input, tempPdf, pageNumber, sheetName), ct, latestWins: !isPrefetch);
 
         if (!File.Exists(tempPdf)) throw new FileNotFoundException("Excel export failed to produce single-page PDF slice.");
         IDisposable? pdfStream = null;
         try
         {
+            ct.ThrowIfCancellationRequested();
             var pdfLen = new FileInfo(tempPdf).Length;
             PdfDocument pdfDoc;
-            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, CancellationToken.None).ConfigureAwait(false);
+            (pdfDoc, pdfStream) = await NativeMediaCommand.LoadPdfSafeWithStreamAsync(tempPdf, pdfLen, ct).ConfigureAwait(false);
             if (pdfDoc.PageCount == 0) throw new InvalidDataException("Exported Excel PDF slice is empty.");
             using var pdfPage = pdfDoc.GetPage(0);
-            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, CancellationToken.None, createDirectory: false);
+            var (width, height) = await NativeMediaCommand.RenderPdfPageToOutputAsync(pdfPage, edge, output, ct, createDirectory: false);
             return new ExcelPageResult(1, input, pageNumber, (int)pdfDoc.PageCount, (int)width, (int)height, "excel-export-fixed-v1", "page.png");
         }
         finally
@@ -471,14 +510,16 @@ internal static class PreviewServer
         return WarmOfficeStaWorker.Current!.RenderPresentationSlide(requestPath);
     }
 
-    private static async Task<RasterPreviewResult> RenderRasterBoundedAsync(string requestPath, SemaphoreSlim gate)
+    private static async Task<RasterPreviewResult> RenderRasterBoundedAsync(string requestPath, SemaphoreSlim gate, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var validatedPath = NativeMediaCommand.ValidateLocalPathPublic(requestPath);
         NativeMediaCommand.ValidateAncestors(validatedPath, includeLeaf: true);
-        await gate.WaitAsync().ConfigureAwait(false);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return await NativeMediaCommand.RenderRasterPreviewAsync(validatedPath).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return await NativeMediaCommand.RenderRasterPreviewAsync(validatedPath, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -502,6 +543,7 @@ internal static class PreviewServer
         private string? warmWordSource, warmWordCopy;
         private long warmWordSize;
         private DateTime warmWordMtime;
+        private int warmWordTotalPages;
         private object? warmWordDoc;
         private string? warmExcelSource, warmExcelCopy;
         private long warmExcelSize;
@@ -511,6 +553,8 @@ internal static class PreviewServer
         private long warmPptSize;
         private DateTime warmPptMtime;
         private object? warmPptDeck;
+        private readonly ConcurrentDictionary<(string Path, long Size, long MtimeTicks), bool> validatedInteractivePackages = new();
+        private readonly ConcurrentDictionary<(string Path, long Size, long MtimeTicks), bool> macroVerdictCache = new();
         private bool ownsWord;
         private bool ownsExcel;
         private bool ownsPpt;
@@ -588,26 +632,30 @@ internal static class PreviewServer
             return tcs.Task;
         }
 
-        internal Task RunAsync(string opKey, Action action, CancellationToken token = default)
+        internal Task RunAsync(string opKey, Action action, CancellationToken token = default, bool latestWins = true)
         {
-            long mySeq = latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1);
+            long expectedSeq = latestWins
+                ? latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1)
+                : latestSeqByOp.GetOrAdd(opKey, 0);
             var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
             queue.Add((() =>
             {
-                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != mySeq))
+                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != expectedSeq))
                     throw new OperationCanceledException(token);
                 action();
             }, tcs));
             return tcs.Task;
         }
 
-        internal Task<T> RunAsync<T>(string opKey, Func<T> func, CancellationToken token = default)
+        internal Task<T> RunAsync<T>(string opKey, Func<T> func, CancellationToken token = default, bool latestWins = true)
         {
-            long mySeq = latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1);
+            long expectedSeq = latestWins
+                ? latestSeqByOp.AddOrUpdate(opKey, 1, static (_, cur) => cur + 1)
+                : latestSeqByOp.GetOrAdd(opKey, 0);
             var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
             queue.Add((() =>
             {
-                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != mySeq))
+                if (token.IsCancellationRequested || (latestSeqByOp.TryGetValue(opKey, out var curSeq) && curSeq != expectedSeq))
                     throw new OperationCanceledException(token);
                 var res = func();
                 tcs.TrySetResult(res);
@@ -617,6 +665,25 @@ internal static class PreviewServer
                 if (t.IsFaulted) throw t.Exception!.InnerException!;
                 return (T)t.Result!;
             }, TaskContinuationOptions.ExecuteSynchronously);
+        }
+
+        private bool HasMacroProjectCached(string path, long size, DateTime mtime)
+        {
+            var key = (path.ToLowerInvariant(), size, mtime.Ticks);
+            if (macroVerdictCache.TryGetValue(key, out bool cached))
+                return cached;
+            bool result = HasMacroProject(path);
+            if (macroVerdictCache.Count >= 256)
+                macroVerdictCache.Clear();
+            macroVerdictCache[key] = result;
+            return result;
+        }
+
+        private static void CopyPinnedToTemp(string input, string copyPath)
+        {
+            using var sourceStream = NativeMediaCommand.OpenPinnedFilePublic(input, 256L * 1024 * 1024);
+            using var copyStream = new FileStream(copyPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.SequentialScan);
+            sourceStream.CopyTo(copyStream, 128 * 1024);
         }
 
         private static bool HasMacroProject(string path)
@@ -685,7 +752,7 @@ internal static class PreviewServer
                 try
                 {
                     var appObj = EnsureWord();
-                    if (!ownsWord && HasMacroProject(input))
+                    if (!ownsWord && HasMacroProjectCached(input, sz, mt))
                         throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                     var com = new List<object>();
                     NativeMediaCommand.OfficeObject? transientDoc = null;
@@ -693,19 +760,20 @@ internal static class PreviewServer
                     try
                     {
                         NativeMediaCommand.OfficeObject doc;
-                        if (ownsWord && warmWordDoc is not null && string.Equals(warmWordSource, input, StringComparison.OrdinalIgnoreCase)
-                            && warmWordSize == sz && warmWordMtime == mt && warmWordCopy is not null && File.Exists(warmWordCopy))
+                        bool reusedWarmWord = ownsWord && warmWordDoc is not null
+                            && string.Equals(warmWordSource, input, StringComparison.OrdinalIgnoreCase)
+                            && warmWordSize == sz && warmWordMtime == mt && warmWordCopy is not null && File.Exists(warmWordCopy);
+                        if (reusedWarmWord)
                         {
-                            doc = new NativeMediaCommand.OfficeObject(warmWordDoc, com);
+                            doc = new NativeMediaCommand.OfficeObject(warmWordDoc!, com);
                         }
                         else
                         {
+                            warmWordTotalPages = 0;
                             CloseWarmHandle(ref warmWordDoc, ref warmWordSource, ref warmWordCopy, "Close", false);
                             Directory.CreateDirectory(warmCacheDir);
                             string copy = Path.Combine(warmCacheDir, $"word-{Guid.NewGuid():N}{Path.GetExtension(input)}");
-                            using (var sourceStream = NativeMediaCommand.OpenPinnedFilePublic(input, 256L * 1024 * 1024))
-                            using (var copyStream = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                                sourceStream.CopyTo(copyStream);
+                            CopyPinnedToTemp(input, copy);
                             var app = new NativeMediaCommand.OfficeObject(appObj, com);
                             var docs = app.Object("Documents");
                             try
@@ -718,6 +786,7 @@ internal static class PreviewServer
                                     warmWordCopy = copy;
                                     warmWordSize = sz;
                                     warmWordMtime = mt;
+                                    warmWordTotalPages = 0;
                                 }
                                 else
                                 {
@@ -751,13 +820,22 @@ internal static class PreviewServer
                             catch { }
                         }
                         int totalPages;
-                        try
+                        if (reusedWarmWord && warmWordTotalPages > 0)
                         {
-                            totalPages = Math.Max(resolvedPage, Convert.ToInt32(doc.CallResult<object>("ComputeStatistics", 2)));
+                            totalPages = Math.Max(resolvedPage, warmWordTotalPages);
                         }
-                        catch
+                        else
                         {
-                            totalPages = resolvedPage;
+                            try
+                            {
+                                totalPages = Math.Max(resolvedPage, Convert.ToInt32(doc.CallResult<object>("ComputeStatistics", 2)));
+                            }
+                            catch
+                            {
+                                totalPages = resolvedPage;
+                            }
+                            if (ownsWord && string.Equals(warmWordSource, input, StringComparison.OrdinalIgnoreCase))
+                                warmWordTotalPages = totalPages;
                         }
                         try
                         {
@@ -785,6 +863,7 @@ internal static class PreviewServer
                 }
                 catch (COMException) when (attempt == 0)
                 {
+                    warmWordTotalPages = 0;
                     CloseWarmHandle(ref warmWordDoc, ref warmWordSource, ref warmWordCopy, "Close", false);
                     bool wasOwned = ownsWord;
                     ownsWord = false;
@@ -805,7 +884,7 @@ internal static class PreviewServer
                 try
                 {
                     var appObj = EnsureExcel();
-                    if (!ownsExcel && HasMacroProject(input))
+                    if (!ownsExcel && HasMacroProjectCached(input, sz, mt))
                         throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                     var com = new List<object>();
                     NativeMediaCommand.OfficeObject? transientBook = null;
@@ -823,9 +902,7 @@ internal static class PreviewServer
                             CloseWarmHandle(ref warmExcelBook, ref warmExcelSource, ref warmExcelCopy, "Close", false);
                             Directory.CreateDirectory(warmCacheDir);
                             string copy = Path.Combine(warmCacheDir, $"excel-{Guid.NewGuid():N}{Path.GetExtension(input)}");
-                            using (var sourceStream = NativeMediaCommand.OpenPinnedFilePublic(input, 256L * 1024 * 1024))
-                            using (var copyStream = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                                sourceStream.CopyTo(copyStream);
+                            CopyPinnedToTemp(input, copy);
                             var app = new NativeMediaCommand.OfficeObject(appObj, com);
                             var workbooks = app.Object("Workbooks");
                             try
@@ -925,12 +1002,30 @@ internal static class PreviewServer
             string version = WinSight.Infrastructure.Media.PowerPointPolicy.Identity();
             object Deferred(string reason) => new { protocol = 1, inputPath = input, state = "deferred", reason, officeVersion = version, slideCount = 0, renderPolicy = "powerpoint-slide-export-png-v1", slides = Array.Empty<object>() };
 
+            var fi = new FileInfo(input);
+            long sz = fi.Exists ? fi.Length : -1;
+            DateTime mt = fi.Exists ? fi.LastWriteTimeUtc : DateTime.MinValue;
             var executable = pptExecutable ??= WinSight.Infrastructure.Media.PowerPointPolicy.InstalledPath();
             if (executable is null || !File.Exists(executable)) return Deferred("powerpoint-missing");
             if (ext == ".pptx")
             {
-                try { WinSight.Infrastructure.Media.PowerPointPolicy.ValidateInteractivePackage(source, CancellationToken.None); }
-                catch (NotSupportedException) { return Deferred("unsupported-content"); }
+                var pkgKey = (input.ToLowerInvariant(), sz, mt.Ticks);
+                if (!validatedInteractivePackages.TryGetValue(pkgKey, out bool isPkgValid))
+                {
+                    try
+                    {
+                        WinSight.Infrastructure.Media.PowerPointPolicy.ValidateInteractivePackage(source, CancellationToken.None);
+                        isPkgValid = true;
+                    }
+                    catch (NotSupportedException)
+                    {
+                        isPkgValid = false;
+                    }
+                    if (validatedInteractivePackages.Count >= 256)
+                        validatedInteractivePackages.Clear();
+                    validatedInteractivePackages[pkgKey] = isPkgValid;
+                }
+                if (!isPkgValid) return Deferred("unsupported-content");
             }
 
             using var pptMutex = new Mutex(false, WinSight.Infrastructure.Media.PowerPointPolicy.AutomationMutex);
@@ -939,9 +1034,6 @@ internal static class PreviewServer
             catch (AbandonedMutexException) { acquired = true; }
             if (!acquired) return Deferred("renderer-busy");
 
-            var fi = new FileInfo(input);
-            long sz = fi.Exists ? fi.Length : -1;
-            DateTime mt = fi.Exists ? fi.LastWriteTimeUtc : DateTime.MinValue;
             try
             {
                 if (!pptPublisherVerified)
@@ -960,7 +1052,7 @@ internal static class PreviewServer
                     try
                     {
                         var appObj = EnsurePowerPoint();
-                        if (!ownsPpt && HasMacroProject(input))
+                        if (!ownsPpt && HasMacroProjectCached(input, sz, mt))
                             throw new InvalidOperationException("Refusing to open macro-enabled Office document in interactive session.");
                         var com = new List<object>();
                         NativeMediaCommand.OfficeObject? transientDeck = null;
@@ -980,8 +1072,8 @@ internal static class PreviewServer
                                 Directory.CreateDirectory(warmCacheDir);
                                 string copy = Path.Combine(warmCacheDir, $"ppt-{Guid.NewGuid():N}{ext}");
                                 source.Position = 0;
-                                using (var writer = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                                    source.CopyTo(writer);
+                                using (var writer = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.SequentialScan))
+                                    source.CopyTo(writer, 128 * 1024);
                                 var decks = app.Object("Presentations");
                                 int? security = null;
                                 if (ownsPpt)
@@ -1157,6 +1249,7 @@ internal static class PreviewServer
 
         private void ReleaseAllApps()
         {
+            warmWordTotalPages = 0;
             CloseWarmHandle(ref warmWordDoc, ref warmWordSource, ref warmWordCopy, "Close", false);
             bool wasWord = ownsWord; ownsWord = false;
             ReleaseCom(ref wordApp, ref wordJobHandle, ref wordPid, quit: wasWord, "Documents", saveFalseArg: true);

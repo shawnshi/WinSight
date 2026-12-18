@@ -13,6 +13,7 @@ internal sealed class NativeDocumentEmbeddingException(Exception cause) : IOExce
 internal sealed class NativeDocumentPages
 {
     private readonly NativeMediaProcessClient? client;
+    private readonly IIndexRepository? repository;
     private readonly bool scanOnlyVisualMode;
     private readonly bool pdfPigFallbackOnly;
     internal const int MinNativeTextCharsPerPage = 80;
@@ -22,13 +23,14 @@ internal sealed class NativeDocumentPages
 
     internal bool IsFallbackOnly => pdfPigFallbackOnly;
 
-    internal NativeDocumentPages(NativeMediaProcessClient? client) : this(client, scanOnlyVisualMode: false, pdfPigFallbackOnly: false) { }
+    internal NativeDocumentPages(NativeMediaProcessClient? client) : this(client, scanOnlyVisualMode: false, pdfPigFallbackOnly: false, repository: null) { }
 
-    internal NativeDocumentPages(NativeMediaProcessClient? client, bool scanOnlyVisualMode, bool pdfPigFallbackOnly = false)
+    internal NativeDocumentPages(NativeMediaProcessClient? client, bool scanOnlyVisualMode, bool pdfPigFallbackOnly = false, IIndexRepository? repository = null)
     {
         this.client = client;
         this.scanOnlyVisualMode = scanOnlyVisualMode;
         this.pdfPigFallbackOnly = pdfPigFallbackOnly;
+        this.repository = repository;
     }
 
     internal static bool NeedsPdfPigFallback(string? info)
@@ -63,8 +65,13 @@ internal sealed class NativeDocumentPages
                 || (root.TryGetProperty("native_document_handled_pages", out var handled) && handled.GetInt32() == MaxPages))
             && root.TryGetProperty("native_document_coverage_complete", out var complete) && complete.ValueKind == JsonValueKind.False;
     }
+    internal Task<ExtractionResult> AppendAsync(string path, string title, ExtractionResult textResult,
+        IEmbeddingService? embeddings, EmbeddingInfo? info, CancellationToken caller) =>
+        AppendAsync(path, title, textResult, embeddings, info, caller, sourceSha256: null, bypassCacheRead: false);
+
     internal async Task<ExtractionResult> AppendAsync(string path, string title, ExtractionResult textResult,
-        IEmbeddingService? embeddings, EmbeddingInfo? info, CancellationToken caller)
+        IEmbeddingService? embeddings, EmbeddingInfo? info, CancellationToken caller,
+        byte[]? sourceSha256, bool bypassCacheRead)
     {
         if (textResult.Info is null) throw new InvalidDataException("PDF text metadata is missing.");
         var metadata = JsonNode.Parse(textResult.Info)!.AsObject();
@@ -261,6 +268,66 @@ internal sealed class NativeDocumentPages
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller);
             deadline.CancelAfter(TimeSpan.FromSeconds(180));
             var token = deadline.Token;
+            bool useOcrCache = !pdfPigFallback && repository is not null and not System.Reflection.DispatchProxy;
+            IReadOnlyDictionary<int, CachedOcrPage>? ocrCacheHits = null;
+            List<CachedOcrPage>? newOcrCacheEntries = null;
+            if (useOcrCache)
+            {
+                try
+                {
+                    if (sourceSha256 is null)
+                    {
+                        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, useAsync: true);
+                        if (fs.Length is > 0 and <= 256L * 1024 * 1024)
+                            sourceSha256 = await System.Security.Cryptography.SHA256.HashDataAsync(fs, token).ConfigureAwait(false);
+                    }
+                    if (!bypassCacheRead && sourceSha256 is { Length: 32 })
+                        ocrCacheHits = await repository!.ReadOcrCacheAsync(sourceSha256, OcrIdentity.ModelProfile, Enumerable.Range(1, targetPages).ToArray(), token).ConfigureAwait(false);
+                    newOcrCacheEntries = [];
+                }
+                catch (OperationCanceledException) when (caller.IsCancellationRequested) { throw; }
+                catch (Exception) when (sourceSha256 is null)
+                {
+                    useOcrCache = false;
+                }
+            }
+            var prefetchedOcr = new Dictionary<int, (NativePdfOcrPageResult? Result, Exception? Error)>();
+            async Task PrefetchOcrWaveAsync(int startPage, int endPage)
+            {
+                int waveLimit = Math.Min(4, NativeMediaProcessClient.ResolveWarmConcurrency());
+                if (waveLimit <= 1 || endPage < startPage) return;
+                var toFetch = new List<(int Page, string SavePngMode)>();
+                int estVisual = smartVisualQueued;
+                for (int p = startPage; p <= endPage; p++)
+                {
+                    if (prefetchedOcr.ContainsKey(p)) continue;
+                    var pBody = textResult.Segments.Where(s => s.Source?.Location.Type == "pdf-page" && s.Source.Location.Page == p).ToArray();
+                    int bodyLen = pBody.Sum(s => s.Excerpt?.Length ?? 0);
+                    if (scanOnlyVisualMode && bodyLen >= MinNativeTextCharsPerPage) continue;
+                    bool needOcrP = scanOnlyVisualMode || bodyLen < 200 || rasterPages.Contains(p);
+                    if (!needOcrP || (ocrCacheHits is not null && ocrCacheHits.ContainsKey(p))) continue;
+                    string mode = !scanOnlyVisualMode ? "always" : (estVisual < MaxSmartVisualPages ? "short_text" : "never");
+                    if (mode == "short_text") estVisual++;
+                    toFetch.Add((p, mode));
+                    if (toFetch.Count >= waveLimit) break;
+                }
+                if (toFetch.Count <= 1) return;
+                var results = await Task.WhenAll(toFetch.Select(async item =>
+                {
+                    try
+                    {
+                        var r = await client.OcrPdfPageAsync(new(path, item.Page, MaxEdge), item.SavePngMode, token).ConfigureAwait(false);
+                        return (item.Page, Result: (NativePdfOcrPageResult?)r, Error: (Exception?)null);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+                    {
+                        return (item.Page, Result: (NativePdfOcrPageResult?)null, Error: ex);
+                    }
+                })).ConfigureAwait(false);
+                foreach (var res in results)
+                    prefetchedOcr[res.Page] = (res.Result, res.Error);
+            }
+
             try
             {
                 for (int number = 1; number <= targetPages; number++)
@@ -272,6 +339,8 @@ internal sealed class NativeDocumentPages
                         break;
                     }
                     caller.ThrowIfCancellationRequested();
+                    if (!pdfPigFallback || number > 1)
+                        await PrefetchOcrWaveAsync(number, targetPages).ConfigureAwait(false);
                     var location = new SourceLocation("pdf-page", Page: number);
                     var body = textResult.Segments.Where(s => s.Source?.Location.Type == "pdf-page" && s.Source.Location.Page == number).ToArray();
                     string bodyText = string.Join("\n", body.Select(s => s.Excerpt));
@@ -289,34 +358,79 @@ internal sealed class NativeDocumentPages
                     bool queued = false;
                     try
                     {
-                        page = await client.RenderPdfPageAsync(new(path, number, MaxEdge), token).ConfigureAwait(false);
-                        if (pdfPigFallback && number == 1 && page.PageCount > 0)
-                        {
-                            pages = page.PageCount;
-                            targetPages = Math.Min(pages, MaxPages);
-                            metadata["pages"] = pages;
-                        }
-                        if (page.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
                         var fields = body.SelectMany(s => s.Source?.Fields ?? []).Distinct().ToList();
                         IReadOnlyList<OcrTextRegion> regions = [];
                         string ocrText = "";
                         bool needOcr = scanOnlyVisualMode || bodyText.Length < 200 || rasterPages.Contains(number);
-                        if (needOcr)
+
+                        if (needOcr && ocrCacheHits is not null && ocrCacheHits.TryGetValue(number, out var cachedPage))
                         {
-                            stage = "OCR";
-                            var inspection = await client.InspectImageAsync(page.ArtifactPath, token).ConfigureAwait(false);
-                            regions = inspection.OcrRegions;
-                            ocrText = NativeImageExtraction.NormalizeOcrText(inspection.OcrText);
-                            if (inspection.State != "done") { problems.Add($"Page{number}: OCR coverage partial."); transientFailure = true; }
+                            regions = cachedPage.Regions;
+                            ocrText = NativeImageExtraction.NormalizeOcrText(cachedPage.Text);
+                            if (cachedPage.Truncated) { problems.Add($"Page{number}: OCR coverage partial."); transientFailure = true; }
                             ocrPages++;
                             fields.AddRange(DocumentSearchQuery.FieldsFromText(ocrText));
                             if (ocrText.Contains("PRIVATE KEY-----", StringComparison.Ordinal))
-                            {
-                                await page.DisposeAsync().ConfigureAwait(false);
-                                page = null;
                                 return new([], "skipped", "PDF OCR contains private-key material; content was not indexed.");
+
+                            bool needVisualOnHit = !scanOnlyVisualMode || (ocrText.Length < MinNativeTextCharsPerPage && smartVisualQueued < MaxSmartVisualPages);
+                            if (needVisualOnHit)
+                            {
+                                page = await client.RenderPdfPageAsync(new(path, number, MaxEdge), token).ConfigureAwait(false);
+                                if (page.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
                             }
                         }
+                        else if (needOcr)
+                        {
+                            stage = "OCR";
+                            NativePdfOcrPageResult ocrRes;
+                            if (prefetchedOcr.Remove(number, out var prefetched))
+                            {
+                                if (prefetched.Error is not null)
+                                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(prefetched.Error).Throw();
+                                ocrRes = prefetched.Result!;
+                            }
+                            else
+                            {
+                                string savePngMode = !scanOnlyVisualMode
+                                    ? "always"
+                                    : (smartVisualQueued < MaxSmartVisualPages ? "short_text" : "never");
+                                ocrRes = await client.OcrPdfPageAsync(new(path, number, MaxEdge), savePngMode, token).ConfigureAwait(false);
+                            }
+                            page = ocrRes.PageLease;
+                            if (pdfPigFallback && number == 1 && ocrRes.PageCount > 0)
+                            {
+                                pages = ocrRes.PageCount;
+                                targetPages = Math.Min(pages, MaxPages);
+                                metadata["pages"] = pages;
+                            }
+                            if (ocrRes.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
+                            regions = ocrRes.OcrRegions;
+                            ocrText = NativeImageExtraction.NormalizeOcrText(ocrRes.OcrText);
+                            fields.AddRange(DocumentSearchQuery.FieldsFromText(ocrText));
+                            if (ocrText.Contains("PRIVATE KEY-----", StringComparison.Ordinal))
+                            {
+                                newOcrCacheEntries?.Clear();
+                                if (page is not null) { await page.DisposeAsync().ConfigureAwait(false); page = null; }
+                                return new([], "skipped", "PDF OCR contains private-key material; content was not indexed.");
+                            }
+                            bool truncated = ocrRes.OcrTruncated || ocrRes.OcrRegionsTruncated;
+                            if (truncated) { problems.Add($"Page{number}: OCR coverage partial."); transientFailure = true; }
+                            ocrPages++;
+                            newOcrCacheEntries?.Add(new CachedOcrPage(number, ocrRes.OcrText, regions, truncated));
+                        }
+                        else
+                        {
+                            page = await client.RenderPdfPageAsync(new(path, number, MaxEdge), token).ConfigureAwait(false);
+                            if (pdfPigFallback && number == 1 && page.PageCount > 0)
+                            {
+                                pages = page.PageCount;
+                                targetPages = Math.Min(pages, MaxPages);
+                                metadata["pages"] = pages;
+                            }
+                            if (page.PageCount != pages) throw new InvalidDataException("PDF parsers disagree on page count.");
+                        }
+
                         var pageFields = fields.Distinct().Take(64).ToArray();
                         if (fields.Distinct().Count() > 64) problems.Add($"Page{number}: structured field limit reached.");
                         for (int index = 0; index < textResult.Segments.Count; index++)
@@ -332,7 +446,7 @@ internal sealed class NativeDocumentPages
                         }
 
                         bool needVisual = !scanOnlyVisualMode || (ocrText.Length < MinNativeTextCharsPerPage && smartVisualQueued < MaxSmartVisualPages);
-                        if (needVisual)
+                        if (needVisual && page is not null)
                         {
                             smartVisualQueued++;
                             pendingPages.Add((page, number, location, pageFields, regions, ocrChunks, true));
@@ -341,8 +455,7 @@ internal sealed class NativeDocumentPages
                         }
                         else
                         {
-                            await page.DisposeAsync().ConfigureAwait(false);
-                            page = null;
+                            if (page is not null) { await page.DisposeAsync().ConfigureAwait(false); page = null; }
                             if (ocrChunks.Count == 0 && pageBodyLength.GetValueOrDefault(number) < MinNativeTextCharsPerPage)
                             {
                                 visualCapSkipped = true;
@@ -408,6 +521,20 @@ internal sealed class NativeDocumentPages
                     }
                 }
                 pendingPages.Clear();
+                foreach (var entry in prefetchedOcr.Values)
+                {
+                    if (entry.Result is not null)
+                    {
+                        try { await entry.Result.DisposeAsync().ConfigureAwait(false); } catch { }
+                    }
+                }
+                prefetchedOcr.Clear();
+                if (useOcrCache && newOcrCacheEntries is { Count: > 0 } && sourceSha256 is { Length: 32 })
+                {
+                    try { await repository!.UpsertOcrCacheAsync(sourceSha256, OcrIdentity.ModelProfile, newOcrCacheEntries, caller).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (caller.IsCancellationRequested) { throw; }
+                    catch (Exception) { }
+                }
             }
         }
         bool completeCoverage;

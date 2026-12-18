@@ -209,7 +209,7 @@ internal static class FilePolicy
         return $"title: {title} | text: [{contextTag}] {body}";
     }
 
-    private static string BuildStructuralContextTag(string title, string excerpt, string? filePath, SourceAnchor? source)
+    internal static string BuildStructuralContextTag(string title, string excerpt, string? filePath, SourceAnchor? source)
     {
         var parts = new List<string>(5);
 

@@ -807,7 +807,47 @@ try
 
         int processed = await backend.BackfillMissingEmbeddingsAsync(maxSegments: 0);
         Check(processed == 6, $"Expected all 6 deferred segments processed, got {processed}.");
-        Check(countingEmb.EmbedItems == 2, $"Exact-prompt dedup must embed only 2 unique prompts across 6 segments, got {countingEmb.EmbedItems}.");
+        // Non-generic folders ("dirA", "dirB") emit distinct structural context tags ("[dirA]" vs "[dirB]"), so 6 segments collapse to 4 unique prompts.
+        Check(countingEmb.EmbedItems == 4, $"Distinct-context dedup must embed 4 unique prompts across 6 segments, got {countingEmb.EmbedItems}.");
+
+        // Generic container folders ("documents", "files") omit structural tags, so identical titles/excerpts across directories collapse to 2 unique prompts.
+        var genericCaseDir = Path.Combine(root, "perf12-backfill-dedup-generic");
+        var genericDocsDir = Path.Combine(genericCaseDir, "docs");
+        Directory.CreateDirectory(Path.Combine(genericDocsDir, "documents"));
+        Directory.CreateDirectory(Path.Combine(genericDocsDir, "files"));
+        Directory.CreateDirectory(Path.Combine(genericCaseDir, "index"));
+        await new JsonSettingsStore(Path.Combine(genericCaseDir, "settings.json")).SaveAsync(new AppSettings
+        {
+            Folders = [genericDocsDir],
+            SetUp = true,
+            BackgroundIndexingEnabled = false
+        });
+
+        var genericDbPath = Path.Combine(genericCaseDir, "index", "index.sqlite");
+        await using (var seedGeneric = new SqliteIndexRepository(genericDbPath))
+        {
+            await seedGeneric.InitializeAsync();
+            await seedGeneric.SetMetaAsync("profile_id", "dedup-prof");
+            foreach (var sub in new[] { "documents", "files" })
+            {
+                string fPath = Path.Combine(genericDocsDir, sub, "shared.txt").Replace('\\', '/');
+                await seedGeneric.UpsertFileAsync(new IndexedFile(0, fPath, "doc", 100, 10, "partial", FilePolicy.DeferredBackfillOnlyDetail, null,
+                    [
+                        new IndexSegment("chunk", "none", 1, null, "duplicate boilerplate clause alpha", null),
+                        new IndexSegment("chunk", "none", 2, null, "duplicate boilerplate clause alpha", null),
+                        new IndexSegment("chunk", "none", 3, null, "unique clause beta", null)
+                    ]));
+            }
+        }
+
+        await using var genericBackend = await DesktopBackend.CreateAsync(new DesktopOptions(genericCaseDir, EnableBackgroundIndexing: false));
+        var genericCountingEmb = new Phase1CountingFakeEmbeddings("dedup-prof");
+        typeof(DesktopBackend).GetField("embeddings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(genericBackend, genericCountingEmb);
+
+        int genericProcessed = await genericBackend.BackfillMissingEmbeddingsAsync(maxSegments: 0);
+        Check(genericProcessed == 6, $"Expected all 6 generic-folder deferred segments processed, got {genericProcessed}.");
+        Check(genericCountingEmb.EmbedItems == 2, $"Generic-folder exact-prompt dedup must embed only 2 unique prompts across 6 segments, got {genericCountingEmb.EmbedItems}.");
     });
 
     await Test("PATH-AB-BACKFILL-COALESCER-AND-TIERED-REPRESENTATIVE", async () =>

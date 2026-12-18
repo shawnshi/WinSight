@@ -256,6 +256,7 @@ public sealed partial class MainWindow : Window
     {
         trayIdleTrimTimer.Stop();
         RecordUserActivity();
+        backend.WarmupForInteractiveIntent();
         appWindow.Show();
         Activate();
     }

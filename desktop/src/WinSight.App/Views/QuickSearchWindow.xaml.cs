@@ -218,6 +218,7 @@ public sealed partial class QuickSearchWindow : Window
     public void ShowAndFocus()
     {
         if (isExiting) return;
+        ViewModel.WarmupForInteractiveIntent();
         CenterOnActiveMonitor();
         appWindow.Show();
         Activate();
@@ -478,6 +479,9 @@ public sealed partial class QuickSearchWindow : Window
         });
     }
 
+    private int lastQuickSelectedIndex = -1;
+    private long lastQuickSelectionTick;
+
     private async Task UpdateQuickPreviewAsync(SearchItemViewModel? selected)
     {
         if (isExiting) return;
@@ -510,6 +514,10 @@ public sealed partial class QuickSearchWindow : Window
 
         if (selected is null || selected.IsFolder) return;
 
+        long nowTick = Environment.TickCount64;
+        bool rapidBurst = (nowTick - lastQuickSelectionTick) < 50;
+        lastQuickSelectionTick = nowTick;
+
         if (SpreadsheetGridBuilder.IsSpreadsheetItem(selected)
             && SpreadsheetExcerptParser.TryParse(selected.CanvasExcerptText, out var parsedTable)
             && parsedTable is not null)
@@ -528,13 +536,15 @@ public sealed partial class QuickSearchWindow : Window
         {
             try
             {
-                await Task.Delay(60, ct);
+                if (rapidBurst && !ViewModel.HasCachedPreview(selected, null))
+                    await Task.Delay(25, ct);
                 var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 640, ct);
                 if (ct.IsCancellationRequested) return;
                 if (bmp is not null && QuickHeroImage != null)
                 {
                     QuickHeroImage.Source = bmp;
                     CompositionMotionHelper.PlaySubtleFadeSlide(QuickHeroImage, 4f);
+                    ScheduleDirectionalQuickNeighborPrefetch(selected, ct);
                 }
             }
             catch (OperationCanceledException) { return; }
@@ -545,15 +555,46 @@ public sealed partial class QuickSearchWindow : Window
         if (selected.IsDocumentVisibility == Visibility.Visible && QuickDocumentRasterImage != null)
         {
             ISourcePreview? preview = null;
+            Task<string?>? webHtmlTask = null;
+            Task<byte[]?>? thumbTask = null;
+            bool placeholderShown = false;
+            bool webDark = RootGrid.ActualTheme == ElementTheme.Dark;
             try
             {
-                if (!ViewModel.HasCachedPreview(selected, null))
-                    await Task.Delay(60, ct);
-                preview = await ViewModel.PreviewAsync(selected, ct);
+                if (rapidBurst && !ViewModel.HasCachedPreview(selected, null))
+                    await Task.Delay(25, ct);
+                if (RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path) && File.Exists(selected.Path))
+                {
+                    string queryText = ViewModel.Query;
+                    webHtmlTask = Task.Run(() => RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, webDark, queryText, ct), ct);
+                }
+                var previewTask = ViewModel.PreviewAsync(selected, ct);
+                if (!ViewModel.HasCachedPreview(selected, null) && UiErrorGuard.IsOoxmlPlaceholderCandidate(selected.Path))
+                {
+                    thumbTask = Task.Run(() => UiErrorGuard.TryExtractOoxmlThumbnailBytes(selected.Path, ct), ct);
+                    var firstDone = await Task.WhenAny(previewTask, thumbTask);
+                    if (firstDone == thumbTask && !previewTask.IsCompleted && !ct.IsCancellationRequested)
+                    {
+                        byte[]? thumbBytes = await thumbTask;
+                        if (await UiErrorGuard.DecodeThumbnailBitmapAsync(thumbBytes, ct) is { } placeholderBmp
+                            && !previewTask.IsCompleted && !ct.IsCancellationRequested)
+                        {
+                            QuickDocumentRasterImage.Source = placeholderBmp;
+                            QuickDocumentRasterImage.Visibility = Visibility.Visible;
+                            if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
+                            if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
+                            if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
+                            placeholderShown = true;
+                        }
+                    }
+                }
+                preview = await previewTask;
                 if (ct.IsCancellationRequested) return;
                 if (preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
                 {
-                    var bitmap = new BitmapImage();
+                    int decodeW = Math.Clamp((int)Math.Ceiling(520 * (RootGrid.XamlRoot?.RasterizationScale ?? 1.0)), 480, 960);
+                    if (preview.PixelWidth > 0 && decodeW > preview.PixelWidth) decodeW = preview.PixelWidth;
+                    var bitmap = new BitmapImage { DecodePixelWidth = decodeW, DecodePixelType = DecodePixelType.Physical };
                     await using (var file = new FileStream(rasterPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
                         using IRandomAccessStream stream = file.AsRandomAccessStream();
@@ -580,13 +621,20 @@ public sealed partial class QuickSearchWindow : Window
                 }
                 else
                 {
-                    bool showedWeb = false;
-                    if (RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path) && File.Exists(selected.Path))
+                    if (placeholderShown)
                     {
-                        bool dark = RootGrid.ActualTheme == ElementTheme.Dark;
-                        string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, ViewModel.Query, ct);
+                        QuickDocumentRasterImage.Source = null;
+                        QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
+                    }
+                    bool showedWeb = false;
+                    if (webHtmlTask is not null)
+                    {
+                        string? webHtml = null;
+                        try { webHtml = await webHtmlTask; }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex) { WinSight.Core.Diagnostics.AppLog.Warn("Parallel rich HTML preview build failed; falling back to text excerpt.", ex); }
                         if (!ct.IsCancellationRequested && webHtml is not null
-                            && await quickWebPreview.ShowHtmlAsync(QuickWebHost, webHtml, dark, ct))
+                            && await quickWebPreview.ShowHtmlAsync(QuickWebHost, webHtml, webDark, ct))
                         {
                             showedWeb = true;
                             if (QuickWebHost != null) QuickWebHost.Visibility = Visibility.Visible;
@@ -614,19 +662,67 @@ public sealed partial class QuickSearchWindow : Window
                             if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = Visibility.Collapsed;
                             if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = Visibility.Visible;
                         }
+                        else if (placeholderShown)
+                        {
+                            if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = selected.HasTextExcerptVisibility;
+                            if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Collapsed;
+                            if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = selected.MetadataFallbackCardVisibility;
+                            if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = selected.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+                        }
                     }
                 }
+                ScheduleDirectionalQuickNeighborPrefetch(selected, ct);
             }
             catch (OperationCanceledException) { }
-            catch { }
+            catch (Exception ex)
+            {
+                WinSight.Core.Diagnostics.AppLog.Warn("QuickSearchWindow.UpdateQuickPreviewAsync.Document", ex);
+                if (placeholderShown && !ct.IsCancellationRequested)
+                {
+                    QuickDocumentRasterImage.Source = null;
+                    QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
+                    if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = selected.HasTextExcerptVisibility;
+                    if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Visible;
+                    if (QuickMetadataFallback != null) QuickMetadataFallback.Visibility = selected.MetadataFallbackCardVisibility;
+                    if (QuickTier2Metadata != null) QuickTier2Metadata.Visibility = selected.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+                }
+            }
             finally
             {
+                if (webHtmlTask is { IsCompleted: false } or { IsFaulted: true })
+                    _ = webHtmlTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                if (thumbTask is { IsCompleted: false } or { IsFaulted: true })
+                    _ = thumbTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
                 if (preview is not null)
                 {
                     try { await preview.DisposeAsync(); } catch { }
                 }
             }
         }
+    }
+
+    private void ScheduleDirectionalQuickNeighborPrefetch(SearchItemViewModel selected, CancellationToken ct)
+    {
+        int curIdx = ViewModel.Hits.IndexOf(selected);
+        if (curIdx < 0) return;
+        int dir = (lastQuickSelectedIndex >= 0 && curIdx != lastQuickSelectedIndex) ? Math.Sign(curIdx - lastQuickSelectedIndex) : 1;
+        lastQuickSelectedIndex = curIdx;
+        DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (ct.IsCancellationRequested || !ReferenceEquals(ViewModel.SelectedItem, selected)) return;
+            int queued = 0;
+            for (int offset = 1; offset <= 4 && queued < 2; offset++)
+            {
+                int idx = curIdx + offset * dir;
+                if ((uint)idx >= (uint)ViewModel.Hits.Count) break;
+                var candidate = ViewModel.Hits[idx];
+                if (candidate.IsFolder) continue;
+                var ext = Path.GetExtension(candidate.Path).TrimStart('.').ToLowerInvariant();
+                if (ext is "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls") continue;
+                ViewModel.PrefetchPreview(candidate);
+                queued++;
+            }
+        });
     }
 
     private async void OnQuickOpenHeroClick(object sender, RoutedEventArgs e) =>

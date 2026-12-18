@@ -86,6 +86,18 @@ public sealed partial class RapidOcr : IDisposable
         _textRecognizer.InitModel(models.RecModelPath, models.KeysPath, op);
     }
 
+    /// <summary>
+    /// Initialize using a model set and per-stage custom <see cref="SessionOptions"/>.
+    /// </summary>
+    public void InitModels(RapidOcrModelSet models, SessionOptions detOptions, SessionOptions clsOptions, SessionOptions recOptions)
+    {
+        ArgumentNullException.ThrowIfNull(models);
+
+        _textDetector.InitModel(models.DetModelPath, models.DetMean, models.DetStd, detOptions);
+        _textClassifier.InitModel(models.ClsModelPath, clsOptions);
+        _textRecognizer.InitModel(models.RecModelPath, models.KeysPath, recOptions);
+    }
+
     /// <inheritdoc cref="Detect(SKBitmap, RapidOcrOptions, IProgress{ValueTuple{int, int}}, CancellationToken)"/>
     public OcrResult Detect(string path, RapidOcrOptions options, CancellationToken cancellationToken = default)
     {
@@ -142,7 +154,9 @@ public sealed partial class RapidOcr : IDisposable
             options.ClsPreserveAspectRatio,
             options.RecMaxDegreeOfParallelism,
             progress,
-            cancellationToken);
+            cancellationToken,
+            options.MaxTextChars,
+            options.MaxTextBlocks);
     }
     
     /// <summary>
@@ -346,7 +360,9 @@ public sealed partial class RapidOcr : IDisposable
         bool returnWordBox, bool returnSingleCharBox, float textScore, float clsThresh,
         bool clsPreserveAspectRatio, int recMaxDegreeOfParallelism,
         IProgress<(int Completed, int Total)>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int maxTextChars = 0,
+        int maxTextBlocks = 0)
     {
         SKBitmap src = input.Bitmap;
 
@@ -363,6 +379,87 @@ public sealed partial class RapidOcr : IDisposable
         // Cheapest place to abandon a page: detection is done, but the per-line stages that
         // dominate the cost have not started, and no crops have been allocated yet.
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (!returnWordBox && (maxTextChars > 0 || maxTextBlocks > 0) && textBoxes.Count > 24)
+        {
+            var sortedBoxes = SortBoxesReadingOrder(textBoxes);
+            var earlyBlocks = new List<TextBlock>(Math.Min(sortedBoxes.Count, maxTextBlocks > 0 ? maxTextBlocks + 4 : sortedBoxes.Count));
+            int totalChars = 0;
+            const int sliceSize = 24;
+            for (int offset = 0; offset < sortedBoxes.Count; offset += sliceSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var slice = sortedBoxes.GetRange(offset, Math.Min(sliceSize, sortedBoxes.Count - offset));
+                SKBitmap[] sliceCrops = OcrUtils.GetPartImages(src, slice);
+                try
+                {
+                    var sliceAngles = _textClassifier.GetAngles(sliceCrops, doAngle, mostAngle, clsPreserveAspectRatio, cancellationToken);
+                    for (int i = 0; i < sliceCrops.Length; ++i)
+                    {
+                        if (sliceAngles[i].Index == 1 && sliceAngles[i].Score >= clsThresh)
+                        {
+                            var original = sliceCrops[i];
+                            sliceCrops[i] = OcrUtils.BitmapRotateClockWise180(original);
+                            original.Dispose();
+                        }
+                        else if (sliceAngles[i].Index == 1)
+                        {
+                            sliceAngles[i].Index = 0;
+                        }
+                    }
+
+                    var sliceLines = _textRecognizer.GetTextLines(sliceCrops, recMaxDegreeOfParallelism, progress, cancellationToken);
+                    for (int i = 0; i < sliceLines.Length; ++i)
+                    {
+                        var textBox = slice[i];
+                        var angle = sliceAngles[i];
+                        var textLine = sliceLines[i];
+                        if (textLine.Chars is null || textLine.Chars.Length == 0) continue;
+                        string lineText = GetText(textLine.Chars);
+                        if (string.IsNullOrWhiteSpace(lineText)) continue;
+                        if (textScore > 0 && textLine.CharScores is { Length: > 0 })
+                        {
+                            float sum = 0;
+                            for (int s = 0; s < textLine.CharScores.Length; s++) sum += textLine.CharScores[s];
+                            if (sum / textLine.CharScores.Length < textScore) continue;
+                        }
+                        input.MapToOriginal(textBox.BoxPoints);
+                        earlyBlocks.Add(new TextBlock
+                        {
+                            BoxPoints = textBox.BoxPoints,
+                            BoxScore = textBox.Score,
+                            AngleIndex = angle.Index,
+                            AngleScore = angle.Score,
+                            AngleTime = angle.Time,
+                            Chars = textLine.Chars,
+                            CharScores = textLine.CharScores,
+                            CrnnTime = textLine.Time,
+                            BlockTime = angle.Time + textLine.Time,
+                            Text = lineText
+                        });
+                        totalChars += lineText.Length + Environment.NewLine.Length;
+                        if ((maxTextBlocks > 0 && earlyBlocks.Count > maxTextBlocks) || (maxTextChars > 0 && totalChars > maxTextChars))
+                            break;
+                    }
+                }
+                finally
+                {
+                    foreach (var bmp in sliceCrops) bmp?.Dispose();
+                }
+                if ((maxTextBlocks > 0 && earlyBlocks.Count > maxTextBlocks) || (maxTextChars > 0 && totalChars > maxTextChars))
+                    break;
+            }
+
+            var earlyRes = new StringBuilder();
+            foreach (var x in earlyBlocks) earlyRes.AppendLine(x.Text);
+            return new OcrResult
+            {
+                TextBlocks = earlyBlocks.ToArray(),
+                DbNetTime = (float)dbNetTime,
+                DetectTime = (float)sw.ElapsedMilliseconds,
+                StrRes = earlyRes.ToString()
+            };
+        }
 
         // getPartImages: capture crop bookkeeping when word boxes are requested.
         // Both overloads now dispose partial results internally if a crop throws midway.
@@ -512,6 +609,39 @@ public sealed partial class RapidOcr : IDisposable
             DetectTime = (float)fullDetectTime,
             StrRes = strRes.ToString()
         };
+    }
+
+    private static List<TextBox> SortBoxesReadingOrder(IReadOnlyList<TextBox> boxes)
+    {
+        if (boxes.Count <= 1) return [.. boxes];
+        var heights = new int[boxes.Count];
+        for (int i = 0; i < boxes.Count; i++)
+        {
+            var pts = boxes[i].BoxPoints;
+            int minY = Math.Min(Math.Min(pts[0].Y, pts[1].Y), Math.Min(pts[2].Y, pts[3].Y));
+            int maxY = Math.Max(Math.Max(pts[0].Y, pts[1].Y), Math.Max(pts[2].Y, pts[3].Y));
+            heights[i] = Math.Max(8, maxY - minY);
+        }
+        Array.Sort(heights);
+        int band = Math.Max(8, heights[heights.Length / 2] / 2);
+        var items = new (TextBox Box, int MinY, int MinX)[boxes.Count];
+        for (int i = 0; i < boxes.Count; i++)
+        {
+            var pts = boxes[i].BoxPoints;
+            int minY = Math.Min(Math.Min(pts[0].Y, pts[1].Y), Math.Min(pts[2].Y, pts[3].Y));
+            int minX = Math.Min(Math.Min(pts[0].X, pts[1].X), Math.Min(pts[2].X, pts[3].X));
+            items[i] = (boxes[i], minY, minX);
+        }
+        Array.Sort(items, (a, b) =>
+        {
+            int bandA = a.MinY / band;
+            int bandB = b.MinY / band;
+            int c = bandA.CompareTo(bandB);
+            return c != 0 ? c : a.MinX.CompareTo(b.MinX);
+        });
+        var result = new List<TextBox>(items.Length);
+        foreach (var item in items) result.Add(item.Box);
+        return result;
     }
 
     /// <summary>

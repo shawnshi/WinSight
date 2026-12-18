@@ -12,7 +12,8 @@ public sealed class SearchHitGroup : ObservableCollection<SearchItemViewModel>
 {
     public string Key { get; }
     public string Title { get; }
-    public string CountText { get; }
+    private string countText = string.Empty;
+    public string CountText => countText;
     public string? DrillKind { get; }
     public Visibility DrillVisibility => !string.IsNullOrEmpty(DrillKind) ? Visibility.Visible : Visibility.Collapsed;
 
@@ -21,7 +22,36 @@ public sealed class SearchHitGroup : ObservableCollection<SearchItemViewModel>
         Key = key;
         Title = title;
         DrillKind = drillKind;
-        CountText = Count > 0 ? (Count >= 29 ? "29+" : Count.ToString()) : string.Empty;
+        RefreshCountText();
+    }
+
+    internal void RefreshCountText()
+    {
+        string next = Count > 0 ? (Count >= 29 ? "29+" : Count.ToString()) : string.Empty;
+        if (!string.Equals(countText, next, StringComparison.Ordinal))
+        {
+            countText = next;
+            OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(CountText)));
+        }
+    }
+
+    internal void SyncItems(IReadOnlyList<SearchItemViewModel> incoming)
+    {
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            if (i < Count)
+            {
+                if (!ReferenceEquals(this[i], incoming[i]))
+                    this[i] = incoming[i];
+            }
+            else
+            {
+                Add(incoming[i]);
+            }
+        }
+        while (Count > incoming.Count)
+            RemoveAt(Count - 1);
+        RefreshCountText();
     }
 }
 
@@ -64,7 +94,7 @@ public sealed class QuickSearchViewModel : ObservableObject
     public static readonly TimeSpan DefaultSearchDebounce = TimeSpan.FromMilliseconds(25);
 
     /// <summary>Extra quiet window after lexical hits render before firing the ONNX semantic pass.</summary>
-    public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.FromMilliseconds(30);
+    public static readonly TimeSpan SemanticRefinementDelay = TimeSpan.Zero;
 
     public ObservableCollection<SearchItemViewModel> Hits { get; } = [];
     public event Action? ActivityOccurred;
@@ -386,6 +416,26 @@ public sealed class QuickSearchViewModel : ObservableObject
     /// <summary>Remembers the current query once the user commits to it (Enter, or acting on a result).</summary>
     public void RecordCurrentQuery() => History.Add(query);
 
+    public void WarmupForInteractiveIntent() => backend.WarmupForInteractiveIntent();
+
+    public void PrewarmPreviewWorker() => backend.PrewarmPreviewWorker();
+
+    private void MaybePrewarmPreviewWorker()
+    {
+        int checkCount = Math.Min(5, Hits.Count);
+        for (int i = 0; i < checkCount; i++)
+        {
+            var item = Hits[i];
+            var ext = Path.GetExtension(item.Path).TrimStart('.').ToLowerInvariant();
+            if (ext is "pdf" or "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls"
+                || item.IsImageVisibility == Visibility.Visible)
+            {
+                backend.PrewarmPreviewWorker();
+                return;
+            }
+        }
+    }
+
     private async Task ExecuteSearchAsync(string rawQuery, string? barKind, long seq, CancellationToken ct)
     {
         var (q, operatorKind) = SearchOperators.Parse(rawQuery);
@@ -470,7 +520,7 @@ public sealed class QuickSearchViewModel : ObservableObject
                     return;
                 }
 
-                if (keywordShown && searchDebounce > TimeSpan.Zero)
+                if (keywordShown && searchDebounce > TimeSpan.Zero && SemanticRefinementDelay > TimeSpan.Zero)
                     await Task.Delay(SemanticRefinementDelay, ct);
             }
 
@@ -492,9 +542,7 @@ public sealed class QuickSearchViewModel : ObservableObject
 
             if (keywordShown && userNavigatedSinceQuery && SelectedIndex > 0)
             {
-                var existingByKey = new Dictionary<string, SearchItemViewModel>(Hits.Count, StringComparer.Ordinal);
-                foreach (var item in Hits) existingByKey.TryAdd(RowIdentityKey(item), item);
-                var (candidateRows, _) = BuildRowsAndGroups(full.Hits, existingByKey, q, kind);
+                var (candidateRows, _) = BuildRowsAndGroups(full.Hits, existingByKey: null, q, kind);
                 var candidateKeys = candidateRows.Select(RowKey).ToArray();
                 if (!candidateKeys.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
                 {
@@ -531,9 +579,7 @@ public sealed class QuickSearchViewModel : ObservableObject
                         ct);
                     if (IsStale(seq, ct) || reranked is null || reranked.Hits.Count == 0) return;
 
-                    var existingByKey = new Dictionary<string, SearchItemViewModel>(Hits.Count, StringComparer.Ordinal);
-                    foreach (var item in Hits) existingByKey.TryAdd(RowIdentityKey(item), item);
-                    var (candidateRows, _) = BuildRowsAndGroups(reranked.Hits, existingByKey, q, kind);
+                    var (candidateRows, _) = BuildRowsAndGroups(reranked.Hits, existingByKey: null, q, kind);
                     var candidateKeys = candidateRows.Select(RowKey).ToArray();
                     if (candidateKeys.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
                         return;
@@ -702,7 +748,7 @@ public sealed class QuickSearchViewModel : ObservableObject
 
     private (List<SearchItemViewModel> Rows, List<SearchHitGroup> Groups) BuildRowsAndGroups(
         IReadOnlyList<SearchHit> hits,
-        Dictionary<string, SearchItemViewModel> existingByKey,
+        Dictionary<string, SearchItemViewModel>? existingByKey,
         string rawQuery = "",
         string? effectiveKind = null)
     {
@@ -722,7 +768,7 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             var probe = new SearchItemViewModel(h, more, isSecondary);
             var idKey = RowIdentityKey(probe);
-            if (existingByKey.TryGetValue(idKey, out var cached) && cached.MoreHits.Count == (more?.Count ?? 0))
+            if (existingByKey is not null && existingByKey.TryGetValue(idKey, out var cached) && cached.MoreHits.Count == (more?.Count ?? 0))
             {
                 cached.IsBestMatch = false;
                 cached.SectionHeaderTitle = null;
@@ -849,6 +895,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             foreach (var item in Hits) item.HighlightQuery = rawQuery;
             if (Hits.Count > 0 && selectedIndex < 0) SelectedIndex = 0;
             OnPropertyChanged(nameof(IsRefining));
+            MaybePrewarmPreviewWorker();
             return;
         }
 
@@ -868,6 +915,7 @@ public sealed class QuickSearchViewModel : ObservableObject
 
         OnPropertyChanged(nameof(IsRefining));
         ViewState = Hits.Count == 0 ? SearchViewState.Searching : SearchViewState.Results;
+        MaybePrewarmPreviewWorker();
     }
 
     private void SyncFlatHits(List<SearchItemViewModel> rows)
@@ -894,10 +942,34 @@ public sealed class QuickSearchViewModel : ObservableObject
         if (groups.Count == 0)
         {
             if (hitGroups.Count > 0)
-                HitGroups = [];
+                hitGroups.Clear();
             return;
         }
-        HitGroups = new ObservableCollection<SearchHitGroup>(groups);
+
+        for (int i = 0; i < groups.Count; i++)
+        {
+            var incoming = groups[i];
+            if (i < hitGroups.Count)
+            {
+                var current = hitGroups[i];
+                if (string.Equals(current.Key, incoming.Key, StringComparison.Ordinal)
+                    && string.Equals(current.Title, incoming.Title, StringComparison.Ordinal)
+                    && string.Equals(current.DrillKind, incoming.DrillKind, StringComparison.Ordinal))
+                {
+                    current.SyncItems(incoming);
+                }
+                else
+                {
+                    hitGroups[i] = incoming;
+                }
+            }
+            else
+            {
+                hitGroups.Add(incoming);
+            }
+        }
+        while (hitGroups.Count > groups.Count)
+            hitGroups.RemoveAt(hitGroups.Count - 1);
     }
 
     public void ToggleGroup(SearchItemViewModel? primary)
@@ -939,6 +1011,7 @@ public sealed class QuickSearchViewModel : ObservableObject
         }
 
         selectedIndex = -1;
+        targetGroup?.RefreshCountText();
         SelectedIndex = selected is null ? -1 : Hits.IndexOf(selected);
         OnPropertyChanged(nameof(SelectedItem));
     }
@@ -964,6 +1037,7 @@ public sealed class QuickSearchViewModel : ObservableObject
             for (var j = group.Count - 1; j >= 0; j--)
                 if (string.Equals(group[j].Path, item.Path, StringComparison.OrdinalIgnoreCase)) group.RemoveAt(j);
             if (group.Count == 0) HitGroups.RemoveAt(g);
+            else group.RefreshCountText();
         }
         expandedFiles.Remove(item.Path);
     }

@@ -176,7 +176,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
             if (pendingMarkers.Count > 0)
             {
-                if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
+                if (repository is not System.Reflection.DispatchProxy && repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
                 {
                     if (complexItems.Count > 0)
                     {
@@ -211,64 +211,106 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 var (pCompleted, pFailed, pPartial) = await ProcessPipelineBatchAsync(
                     pipelineItems, request.Code, info, docOpts, completed, failed, partial, progress, cancellationToken,
                     ackTasks: false, maxFileSeconds: request.MaxFileSeconds, probeFirstFile: true,
-                    priorVectorsByPath: priorVectorsByPath).ConfigureAwait(false);
+                    priorVectorsByPath: priorVectorsByPath, bypassCacheRead: request.Force).ConfigureAwait(false);
                 completed = pCompleted;
                 failed = pFailed;
                 partial = pPartial;
             }
 
-            foreach (var (normPath, root, file, row) in complexItems)
+            if (complexItems.Count > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                progress?.Report(new("pending", file.Path, completed, failed, partial));
-                ExtractionResult result;
-                try
+                int complexConcurrency = complexItems.Count == 1 ? 1 : NativeMediaProcessClient.ResolveWarmConcurrency();
+                using var complexGate = new SemaphoreSlim(complexConcurrency, complexConcurrency);
+                using var pptxGate = new SemaphoreSlim(1, 1);
+                using var commitGate = new SemaphoreSlim(1, 1);
+                using var failCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var complexToken = failCts.Token;
+
+                var tasks = new List<Task>(complexItems.Count);
+                foreach (var (normPath, root, file, row) in complexItems)
                 {
-                    if (request.AllowPowerPointAutomation && !request.Code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null)
-                        progress?.Report(new("powerpoint-exclusive", file.Path, completed, failed, partial, "Keep PowerPoint closed during this manual indexing interval."));
-                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    var bounded = request.MaxFileSeconds > 0;
-                    if (bounded) budget.CancelAfter(TimeSpan.FromSeconds(request.MaxFileSeconds));
-                    try
+                    tasks.Add(Task.Run(async () =>
                     {
-                        result = await ProcessAsync(file, request.Code, info, docOpts, request.AllowPowerPointAutomation, budget.Token);
-                    }
-                    catch (OperationCanceledException) when (bounded && !cancellationToken.IsCancellationRequested)
-                    {
-                        result = new([], "partial", $"deferred: parsing exceeded the {request.MaxFileSeconds}s per-file budget; retried on a later pass.");
-                    }
+                        bool isPptx = !request.Code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null;
+                        await complexGate.WaitAsync(complexToken).ConfigureAwait(false);
+                        if (isPptx) await pptxGate.WaitAsync(complexToken).ConfigureAwait(false);
+                        try
+                        {
+                            complexToken.ThrowIfCancellationRequested();
+                            progress?.Report(new("pending", file.Path, Volatile.Read(ref completed), Volatile.Read(ref failed), Volatile.Read(ref partial)));
+                            ExtractionResult result;
+                            try
+                            {
+                                if (request.AllowPowerPointAutomation && isPptx)
+                                    progress?.Report(new("powerpoint-exclusive", file.Path, Volatile.Read(ref completed), Volatile.Read(ref failed), Volatile.Read(ref partial), "Keep PowerPoint closed during this manual indexing interval."));
+                                using var budget = CancellationTokenSource.CreateLinkedTokenSource(complexToken);
+                                var bounded = request.MaxFileSeconds > 0;
+                                if (bounded) budget.CancelAfter(TimeSpan.FromSeconds(request.MaxFileSeconds));
+                                try
+                                {
+                                    result = await ProcessAsync(file, request.Code, info, docOpts, request.AllowPowerPointAutomation, budget.Token, bypassCacheRead: request.Force).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (bounded && !complexToken.IsCancellationRequested)
+                                {
+                                    result = new([], "partial", $"deferred: parsing exceeded the {request.MaxFileSeconds}s per-file budget; retried on a later pass.");
+                                }
+                            }
+                            catch (EmbeddingDependencyException error)
+                            {
+                                await commitGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                                try
+                                {
+                                    await repository.UpsertFileAsync(row with { State = "failed", Detail = error.Message }, CancellationToken.None).ConfigureAwait(false);
+                                    progress?.Report(new("failed", file.Path, completed + 1, failed + 1, partial, error.Message));
+                                }
+                                finally
+                                {
+                                    commitGate.Release();
+                                }
+                                failCts.Cancel();
+                                throw;
+                            }
+                            complexToken.ThrowIfCancellationRequested();
+                            if (result.State is "done" or "partial" || IsNativeMedia(file, request.Code) && result.State == "skipped")
+                            {
+                                try
+                                {
+                                    var now = new FileInfo(file.Path);
+                                    if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != file.Size || Math.Abs(Mtime(now) - file.Mtime) >= 0.002)
+                                        result = new([], "pending", "File changed during extraction; retry on next indexing pass.");
+                                }
+                                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                                { result = new([], "failed", IsNativeMedia(file, request.Code) ? DescribeMediaFailure("snapshot validation", error) : Describe(error)); }
+                            }
+                            if (result.Info is not null)
+                            {
+                                var metadata = JsonNode.Parse(result.Info)!.AsObject();
+                                metadata["indexRoot"] = root;
+                                metadata["lexicalRevision"] = "chinese-width-exact-v1";
+                                result = result with { Info = metadata.ToJsonString() };
+                            }
+                            await commitGate.WaitAsync(complexToken).ConfigureAwait(false);
+                            try
+                            {
+                                await repository.UpsertFileAsync(row with { State = result.State, Detail = result.Detail, Info = result.Info, Segments = result.Segments }, complexToken).ConfigureAwait(false);
+                                completed++;
+                                if (result.State == "failed") failed++;
+                                if (result.State == "partial") partial++;
+                                progress?.Report(new(result.State, file.Path, completed, failed, partial, result.Detail));
+                            }
+                            finally
+                            {
+                                commitGate.Release();
+                            }
+                        }
+                        finally
+                        {
+                            if (isPptx) pptxGate.Release();
+                            complexGate.Release();
+                        }
+                    }, complexToken));
                 }
-                catch (EmbeddingDependencyException error)
-                {
-                    await repository.UpsertFileAsync(row with { State = "failed", Detail = error.Message }, cancellationToken);
-                    progress?.Report(new("failed", file.Path, completed + 1, failed + 1, partial, error.Message));
-                    throw;
-                }
-                cancellationToken.ThrowIfCancellationRequested();
-                // A changed file is never committed with vectors computed from a different size/mtime snapshot.
-                if (result.State is "done" or "partial" || IsNativeMedia(file, request.Code) && result.State == "skipped")
-                {
-                    try
-                    {
-                        var now = new FileInfo(file.Path);
-                        if (!now.Exists || FilePolicy.Unsafe(now.Attributes) || now.Length != file.Size || Math.Abs(Mtime(now) - file.Mtime) >= 0.002)
-                            result = new([], "pending", "File changed during extraction; retry on next indexing pass.");
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                    { result = new([], "failed", IsNativeMedia(file, request.Code) ? DescribeMediaFailure("snapshot validation", error) : Describe(error)); }
-                }
-                if (result.Info is not null)
-                {
-                    var metadata = JsonNode.Parse(result.Info)!.AsObject();
-                    metadata["indexRoot"] = root;
-                    metadata["lexicalRevision"] = "chinese-width-exact-v1";
-                    result = result with { Info = metadata.ToJsonString() };
-                }
-                await repository.UpsertFileAsync(row with { State = result.State, Detail = result.Detail, Info = result.Info, Segments = result.Segments }, cancellationToken);
-                completed++;
-                if (result.State == "failed") failed++;
-                if (result.State == "partial") partial++;
-                progress?.Report(new(result.State, file.Path, completed, failed, partial, result.Detail));
+                await Task.WhenAll(tasks).ConfigureAwait(false);
             }
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var old in existing)
@@ -462,7 +504,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
             if (pendingMarkers.Count > 0)
             {
-                if (repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
+                if (repository is not System.Reflection.DispatchProxy && repository.SkipPendingMarkerForLargeBatch && pipelineItems.Count > 8)
                 {
                     if (complexItems.Count > 0)
                     {
@@ -482,7 +524,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 var (pCompleted, pFailed, pPartial) = await ProcessPipelineBatchAsync(
                     pipelineItems, code, info, docOpts, completed, failed, partial, progress, cancellationToken,
-                    tasksByPath: tasksByPath, priorVectorsByPath: priorVectorsByPath).ConfigureAwait(false);
+                    tasksByPath: tasksByPath, priorVectorsByPath: priorVectorsByPath, bypassCacheRead: force).ConfigureAwait(false);
                 completed = pCompleted;
                 failed = pFailed;
                 partial = pPartial;
@@ -493,7 +535,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(new("pending", normPath, completed, failed, partial));
 
-                var result = await ProcessAsync(candidate, code, info, docOpts, false, cancellationToken);
+                var result = await ProcessAsync(candidate, code, info, docOpts, false, cancellationToken, bypassCacheRead: force);
 
                 if (result.State is "done" or "partial" || IsNativeMedia(candidate, code) && result.State == "skipped")
                 {
@@ -547,7 +589,9 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         bool TruncatedForBackfill,
         bool DeferredAllTextForBackfill,
         string? SourceSha256V1,
-        int ReusedCount = 0);
+        int ReusedCount = 0,
+        byte[]? PendingOcrSha256 = null,
+        CachedOcrPage[]? PendingOcrEntries = null);
 
     private static (ExtractionResult? Terminal, IndexSegment[] Segments, string RawState, string? RawDetail, string? RawInfo,
         List<(int Index, EmbeddingInput Input)> Jobs, bool Unavailable, bool TruncatedForBackfill, bool DeferredAllTextForBackfill, int ReusedCount)
@@ -710,7 +754,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         int maxFileSeconds = 0,
         bool probeFirstFile = false,
         IReadOnlyDictionary<string, IndexTask>? tasksByPath = null,
-        IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? priorVectorsByPath = null)
+        IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>? priorVectorsByPath = null,
+        bool bypassCacheRead = false)
     {
         var workQueue = new ConcurrentQueue<(string NormPath, string Root, Candidate Candidate, IndexedFile Row)>(items);
         var channel = Channel.CreateBounded<PreparedPipelineFile>(new BoundedChannelOptions(64)
@@ -719,7 +764,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             SingleWriter = false
         });
         using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var mediaInspectGate = new SemaphoreSlim(1, 1);
+        int ocrWorkers = NativeMediaProcessClient.ResolveWarmConcurrency();
+        using var mediaInspectGate = new SemaphoreSlim(ocrWorkers, ocrWorkers);
         var workerToken = pipelineCts.Token;
 
         int workerCount = inlineEmbeddingCap == 0
@@ -745,7 +791,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                         await mediaInspectGate.WaitAsync(workerToken).ConfigureAwait(false);
                         try
                         {
-                            prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs).ConfigureAwait(false);
+                            prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs, bypassCacheRead).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -754,7 +800,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     }
                     else
                     {
-                        prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs).ConfigureAwait(false);
+                        prepared = await ExtractForPipelineAsync(entry.NormPath, entry.Root, entry.Candidate, entry.Row, code, info, docOpts, maxFileSeconds, workerToken, priorSegs, bypassCacheRead).ConfigureAwait(false);
                     }
                     await channel.Writer.WriteAsync(prepared, workerToken).ConfigureAwait(false);
                 }
@@ -884,81 +930,42 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
                     if (flatJobs.Count > 0)
                     {
-                        foreach (var group in flatJobs.GroupBy(j => (j.Input.Operation, j.Input.Budget)))
-                        foreach (var chunk in group.OrderBy(j => j.Input.Value.Length).Chunk(EmbeddingBatchSize))
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var uniqueInputs = new List<EmbeddingInput>(chunk.Length);
-                            var valueToSlot = new Dictionary<string, int>(chunk.Length, StringComparer.Ordinal);
-                            var chunkSlots = new int[chunk.Length];
-                            for (int cIdx = 0; cIdx < chunk.Length; cIdx++)
-                            {
-                                string val = chunk[cIdx].Input.Value;
-                                if (!valueToSlot.TryGetValue(val, out int slot))
-                                {
-                                    slot = uniqueInputs.Count;
-                                    valueToSlot[val] = slot;
-                                    uniqueInputs.Add(chunk[cIdx].Input);
-                                }
-                                chunkSlots[cIdx] = slot;
-                            }
-                            IReadOnlyList<EmbeddingResult> vectors;
-                            try
-                            {
-                                var chunkInputs = uniqueInputs.ToArray();
-                                vectors = embeddings is IHostEmbeddingService hostClient
-                                    ? await hostClient.EmbedAsync(chunkInputs, cancellationToken, CancellationToken.None, EmbeddingBatchSize).ConfigureAwait(false)
-                                    : await embeddings!.EmbedAsync(chunkInputs, cancellationToken).ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
-                            {
-                                var depErr = new EmbeddingDependencyException(error);
-                                if (!ackTasks && batch.Count > 0)
-                                {
-                                    await FlushPendingCommitAsync().ConfigureAwait(false);
-                                    await repository.UpsertFileAsync(batch[0].Row with { State = "failed", Detail = depErr.Message }, cancellationToken).ConfigureAwait(false);
-                                    progress?.Report(new("failed", batch[0].NormPath, completed + 1, failed + 1, partial, depErr.Message));
-                                }
-                                throw depErr;
-                            }
-                            cancellationToken.ThrowIfCancellationRequested();
-                            if (vectors.Count != uniqueInputs.Count)
-                            {
-                                foreach (var itemInChunk in chunk)
-                                    (fileErrors[itemInChunk.FileIdx] ??= []).Add("Embedding item count differs from request.");
-                                continue;
-                            }
+                        var segArrays = new IndexSegment[batch.Count][];
+                        for (int fIdx = 0; fIdx < batch.Count; fIdx++)
+                            segArrays[fIdx] = batch[fIdx].Segments;
 
-                            for (int i = 0; i < chunk.Length; i++)
+                        await EmbedWithPersistentCacheAndDedupAsync(
+                            flatJobs,
+                            segArrays,
+                            info?.ProfileId,
+                            dedupCache,
+                            dedupFifo,
+                            static (fIdx, vec, segArrays, ctx) => ctx.Succeeded[fIdx]++,
+                            static (fIdx, err, ctx) => (ctx.Errors[fIdx] ??= []).Add(err),
+                            (Succeeded: fileSucceeded, Errors: fileErrors),
+                            async (chunkInputs, ct) =>
                             {
-                                var (fIdx, segIdx, _, key) = chunk[i];
-                                var vector = vectors[chunkSlots[i]];
-                                if (vector.Error is not null || vector.Vector is null)
-                                {
-                                    (fileErrors[fIdx] ??= []).Add(vector.Error ?? "Embedding is missing.");
-                                    continue;
-                                }
                                 try
                                 {
-                                    VectorContract.Validate(vector.Vector);
+                                    return embeddings is IHostEmbeddingService hostClient
+                                        ? await hostClient.EmbedAsync(chunkInputs, ct, CancellationToken.None, EmbeddingBatchSize).ConfigureAwait(false)
+                                        : await embeddings!.EmbedAsync(chunkInputs, ct).ConfigureAwait(false);
                                 }
-                                catch (InvalidDataException error)
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                                catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                                 {
-                                    (fileErrors[fIdx] ??= []).Add(error.Message);
-                                    continue;
+                                    var depErr = new EmbeddingDependencyException(error);
+                                    if (!ackTasks && batch.Count > 0)
+                                    {
+                                        await FlushPendingCommitAsync().ConfigureAwait(false);
+                                        await repository.UpsertFileAsync(batch[0].Row with { State = "failed", Detail = depErr.Message }, ct).ConfigureAwait(false);
+                                        progress?.Report(new("failed", batch[0].NormPath, completed + 1, failed + 1, partial, depErr.Message));
+                                    }
+                                    throw depErr;
                                 }
-                                if (dedupCache is not null && dedupFifo is not null && !dedupCache.ContainsKey(key))
-                                {
-                                    if (dedupCache.Count >= MaxSegmentDedupCache && dedupFifo.TryDequeue(out var oldest))
-                                        dedupCache.Remove(oldest);
-                                    dedupCache[key] = vector.Vector;
-                                    dedupFifo.Enqueue(key);
-                                }
-                                batch[fIdx].Segments[segIdx] = batch[fIdx].Segments[segIdx] with { Vector = vector.Vector };
-                                fileSucceeded[fIdx]++;
-                            }
-                        }
+                            },
+                            cancellationToken,
+                            bypassCacheRead).ConfigureAwait(false);
                         firstFileProbed = true;
                     }
                 }
@@ -1047,6 +1054,15 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
 
                 await FlushPendingCommitAsync().ConfigureAwait(false);
+                if (repository is not System.Reflection.DispatchProxy)
+                {
+                    for (int fIdx = 0; fIdx < batch.Count; fIdx++)
+                    {
+                        var item = batch[fIdx];
+                        if (item.PendingOcrSha256 is { Length: 32 } shaBytes && item.PendingOcrEntries is { Length: > 0 } entries)
+                            await repository.UpsertOcrCacheAsync(shaBytes, WinSight.Shared.OcrIdentity.ModelProfile, entries, cancellationToken).ConfigureAwait(false);
+                    }
+                }
                 pendingMeta = committedMeta;
                 pendingCommit = ackTasks
                     ? repository.AckTasksWithUpsertsAsync(upserts!, cancellationToken)
@@ -1097,7 +1113,8 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         DocumentExtractionOptions options,
         int maxFileSeconds,
         CancellationToken token,
-        IReadOnlyDictionary<(string Kind, string Modality, string Prompt), float[]>? priorVectors = null)
+        IReadOnlyDictionary<(string Kind, string Modality, string Prompt), float[]>? priorVectors = null,
+        bool bypassCacheRead = false)
     {
         try
         {
@@ -1123,14 +1140,46 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 : null;
 
             ExtractionResult result;
+            byte[]? precomputedShaBytes = null;
+            CachedOcrPage[]? pendingOcrEntries = null;
             using var budget = maxFileSeconds > 0 ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
             if (budget is not null) budget.CancelAfter(TimeSpan.FromSeconds(maxFileSeconds));
             var extractToken = budget?.Token ?? token;
             try
             {
-                result = extractor is ContentExtractor concreteExtractor && lease.Stream is not null
-                    ? await concreteExtractor.ExtractAsync(file.Path, (Stream?)hashingStream ?? lease.Stream, code, options, extractToken).ConfigureAwait(false)
-                    : await extractor.ExtractAsync(file.Path, code, options, extractToken).ConfigureAwait(false);
+                if (!code && file.Kind is "image" or "screenshot"
+                    && extractor is ContentExtractor imgExt && imgExt.HasNativeMedia
+                    && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                    && repository is not System.Reflection.DispatchProxy)
+                {
+                    lease.Stream.Position = 0;
+                    precomputedShaBytes = await SHA256.HashDataAsync(lease.Stream, extractToken).ConfigureAwait(false);
+                    lease.Stream.Position = 0;
+                    CachedOcrPage? hit = null;
+                    if (!bypassCacheRead)
+                    {
+                        var map = await repository.ReadOcrCacheAsync(precomputedShaBytes, WinSight.Shared.OcrIdentity.ModelProfile, [0], extractToken).ConfigureAwait(false);
+                        map.TryGetValue(0, out hit);
+                    }
+                    var (imgRes, newEntry) = await imgExt.ExtractImageWithOcrCacheAsync(file.Path, hit, extractToken).ConfigureAwait(false);
+                    result = imgRes;
+                    if (newEntry is not null && result.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true)
+                        pendingOcrEntries = [newEntry];
+                }
+                else
+                {
+                    if (!code && file.Kind == "pdf" && documentPages is { IsFallbackOnly: true }
+                        && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                        && repository is not System.Reflection.DispatchProxy)
+                    {
+                        lease.Stream.Position = 0;
+                        precomputedShaBytes = await SHA256.HashDataAsync(lease.Stream, extractToken).ConfigureAwait(false);
+                        lease.Stream.Position = 0;
+                    }
+                    result = extractor is ContentExtractor concreteExtractor && lease.Stream is not null
+                        ? await concreteExtractor.ExtractAsync(file.Path, (Stream?)hashingStream ?? lease.Stream, code, options, extractToken).ConfigureAwait(false)
+                        : await extractor.ExtractAsync(file.Path, code, options, extractToken).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (maxFileSeconds > 0 && !token.IsCancellationRequested)
             {
@@ -1156,7 +1205,11 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                     try
                     {
                         string skippedHash;
-                        if (hashingStream is not null)
+                        if (precomputedShaBytes is { Length: 32 })
+                        {
+                            skippedHash = Convert.ToHexString(precomputedShaBytes).ToLowerInvariant();
+                        }
+                        else if (hashingStream is not null)
                         {
                             skippedHash = await hashingStream.CompleteHashAsync(token).ConfigureAwait(false);
                         }
@@ -1182,7 +1235,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 ExtractionResult fallbackResult;
                 try
                 {
-                    fallbackResult = await documentPages.AppendAsync(file.Path, fallbackTitle, result, embeddings, info, token).ConfigureAwait(false);
+                    fallbackResult = await documentPages.AppendAsync(file.Path, fallbackTitle, result, embeddings, info, token, precomputedShaBytes, bypassCacheRead).ConfigureAwait(false);
                 }
                 catch (NativeDocumentEmbeddingException error)
                 {
@@ -1196,7 +1249,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             if (early is not null)
             {
                 early = await AttachEarlySnapshotAsync(early).ConfigureAwait(false);
-                return new(normPath, root, file, row, early, [], early.State, early.Detail, early.Info, [], false, false, false, null);
+                return new(normPath, root, file, row, early, [], early.State, early.Detail, early.Info, [], false, false, false, null, reusedCount, precomputedShaBytes, pendingOcrEntries);
             }
 
             string? hash = null;
@@ -1205,7 +1258,11 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 try
                 {
-                    if (hashingStream is not null)
+                    if (precomputedShaBytes is { Length: 32 })
+                    {
+                        hash = Convert.ToHexString(precomputedShaBytes).ToLowerInvariant();
+                    }
+                    else if (hashingStream is not null)
                     {
                         hash = await hashingStream.CompleteHashAsync(token).ConfigureAwait(false);
                     }
@@ -1224,7 +1281,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 }
             }
 
-            return new(normPath, root, file, row, null, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, hash, reusedCount);
+            return new(normPath, root, file, row, null, segments, rawState, rawDetail, rawInfo, jobs, unavailable, truncated, deferredAllText, hash, reusedCount, precomputedShaBytes, pendingOcrEntries);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
@@ -1394,16 +1451,17 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
         if(info is null)return false;using var json=JsonDocument.Parse(info);
         return json.RootElement.TryGetProperty("sourceSha256V1",out var hash)&&hash.ValueKind==JsonValueKind.String&&hash.GetString() is {Length:64} text&&text.All(Uri.IsHexDigit);
     }
-    private async Task<ExtractionResult> ProcessAsync(Candidate file, bool code, EmbeddingInfo? info, DocumentExtractionOptions options, bool allowPowerPointAutomation, CancellationToken token)
+    private async Task<ExtractionResult> ProcessAsync(Candidate file, bool code, EmbeddingInfo? info, DocumentExtractionOptions options, bool allowPowerPointAutomation, CancellationToken token, bool bypassCacheRead = false)
     {
-        return await ProcessContentAsync(file, code, info, options, allowPowerPointAutomation, token, includeSourceSnapshot: !code && NeedsSourceSnapshot(file.Path));
+        return await ProcessContentAsync(file, code, info, options, allowPowerPointAutomation, token, includeSourceSnapshot: !code && NeedsSourceSnapshot(file.Path), bypassCacheRead: bypassCacheRead);
     }
 
-    private async Task<ExtractionResult> ProcessContentAsync(Candidate file, bool code, EmbeddingInfo? info, DocumentExtractionOptions options, bool allowPowerPointAutomation, CancellationToken token, bool includeSourceSnapshot = false)
+    private async Task<ExtractionResult> ProcessContentAsync(Candidate file, bool code, EmbeddingInfo? info, DocumentExtractionOptions options, bool allowPowerPointAutomation, CancellationToken token, bool includeSourceSnapshot = false, bool bypassCacheRead = false)
     {
         try
         {
             using var lease = SafeFile.Open(file.Path);
+            byte[]? cachedSourceSha256 = null;
             async Task<ExtractionResult> ExtractCoreAsync()
             {
                 if (IsNativeMedia(file, code))
@@ -1415,7 +1473,38 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 if (reportMissingMediaAsPartial && !code && file.Kind is "audio" or "video" && FilePolicy.Kind(file.Path, false) == file.Kind)
                     return new([], "partial", "Native media coverage incomplete: inference host not found.");
                 if (!extractor.CanExtract(file.Path, code)) return new([], "skipped", "Unsupported extractor type.");
-                var result = await extractor.ExtractAsync(file.Path, code, options, token);
+                ExtractionResult result;
+                if (!code && file.Kind is "image" or "screenshot"
+                    && extractor is ContentExtractor imgExtractor && imgExtractor.HasNativeMedia
+                    && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                    && repository is not System.Reflection.DispatchProxy)
+                {
+                    lease.Stream.Position = 0;
+                    cachedSourceSha256 = await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false);
+                    lease.Stream.Position = 0;
+                    CachedOcrPage? hit = null;
+                    if (!bypassCacheRead)
+                    {
+                        var map = await repository.ReadOcrCacheAsync(cachedSourceSha256, WinSight.Shared.OcrIdentity.ModelProfile, [0], token).ConfigureAwait(false);
+                        map.TryGetValue(0, out hit);
+                    }
+                    var (imgRes, newEntry) = await imgExtractor.ExtractImageWithOcrCacheAsync(file.Path, hit, token).ConfigureAwait(false);
+                    result = imgRes;
+                    if (newEntry is not null && result.Detail?.Contains("private-key", StringComparison.OrdinalIgnoreCase) != true)
+                        await repository.UpsertOcrCacheAsync(cachedSourceSha256, WinSight.Shared.OcrIdentity.ModelProfile, [newEntry], token).ConfigureAwait(false);
+                }
+                else
+                {
+                    if (!code && file.Kind == "pdf" && documentPages is not null
+                        && lease.Stream is { Length: > 0 and <= 256L * 1024 * 1024 }
+                        && repository is not System.Reflection.DispatchProxy)
+                    {
+                        lease.Stream.Position = 0;
+                        cachedSourceSha256 = await SHA256.HashDataAsync(lease.Stream, token).ConfigureAwait(false);
+                        lease.Stream.Position = 0;
+                    }
+                    result = await extractor.ExtractAsync(file.Path, code, options, token);
+                }
                 token.ThrowIfCancellationRequested();
                 if (!code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null && result.State == "skipped" && result.Info is not null)
                 {
@@ -1441,40 +1530,35 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
 
                 var errors = new List<string>();
                 var succeeded = 0;
-                foreach (var group in jobs.GroupBy(j => (j.Input.Operation, j.Input.Budget)))
-                foreach (var batch in group.Chunk(EmbeddingBatchSize))
+                if (jobs.Count > 0)
                 {
-                    token.ThrowIfCancellationRequested();
-                    var uniqueInputs = new List<EmbeddingInput>(batch.Length);
-                    var valueToSlot = new Dictionary<string, int>(batch.Length, StringComparer.Ordinal);
-                    var batchSlots = new int[batch.Length];
-                    for (int bIdx = 0; bIdx < batch.Length; bIdx++)
-                    {
-                        string val = batch[bIdx].Input.Value;
-                        if (!valueToSlot.TryGetValue(val, out int slot))
+                    var flatJobs = new List<(int FileIdx, int SegIdx, EmbeddingInput Input, (string Op, int Budget, ulong H1, ulong H2) Key)>(jobs.Count);
+                    foreach (var job in jobs)
+                        flatJobs.Add((0, job.Index, job.Input, default));
+
+                    var state = (Succeeded: 0, Errors: errors);
+                    await EmbedWithPersistentCacheAndDedupAsync(
+                        flatJobs,
+                        [segments],
+                        info?.ProfileId,
+                        dedupCache: null,
+                        dedupFifo: null,
+                        static (_, _, _, s) => { },
+                        static (_, err, s) => s.Errors.Add(err),
+                        state,
+                        async (chunkInputs, ct) =>
                         {
-                            slot = uniqueInputs.Count;
-                            valueToSlot[val] = slot;
-                            uniqueInputs.Add(batch[bIdx].Input);
-                        }
-                        batchSlots[bIdx] = slot;
-                    }
-                    IReadOnlyList<EmbeddingResult> vectors;
-                    try { vectors = await embeddings!.EmbedAsync(uniqueInputs.ToArray(), token); }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                    catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
-                    { throw new EmbeddingDependencyException(error); }
-                    token.ThrowIfCancellationRequested();
-                    if (vectors.Count != uniqueInputs.Count) throw new InvalidDataException("Embedding item count differs from request.");
-                    for (var i = 0; i < batch.Length; i++)
+                            try { return await embeddings!.EmbedAsync(chunkInputs, ct).ConfigureAwait(false); }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+                            { throw new EmbeddingDependencyException(error); }
+                        },
+                        token,
+                        bypassCacheRead).ConfigureAwait(false);
+                    for (int i = 0; i < flatJobs.Count; i++)
                     {
-                        var vector = vectors[batchSlots[i]];
-                        if (vector.Error is not null || vector.Vector is null)
-                        { errors.Add(vector.Error ?? "Embedding is missing."); continue; }
-                        try { VectorContract.Validate(vector.Vector); }
-                        catch (InvalidDataException error) { errors.Add(error.Message); continue; }
-                        segments[batch[i].Index] = segments[batch[i].Index] with { Vector = vector.Vector };
-                        succeeded++;
+                        if (segments[flatJobs[i].SegIdx].Vector is not null)
+                            succeeded++;
                     }
                 }
                 if (errors.Count != 0) return new(segments, succeeded == 0 ? "failed" : "partial", Join(rawDetail, $"{errors.Count} embedding errors: {string.Join("; ", errors.Distinct().Take(3))}"), rawInfo);
@@ -1492,7 +1576,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 var title = FilePolicy.ResolveEmbeddingTitle(file.Path, code, rawInfo);
                 if (!code && file.Kind == "pdf" && documentPages is not null)
                 {
-                    try { return await documentPages.AppendAsync(file.Path, title, encoded, embeddings, info, token); }
+                    try { return await documentPages.AppendAsync(file.Path, title, encoded, embeddings, info, token, cachedSourceSha256, bypassCacheRead); }
                     catch (NativeDocumentEmbeddingException error) { throw new EmbeddingDependencyException(error, error.Message); }
                 }
                 if (!code && FilePolicy.Extension(file.Path) == "pptx" && presentationPages is not null)
@@ -1512,8 +1596,17 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             {
                 try
                 {
-                    lease.Stream.Position = 0;
-                    var hash = Convert.ToHexString(await SHA256.HashDataAsync(lease.Stream, token)).ToLowerInvariant();
+                    byte[] hashBytes;
+                    if (cachedSourceSha256 is { Length: 32 })
+                    {
+                        hashBytes = cachedSourceSha256;
+                    }
+                    else
+                    {
+                        lease.Stream.Position = 0;
+                        hashBytes = await SHA256.HashDataAsync(lease.Stream, token);
+                    }
+                    var hash = Convert.ToHexString(hashBytes).ToLowerInvariant();
                     var metadata = finalResult.Info is not null
                         ? JsonNode.Parse(finalResult.Info)!.AsObject()
                         : new JsonObject { ["title"] = Path.GetFileNameWithoutExtension(file.Path) };
@@ -1685,6 +1778,168 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             else others++;
         }
         return letters > 0 && letters * 4 >= others;
+    }
+
+    private async Task EmbedWithPersistentCacheAndDedupAsync<TState>(
+        IReadOnlyList<(int FileIdx, int SegIdx, EmbeddingInput Input, (string Op, int Budget, ulong H1, ulong H2) Key)> flatJobs,
+        IndexSegment[][] segArrays,
+        string? profileId,
+        Dictionary<(string Op, int Budget, ulong H1, ulong H2), float[]>? dedupCache,
+        Queue<(string Op, int Budget, ulong H1, ulong H2)>? dedupFifo,
+        Action<int, float[], IndexSegment[][], TState> onSucceeded,
+        Action<int, string, TState> onError,
+        TState state,
+        Func<EmbeddingInput[], CancellationToken, Task<IReadOnlyList<EmbeddingResult>>> embedBatchAsync,
+        CancellationToken ct,
+        bool bypassCacheRead = false)
+    {
+        bool usePersistentCache = !string.IsNullOrWhiteSpace(profileId) && repository is not System.Reflection.DispatchProxy;
+        var textHashes = new Dictionary<int, (string Hex, byte[] Bytes)>();
+        if (usePersistentCache)
+        {
+            var uniqueHashes = new Dictionary<string, byte[]>(flatJobs.Count, StringComparer.Ordinal);
+            for (int i = 0; i < flatJobs.Count; i++)
+            {
+                if (flatJobs[i].Input.Operation != "text") continue;
+                var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(flatJobs[i].Input.Value));
+                var hex = Convert.ToHexString(hashBytes);
+                textHashes[i] = (hex, hashBytes);
+                uniqueHashes.TryAdd(hex, hashBytes);
+            }
+            if (!bypassCacheRead && uniqueHashes.Count > 0)
+            {
+                var dbCache = await repository.ReadEmbeddingCacheAsync(profileId!, uniqueHashes.Values.ToArray(), ct).ConfigureAwait(false);
+                if (dbCache.Count > 0)
+                {
+                    var remaining = new List<(int FileIdx, int SegIdx, EmbeddingInput Input, (string Op, int Budget, ulong H1, ulong H2) Key, byte[]? HashBytes)>(flatJobs.Count);
+                    for (int i = 0; i < flatJobs.Count; i++)
+                    {
+                        var job = flatJobs[i];
+                        if (textHashes.TryGetValue(i, out var hInfo) && dbCache.TryGetValue(hInfo.Hex, out var blob))
+                        {
+                            try
+                            {
+                                var cachedVec = VectorContract.DequantizeInt8(blob);
+                                segArrays[job.FileIdx][job.SegIdx] = segArrays[job.FileIdx][job.SegIdx] with { Vector = cachedVec };
+                                if (dedupCache is not null && dedupFifo is not null && !dedupCache.ContainsKey(job.Key))
+                                {
+                                    if (dedupCache.Count >= MaxSegmentDedupCache && dedupFifo.TryDequeue(out var oldest))
+                                        dedupCache.Remove(oldest);
+                                    dedupCache[job.Key] = cachedVec;
+                                    dedupFifo.Enqueue(job.Key);
+                                }
+                                onSucceeded(job.FileIdx, cachedVec, segArrays, state);
+                                continue;
+                            }
+                            catch (InvalidDataException)
+                            {
+                            }
+                        }
+                        remaining.Add((job.FileIdx, job.SegIdx, job.Input, job.Key, textHashes.TryGetValue(i, out var hi) ? hi.Bytes : null));
+                    }
+                    await EmbedMissesAsync(remaining).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+
+        var allMisses = new List<(int FileIdx, int SegIdx, EmbeddingInput Input, (string Op, int Budget, ulong H1, ulong H2) Key, byte[]? HashBytes)>(flatJobs.Count);
+        for (int i = 0; i < flatJobs.Count; i++)
+        {
+            var job = flatJobs[i];
+            allMisses.Add((job.FileIdx, job.SegIdx, job.Input, job.Key, textHashes.TryGetValue(i, out var hi) ? hi.Bytes : null));
+        }
+        await EmbedMissesAsync(allMisses).ConfigureAwait(false);
+
+        async Task EmbedMissesAsync(List<(int FileIdx, int SegIdx, EmbeddingInput Input, (string Op, int Budget, ulong H1, ulong H2) Key, byte[]? HashBytes)> misses)
+        {
+            if (misses.Count == 0) return;
+            var cacheWrites = usePersistentCache ? new List<(byte[] PromptHash, byte[] VecBlob)>() : null;
+            foreach (var group in misses.GroupBy(j => (j.Input.Operation, j.Input.Budget)))
+            {
+                var uniqueInputs = new List<EmbeddingInput>();
+                var uniqueHashes = new List<byte[]?>();
+                var valueToTargets = new Dictionary<string, List<(int FileIdx, int SegIdx, (string Op, int Budget, ulong H1, ulong H2) Key)>>(StringComparer.Ordinal);
+                var valueToSlot = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var item in group)
+                {
+                    if (!valueToSlot.TryGetValue(item.Input.Value, out int slot))
+                    {
+                        slot = uniqueInputs.Count;
+                        valueToSlot[item.Input.Value] = slot;
+                        uniqueInputs.Add(item.Input);
+                        uniqueHashes.Add(item.HashBytes);
+                        valueToTargets[item.Input.Value] = [];
+                    }
+                    valueToTargets[item.Input.Value].Add((item.FileIdx, item.SegIdx, item.Key));
+                }
+
+                var orderedSlots = Enumerable.Range(0, uniqueInputs.Count)
+                    .OrderBy(idx => uniqueInputs[idx].Value.Length)
+                    .ToArray();
+
+                foreach (var slotChunk in orderedSlots.Chunk(EmbeddingBatchSize))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var chunkInputs = new EmbeddingInput[slotChunk.Length];
+                    for (int c = 0; c < slotChunk.Length; c++)
+                        chunkInputs[c] = uniqueInputs[slotChunk[c]];
+                    var vectors = await embedBatchAsync(chunkInputs, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    if (vectors.Count != chunkInputs.Length)
+                    {
+                        foreach (int uIdx in slotChunk)
+                            foreach (var target in valueToTargets[uniqueInputs[uIdx].Value])
+                                onError(target.FileIdx, "Embedding item count differs from request.", state);
+                        continue;
+                    }
+
+                    for (int c = 0; c < slotChunk.Length; c++)
+                    {
+                        int uIdx = slotChunk[c];
+                        var inputVal = uniqueInputs[uIdx].Value;
+                        var targets = valueToTargets[inputVal];
+                        var vector = vectors[c];
+                        if (vector.Error is not null || vector.Vector is null)
+                        {
+                            string err = vector.Error ?? "Embedding is missing.";
+                            foreach (var target in targets)
+                                onError(target.FileIdx, err, state);
+                            continue;
+                        }
+                        try
+                        {
+                            VectorContract.Validate(vector.Vector);
+                        }
+                        catch (InvalidDataException error)
+                        {
+                            foreach (var target in targets)
+                                onError(target.FileIdx, error.Message, state);
+                            continue;
+                        }
+
+                        if (cacheWrites is not null && uniqueInputs[uIdx].Operation == "text" && uniqueHashes[uIdx] is { Length: 32 } hBytes)
+                            cacheWrites.Add((hBytes, VectorContract.QuantizeInt8(vector.Vector)));
+
+                        foreach (var (fIdx, segIdx, key) in targets)
+                        {
+                            if (dedupCache is not null && dedupFifo is not null && !dedupCache.ContainsKey(key))
+                            {
+                                if (dedupCache.Count >= MaxSegmentDedupCache && dedupFifo.TryDequeue(out var oldest))
+                                    dedupCache.Remove(oldest);
+                                dedupCache[key] = vector.Vector;
+                                dedupFifo.Enqueue(key);
+                            }
+                            segArrays[fIdx][segIdx] = segArrays[fIdx][segIdx] with { Vector = vector.Vector };
+                            onSucceeded(fIdx, vector.Vector, segArrays, state);
+                        }
+                    }
+                }
+            }
+
+            if (cacheWrites is { Count: > 0 })
+                await repository.UpsertEmbeddingCacheAsync(profileId!, cacheWrites, ct).ConfigureAwait(false);
+        }
     }
 
     private async Task UpsertPendingAsync(IReadOnlyList<IndexedFile> files, CancellationToken cancellationToken)

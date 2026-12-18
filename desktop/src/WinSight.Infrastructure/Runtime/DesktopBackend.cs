@@ -12,7 +12,8 @@ using WinSight.Infrastructure.Storage;
 namespace WinSight.Infrastructure.Runtime;
 
 public sealed record DesktopOptions(string DataDirectory, string? ApplicationDirectory = null,
-    bool EnableBackgroundIndexing = true, bool ReadOnly = false, string? ModelDirectory = null)
+    bool EnableBackgroundIndexing = true, bool ReadOnly = false, string? ModelDirectory = null,
+    bool AllowRerankerWarmup = true)
 {
 internal Func<bool>? IsOnAcPower { get; init; }
 
@@ -76,6 +77,7 @@ private readonly bool readOnlyRepositories;
 private readonly bool enableMcpSearchHost;
 
 private readonly Func<IEmbeddingService>? embeddingFactory;
+private readonly bool allowRerankerWarmup;
 
 private readonly SemaphoreSlim mcpHostGate = new(1, 1);
 
@@ -131,6 +133,7 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
         frecencyStore = new SearchFrecencyStore(readOnlyRepositories ? null : SearchFrecencyStore.FileIn(dataDirectory));
         enableMcpSearchHost = options.EnableMcpSearchHost ?? (options.EnableBackgroundIndexing && !options.ReadOnly);
         embeddingFactory = options.EmbeddingFactory;
+        allowRerankerWarmup = options.AllowRerankerWarmup;
         isOnAcPower = options.IsOnAcPower ?? PowerSource.IsOnAcPower;
         maintenancePoll = options.MaintenancePollInterval ?? TimeSpan.FromSeconds(20);
         this.settings = settings;
@@ -340,10 +343,95 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
         }
     }
 
+    private long lastInteractiveWarmupTick = -60_000;
+    private long lastPreviewWorkerPrewarmTick = -60_000;
+
+    public void WarmupForInteractiveIntent()
+    {
+        if (Volatile.Read(ref disposed) || Volatile.Read(ref stopping) != 0) return;
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref lastInteractiveWarmupTick);
+        if (now - prev < 10_000) return;
+        if (Interlocked.CompareExchange(ref lastInteractiveWarmupTick, now, prev) != prev) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (Volatile.Read(ref disposed) || Volatile.Read(ref stopping) != 0) return;
+                if (Volatile.Read(ref docRepository) is SqliteIndexRepository docRepo)
+                {
+                    await docRepo.WarmSearchCachesIfReadyAsync(lifetimeStop.Token).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Best-effort intent warmup only.
+            }
+        });
+    }
+
+    public void PrewarmPreviewWorker()
+    {
+        if (Volatile.Read(ref disposed) || Volatile.Read(ref stopping) != 0) return;
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref lastPreviewWorkerPrewarmTick);
+        if (now - prev < 30_000) return;
+        if (Interlocked.CompareExchange(ref lastPreviewWorkerPrewarmTick, now, prev) != prev) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (Volatile.Read(ref disposed) || Volatile.Read(ref stopping) != 0) return;
+                string hostExe = settings.InferenceExecutable ?? ResolveInferenceExecutable();
+                string workspace = PreviewWorkspaceRoot;
+                Directory.CreateDirectory(workspace);
+                var client = GetPreviewServer(hostExe, workspace);
+                await client.PrewarmAsync(lifetimeStop.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort worker prewarm only.
+            }
+        });
+    }
+
     public async Task TrimIdleMemoryAsync(CancellationToken cancellationToken = default)
     {
         if (stopping != 0 || disposed) return;
         await ReleaseCachesForMemoryPressureAsync(cancellationToken, keepMmapVectorCache: true).ConfigureAwait(false);
+    }
+
+    internal void ClearPerQueryCachesForBenchmark()
+    {
+        IIndexRepository[] openStores;
+        IEmbeddingService? currentEmbeddings;
+        lock (readerSync)
+        {
+            if (disposed || stopping != 0) return;
+        }
+        if (repositoryGate.Wait(200))
+        {
+            try { openStores = repositories.ToArray(); }
+            finally { repositoryGate.Release(); }
+        }
+        else
+        {
+            openStores = [];
+        }
+        lock (embeddingsSync) { currentEmbeddings = embeddings; }
+        foreach (var store in openStores)
+        {
+            if (store is SqliteIndexRepository sqlite)
+                sqlite.ClearPerQueryCachesForBenchmark();
+        }
+        if (currentEmbeddings is InferenceHostClient hostClient)
+        {
+            hostClient.ClearQueryEmbeddingCacheForBenchmark();
+            Stage2Rescorer.ClearRerankCacheForBenchmark(hostClient);
+        }
+        SearchService.ClearPerQueryCachesForBenchmark(openStores, currentEmbeddings);
     }
 
 private async Task DisposeRepositoriesCoreAsync()

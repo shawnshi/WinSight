@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Windows.Storage;
 using Windows.Storage.FileProperties;
 using WinSight.Core;
 using WinSight.Infrastructure.Runtime;
+using WinSight.Infrastructure.Search;
 
 namespace WinSight.Cli;
 
@@ -15,7 +17,8 @@ internal sealed record PerfGateOptions(
     string? OutPath,
     string? QueriesFile,
     string? ThresholdsFile,
-    bool Strict);
+    bool Strict,
+    bool Extended = false);
 
 internal sealed record PerfGateQuerySet(
     string[] SingleTerm,
@@ -122,7 +125,8 @@ internal sealed record PerfGateReport(
     ResourceConsumptionSummary Resources,
     PerfGateThresholds ActiveThresholds,
     bool Passed,
-    IReadOnlyList<string> Violations);
+    IReadOnlyList<string> Violations,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ExtendedPerfDiagnostics? Extended = null);
 
 internal static class PerfGateRunner
 {
@@ -246,8 +250,21 @@ internal static class PerfGateRunner
         bool semanticAvailable = false;
 
         // 1. Warmup pass (separated from steady-state P50/P95)
+        SearchStageTrace? coldKwTrace = null;
+        SearchStageTrace? coldHyTrace = null;
+        SearchStageTrace? coldRrTrace = null;
+
         var kwWarmClock = Stopwatch.StartNew();
-        var kwWarmResp = await backend.SearchAsync(new SearchRequest(queries.SingleTerm[0], Limit: 50, Mode: SearchMode.Keyword), ct).ConfigureAwait(false);
+        SearchResponse kwWarmResp;
+        if (options.Extended)
+        {
+            using (SearchDiagnosticsContext.BeginScope(out coldKwTrace))
+                kwWarmResp = await backend.SearchAsync(new SearchRequest(queries.SingleTerm[0], Limit: 50, Mode: SearchMode.Keyword), ct).ConfigureAwait(false);
+        }
+        else
+        {
+            kwWarmResp = await backend.SearchAsync(new SearchRequest(queries.SingleTerm[0], Limit: 50, Mode: SearchMode.Keyword), ct).ConfigureAwait(false);
+        }
         kwWarmClock.Stop();
         double coldKeywordWarmupMs = Math.Round(kwWarmClock.Elapsed.TotalMilliseconds, 2);
         double? coldHybridWarmupMs = null;
@@ -262,6 +279,11 @@ internal static class PerfGateRunner
                     candidateHits[h.FileId] = h;
             }
         }
+        void CollectHit(SearchHit h)
+        {
+            if (h.FileId > 0 && !candidateHits.ContainsKey(h.FileId))
+                candidateHits[h.FileId] = h;
+        }
         CollectCandidates(kwWarmResp.Hits);
         for (int wi = 1; wi < queries.SingleTerm.Length; wi++)
         {
@@ -272,8 +294,18 @@ internal static class PerfGateRunner
         if (runHybrid)
         {
             var hyWarmClock = Stopwatch.StartNew();
-            var hyWarmResp = await backend.SearchAsync(
-                new SearchRequest(queries.MultiTerm[0], Limit: 50, Mode: SearchMode.Hybrid, SkipReranker: true), ct).ConfigureAwait(false);
+            SearchResponse hyWarmResp;
+            if (options.Extended)
+            {
+                using (SearchDiagnosticsContext.BeginScope(out coldHyTrace))
+                    hyWarmResp = await backend.SearchAsync(
+                        new SearchRequest(queries.MultiTerm[0], Limit: 50, Mode: SearchMode.Hybrid, SkipReranker: true), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                hyWarmResp = await backend.SearchAsync(
+                    new SearchRequest(queries.MultiTerm[0], Limit: 50, Mode: SearchMode.Hybrid, SkipReranker: true), ct).ConfigureAwait(false);
+            }
             hyWarmClock.Stop();
             coldHybridWarmupMs = Math.Round(hyWarmClock.Elapsed.TotalMilliseconds, 2);
             semanticAvailable = hyWarmResp.SemanticAvailable;
@@ -282,8 +314,18 @@ internal static class PerfGateRunner
             if (hyWarmResp.Hits.Count >= 2)
             {
                 var rrWarmClock = Stopwatch.StartNew();
-                var refined = await backend.RefineHitsWithRerankerAsync(
-                    queries.MultiTerm[0], hyWarmResp.Hits, filters: null, code: false, cancellationToken: ct).ConfigureAwait(false);
+                SearchResponse? refined;
+                if (options.Extended)
+                {
+                    using (SearchDiagnosticsContext.BeginScope(out coldRrTrace))
+                        refined = await backend.RefineHitsWithRerankerAsync(
+                            queries.MultiTerm[0], hyWarmResp.Hits, filters: null, code: false, cancellationToken: ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    refined = await backend.RefineHitsWithRerankerAsync(
+                        queries.MultiTerm[0], hyWarmResp.Hits, filters: null, code: false, cancellationToken: ct).ConfigureAwait(false);
+                }
                 rrWarmClock.Stop();
                 if (refined is not null)
                     coldRerankWarmupMs = Math.Round(rrWarmClock.Elapsed.TotalMilliseconds, 2);
@@ -366,6 +408,23 @@ internal static class PerfGateRunner
             backend, candidateHits.Values, options.PreviewSamples, ct).ConfigureAwait(false);
         SampleResources();
 
+        ExtendedPerfDiagnostics? extendedDiagnostics = null;
+        if (options.Extended)
+        {
+            extendedDiagnostics = await PerfGateExtendedRunner.RunAsync(
+                backend,
+                runHybrid,
+                options.PreviewSamples,
+                coldKwTrace,
+                coldHyTrace,
+                coldRrTrace,
+                candidateHits,
+                CollectHit,
+                SampleResources,
+                Percentile,
+                ct).ConfigureAwait(false);
+        }
+
         selfProc.Refresh();
         var cpuEnd = selfProc.TotalProcessorTime;
         double totalCpuMs = Math.Round((cpuEnd - cpuStart).TotalMilliseconds, 2);
@@ -416,7 +475,8 @@ internal static class PerfGateRunner
             Resources: resources,
             ActiveThresholds: thresholds,
             Passed: violations.Count == 0,
-            Violations: violations);
+            Violations: violations,
+            Extended: extendedDiagnostics);
 
         if (!string.IsNullOrWhiteSpace(options.OutPath))
         {

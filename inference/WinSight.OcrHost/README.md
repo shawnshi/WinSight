@@ -6,7 +6,7 @@ This is **RapidOcrNet.WinSight 4.2.0-winsight.1**, not an unmodified RapidOcrNet
 - Apache-2.0 source/license/headers retained in `vendor/RapidOcrNet/`.
 - The exact behavioral patch is `provenance/winsight-error-propagation.patch`: recognizer, detector and classifier non-cancellation inference failures rethrow instead of returning empty/default values. Recognition algorithms are unchanged.
 - The local build project changes assembly identity/packaging; it does not import the stock package's default Latin-model copy targets.
-- Exact ORT/Managed 1.29.0, SkiaSharp 3.119.1 and Clipper2 2.0.0 are locked. These assemblies/native libraries must remain under the separate `ocr/` output directory, never in the Windows ML process directory.
+- Exact ORT/Managed 1.32.0, SkiaSharp 3.119.1 and Clipper2 2.0.0 are locked. These assemblies/native libraries must remain under the separate `ocr/` output directory, never in the Windows ML process directory.
 - CPU only, one recognition operation, bounded four-thread ORT sessions. `model-manifest.json` binds this runtime setting, the v6 options identity and four Chinese/English model/dictionary pins.
 - No startup downloads or installed Windows OCR/language-pack fallback.
 

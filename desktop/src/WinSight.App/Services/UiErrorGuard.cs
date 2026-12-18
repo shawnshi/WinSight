@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -71,6 +72,70 @@ internal static class UiErrorGuard
         var bmp = new BitmapImage { DecodePixelWidth = decodePixelWidth };
         await bmp.SetSourceAsync(mem).AsTask(cancellationToken);
         return bmp;
+    }
+
+    internal static byte[]? TryExtractOoxmlThumbnailBytes(string filePath, CancellationToken ct)
+    {
+        const long MaxThumbBytes = 512 * 1024;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var zip = ZipFile.OpenRead(filePath);
+            var entry = zip.Entries.FirstOrDefault(e =>
+                string.Equals(e.FullName, "docProps/thumbnail.jpeg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.jpg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.FullName, "docProps/thumbnail.png", StringComparison.OrdinalIgnoreCase));
+            if (entry is null || entry.Length is <= 0 or > MaxThumbBytes) return null;
+            using var s = entry.Open();
+            using var ms = new MemoryStream((int)Math.Min(entry.Length, MaxThumbBytes));
+            var buf = new byte[16384];
+            int total = 0;
+            int n;
+            while ((n = s.Read(buf, 0, buf.Length)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                total += n;
+                if (total > MaxThumbBytes) return null;
+                ms.Write(buf, 0, n);
+            }
+            return total > 0 ? ms.ToArray() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool IsOoxmlPlaceholderCandidate(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return false;
+        string ext = Path.GetExtension(filePath);
+        return ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static async Task<BitmapImage?> DecodeThumbnailBitmapAsync(byte[]? thumbBytes, CancellationToken ct)
+    {
+        if (thumbBytes is not { Length: > 0 }) return null;
+        try
+        {
+            var bmp = new BitmapImage();
+            using var mem = new InMemoryRandomAccessStream();
+            await mem.WriteAsync(thumbBytes.AsBuffer()).AsTask(ct);
+            mem.Seek(0);
+            await bmp.SetSourceAsync(mem).AsTask(ct);
+            return bmp;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DecodeThumbnailBitmapAsync skipped corrupt thumbnail bytes", ex);
+            return null;
+        }
     }
 
     internal static async Task RunSafeAsync(Func<Task> action, string context, Action<string>? reportError = null)

@@ -19,11 +19,19 @@ public sealed partial class SourcePreviewPane : UserControl
     private long generation;
     private int currentPage = 1;
     private int? totalPages;
+    private int lastPageNumber = 1;
+    private SearchItemViewModel? lastPageItem;
+    private int lastPaneSelectedIndex = -1;
     private int currentPixelWidth;
     private int currentPixelHeight;
+    private string? currentRasterPath;
+    private int currentRasterDecodedWidth;
+    private float currentFitZoomFactor = 1.0f;
+    private bool upgradingRasterToFullRes;
     private bool fitToPage = true;
     private readonly List<Rectangle> rectangles = [];
-    private readonly SandboxedWebPreviewHost webPreview = new();
+    private SandboxedWebPreviewHost webPreview = new();
+    private bool isSharedWebPreview;
     private string[] currentOcrTexts = [];
     private bool[] currentRegionMatched = [];
     private static readonly FontFamily ReadingFont = new("Segoe UI Variable Text, Microsoft YaHei UI");
@@ -31,7 +39,20 @@ public sealed partial class SourcePreviewPane : UserControl
     public event EventHandler? CloseRequested;
     public event EventHandler<bool>? ZenModeToggled;
 
-    public SourcePreviewPane() { InitializeComponent(); }
+    public SourcePreviewPane()
+    {
+        InitializeComponent();
+        RasterZoomScroll.ViewChanged += OnRasterZoomChanged;
+    }
+
+    internal void AttachSharedWebPreviewHost(SandboxedWebPreviewHost shared)
+    {
+        if (ReferenceEquals(webPreview, shared)) return;
+        if (!isSharedWebPreview)
+            webPreview.Dispose(WebPreviewHost);
+        webPreview = shared;
+        isSharedWebPreview = true;
+    }
 
     public Task ShowAsync(QuickSearchViewModel model, SearchItemViewModel selected) =>
         ShowPageCoreAsync(model, selected, overridePage: null);
@@ -51,12 +72,47 @@ public sealed partial class SourcePreviewPane : UserControl
         ResetRaster();
         LoadingRing.Visibility = Visibility.Visible; LoadingRing.IsActive = true;
         ISourcePreview? loaded = null;
+        Task<string?>? webHtmlTask = null;
+        Task<byte[]?>? thumbTask = null;
+        bool placeholderShown = false;
+        bool webDark = ActualTheme == ElementTheme.Dark;
+        if (!overridePage.HasValue
+            && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
+            && File.Exists(selected.Path))
+        {
+            string queryText = model.Query;
+            webHtmlTask = Task.Run(() => RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, webDark, queryText, token), token);
+        }
         try
         {
             if (old is not null) await old.DisposeAsync();
-            loaded = overridePage.HasValue
-                ? await model.PreviewPageAsync(selected, overridePage.Value, token)
-                : await model.PreviewAsync(selected, token);
+            var previewTask = overridePage.HasValue
+                ? model.PreviewPageAsync(selected, overridePage.Value, token)
+                : model.PreviewAsync(selected, token);
+            if (!overridePage.HasValue && !model.HasCachedPreview(selected, null)
+                && UiErrorGuard.IsOoxmlPlaceholderCandidate(selected.Path))
+            {
+                thumbTask = Task.Run(() => UiErrorGuard.TryExtractOoxmlThumbnailBytes(selected.Path, token), token);
+                var firstDone = await Task.WhenAny(previewTask, thumbTask);
+                if (firstDone == thumbTask && !previewTask.IsCompleted && epoch == generation && !token.IsCancellationRequested)
+                {
+                    byte[]? thumbBytes = await thumbTask;
+                    if (await UiErrorGuard.DecodeThumbnailBitmapAsync(thumbBytes, token) is { } placeholderBmp
+                        && !previewTask.IsCompleted && epoch == generation && !token.IsCancellationRequested)
+                    {
+                        int pw = placeholderBmp.PixelWidth > 0 ? placeholderBmp.PixelWidth : 640;
+                        int ph = placeholderBmp.PixelHeight > 0 ? placeholderBmp.PixelHeight : 480;
+                        PixelFrame.Width = pw; PixelFrame.Height = ph;
+                        Overlay.Width = pw; Overlay.Height = ph;
+                        RasterImage.Source = placeholderBmp;
+                        RasterArea.Visibility = Visibility.Visible;
+                        FitRasterToViewport();
+                        Notice.Text = "正在展示内置缩略图，完整高清渲染生成中…";
+                        placeholderShown = true;
+                    }
+                }
+            }
+            loaded = await previewTask;
             if (epoch != generation) return;
 
             currentPage = loaded.PageNumber;
@@ -66,31 +122,46 @@ public sealed partial class SourcePreviewPane : UserControl
 
             if (loaded.RasterPath is { } path && File.Exists(path))
             {
-                var bitmap = new BitmapImage();
+                double vpW = RasterZoomScroll?.ViewportWidth ?? 0;
+                if (vpW <= 0) vpW = RasterArea.ActualWidth;
+                if (vpW <= 0) vpW = 900;
+                double dpiScale = XamlRoot?.RasterizationScale ?? 1.0;
+                int maxNativeW = loaded.PixelWidth > 0 ? loaded.PixelWidth : 1600;
+                int decodeW = Math.Clamp((int)Math.Ceiling(vpW * dpiScale), 640, Math.Max(640, maxNativeW));
+                if (loaded.PixelWidth > 0 && decodeW > loaded.PixelWidth) decodeW = loaded.PixelWidth;
+                var bitmap = new BitmapImage { DecodePixelWidth = decodeW, DecodePixelType = DecodePixelType.Physical };
                 await using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     using IRandomAccessStream stream = file.AsRandomAccessStream();
                     await bitmap.SetSourceAsync(stream);
                 }
                 if (epoch != generation) return;
+                currentRasterPath = path;
+                currentRasterDecodedWidth = decodeW;
+                upgradingRasterToFullRes = false;
                 PixelFrame.Width = loaded.PixelWidth; PixelFrame.Height = loaded.PixelHeight;
                 Overlay.Width = loaded.PixelWidth; Overlay.Height = loaded.PixelHeight;
                 RasterImage.Source = bitmap;
                 RasterArea.Visibility = Visibility.Visible;
                 PreviewToolbar.Visibility = Visibility.Visible;
             }
-            else if (!overridePage.HasValue
-                && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
-                && File.Exists(selected.Path))
+            else
             {
-                bool dark = ActualTheme == ElementTheme.Dark;
-                string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, model.Query, token);
-                if (epoch != generation) return;
-                if (webHtml is not null && await webPreview.ShowHtmlAsync(WebPreviewHost, webHtml, dark, token))
+                if (placeholderShown)
+                    ResetRaster();
+                if (webHtmlTask is not null)
                 {
+                    string? webHtml = null;
+                    try { webHtml = await webHtmlTask; }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) { AppLog.Warn("Parallel rich HTML preview build failed; falling back to text excerpt.", ex); }
                     if (epoch != generation) return;
-                    WebPreviewHost.Visibility = Visibility.Visible;
-                    FitRasterToViewport();
+                    if (webHtml is not null && await webPreview.ShowHtmlAsync(WebPreviewHost, webHtml, webDark, token))
+                    {
+                        if (epoch != generation) return;
+                        WebPreviewHost.Visibility = Visibility.Visible;
+                        FitRasterToViewport();
+                    }
                 }
             }
             UpdatePageStepper();
@@ -110,16 +181,48 @@ public sealed partial class SourcePreviewPane : UserControl
             PlayRasterHandoff();
             if (totalPages is { } max && currentPage < max)
                 model.PrefetchPreview(selected, currentPage + 1);
-            if (currentPage > 1)
+            if (currentPage > 1 && (totalPages is null || currentPage >= totalPages.Value || (ReferenceEquals(lastPageItem, selected) && currentPage < lastPageNumber)))
                 model.PrefetchPreview(selected, currentPage - 1);
+            lastPageItem = selected;
+            lastPageNumber = currentPage;
+            if (!overridePage.HasValue)
+                ScheduleDirectionalPaneNeighborPrefetch(model, selected, epoch);
         }
         catch (OperationCanceledException) { if (epoch == generation) { ResetRaster(); Notice.Text = UiText.PreviewCanceled; } }
         catch (Exception e) { if (epoch == generation) { ResetRaster(); Notice.Text = UiText.PreviewUnavailable(e.Message); } }
         finally
         {
+            if (webHtmlTask is { IsCompleted: false } or { IsFaulted: true })
+                _ = webHtmlTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            if (thumbTask is { IsCompleted: false } or { IsFaulted: true })
+                _ = thumbTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
             try { if (loaded is not null) await loaded.DisposeAsync(); } catch { }
             finally { if (epoch == generation) { LoadingRing.IsActive = false; LoadingRing.Visibility = Visibility.Collapsed; } }
         }
+    }
+
+    private void ScheduleDirectionalPaneNeighborPrefetch(QuickSearchViewModel model, SearchItemViewModel selected, long epoch)
+    {
+        int curIdx = model.Hits.IndexOf(selected);
+        if (curIdx < 0) return;
+        int dir = (lastPaneSelectedIndex >= 0 && curIdx != lastPaneSelectedIndex) ? Math.Sign(curIdx - lastPaneSelectedIndex) : 1;
+        lastPaneSelectedIndex = curIdx;
+        DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (epoch != generation || !ReferenceEquals(item, selected)) return;
+            int queued = 0;
+            for (int offset = 1; offset <= 4 && queued < 2; offset++)
+            {
+                int idx = curIdx + offset * dir;
+                if ((uint)idx >= (uint)model.Hits.Count) break;
+                var candidate = model.Hits[idx];
+                if (candidate.IsFolder) continue;
+                var ext = System.IO.Path.GetExtension(candidate.Path).TrimStart('.').ToLowerInvariant();
+                if (ext is "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls") continue;
+                model.PrefetchPreview(candidate);
+                queued++;
+            }
+        });
     }
 
     private void UpdatePageStepper()
@@ -161,7 +264,40 @@ public sealed partial class SourcePreviewPane : UserControl
         if (vpW > 40 && vpH > 40)
         {
             float factor = PreviewGeometry.ComputeFitZoom(currentPixelWidth, currentPixelHeight, vpW, vpH, fitToPage, RasterZoomScroll.MinZoomFactor, 1.5f);
+            currentFitZoomFactor = factor;
             RasterZoomScroll.ChangeView(0, 0, factor, true);
+        }
+    }
+
+    private void OnRasterZoomChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (upgradingRasterToFullRes || currentRasterPath is null || currentPixelWidth <= 0 || currentRasterDecodedWidth >= currentPixelWidth)
+            return;
+        if (RasterZoomScroll.ZoomFactor <= currentFitZoomFactor * 1.15f)
+            return;
+        _ = UpgradeRasterToFullResAsync(currentRasterPath, generation);
+    }
+
+    private async Task UpgradeRasterToFullResAsync(string path, long epoch)
+    {
+        upgradingRasterToFullRes = true;
+        try
+        {
+            if (epoch != generation || !File.Exists(path)) return;
+            var fullBitmap = new BitmapImage();
+            await using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                using IRandomAccessStream stream = file.AsRandomAccessStream();
+                await fullBitmap.SetSourceAsync(stream);
+            }
+            if (epoch != generation) return;
+            currentRasterDecodedWidth = currentPixelWidth;
+            RasterImage.Source = fullBitmap;
+        }
+        catch
+        {
+            if (epoch == generation)
+                upgradingRasterToFullRes = false;
         }
     }
 
@@ -340,7 +476,8 @@ public sealed partial class SourcePreviewPane : UserControl
     {
         ++generation; request?.Cancel(); request?.Dispose(); request = null; var old = preview; preview = null;
         if (ZenToggleBtn != null) ZenToggleBtn.IsChecked = false;
-        webPreview.Dispose(WebPreviewHost);
+        if (isSharedWebPreview) webPreview.Detach(WebPreviewHost);
+        else webPreview.Dispose(WebPreviewHost);
         ResetRaster(); LoadingRing.IsActive = false; LoadingRing.Visibility = Visibility.Collapsed;
         viewModel = null; item = null;
         if (old is not null) await old.DisposeAsync();
@@ -354,6 +491,7 @@ public sealed partial class SourcePreviewPane : UserControl
 
     private void ResetRaster()
     {
+        currentRasterPath = null; currentRasterDecodedWidth = 0; currentFitZoomFactor = 1.0f; upgradingRasterToFullRes = false;
         ExactOpen.IsEnabled = false; RasterImage.Source = null; RasterArea.Visibility = Visibility.Collapsed;
         webPreview.Hide(WebPreviewHost);
         PreviewToolbar.Visibility = Visibility.Collapsed; PageStepperPanel.Visibility = Visibility.Collapsed;

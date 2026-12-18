@@ -32,6 +32,8 @@ public sealed partial class SearchPage : Page
     private int heroRasterPixelHeight;
     private List<SearchItemViewModel> heroFileHits = [];
     private int heroFileHitIndex;
+    private int lastHeroSelectedIndex = -1;
+    private long lastHeroSelectionTick;
     private ParsedSpreadsheetTable? currentHeroTable;
     private bool heroPreferTextView;
     private bool heroHasRaster;
@@ -49,6 +51,7 @@ public sealed partial class SearchPage : Page
         layout = layoutStore ?? new SearchLayoutStore(SearchLayoutStore.FileIn(stateDirectory));
         ViewModel = new QuickSearchViewModel(backend, history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDirectory)));
         InitializeComponent();
+        SourcePreview.AttachSharedWebPreviewHost(heroWebPreview);
         ViewModel.SetThemeAnchor(this);
         FilterPillHelper.ApplyKindPillSelection(KindPillPanel, ViewModel.EffectiveSelectedKind);
         FilterPillHelper.ApplyFacetCounts(KindPillPanel, ViewModel.FacetCounts, ViewModel.EffectiveSelectedKind);
@@ -344,6 +347,10 @@ public sealed partial class SearchPage : Page
         }
         if (previewSessionOpen) return;
 
+        long nowTick = Environment.TickCount64;
+        bool rapidBurst = (nowTick - lastHeroSelectionTick) < 50;
+        lastHeroSelectionTick = nowTick;
+
         if (!overridePage.HasValue
             && SpreadsheetGridBuilder.IsSpreadsheetItem(selected)
             && SpreadsheetExcerptParser.TryParse(selected.CanvasExcerptText, out var parsedTable)
@@ -363,13 +370,15 @@ public sealed partial class SearchPage : Page
         {
             try
             {
-                await Task.Delay(60, ct);
+                if (rapidBurst && !ViewModel.HasCachedPreview(selected, null))
+                    await Task.Delay(25, ct);
                 var bmp = await UiErrorGuard.LoadUnlockedBitmapAsync(selected.Path, 800, ct);
                 if (ct.IsCancellationRequested) return;
                 if (bmp is not null && HeroPreviewImage != null)
                 {
                     HeroPreviewImage.Source = bmp;
                     CompositionMotionHelper.PlaySubtleFadeSlide(HeroPreviewImage, 4f);
+                    ScheduleDirectionalHeroNeighborPrefetch(selected, ct);
                     return;
                 }
             }
@@ -381,11 +390,22 @@ public sealed partial class SearchPage : Page
         if (selected.IsDocumentVisibility == Visibility.Visible && DocumentRasterImage != null)
         {
             ISourcePreview? preview = null;
+            Task<string?>? webHtmlTask = null;
+            Task<byte[]?>? thumbTask = null;
+            bool placeholderShown = false;
+            bool webDark = ActualTheme == ElementTheme.Dark;
             using var loadingBadgeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
             {
-                if (!ViewModel.HasCachedPreview(selected, overridePage))
-                    await Task.Delay(overridePage.HasValue ? 10 : 60, ct);
+                if (rapidBurst && !overridePage.HasValue && !ViewModel.HasCachedPreview(selected, overridePage))
+                    await Task.Delay(25, ct);
+                if (!overridePage.HasValue
+                    && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
+                    && File.Exists(selected.Path))
+                {
+                    string queryText = ViewModel.Query;
+                    webHtmlTask = Task.Run(() => RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, webDark, queryText, ct), ct);
+                }
                 _ = Task.Run(async () =>
                 {
                     try
@@ -403,32 +423,23 @@ public sealed partial class SearchPage : Page
                 var previewTask = overridePage.HasValue
                     ? ViewModel.PreviewPageAsync(selected, overridePage.Value, ct)
                     : ViewModel.PreviewAsync(selected, ct);
-                string selExt = Path.GetExtension(selected.Path);
                 if (!overridePage.HasValue && !ViewModel.HasCachedPreview(selected, null)
-                    && (selExt.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
-                        || selExt.Equals(".docx", StringComparison.OrdinalIgnoreCase)
-                        || selExt.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)))
+                    && UiErrorGuard.IsOoxmlPlaceholderCandidate(selected.Path))
                 {
-                    var thumbTask = Task.Run(() => TryExtractOoxmlThumbnailBytes(selected.Path, ct), ct);
+                    thumbTask = Task.Run(() => UiErrorGuard.TryExtractOoxmlThumbnailBytes(selected.Path, ct), ct);
                     var firstDone = await Task.WhenAny(previewTask, thumbTask);
                     if (firstDone == thumbTask && !previewTask.IsCompleted && !ct.IsCancellationRequested)
                     {
                         byte[]? thumbBytes = await thumbTask;
-                        if (thumbBytes is { Length: > 0 } && !previewTask.IsCompleted && !ct.IsCancellationRequested)
+                        if (await UiErrorGuard.DecodeThumbnailBitmapAsync(thumbBytes, ct) is { } placeholderBmp
+                            && !previewTask.IsCompleted && !ct.IsCancellationRequested)
                         {
-                            var placeholderBmp = new BitmapImage();
-                            using var mem = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                            await mem.WriteAsync(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(thumbBytes)).AsTask(ct);
-                            mem.Seek(0);
-                            await placeholderBmp.SetSourceAsync(mem).AsTask(ct);
-                            if (!previewTask.IsCompleted && !ct.IsCancellationRequested)
-                            {
-                                DocumentRasterImage.Source = placeholderBmp;
-                                if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Visible;
-                                else DocumentRasterImage.Visibility = Visibility.Visible;
-                                if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
-                                if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
-                            }
+                            DocumentRasterImage.Source = placeholderBmp;
+                            if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Visible;
+                            else DocumentRasterImage.Visibility = Visibility.Visible;
+                            if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Collapsed;
+                            if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
+                            placeholderShown = true;
                         }
                     }
                 }
@@ -443,7 +454,14 @@ public sealed partial class SearchPage : Page
 
                 if (preview.RasterPath is { } rasterPath && File.Exists(rasterPath))
                 {
-                    var bitmap = new BitmapImage();
+                    double heroDipW = DocumentRasterBorder?.ActualWidth ?? 0;
+                    if (heroDipW <= 0) heroDipW = HeroDocumentCard?.ActualWidth ?? 0;
+                    if (heroDipW <= 0) heroDipW = 760;
+                    double dpiScale = XamlRoot?.RasterizationScale ?? 1.0;
+                    int maxNativeW = preview.PixelWidth > 0 ? preview.PixelWidth : 1600;
+                    int decodeW = Math.Clamp((int)Math.Ceiling(heroDipW * dpiScale), 640, Math.Max(640, maxNativeW));
+                    if (preview.PixelWidth > 0 && decodeW > preview.PixelWidth) decodeW = preview.PixelWidth;
+                    var bitmap = new BitmapImage { DecodePixelWidth = decodeW, DecodePixelType = DecodePixelType.Physical };
                     await using (var file = new FileStream(path: rasterPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
                         using IRandomAccessStream stream = file.AsRandomAccessStream();
@@ -487,29 +505,30 @@ public sealed partial class SearchPage : Page
                     if (heroTotalPages is { } max && heroCurrentPage < max)
                         ViewModel.PrefetchPreview(selected, heroCurrentPage + 1);
                     if (!overridePage.HasValue)
-                    {
-                        foreach (var h in ViewModel.Hits.Where(x => !ReferenceEquals(x, selected)
-                            && x.IsDocumentVisibility == Visibility.Visible
-                            && x.Path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).Take(3))
-                            ViewModel.PrefetchPreview(h);
-                    }
+                        ScheduleDirectionalHeroNeighborPrefetch(selected, ct);
                 }
                 else
                 {
+                    if (placeholderShown)
+                    {
+                        DocumentRasterImage.Source = null;
+                        if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Collapsed;
+                        else DocumentRasterImage.Visibility = Visibility.Collapsed;
+                    }
                     if (!string.IsNullOrWhiteSpace(preview.Excerpt) && CanvasExcerptBlock != null)
                     {
                         CanvasExcerptBlock.Text = preview.Excerpt;
                         ApplyQueryHighlights(CanvasExcerptBlock, ViewModel.Query);
                         heroHasText = true;
                     }
-                    if (!overridePage.HasValue
-                        && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
-                        && File.Exists(selected.Path))
+                    if (webHtmlTask is not null)
                     {
-                        bool dark = ActualTheme == ElementTheme.Dark;
-                        string? webHtml = await RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, dark, ViewModel.Query, ct);
+                        string? webHtml = null;
+                        try { webHtml = await webHtmlTask; }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex) { AppLog.Warn("Parallel rich HTML preview build failed; falling back to text excerpt.", ex); }
                         if (!ct.IsCancellationRequested && webHtml is not null
-                            && await heroWebPreview.ShowHtmlAsync(DocumentWebHost, webHtml, dark, ct))
+                            && await heroWebPreview.ShowHtmlAsync(DocumentWebHost, webHtml, webDark, ct))
                         {
                             heroHasWeb = true;
                             if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
@@ -530,6 +549,11 @@ public sealed partial class SearchPage : Page
                         if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = Visibility.Collapsed;
                         if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = Visibility.Visible;
                     }
+                    else if (!heroHasWeb && placeholderShown)
+                    {
+                        if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = selected.MetadataFallbackCardVisibility;
+                        if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = selected.HasTextExcerptVisibility;
+                    }
                     if (HeroPreviewNotice != null && HeroPreviewNoticeText != null && !string.IsNullOrWhiteSpace(preview.Notice))
                     {
                         string ext = Path.GetExtension(selected.Path).TrimStart('.').ToLowerInvariant();
@@ -539,12 +563,22 @@ public sealed partial class SearchPage : Page
                             HeroPreviewNotice.Visibility = Visibility.Visible;
                         }
                     }
+                    if (!overridePage.HasValue)
+                        ScheduleDirectionalHeroNeighborPrefetch(selected, ct);
                 }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 AppLog.Warn("Auto hero preview load failed", ex);
+                if (placeholderShown && !ct.IsCancellationRequested)
+                {
+                    DocumentRasterImage.Source = null;
+                    if (DocumentRasterBorder != null) DocumentRasterBorder.Visibility = Visibility.Collapsed;
+                    else DocumentRasterImage.Visibility = Visibility.Collapsed;
+                    if (DocumentMetadataFallback != null) DocumentMetadataFallback.Visibility = selected.MetadataFallbackCardVisibility;
+                    if (DocumentExcerptScroll != null) DocumentExcerptScroll.Visibility = selected.HasTextExcerptVisibility;
+                }
                 if (HeroPreviewNotice != null && HeroPreviewNoticeText != null)
                 {
                     string ext = Path.GetExtension(selected.Path).TrimStart('.').ToLowerInvariant();
@@ -559,6 +593,10 @@ public sealed partial class SearchPage : Page
             }
             finally
             {
+                if (webHtmlTask is { IsCompleted: false } or { IsFaulted: true })
+                    _ = webHtmlTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                if (thumbTask is { IsCompleted: false } or { IsFaulted: true })
+                    _ = thumbTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
                 loadingBadgeCts.Cancel();
                 if (PreviewLoadingPill != null) PreviewLoadingPill.Visibility = Visibility.Collapsed;
                 if (preview is not null)
@@ -570,36 +608,28 @@ public sealed partial class SearchPage : Page
         }
     }
 
-    private static byte[]? TryExtractOoxmlThumbnailBytes(string filePath, CancellationToken ct)
+    private void ScheduleDirectionalHeroNeighborPrefetch(SearchItemViewModel selected, CancellationToken ct)
     {
-        const long MaxThumbBytes = 512 * 1024;
-        try
+        int curIdx = ViewModel.Hits.IndexOf(selected);
+        if (curIdx < 0) return;
+        int dir = (lastHeroSelectedIndex >= 0 && curIdx != lastHeroSelectedIndex) ? Math.Sign(curIdx - lastHeroSelectedIndex) : 1;
+        lastHeroSelectedIndex = curIdx;
+        DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            ct.ThrowIfCancellationRequested();
-            using var zip = System.IO.Compression.ZipFile.OpenRead(filePath);
-            var entry = zip.Entries.FirstOrDefault(e =>
-                string.Equals(e.FullName, "docProps/thumbnail.jpeg", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(e.FullName, "docProps/thumbnail.jpg", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(e.FullName, "docProps/thumbnail.png", StringComparison.OrdinalIgnoreCase));
-            if (entry is null || entry.Length is <= 0 or > MaxThumbBytes) return null;
-            using var s = entry.Open();
-            using var ms = new MemoryStream((int)Math.Min(entry.Length, MaxThumbBytes));
-            var buf = new byte[16384];
-            int total = 0;
-            int n;
-            while ((n = s.Read(buf, 0, buf.Length)) > 0)
+            if (ct.IsCancellationRequested || !ReferenceEquals(ViewModel.SelectedItem, selected)) return;
+            int queued = 0;
+            for (int offset = 1; offset <= 4 && queued < 2; offset++)
             {
-                ct.ThrowIfCancellationRequested();
-                total += n;
-                if (total > MaxThumbBytes) return null;
-                ms.Write(buf, 0, n);
+                int idx = curIdx + offset * dir;
+                if ((uint)idx >= (uint)ViewModel.Hits.Count) break;
+                var candidate = ViewModel.Hits[idx];
+                if (candidate.IsFolder) continue;
+                var ext = Path.GetExtension(candidate.Path).TrimStart('.').ToLowerInvariant();
+                if (ext is "docx" or "doc" or "pptx" or "ppt" or "xlsx" or "xls") continue;
+                ViewModel.PrefetchPreview(candidate);
+                queued++;
             }
-            return total > 0 ? ms.ToArray() : null;
-        }
-        catch
-        {
-            return null;
-        }
+        });
     }
 
     private void UpdateHeroPageStepper()
@@ -1271,6 +1301,9 @@ public sealed partial class SearchPage : Page
         if (FocusManager.GetFocusedElement(XamlRoot) is Control focused && !IsInsidePreview(focused))
             previewReturnFocus = new WeakReference<Control>(focused);
         previewSessionOpen = true;
+        heroPreviewCts?.Cancel();
+        heroPreviewCts?.Dispose();
+        heroPreviewCts = null;
         UpdatePreviewLayout();
         UpdateColumns();
         PrepareRasterHandoff();
@@ -1300,7 +1333,7 @@ public sealed partial class SearchPage : Page
                 PreviewHost.IsPaneOpen = false;
             }
             UpdateColumns();
-            UpdateHeroStage(ViewModel.SelectedItem);
+            if (IsLoaded) UpdateHeroStage(ViewModel.SelectedItem);
             closingPreview = false;
             var returnFocus = previewReturnFocus;
             previewReturnFocus = null;

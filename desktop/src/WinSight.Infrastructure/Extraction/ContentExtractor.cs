@@ -39,6 +39,61 @@ public sealed partial class ContentExtractor : IContentExtractor
 
     public bool CanExtract(string path, bool code) => FilePolicy.Kind(path, code) is not null;
 
+    internal bool HasNativeMedia => nativeMedia is not null;
+
+    internal async Task<(ExtractionResult Result, CachedOcrPage? NewOcrEntry)> ExtractImageWithOcrCacheAsync(
+        string path, CachedOcrPage? cachedOcr, CancellationToken cancellationToken)
+    {
+        using var file = SafeFile.Open(path);
+        var stream = file.Stream ?? throw new IOException("Empty file stream.");
+        if (stream.CanSeek && stream.Length >= 4)
+        {
+            Span<byte> header = stackalloc byte[16];
+            int n = stream.Read(header);
+            stream.Position = 0;
+            if (n >= 5 && header[..5].SequenceEqual("%PDF-"u8))
+                return (new([], "skipped", "Extension mismatch: file header is PDF, not a raster image."), null);
+            if (n >= 8 && header[..8].SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+                return (new([], "skipped", "Extension mismatch: file header is legacy Office OLE2, not a raster image."), null);
+            if (n >= 4 && header[..4].SequenceEqual<byte>([0x50, 0x4B, 0x03, 0x04]))
+                return (new([], "skipped", "Extension mismatch: file header is ZIP/OOXML archive, not a raster image."), null);
+            if (n >= 4 && header[..4].SequenceEqual("8BPS"u8))
+                return (new([], "skipped", "Extension mismatch: file header is Photoshop PSD (8BPS), not a raster image."), null);
+        }
+        if (nativeMedia is null)
+            return (new([new("image", "image", null, null, null)], "partial", "Native image inspection is not configured; EXIF/OCR is unavailable."), null);
+
+        NativeImageInspection image;
+        try
+        {
+            image = await nativeMedia.InspectImageAsync(path, skipOcr: cachedOcr is not null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException ex) when (ex.Message.Contains("40 MP / 32768", StringComparison.Ordinal))
+        {
+            return (new([], "skipped", "Image dimensions exceed the 40 MP / 32768 px safety limit; OCR was skipped."), null);
+        }
+
+        if (cachedOcr is not null)
+        {
+            bool truncated = cachedOcr.Truncated || image.State != "done";
+            string? detail = image.Detail;
+            if (cachedOcr.Truncated)
+                detail = string.IsNullOrWhiteSpace(detail) ? "OCR coverage partial (cached)." : detail + " OCR coverage partial.";
+            image = image with
+            {
+                OcrText = cachedOcr.Text,
+                OcrRegions = cachedOcr.Regions,
+                OcrRegionsTruncated = cachedOcr.Truncated,
+                State = truncated ? "partial" : "done",
+                Detail = detail
+            };
+            return (NativeImageExtraction.Create(image, Title(path)), null);
+        }
+
+        var entry = new CachedOcrPage(0, image.OcrText, image.OcrRegions, image.OcrRegionsTruncated || image.State != "done");
+        return (NativeImageExtraction.Create(image, Title(path)), entry);
+    }
+
     public Task<ExtractionResult> ExtractAsync(string path, bool code, CancellationToken cancellationToken = default) =>
         ExtractAsync(path, code, new DocumentExtractionOptions(), cancellationToken);
 
@@ -66,34 +121,7 @@ public sealed partial class ContentExtractor : IContentExtractor
         if (kind is "audio" or "video")
             return new([], "skipped", "Unsupported: native audio windows/video frame extraction is not implemented; no whole-file or filename-only semantic fallback.");
         if (kind is "image" or "screenshot")
-        {
-            if (stream.CanSeek && stream.Length >= 4)
-            {
-                Span<byte> header = stackalloc byte[16];
-                int n = stream.Read(header);
-                stream.Position = 0;
-                if (n >= 5 && header[..5].SequenceEqual("%PDF-"u8))
-                    return new([], "skipped", "Extension mismatch: file header is PDF, not a raster image.");
-                if (n >= 8 && header[..8].SequenceEqual<byte>([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
-                    return new([], "skipped", "Extension mismatch: file header is legacy Office OLE2, not a raster image.");
-                if (n >= 4 && header[..4].SequenceEqual<byte>([0x50, 0x4B, 0x03, 0x04]))
-                    return new([], "skipped", "Extension mismatch: file header is ZIP/OOXML archive, not a raster image.");
-                if (n >= 4 && header[..4].SequenceEqual("8BPS"u8))
-                    return new([], "skipped", "Extension mismatch: file header is Photoshop PSD (8BPS), not a raster image.");
-            }
-            if (nativeMedia is null)
-                return new([new("image", "image", null, null, null)], "partial", "Native image inspection is not configured; EXIF/OCR is unavailable.");
-            NativeImageInspection image;
-            try
-            {
-                image = await nativeMedia.InspectImageAsync(path, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IOException ex) when (ex.Message.Contains("40 MP / 32768", StringComparison.Ordinal))
-            {
-                return new([], "skipped", "Image dimensions exceed the 40 MP / 32768 px safety limit; OCR was skipped.");
-            }
-            return NativeImageExtraction.Create(image, Title(path));
-        }
+            return (await ExtractImageWithOcrCacheAsync(path, cachedOcr: null, cancellationToken).ConfigureAwait(false)).Result;
         if (kind == "pdf") return ReadPdf(stream, path, cancellationToken);
         var ext = FilePolicy.Extension(path);
         if (code && ext is "ts" or "mts")

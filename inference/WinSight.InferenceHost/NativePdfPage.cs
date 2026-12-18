@@ -131,6 +131,60 @@ internal static partial class NativeMediaCommand
         return (width, height);
     }
 
+    internal static async Task<(SoftwareBitmap Bitmap, uint Width, uint Height)> RenderPdfPageToBitmapAsync(
+        PdfPage page, int edge, CancellationToken token)
+    {
+        var size = page.Size;
+        if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height) || size.Width <= 0 || size.Height <= 0)
+            throw new InvalidDataException("PDF page has invalid display dimensions.");
+        var scale = edge / Math.Max(size.Width, size.Height);
+        var width = Math.Max(1u, (uint)Math.Round(size.Width * scale));
+        var height = Math.Max(1u, (uint)Math.Round(size.Height * scale));
+        double ratio = Volatile.Read(ref cachedPdfDipRatio);
+        if (!(ratio > 0))
+        {
+            using var measure = new InMemoryRandomAccessStream();
+            uint measureWidth = Math.Max(1u, (uint)Math.Round(size.Width * 256 / Math.Max(size.Width, size.Height)));
+            uint measureHeight = Math.Max(1u, (uint)Math.Round(size.Height * 256 / Math.Max(size.Width, size.Height)));
+            await page.RenderToStreamAsync(measure, new PdfPageRenderOptions
+            { DestinationWidth = measureWidth, DestinationHeight = measureHeight, IsIgnoringHighContrast = true }).AsTask(token);
+            var measured = await BitmapDecoder.CreateAsync(measure).AsTask(token);
+            ValidatePdfRaster(measure, measured);
+            ratio = Math.Max((double)measured.PixelWidth / measureWidth, (double)measured.PixelHeight / measureHeight);
+            if (!double.IsFinite(ratio) || ratio <= 0) throw new InvalidDataException("PDF raster scale is invalid.");
+            Volatile.Write(ref cachedPdfDipRatio, ratio);
+        }
+        using var rendered = new InMemoryRandomAccessStream();
+        await page.RenderToStreamAsync(rendered, new PdfPageRenderOptions
+        {
+            DestinationWidth = Math.Max(1u, (uint)Math.Round(width / ratio)),
+            DestinationHeight = Math.Max(1u, (uint)Math.Round(height / ratio)),
+            IsIgnoringHighContrast = true,
+            BitmapEncoderId = BitmapEncoder.PngEncoderId
+        }).AsTask(token);
+        var decoder = await BitmapDecoder.CreateAsync(rendered).AsTask(token);
+        ValidatePdfRaster(rendered, decoder);
+        var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            new BitmapTransform { ScaledWidth = width, ScaledHeight = height }, ExifOrientationMode.IgnoreExifOrientation,
+            ColorManagementMode.DoNotColorManage).AsTask(token);
+        return (bitmap, width, height);
+    }
+
+    internal static async Task SavePdfBitmapAsPngAsync(
+        SoftwareBitmap bitmap, string outputPath, CancellationToken token, bool createDirectory = true)
+    {
+        var folder = createDirectory
+            ? await CreateOutputAsync(outputPath, token)
+            : await StorageFolder.GetFolderFromPathAsync(outputPath).AsTask(token);
+        var output = await folder.CreateFileAsync("page.png", CreationCollisionOption.FailIfExists).AsTask(token);
+        using var stream = await output.OpenAsync(FileAccessMode.ReadWrite).AsTask(token);
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream).AsTask(token);
+        using var ignoredAlpha = SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore);
+        encoder.SetSoftwareBitmap(ignoredAlpha);
+        await encoder.FlushAsync().AsTask(token);
+        token.ThrowIfCancellationRequested();
+    }
+
     private static void ValidatePdfRaster(IRandomAccessStream stream, BitmapDecoder decoder)
     {
         if (stream.Size > 64UL * 1024 * 1024 || decoder.PixelWidth == 0 || decoder.PixelHeight == 0

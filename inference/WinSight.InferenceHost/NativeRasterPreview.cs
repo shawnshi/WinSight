@@ -15,9 +15,9 @@ internal static partial class NativeMediaCommand
         if(names.Count!=4||root.GetProperty("protocol").GetInt32()!=1)throw new JsonException("Invalid raster preview protocol.");
         int edge=root.GetProperty("maxEdge").GetInt32();if(edge is <256 or >1600)throw new ArgumentOutOfRangeException(nameof(edge));
         string path=ValidateLocalPath(root.GetProperty("inputPath").GetString()!,GetDriveType),output=ValidateLocalPath(root.GetProperty("outputDirectory").GetString()!,GetDriveType);
-        using var pin=OpenPinnedFile(path,MaxInputBytes);var rgb=MediaWic.Read(path);token.ThrowIfCancellationRequested();
-        double scale=Math.Min(1,edge/(double)Math.Max(rgb.Width,rgb.Height));int width=Math.Max(1,(int)Math.Round(rgb.Width*scale)),height=Math.Max(1,(int)Math.Round(rgb.Height*scale));
-        var resized=MediaBicubic.Resize(rgb,width,height);await CreateOutputAsync(output,token);
+        using var pin=OpenPinnedFile(path,MaxInputBytes);var resized=MediaWic.ReadScaled(path,edge);token.ThrowIfCancellationRequested();
+        int width=resized.Width,height=resized.Height;
+        await CreateOutputAsync(output,token);
         WriteCanonicalRgb(resized,Path.Combine(output,"page.png"),token);token.ThrowIfCancellationRequested();
         return new(1,path,width,height,"wic-exif-rgb-preview-v1","page.png");
     }

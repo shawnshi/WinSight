@@ -8,7 +8,7 @@ namespace WinSight.InferenceHost;
 
 internal sealed class WarmOcrHostClient : IAsyncDisposable
 {
-    private const int MaxRequestsPerWorker = 250;
+    private const int MaxRequestsPerWorker = 2000;
     private const long MaxWorkerPrivateMemoryBytes = 512L * 1024 * 1024;
     private static readonly TimeSpan MaxWorkerIdle = TimeSpan.FromMinutes(3);
     private const int MaxReplyBytes = 160 * 1024;
@@ -17,6 +17,10 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
     private static readonly TimeSpan TerminationTimeout = TimeSpan.FromSeconds(2);
 
     private const int ShmCapacityBytes = 32 * 1024 * 1024;
+    private readonly int? cpuThreadsOverride;
+
+    internal WarmOcrHostClient() : this(null) { }
+    internal WarmOcrHostClient(int? cpuThreadsOverride) => this.cpuThreadsOverride = cpuThreadsOverride;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object disposeSync = new();
     private readonly List<Exception> settlementErrors = [];
@@ -32,7 +36,10 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
     private bool disposed;
     private Task? disposalTask;
 
-    internal async Task<OcrWorkerResult> RunAsync(SoftwareBitmap pixels, CancellationToken cancellationToken)
+    internal Task<OcrWorkerResult> RunAsync(SoftwareBitmap pixels, CancellationToken cancellationToken) =>
+        RunAsync(pixels, cancellationToken, uprightHint: false);
+
+    internal async Task<OcrWorkerResult> RunAsync(SoftwareBitmap pixels, CancellationToken cancellationToken, bool uprightHint)
     {
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -60,7 +67,8 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
                     width,
                     height,
                     stride,
-                    byteLength
+                    byteLength,
+                    uprightHint
                 });
             }
             else
@@ -251,7 +259,10 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
         WindowsPersistentStdioWorker? candidate = null;
         try
         {
-            candidate = WindowsPersistentStdioWorker.Start(executable, "--ocr-stdio", Path.GetDirectoryName(executable)!, TerminationTimeout);
+            string ocrArgs = cpuThreadsOverride.HasValue
+                ? $"--ocr-stdio --threads {cpuThreadsOverride.Value}"
+                : "--ocr-stdio";
+            candidate = WindowsPersistentStdioWorker.Start(executable, ocrArgs, Path.GetDirectoryName(executable)!, TerminationTimeout);
             using var startDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             startDeadline.CancelAfter(StartupTimeout);
             var readyLine = await candidate.ReadLineAsync(16 * 1024, startDeadline.Token).ConfigureAwait(false);
@@ -369,6 +380,21 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
         return new ValueTask(pending);
     }
 
+    internal async Task RetireIfIdleAsync(TimeSpan idleLimit)
+    {
+        if (disposed || worker is null) return;
+        if (!await gate.WaitAsync(0).ConfigureAwait(false)) return;
+        try
+        {
+            if (!disposed && worker is not null && lastUsedUtc != DateTime.MinValue && DateTime.UtcNow - lastUsedUtc >= idleLimit)
+                await RetireWorkerGracefullyAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     private async Task DisposeCoreAsync()
     {
         await gate.WaitAsync().ConfigureAwait(false);
@@ -383,5 +409,107 @@ internal sealed class WarmOcrHostClient : IAsyncDisposable
             ReleaseSharedMemory();
             gate.Release();
         }
+    }
+}
+
+internal sealed class WarmOcrHostPool : IAsyncDisposable
+{
+    private readonly WarmOcrHostClient[] workers;
+    private readonly SemaphoreSlim poolGate;
+    private readonly bool[] slotBusy;
+    private readonly object slotLock = new();
+    private readonly Timer idleTimer;
+    private int disposed;
+
+    internal int MaxWorkers { get; }
+
+    internal WarmOcrHostPool(int? maxWorkersOverride = null)
+    {
+        MaxWorkers = maxWorkersOverride is > 0
+            ? Math.Clamp(maxWorkersOverride.Value, 1, 4)
+            : ResolveDefaultWorkerCount();
+        int perWorkerThreads = Math.Clamp(Environment.ProcessorCount / MaxWorkers, 2, 8);
+        workers = new WarmOcrHostClient[MaxWorkers];
+        slotBusy = new bool[MaxWorkers];
+        for (int i = 0; i < MaxWorkers; i++)
+            workers[i] = new WarmOcrHostClient(perWorkerThreads);
+        poolGate = new SemaphoreSlim(MaxWorkers, MaxWorkers);
+        idleTimer = new Timer(_ => _ = TrimIdleExcessAsync(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+    }
+
+    internal static int ResolveDefaultWorkerCount()
+    {
+        var raw = Environment.GetEnvironmentVariable("WINSIGHT_OCR_WORKERS");
+        if (int.TryParse(raw, out int parsed) && parsed > 0)
+            return Math.Clamp(parsed, 1, 4);
+        return 2;
+    }
+
+    internal async Task<OcrWorkerResult> RunAsync(SoftwareBitmap pixels, CancellationToken cancellationToken, bool uprightHint = false)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        await poolGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            poolGate.Release();
+            throw new ObjectDisposedException(nameof(WarmOcrHostPool));
+        }
+        // Prefer the lowest-index slot so single-page OCR avoids waking Slot 1+.
+        int slotIdx = -1;
+        lock (slotLock)
+        {
+            for (int i = 0; i < slotBusy.Length; i++)
+            {
+                if (!slotBusy[i])
+                {
+                    slotBusy[i] = true;
+                    slotIdx = i;
+                    break;
+                }
+            }
+        }
+        if (slotIdx < 0)
+        {
+            poolGate.Release();
+            throw new InvalidOperationException("OCR worker pool slot missing.");
+        }
+        try
+        {
+            return await workers[slotIdx].RunAsync(pixels, cancellationToken, uprightHint).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (slotLock)
+                slotBusy[slotIdx] = false;
+            poolGate.Release();
+        }
+    }
+
+    private async Task TrimIdleExcessAsync()
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        for (int i = 1; i < workers.Length; i++)
+        {
+            if (Volatile.Read(ref disposed) != 0) return;
+            try { await workers[i].RetireIfIdleAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); }
+            catch { }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        await idleTimer.DisposeAsync().ConfigureAwait(false);
+        for (int i = 0; i < MaxWorkers; i++)
+            await poolGate.WaitAsync().ConfigureAwait(false);
+        var errors = new List<Exception>();
+        for (int i = 0; i < workers.Length; i++)
+        {
+            try { await workers[i].DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex) { errors.Add(ex); }
+        }
+        poolGate.Dispose();
+        if (errors.Count > 0)
+            throw new AggregateException("One or more warm OCR workers failed to shut down cleanly.", errors);
     }
 }

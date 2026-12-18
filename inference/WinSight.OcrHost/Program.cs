@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -22,7 +23,9 @@ internal static class Program
         try
         {
             if (args is ["--ocr-stdio"])
-                return RunStdioServer(ref phase);
+                return RunStdioServer(ref phase, threadOverride: null);
+            if (args is ["--ocr-stdio", "--threads", var threadArg] && int.TryParse(threadArg, out int cliThreads) && cliThreads > 0)
+                return RunStdioServer(ref phase, threadOverride: cliThreads);
 
             if (args.Length != 2 || args[0] != "inspect-ocr")
                 throw new InvalidDataException("Expected inspect-ocr ABSOLUTE_REQUEST_JSON or --ocr-stdio.");
@@ -31,10 +34,14 @@ internal static class Program
             phase = "models";
             using var models = PinnedModels.Open();
             phase = "engine";
-            using var options = CreateSessionOptions(models.CpuThreads);
+            int detThreads = Math.Clamp(ResolveOcrThreadCount(models.CpuThreads), 1, 4);
+            int recParallel = ResolveRecParallelism(null);
+            using var detOptions = CreateStageSessionOptions(detThreads);
+            using var clsOptions = CreateStageSessionOptions(1);
+            using var recOptions = CreateStageSessionOptions(1);
             using var engine = new RapidOcr();
-            engine.InitModels(models.ModelSet, options);
-            byte[] output = DetectAndSerialize(bitmap, engine, models.Profile);
+            engine.InitModels(models.ModelSet, detOptions, clsOptions, recOptions);
+            byte[] output = DetectAndSerialize(bitmap, engine, models.Profile, recParallel: recParallel);
             using var stdout = Console.OpenStandardOutput();
             stdout.Write(output);
             stdout.Flush();
@@ -59,27 +66,51 @@ internal static class Program
         return Math.Clamp(fallback, 1, Math.Min(4, Math.Max(1, Environment.ProcessorCount)));
     }
 
-    private static SessionOptions CreateSessionOptions(int manifestCpuThreads)
+    private static int ResolveMaxSideLen()
     {
-        // Application runtime policy, not a change to the vendored recognition algorithm.
-        int cpuThreads = ResolveOcrThreadCount(manifestCpuThreads);
-        var options = RapidOcr.GetDefaultSessionOptions(cpuThreads);
+        var envValue = Environment.GetEnvironmentVariable("WINSIGHT_OCR_MAX_SIDE");
+        if (int.TryParse(envValue, out int parsed) && parsed > 0)
+            return Math.Clamp(parsed, 736, 2600);
+        return 1600;
+    }
+
+    private static int ResolveRecParallelism(int? workerOverride)
+    {
+        var envValue = Environment.GetEnvironmentVariable("WINSIGHT_OCR_REC_PAR");
+        if (int.TryParse(envValue, out int parsed) && parsed > 0)
+            return Math.Clamp(parsed, 1, 8);
+        if (workerOverride.HasValue)
+            return Math.Clamp(workerOverride.Value, 1, 8);
+        return Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+    }
+
+    private static SessionOptions CreateStageSessionOptions(int intraThreads)
+    {
+        // CPU-only small PP-OCRv6 CNNs: disable MemoryPattern/CpuArena so dynamic crop/page widths never retain 1.5-2.5 GB buffers.
+        var options = RapidOcr.GetDefaultSessionOptions(Math.Clamp(intraThreads, 1, 8));
         options.InterOpNumThreads = 1;
         options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
         options.AppendExecutionProvider_CPU(0);
-        options.EnableMemoryPattern = true;
-        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
+        options.EnableMemoryPattern = false;
+        options.EnableCpuMemArena = false;
+        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
         return options;
     }
 
-    private static int RunStdioServer(ref string phase)
+    private static int RunStdioServer(ref string phase, int? threadOverride = null)
     {
         phase = "models";
         using var models = PinnedModels.Open();
         phase = "engine";
-        using var options = CreateSessionOptions(models.CpuThreads);
+        int detThreads = threadOverride.HasValue
+            ? Math.Clamp(threadOverride.Value, 1, 4)
+            : Math.Clamp(ResolveOcrThreadCount(models.CpuThreads), 1, 4);
+        int recParallel = ResolveRecParallelism(threadOverride);
+        using var detOptions = CreateStageSessionOptions(detThreads);
+        using var clsOptions = CreateStageSessionOptions(1);
+        using var recOptions = CreateStageSessionOptions(1);
         using var engine = new RapidOcr();
-        engine.InitModels(models.ModelSet, options);
+        engine.InitModels(models.ModelSet, detOptions, clsOptions, recOptions);
 
         using var stdin = Console.OpenStandardInput();
         using var stdout = Console.OpenStandardOutput();
@@ -118,6 +149,7 @@ internal static class Program
                 int? height = null;
                 int? stride = null;
                 int? byteLength = null;
+                bool uprightHint = false;
                 foreach (var prop in root.EnumerateObject())
                 {
                     if (!seenKeys.Add(prop.Name)) throw new InvalidDataException("Duplicate request field.");
@@ -149,6 +181,9 @@ internal static class Program
                         case "byteLength" when prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int bVal):
                             byteLength = bVal;
                             break;
+                        case "uprightHint" when prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                            uprightHint = prop.Value.GetBoolean();
+                            break;
                         default:
                             throw new InvalidDataException("Unknown or invalid property.");
                     }
@@ -161,6 +196,7 @@ internal static class Program
                 }
 
                 SKBitmap bitmap;
+                long t0 = Stopwatch.GetTimestamp();
                 if (op == "inspect-ocr-shm")
                 {
                     if (string.IsNullOrEmpty(mapName) || width is null || height is null || stride is null || byteLength is null)
@@ -173,11 +209,16 @@ internal static class Program
                         throw new InvalidDataException("Expected inspect-ocr with requestPath.");
                     bitmap = DecodeRequestAndBitmap(requestPath, ref reqPhase);
                 }
+                long tRead = Stopwatch.GetTimestamp();
+                bool collectTiming = string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_OCR_TIMING"), "1", StringComparison.Ordinal);
                 using (bitmap)
                 {
                     reqPhase = "engine";
-                    byte[] resultJson = DetectAndSerialize(bitmap, engine, models.Profile);
-                    WriteEnvelope(stdout, idClone, ok: true, resultJson: resultJson, error: null);
+                    OcrStageTiming timing = default;
+                    byte[] resultJson = collectTiming
+                        ? DetectAndSerializeWithTiming(bitmap, engine, models.Profile, uprightHint, recParallel, tRead - t0, out timing)
+                        : DetectAndSerialize(bitmap, engine, models.Profile, uprightHint, recParallel);
+                    WriteEnvelope(stdout, idClone, ok: true, resultJson: resultJson, error: null, timing: collectTiming ? timing : null);
                 }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
@@ -195,9 +236,19 @@ internal static class Program
         return true;
     }
 
-    private static void WriteEnvelope(Stream stdout, JsonElement? id, bool ok, byte[]? resultJson, string? error)
+    private readonly record struct OcrStageTiming(
+        double ShmReadMs,
+        double PreGateMs,
+        double DetMs,
+        double ClsMs,
+        double RecMs,
+        double TotalMs,
+        int Blocks,
+        int Chars);
+
+    private static void WriteEnvelope(Stream stdout, JsonElement? id, bool ok, byte[]? resultJson, string? error, OcrStageTiming? timing = null)
     {
-        using var ms = new MemoryStream(resultJson is not null ? resultJson.Length + 64 : 128);
+        using var ms = new MemoryStream(resultJson is not null ? resultJson.Length + 128 : 160);
         using (var writer = new Utf8JsonWriter(ms))
         {
             writer.WriteStartObject();
@@ -218,6 +269,20 @@ internal static class Program
             }
             if (error is not null)
                 writer.WriteString("error", error);
+            if (timing is { } t)
+            {
+                writer.WritePropertyName("telemetry");
+                writer.WriteStartObject();
+                writer.WriteNumber("shmReadMs", Math.Round(t.ShmReadMs, 2));
+                writer.WriteNumber("preGateMs", Math.Round(t.PreGateMs, 2));
+                writer.WriteNumber("detMs", Math.Round(t.DetMs, 2));
+                writer.WriteNumber("clsMs", Math.Round(t.ClsMs, 2));
+                writer.WriteNumber("recMs", Math.Round(t.RecMs, 2));
+                writer.WriteNumber("totalMs", Math.Round(t.TotalMs, 2));
+                writer.WriteNumber("blocks", t.Blocks);
+                writer.WriteNumber("chars", t.Chars);
+                writer.WriteEndObject();
+            }
             writer.WriteEndObject();
         }
         WriteStdoutLine(stdout, ms.GetBuffer().AsSpan(0, checked((int)ms.Length)));
@@ -366,9 +431,157 @@ internal static class Program
         }
     }
 
-    private static byte[] DetectAndSerialize(SKBitmap bitmap, RapidOcr engine, string profile)
+    private static RapidOcrNet.OcrResult RunEngineWithGates(SKBitmap bitmap, RapidOcr engine, bool uprightHint, int recParallel, out double preGateMs)
     {
-        var result = engine.Detect(bitmap, RapidOcrOptions.PPOCRv6);
+        long tGate = Stopwatch.GetTimestamp();
+        bool enableBlankGate = !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_OCR_BLANK_GATE"), "0", StringComparison.Ordinal);
+        if (enableBlankGate && IsClearlyBlankOrUniform(bitmap))
+        {
+            preGateMs = (Stopwatch.GetTimestamp() - tGate) * 1000.0 / Stopwatch.Frequency;
+            return new RapidOcrNet.OcrResult
+            {
+                TextBlocks = [],
+                DbNetTime = 0,
+                DetectTime = 0,
+                StrRes = string.Empty
+            };
+        }
+        preGateMs = (Stopwatch.GetTimestamp() - tGate) * 1000.0 / Stopwatch.Frequency;
+
+        var baseOpts = RapidOcrOptions.PPOCRv6 with
+        {
+            MaxSideLen = ResolveMaxSideLen(),
+            RecMaxDegreeOfParallelism = Math.Clamp(recParallel, 1, 8),
+            MaxTextChars = 8000,
+            MaxTextBlocks = 96
+        };
+        if (!uprightHint)
+            return engine.Detect(bitmap, baseOpts);
+
+        var result = engine.Detect(bitmap, baseOpts with { DoAngle = false });
+        bool emptyText = string.IsNullOrWhiteSpace(result.StrRes);
+        float meanScore = 0;
+        int scoreCount = 0;
+        if (!emptyText && result.TextBlocks.Length > 0)
+        {
+            foreach (var block in result.TextBlocks)
+            {
+                if (block.CharScores is null) continue;
+                for (int i = 0; i < block.CharScores.Length; i++)
+                {
+                    meanScore += block.CharScores[i];
+                    scoreCount++;
+                }
+            }
+        }
+        if (result.TextBlocks.Length == 0 || emptyText || (scoreCount > 0 && (meanScore / scoreCount) < 0.72f))
+            result = engine.Detect(bitmap, baseOpts with { DoAngle = true });
+        return result;
+    }
+
+    private static bool IsClearlyBlankOrUniform(SKBitmap bitmap)
+    {
+        int w = bitmap.Width, h = bitmap.Height;
+        if (w < 8 || h < 8) return true;
+        int bpp = bitmap.BytesPerPixel;
+        if (bpp != 4 && bpp != 3 && bpp != 1) return false;
+        int stride = bitmap.RowBytes;
+        ReadOnlySpan<byte> pixels = bitmap.GetPixelSpan();
+        if (pixels.Length < (h - 1) * stride + w * bpp) return false;
+
+        int step = Math.Clamp(Math.Min(w, h) / 400, 1, 2);
+        int cols = (w + step - 1) / step;
+        int minL = 255, maxL = 0;
+        int minB = 255, maxB = 0, minG = 255, maxG = 0, minR = 255, maxR = 0;
+        int edgeCount = 0;
+        int[] prevRow = cols <= 2048 ? new int[cols] : Array.Empty<int>();
+        bool trackVert = prevRow.Length == cols;
+        bool hasPrevRow = false;
+
+        for (int y = 0; y < h; y += step)
+        {
+            int rowBase = y * stride;
+            int prevL = -1;
+            int colIdx = 0;
+            for (int x = 0; x < w; x += step)
+            {
+                int idx = rowBase + x * bpp;
+                int lum;
+                if (bpp == 1)
+                {
+                    lum = pixels[idx];
+                }
+                else
+                {
+                    int b = pixels[idx], g = pixels[idx + 1], r = pixels[idx + 2];
+                    if (b < minB) minB = b;
+                    if (b > maxB) maxB = b;
+                    if (g < minG) minG = g;
+                    if (g > maxG) maxG = g;
+                    if (r < minR) minR = r;
+                    if (r > maxR) maxR = r;
+                    lum = (b + (g << 1) + r) >> 2;
+                }
+                if (lum < minL) minL = lum;
+                if (lum > maxL) maxL = lum;
+                if (prevL >= 0 && Math.Abs(lum - prevL) >= 16)
+                    edgeCount++;
+                if (trackVert)
+                {
+                    if (hasPrevRow && Math.Abs(lum - prevRow[colIdx]) >= 16)
+                        edgeCount++;
+                    prevRow[colIdx] = lum;
+                    colIdx++;
+                }
+                prevL = lum;
+                int maxRange = bpp == 1
+                    ? (maxL - minL)
+                    : Math.Max(maxL - minL, Math.Max(maxB - minB, Math.Max(maxG - minG, maxR - minR)));
+                if (maxRange >= 24 || (maxRange >= 14 && edgeCount > 4))
+                    return false;
+            }
+            hasPrevRow = true;
+        }
+        int finalRange = bpp == 1
+            ? (maxL - minL)
+            : Math.Max(maxL - minL, Math.Max(maxB - minB, Math.Max(maxG - minG, maxR - minR)));
+        return finalRange < 14 || (edgeCount <= 4 && finalRange < 24 && Math.Min(w, h) >= 32);
+    }
+
+    private static byte[] DetectAndSerializeWithTiming(SKBitmap bitmap, RapidOcr engine, string profile, bool uprightHint, int recParallel, long readTicks, out OcrStageTiming timing)
+    {
+        long tStart = Stopwatch.GetTimestamp();
+        var result = RunEngineWithGates(bitmap, engine, uprightHint, recParallel, out double preGateMs);
+        double clsMs = 0;
+        double recMs = 0;
+        foreach (var b in result.TextBlocks)
+        {
+            clsMs += b.AngleTime;
+            recMs += b.CrnnTime;
+        }
+        byte[] output = SerializeOcrResult(bitmap, result, profile);
+        double detectWallMs = (Stopwatch.GetTimestamp() - tStart) * 1000.0 / Stopwatch.Frequency;
+        double readMs = readTicks * 1000.0 / Stopwatch.Frequency;
+        timing = new OcrStageTiming(
+            ShmReadMs: readMs,
+            PreGateMs: preGateMs,
+            DetMs: result.DbNetTime,
+            ClsMs: clsMs,
+            RecMs: recMs,
+            TotalMs: readMs + detectWallMs,
+            Blocks: result.TextBlocks.Length,
+            Chars: result.StrRes.Length);
+        return output;
+    }
+
+    private static byte[] DetectAndSerialize(SKBitmap bitmap, RapidOcr engine, string profile, bool uprightHint = false, int recParallel = 1)
+    {
+        var result = RunEngineWithGates(bitmap, engine, uprightHint, recParallel, out _);
+        return SerializeOcrResult(bitmap, result, profile);
+    }
+
+    private static byte[] SerializeOcrResult(SKBitmap bitmap, RapidOcrNet.OcrResult result, string profile)
+    {
         string text = result.StrRes;
         bool truncated = text.Length > 8000;
         if (truncated)

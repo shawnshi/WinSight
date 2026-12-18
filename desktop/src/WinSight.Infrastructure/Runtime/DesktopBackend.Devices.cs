@@ -279,7 +279,10 @@ public async Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancell
                     settings.InferenceExecutable ?? ResolveInferenceExecutable(),
                     settings.ModelDirectory ?? modelDirectoryOverride ?? ResolveModelDirectory(),
                     settings.ManifestPath ?? ResolveManifestPath(),
-                    settings.Accelerator);
+                    settings.Accelerator)
+                {
+                    AllowRerankerWarmup = allowRerankerWarmup
+                };
         }
     }
 

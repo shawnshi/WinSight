@@ -79,15 +79,23 @@ internal static class BackfillCoalescer
         return 1;
     }
 
-    internal static string BuildRepresentativeBody(IReadOnlyList<PendingEmbeddingSegment> batch, int start, int count, bool isArchive)
+    internal static string BuildRepresentativeBody(
+        IReadOnlyList<PendingEmbeddingSegment> batch,
+        int start,
+        int count,
+        bool isArchive,
+        int contextTagOverhead = 0)
     {
         bool cjk = IsCjkHeavy(batch[start].Excerpt);
         if (!cjk && count > 1 && batch[start].Excerpt.Length < 48)
             cjk = IsCjkHeavy(batch[start + 1].Excerpt);
 
-        int bodyBudget = isArchive
+        int baseBudget = isArchive
             ? (cjk ? ArchiveCjkBodyBudget : ArchiveLatinBodyBudget)
             : (cjk ? StandardCjkBodyBudget : StandardLatinBodyBudget);
+        int bodyBudget = contextTagOverhead > 0
+            ? Math.Max(64, baseBudget - contextTagOverhead)
+            : baseBudget;
 
         if (count <= 1)
             return TrimToBudget(batch[start].Excerpt.AsSpan().Trim(), bodyBudget);
@@ -188,7 +196,9 @@ internal static class BackfillCoalescer
             for (int k = 0; k < groupCount; k++)
                 batchSlice[k] = segments[idx + k];
 
-            string body = BuildRepresentativeBody(segments, idx, groupCount, isArchive);
+            string contextTag = FilePolicy.BuildStructuralContextTag(first.Title, first.Excerpt, first.Path, null);
+            int tagOverhead = contextTag.Length > 0 ? contextTag.Length + 3 : 0;
+            string body = BuildRepresentativeBody(segments, idx, groupCount, isArchive, tagOverhead);
             string prompt = FilePolicy.FormatContextualEmbeddingPrompt(first.Title, body, first.Kind, first.Path, null, maxNonPageChars: null);
             groups.Add((prompt, batchSlice));
             idx = j;

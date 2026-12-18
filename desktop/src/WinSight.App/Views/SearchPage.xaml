@@ -371,7 +371,7 @@
                                                 <TextBlock Grid.Column="0" Text="{x:Bind Title}"
                                                            Style="{StaticResource WsSectionLabelStyle}"
                                                            VerticalAlignment="Center"/>
-                                                <TextBlock Grid.Column="1" Text="{x:Bind CountText}"
+                                                <TextBlock Grid.Column="1" Text="{x:Bind CountText, Mode=OneWay}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                            Margin="6,0,0,0" VerticalAlignment="Center"

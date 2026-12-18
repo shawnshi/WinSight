@@ -33,6 +33,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     private readonly object queryCacheLock = new();
     private readonly Dictionary<(string ProfileId, string Prompt), LinkedListNode<(string ProfileId, string Prompt, float[] Vector)>> queryCacheMap = new();
     private readonly LinkedList<(string ProfileId, string Prompt, float[] Vector)> queryCacheLru = new();
+    private readonly object inflightInteractiveSync = new();
+    private readonly Dictionary<(string Value, int Budget), Task<IReadOnlyList<EmbeddingResult>>> inflightInteractiveQueries = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly TaskCompletionSource disposedCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Timer idleWatchdogTimer;
@@ -48,6 +50,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
 
     internal TimeSpan IdleTrimTimeout { get; set; } = TimeSpan.FromMinutes(2);
     internal TimeSpan IdleRetireTimeout { get; set; } = TimeSpan.FromMinutes(10);
+    public bool AllowRerankerWarmup { get; set; } = true;
 
     public bool SupportsNpuQuiet => Volatile.Read(ref supportsNpuQuiet) != 0;
     public bool SupportsRerank => Volatile.Read(ref supportsRerank) != 0;
@@ -152,8 +155,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     public Task<IReadOnlyList<EmbeddingResult>> EmbedInteractiveAsync(IReadOnlyList<EmbeddingInput> inputs, CancellationToken cancellationToken = default) =>
         EmbedCoreAsync(inputs, interactive: true, cancellationToken);
 
-    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default, int maxTextBatch = 32, bool preferNpuQuiet = false)
+    private async Task<IReadOnlyList<EmbeddingResult>> EmbedCoreAsync(IReadOnlyList<EmbeddingInput> inputs, bool interactive, CancellationToken cancellationToken, CancellationToken preemptToken = default, int maxTextBatch = 32, bool preferNpuQuiet = false, bool allowDualLane = true)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(inputs);
         if (inputs.Count > 4096) throw new ArgumentOutOfRangeException(nameof(inputs), "At most 4096 items per call.");
         var snapshot = inputs.ToArray();
@@ -176,12 +181,19 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         {
             return [new EmbeddingResult(cachedVector)];
         }
-        if (interactive && snapshot.Length == 1 && snapshot[0].Operation == "text" && session is { DualLaneReady: true })
+        if (allowDualLane && interactive && snapshot.Length == 1 && snapshot[0].Operation == "text" && session is { DualLaneReady: true })
         {
-            var fast = await RunInteractiveDualLaneAsync(snapshot[0], cancellationToken).ConfigureAwait(false);
-            if (fast.Count == 1 && fast[0].Error is null && fast[0].Vector is { } fastVec && verifiedIdentity is { } fastId)
-                CacheInteractiveQuery(fastId.ProfileId, snapshot[0].Value, fastVec);
-            return fast;
+            var queryKey = (snapshot[0].Value, snapshot[0].Budget);
+            Task<IReadOnlyList<EmbeddingResult>> sharedTask;
+            lock (inflightInteractiveSync)
+            {
+                if (!inflightInteractiveQueries.TryGetValue(queryKey, out sharedTask!))
+                {
+                    sharedTask = RunSharedInteractiveDualLaneAsync(snapshot[0], queryKey);
+                    inflightInteractiveQueries[queryKey] = sharedTask;
+                }
+            }
+            return await sharedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         // Each wire batch takes the host separately, so a waiting user query can slip in between two bulk batches.
         var results = new List<EmbeddingResult>(snapshot.Length);
@@ -237,10 +249,31 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         return results;
     }
 
+    private async Task<IReadOnlyList<EmbeddingResult>> RunSharedInteractiveDualLaneAsync(EmbeddingInput input, (string Value, int Budget) queryKey)
+    {
+        try
+        {
+            var fast = await RunInteractiveDualLaneAsync(input, lifetime.Token).ConfigureAwait(false);
+            if (fast.Count == 1 && fast[0].Error is null && fast[0].Vector is { } fastVec && verifiedIdentity is { } fastId)
+                CacheInteractiveQuery(fastId.ProfileId, queryKey.Value, fastVec);
+            return fast;
+        }
+        finally
+        {
+            lock (inflightInteractiveSync)
+            {
+                inflightInteractiveQueries.Remove(queryKey);
+            }
+        }
+    }
+
     public async Task<double[]> RerankAsync(string query, IReadOnlyList<string> candidates, CancellationToken cancellationToken = default)
         => (await RerankAsync(query, candidates, allowColdLoad: true, cancellationToken).ConfigureAwait(false)) ?? Array.Empty<double>();
 
     public async Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, CancellationToken cancellationToken = default)
+        => await RerankAsync(query, candidates, allowColdLoad, timeoutMs: 0, cancellationToken).ConfigureAwait(false);
+
+    public async Task<double[]?> RerankAsync(string query, IReadOnlyList<string> candidates, bool allowColdLoad, int timeoutMs, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
@@ -254,6 +287,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             throw new NotSupportedException("Host does not advertise rerank capability.");
 
         var candidateArray = candidates as string[] ?? candidates.ToArray();
+        bool allowWarmup = AllowRerankerWarmup;
         var curSession = session;
         if (curSession is { DualLaneReady: true })
         {
@@ -266,7 +300,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                 if (curSession is not null && curSession.DualLaneReady)
                 {
                     var reqId = Interlocked.Increment(ref nextId);
-                    var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad });
+                    var payload = timeoutMs > 0
+                        ? JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad, allow_warmup = allowWarmup, timeout_ms = timeoutMs })
+                        : JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad, allow_warmup = allowWarmup });
                     if (payload.Length > MaxLineBytes)
                         throw new ArgumentException("Rerank request exceeds the bounded JSONL size.");
 
@@ -311,7 +347,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             if (!SupportsRerank)
                 throw new PreWireValidationException(new NotSupportedException("Host does not advertise rerank capability."));
             var reqId = Interlocked.Increment(ref nextId);
-            var payload = JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad });
+            var payload = timeoutMs > 0
+                ? JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad, allow_warmup = allowWarmup, timeout_ms = timeoutMs })
+                : JsonSerializer.SerializeToUtf8Bytes(new { id = reqId, op = "rerank", query, candidates = candidateArray, allow_cold_load = allowColdLoad, allow_warmup = allowWarmup });
             if (payload.Length > MaxLineBytes)
                 throw new PreWireValidationException(new ArgumentException("Rerank request exceeds the bounded JSONL size."));
             using var reply = await ExchangeBytesAsync(payload, reqId, token).ConfigureAwait(false);
@@ -322,7 +360,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     private static double[]? ReadRerankScores(JsonElement root, int expectedCount)
     {
         Require(Flag(root, "ok"), "Host rerank request failed.");
-        if (root.TryGetProperty("skipped_cold", out var scEl) && scEl.ValueKind == JsonValueKind.True)
+        if ((root.TryGetProperty("skipped_cold", out var scEl) && scEl.ValueKind == JsonValueKind.True)
+            || (root.TryGetProperty("skipped_deadline", out var sdEl) && sdEl.ValueKind == JsonValueKind.True)
+            || (root.TryGetProperty("skipped_superseded", out var ssEl) && ssEl.ValueKind == JsonValueKind.True))
             return null;
         var scoresEl = Field(root, "scores", JsonValueKind.Array);
         Require(scoresEl.GetArrayLength() == expectedCount, "Host rerank score count mismatch.");
@@ -344,7 +384,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         cancellationToken.ThrowIfCancellationRequested();
         var curSession = session;
         if (curSession is not { DualLaneReady: true })
-            return await EmbedCoreAsync([input], interactive: true, cancellationToken).ConfigureAwait(false);
+            return await EmbedCoreAsync([input], interactive: true, cancellationToken, allowDualLane: false).ConfigureAwait(false);
 
         if (!await interactiveGate.WaitAsync(requestTimeout, cancellationToken).ConfigureAwait(false))
             throw new TimeoutException("Interactive inference queue wait timed out.");
@@ -357,7 +397,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             {
                 interactiveGate.Release();
                 gateTransferred = true;
-                return await EmbedCoreAsync([input], interactive: true, cancellationToken).ConfigureAwait(false);
+                return await EmbedCoreAsync([input], interactive: true, cancellationToken, allowDualLane: false).ConfigureAwait(false);
             }
             if (!identity!.Capabilities.Contains(input.Operation, StringComparer.Ordinal))
                 throw new NotSupportedException($"Host does not advertise {input.Operation} capability.");
@@ -477,6 +517,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         catch (PreWireValidationException preWire)
         {
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(preWire.InnerException!).Throw();
+            throw;
+        }
+        catch (OperationCanceledException) when ((callerToken.IsCancellationRequested || preemptToken.IsCancellationRequested) && !lifetime.IsCancellationRequested && session is { DualLaneReady: true })
+        {
             throw;
         }
         catch
@@ -668,9 +712,18 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         JsonDocument? reply = null;
         try
         {
-            await cur.Input.WriteAsync(request, deadline.Token).AsTask().WaitAsync(deadline.Token);
-            await cur.Input.WriteAsync(new byte[] { 10 }, deadline.Token).AsTask().WaitAsync(deadline.Token);
-            await cur.Input.FlushAsync(deadline.Token).WaitAsync(deadline.Token);
+            byte[] lineBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(request.Length + 1);
+            try
+            {
+                Buffer.BlockCopy(request, 0, lineBuf, 0, request.Length);
+                lineBuf[request.Length] = (byte)'\n';
+                await cur.Input.WriteAsync(lineBuf.AsMemory(0, request.Length + 1), deadline.Token).ConfigureAwait(false);
+                await cur.Input.FlushAsync(deadline.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(lineBuf);
+            }
             reply = await cur.ReadDirectAsync(deadline.Token);
             Require(Number(reply.RootElement, "id") == id, "Inference reply id mismatch.");
             _ = Flag(reply.RootElement, "ok");
@@ -781,6 +834,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             }
         }
     }
+
+    internal void ClearQueryEmbeddingCacheForBenchmark() => ClearQueryCache();
 
     private void ClearQueryCache()
     {
@@ -1034,6 +1089,27 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             readLoop = Task.Run(ReadLoopAsync);
         }
 
+        private static Task WriteJsonLineAsync(Stream input, byte[] request)
+        {
+            byte[] lineBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(request.Length + 1);
+            Buffer.BlockCopy(request, 0, lineBuf, 0, request.Length);
+            lineBuf[request.Length] = (byte)'\n';
+            return WriteAndReturnAsync(input, lineBuf, request.Length + 1);
+
+            static async Task WriteAndReturnAsync(Stream dst, byte[] buf, int count)
+            {
+                try
+                {
+                    await dst.WriteAsync(buf.AsMemory(0, count), CancellationToken.None).ConfigureAwait(false);
+                    await dst.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+        }
+
         internal async Task<JsonDocument> SendMultiplexedAsync(byte[] request, long id, TimeSpan timeout, CancellationToken token)
         {
             Require(request.Length <= MaxLineBytes, "Request exceeds 1 MiB.");
@@ -1050,9 +1126,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             {
                 await writeGate.WaitAsync(deadline.Token).ConfigureAwait(false);
                 writeAcquired = true;
-                await Input.WriteAsync(request, deadline.Token).AsTask().WaitAsync(deadline.Token).ConfigureAwait(false);
-                await Input.WriteAsync(new byte[] { 10 }, deadline.Token).AsTask().WaitAsync(deadline.Token).ConfigureAwait(false);
-                await Input.FlushAsync(deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+                await WriteJsonLineAsync(Input, request).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && !readCts.IsCancellationRequested)
             {

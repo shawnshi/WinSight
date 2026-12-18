@@ -19,8 +19,10 @@ internal sealed class RerankerEngine : IDisposable
     private static readonly TimeSpan IdleEvictionThreshold = TimeSpan.FromMinutes(10);
     private static readonly int[] ListwiseSeqLenBuckets = { 160, 224, 320, 384, 512, 640 };
 
+    private const int MinRemainingDeadlineMs = 120;
     private readonly object gate = new();
     private readonly string? modelPath;
+    private readonly string? cpuModelPath;
     private readonly string? tokenizerPath;
     private readonly string requestedDevice;
     private string architecture;
@@ -54,6 +56,12 @@ internal sealed class RerankerEngine : IDisposable
     private int sessionLoadedFlag;
     private int warmupStarted;
     private long lastUsedTick = long.MinValue;
+    private long telemetryColdSkips;
+    private long telemetryBackgroundWarmups;
+    private long telemetryWarmRuns;
+    private long telemetryWarmWallTicks;
+    private long telemetryDeadlineDrops;
+    private long telemetrySupersededDrops;
     private bool disposed;
 
     // Pre-encoded listwise prompt template fragments populated on first load
@@ -67,6 +75,29 @@ internal sealed class RerankerEngine : IDisposable
     internal string? ActiveProviderName => Volatile.Read(ref activeProviderName);
     internal string Architecture => architecture;
     internal string? ModelPath => modelPath;
+
+    internal sealed record RerankerTelemetrySnapshot(
+        long ColdSkips,
+        long BackgroundWarmups,
+        long WarmRuns,
+        double WarmWallMs,
+        long DeadlineDrops,
+        long SupersededDrops);
+
+    internal RerankerTelemetrySnapshot GetTelemetrySnapshot()
+    {
+        double wallMs = Interlocked.Read(ref telemetryWarmWallTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        return new RerankerTelemetrySnapshot(
+            Interlocked.Read(ref telemetryColdSkips),
+            Interlocked.Read(ref telemetryBackgroundWarmups),
+            Interlocked.Read(ref telemetryWarmRuns),
+            Math.Round(wallMs, 2),
+            Interlocked.Read(ref telemetryDeadlineDrops),
+            Interlocked.Read(ref telemetrySupersededDrops));
+    }
+
+    internal void RecordDeadlineDrop() => Interlocked.Increment(ref telemetryDeadlineDrops);
+    internal void RecordSupersededDrop() => Interlocked.Increment(ref telemetrySupersededDrops);
 
     internal RerankerEngine(string modelRoot, string device = "auto")
     {
@@ -105,9 +136,10 @@ internal sealed class RerankerEngine : IDisposable
 
         foreach (string dir in candidateDirs)
         {
-            if (TryResolveDir(dir, out string? resolvedModel, out string? resolvedTok, out string? manifestFile))
+            if (TryResolveDir(dir, out string? resolvedModel, out string? resolvedCpuModel, out string? resolvedTok, out string? manifestFile))
             {
                 modelPath = resolvedModel;
+                cpuModelPath = resolvedCpuModel;
                 tokenizerPath = resolvedTok;
                 if (Path.GetFileName(dir).Contains("reranker-v3", StringComparison.OrdinalIgnoreCase))
                 {
@@ -133,9 +165,10 @@ internal sealed class RerankerEngine : IDisposable
         }
     }
 
-    private static bool TryResolveDir(string dir, out string? resolvedModel, out string? resolvedTokenizer, out string? manifestFile)
+    private static bool TryResolveDir(string dir, out string? resolvedModel, out string? resolvedCpuModel, out string? resolvedTokenizer, out string? manifestFile)
     {
         resolvedModel = null;
+        resolvedCpuModel = null;
         resolvedTokenizer = null;
         manifestFile = null;
 
@@ -144,6 +177,7 @@ internal sealed class RerankerEngine : IDisposable
 
         string manifestCandidate = Path.Combine(dir, "reranker-manifest.json");
         string? manifestModelRel = null;
+        string? manifestCpuModelRel = null;
         string? manifestTokRel = null;
         if (File.Exists(manifestCandidate) && !ModelManifest.HasReparseAncestor(manifestCandidate))
         {
@@ -157,6 +191,8 @@ internal sealed class RerankerEngine : IDisposable
                     var root = doc.RootElement;
                     if (root.TryGetProperty("modelFile", out var mf) && mf.ValueKind == JsonValueKind.String)
                         manifestModelRel = mf.GetString();
+                    if (root.TryGetProperty("cpuModelFile", out var cmf) && cmf.ValueKind == JsonValueKind.String)
+                        manifestCpuModelRel = cmf.GetString();
                     if (root.TryGetProperty("tokenizerFile", out var tf) && tf.ValueKind == JsonValueKind.String)
                         manifestTokRel = tf.GetString();
                 }
@@ -170,6 +206,19 @@ internal sealed class RerankerEngine : IDisposable
         string tokPath = ResolveSafeSubpath(dir, manifestTokRel ?? "tokenizer.json");
         if (string.IsNullOrEmpty(tokPath) || !File.Exists(tokPath) || ModelManifest.HasReparseAncestor(tokPath))
             return false;
+
+        if (!string.IsNullOrWhiteSpace(manifestCpuModelRel))
+        {
+            string cpuFull = ResolveSafeSubpath(dir, manifestCpuModelRel!);
+            if (!string.IsNullOrEmpty(cpuFull) && File.Exists(cpuFull) && !ModelManifest.HasReparseAncestor(cpuFull))
+                resolvedCpuModel = cpuFull;
+        }
+        if (resolvedCpuModel is null)
+        {
+            string defaultQ8 = ResolveSafeSubpath(dir, Path.Combine("onnx", "model_q8_cpu.onnx"));
+            if (!string.IsNullOrEmpty(defaultQ8) && File.Exists(defaultQ8) && !ModelManifest.HasReparseAncestor(defaultQ8))
+                resolvedCpuModel = defaultQ8;
+        }
 
         var candidates = new List<string>(6);
         if (!string.IsNullOrWhiteSpace(manifestModelRel))
@@ -275,6 +324,7 @@ internal sealed class RerankerEngine : IDisposable
             return;
         if (Interlocked.CompareExchange(ref warmupStarted, 1, 0) != 0)
             return;
+        Interlocked.Increment(ref telemetryBackgroundWarmups);
 
         _ = Task.Run(() =>
         {
@@ -298,10 +348,15 @@ internal sealed class RerankerEngine : IDisposable
         });
     }
 
+    internal readonly record struct RerankOutcome(double[]? Scores, string? SkipReason);
+
     internal double[] Score(string query, IReadOnlyList<string> candidates) =>
         Score(query, candidates, allowColdLoad: true)!;
 
-    internal double[]? Score(string query, IReadOnlyList<string> candidates, bool allowColdLoad)
+    internal double[]? Score(string query, IReadOnlyList<string> candidates, bool allowColdLoad) =>
+        ScoreWithOutcome(query, candidates, allowColdLoad, allowWarmup: true, deadlineTickMs: null).Scores;
+
+    internal RerankOutcome ScoreWithOutcome(string query, IReadOnlyList<string> candidates, bool allowColdLoad, bool allowWarmup = true, long? deadlineTickMs = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (!IsAvailable)
@@ -311,34 +366,68 @@ internal sealed class RerankerEngine : IDisposable
         if (candidates.Count == 0 || candidates.Count > MaxCandidatesPerRequest)
             throw new ArgumentOutOfRangeException(nameof(candidates), $"candidates must contain 1..{MaxCandidatesPerRequest} items.");
 
+        if (IsDeadlineNear(deadlineTickMs))
+        {
+            Interlocked.Increment(ref telemetryDeadlineDrops);
+            return new(null, "deadline");
+        }
+
         if (!allowColdLoad && !IsLoaded)
         {
-            BeginBackgroundWarmup();
-            return null;
+            Interlocked.Increment(ref telemetryColdSkips);
+            if (allowWarmup)
+                BeginBackgroundWarmup();
+            return new(null, "cold");
         }
 
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (IsDeadlineNear(deadlineTickMs))
+            {
+                Interlocked.Increment(ref telemetryDeadlineDrops);
+                return new(null, "deadline");
+            }
             if (!allowColdLoad && session is null)
             {
-                BeginBackgroundWarmup();
-                return null;
+                Interlocked.Increment(ref telemetryColdSkips);
+                if (allowWarmup)
+                    BeginBackgroundWarmup();
+                return new(null, "cold");
             }
             EnsureLoadedLocked();
             Volatile.Write(ref lastUsedTick, Environment.TickCount64);
 
-            double[] scores = string.Equals(architecture, "jina_reranker_v3_listwise", StringComparison.OrdinalIgnoreCase) && hasAnchorIndices
-                ? ScoreListwiseLocked(query, candidates)
-                : ScoreCrossEncoderLocked(query, candidates);
+            if (IsDeadlineNear(deadlineTickMs))
+            {
+                Interlocked.Increment(ref telemetryDeadlineDrops);
+                return new(null, "deadline");
+            }
 
+            long runStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            double[] scores = string.Equals(architecture, "jina_reranker_v3_listwise", StringComparison.OrdinalIgnoreCase) && hasAnchorIndices
+                ? ScoreListwiseLocked(query, candidates, deadlineTickMs, out bool droppedInRun)
+                : ScoreCrossEncoderLocked(query, candidates, deadlineTickMs, out droppedInRun);
+
+            if (droppedInRun)
+            {
+                Interlocked.Increment(ref telemetryDeadlineDrops);
+                return new(null, "deadline");
+            }
+
+            Interlocked.Increment(ref telemetryWarmRuns);
+            Interlocked.Add(ref telemetryWarmWallTicks, System.Diagnostics.Stopwatch.GetTimestamp() - runStart);
             Volatile.Write(ref lastUsedTick, Environment.TickCount64);
-            return scores;
+            return new(scores, null);
         }
     }
 
-    private double[] ScoreListwiseLocked(string query, IReadOnlyList<string> candidates)
+    private static bool IsDeadlineNear(long? deadlineTickMs) =>
+        deadlineTickMs.HasValue && (deadlineTickMs.Value - Environment.TickCount64) < MinRemainingDeadlineMs;
+
+    private double[] ScoreListwiseLocked(string query, IReadOnlyList<string> candidates, long? deadlineTickMs, out bool droppedDeadline)
     {
+        droppedDeadline = false;
         var scores = new double[candidates.Count];
         long[] queryTokens = tokenizer!.Encode(query.Trim(), addSpecialTokens: false);
         const int maxQueryTokens = 64;
@@ -426,6 +515,18 @@ internal sealed class RerankerEngine : IDisposable
                     inputs.Add(NamedOnnxValue.CreateFromTensor(positionIdsName, new DenseTensor<long>(posBuf.AsMemory(0, seqLen), new[] { 1, seqLen })));
                 inputs.Add(NamedOnnxValue.CreateFromTensor(anchorIndicesName, new DenseTensor<long>(anchors.AsMemory(), new[] { anchors.Length })));
 
+                if (IsDeadlineNear(deadlineTickMs))
+                {
+                    droppedDeadline = true;
+                    return Array.Empty<double>();
+                }
+
+                if (IsDeadlineNear(deadlineTickMs))
+                {
+                    droppedDeadline = true;
+                    return Array.Empty<double>();
+                }
+
                 using var results = session!.Run(inputs, new[] { resolvedOutputName });
                 var outTensor = results[0].AsTensor<float>();
                 var dims = outTensor.Dimensions;
@@ -486,8 +587,9 @@ internal sealed class RerankerEngine : IDisposable
         return Math.Sqrt(sum);
     }
 
-    private double[] ScoreCrossEncoderLocked(string query, IReadOnlyList<string> candidates)
+    private double[] ScoreCrossEncoderLocked(string query, IReadOnlyList<string> candidates, long? deadlineTickMs, out bool droppedDeadline)
     {
+        droppedDeadline = false;
         long[] queryIds = tokenizer!.Encode(query, addSpecialTokens: false);
         int queryLimit = Math.Max(8, maxLength / 3);
         if (queryIds.Length > queryLimit)
@@ -579,6 +681,12 @@ internal sealed class RerankerEngine : IDisposable
                         NamedOnnxValue.CreateFromTensor(attentionMaskName, new DenseTensor<long>(maskBuf.AsMemory(0, elemCount), new[] { batchCount, seqLen }))
                     };
 
+                if (IsDeadlineNear(deadlineTickMs))
+                {
+                    droppedDeadline = true;
+                    return Array.Empty<double>();
+                }
+
                 using var results = session!.Run(inputs, new[] { resolvedOutputName });
                 var outTensor = results[0].AsTensor<float>();
                 var dims = outTensor.Dimensions;
@@ -662,7 +770,10 @@ internal sealed class RerankerEngine : IDisposable
 
         if (session is null)
         {
-            bool allowGpu = !string.Equals(requestedDevice, "cpu", StringComparison.OrdinalIgnoreCase)
+            var backendOverride = Environment.GetEnvironmentVariable("WINSIGHT_RERANKER_BACKEND");
+            bool forceCpu = string.Equals(backendOverride, "cpu", StringComparison.OrdinalIgnoreCase);
+            bool allowGpu = !forceCpu
+                && !string.Equals(requestedDevice, "cpu", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(preferredProvider, "CPU", StringComparison.OrdinalIgnoreCase);
 
             if (allowGpu)
@@ -692,10 +803,12 @@ internal sealed class RerankerEngine : IDisposable
 
             if (session is null)
             {
+                string effectiveCpuPath = cpuModelPath ?? modelPath!;
                 using var cpuOpts = ModelProbe.CpuOptions();
+                cpuOpts.IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 4, 8);
                 cpuOpts.AppendExecutionProvider_CPU(0);
-                session = new InferenceSession(modelPath!, cpuOpts);
-                Volatile.Write(ref activeProviderName, "CPU");
+                session = new InferenceSession(effectiveCpuPath, cpuOpts);
+                Volatile.Write(ref activeProviderName, cpuModelPath is not null ? "CPU-Q8" : "CPU");
             }
 
             hasTokenTypeIds = session.InputMetadata.ContainsKey("token_type_ids");

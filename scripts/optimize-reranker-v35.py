@@ -532,13 +532,275 @@ def _benchmark_variant(
     }
 
 
+def _quantize_q8_reduce_range_from_fp16(model_dir: Path, en_case, zh_case, tokenizer, pad_token_id: int) -> tuple[Path, dict]:
+    onnx_dir = model_dir / "onnx"
+    fp16_path = onnx_dir / "model_fp16_dml.onnx"
+    q8_cpu_path = onnx_dir / "model_q8_cpu.onnx"
+
+    print(f"[Q8] Loading {fp16_path} and quantizing 196 MatMuls with AVX2-safe reduce_range INT8...")
+    model = onnx.load(str(fp16_path), load_external_data=True)
+    graph = model.graph
+    init_map = {init.name: init for init in graph.initializer}
+    node_by_output = {}
+    consumers = {}
+    for n in graph.node:
+        for out in n.output:
+            if out:
+                node_by_output[out] = n
+        for inp in n.input:
+            if inp:
+                consumers.setdefault(inp, []).append(n)
+
+    node_idx_by_id = {id(n): i for i, n in enumerate(graph.node)}
+    nodes_to_remove: set[int] = set()
+    nodes_to_insert_before: dict[int, list[onnx.NodeProto]] = {}
+    new_initializers: list[onnx.TensorProto] = []
+    dql_outputs_by_input: dict[str, tuple[str, str, str]] = {}
+    cast_in_to_remove_candidates: set[int] = set()
+    replaced_matmul_nodes: set[int] = set()
+
+    for idx, n in enumerate(graph.node):
+        if n.op_type != "MatMul" or len(n.input) != 2:
+            continue
+        a_name, b_name = n.input
+        b_init = init_map.get(b_name)
+        if b_init is None or b_init.data_type != TensorProto.FLOAT16:
+            continue
+        cast_in = node_by_output.get(a_name)
+        if cast_in is None or cast_in.op_type != "Cast":
+            continue
+        out_consumers = consumers.get(n.output[0], [])
+        if len(out_consumers) != 1 or out_consumers[0].op_type != "Cast":
+            continue
+        cast_out = out_consumers[0]
+
+        nodes_to_remove.add(idx)
+        nodes_to_remove.add(node_idx_by_id[id(cast_out)])
+        replaced_matmul_nodes.add(idx)
+        cast_in_to_remove_candidates.add(node_idx_by_id[id(cast_in)])
+
+        x_fp32_name = cast_in.input[0]
+        if x_fp32_name not in dql_outputs_by_input:
+            safe_prefix = f"{cast_in.name}_dql"
+            xq, xs, xzp = f"{safe_prefix}_xq", f"{safe_prefix}_scale", f"{safe_prefix}_zp"
+            nodes_to_insert_before.setdefault(node_idx_by_id[id(cast_in)], []).append(
+                helper.make_node("DynamicQuantizeLinear", inputs=[x_fp32_name], outputs=[xq, xs, xzp], name=safe_prefix)
+            )
+            dql_outputs_by_input[x_fp32_name] = (xq, xs, xzp)
+        else:
+            xq, xs, xzp = dql_outputs_by_input[x_fp32_name]
+
+        w_f32 = numpy_helper.to_array(b_init).astype(np.float32)
+        K, N = w_f32.shape
+        # reduce_range (7-bit INT8: -63..63) prevents x86 AVX2 vpdpbusd 16-bit accumulator overflow!
+        w_scale = np.maximum(np.max(np.abs(w_f32), axis=0) / 63.0, 1e-8).astype(np.float32)
+        w_q = np.ascontiguousarray(np.clip(np.round(w_f32 / w_scale), -63, 63).astype(np.int8))
+        w_zp = np.zeros((), dtype=np.int8)
+
+        proj_prefix = n.name.replace("/MatMul_fp16", "")
+        wq_name, ws_name, wzp_name = f"{proj_prefix}/weight_qint8", f"{proj_prefix}/weight_scale", f"{proj_prefix}/weight_zp"
+        new_initializers.extend([
+            helper.make_tensor(wq_name, TensorProto.INT8, [K, N], w_q.tobytes(), raw=True),
+            helper.make_tensor(ws_name, TensorProto.FLOAT, [N], w_scale.tobytes(), raw=True),
+            helper.make_tensor(wzp_name, TensorProto.INT8, [], w_zp.tobytes(), raw=True),
+        ])
+        mm_q_out, mm_f_out, s_out, y_fp32_name = f"{proj_prefix}/MatMul_q_out", f"{proj_prefix}/MatMul_cast_out", f"{proj_prefix}/scale_mul_out", cast_out.output[0]
+        nodes_to_insert_before.setdefault(idx, []).extend([
+            helper.make_node("MatMulInteger", inputs=[xq, wq_name, xzp, wzp_name], outputs=[mm_q_out], name=f"{proj_prefix}/MatMulInteger"),
+            helper.make_node("Cast", inputs=[mm_q_out], outputs=[mm_f_out], name=f"{proj_prefix}/Cast_i32_to_f32", to=TensorProto.FLOAT),
+            helper.make_node("Mul", inputs=[xs, ws_name], outputs=[s_out], name=f"{proj_prefix}/Mul_scale"),
+            helper.make_node("Mul", inputs=[mm_f_out, s_out], outputs=[y_fp32_name], name=f"{proj_prefix}/Mul_dequant"),
+        ])
+
+    for c_idx in cast_in_to_remove_candidates:
+        c_node = graph.node[c_idx]
+        if all(node_idx_by_id[id(cons)] in replaced_matmul_nodes for cons in consumers.get(c_node.output[0], [])):
+            nodes_to_remove.add(c_idx)
+
+    rebuilt_nodes = []
+    for idx, orig in enumerate(graph.node):
+        if idx in nodes_to_insert_before:
+            rebuilt_nodes.extend(nodes_to_insert_before[idx])
+        if idx not in nodes_to_remove:
+            rebuilt_nodes.append(orig)
+    rebuilt_nodes = _toposort_nodes(rebuilt_nodes, {i.name for i in graph.initializer} | {i.name for i in new_initializers}, {i.name for i in graph.input})
+    del graph.node[:]
+    graph.node.extend(rebuilt_nodes)
+    graph.initializer.extend(new_initializers)
+    _prune_unused_initializers(graph)
+    del graph.value_info[:]
+    model.ir_version = 9
+    q8_o, q8_d = _save_model_with_external_data(model, q8_cpu_path)
+    del model
+    gc.collect()
+    print(f"      Saved reduce_range Q8 CPU: {q8_o + q8_d:.2f} MB")
+    q8_res = _benchmark_variant(q8_cpu_path, "CPUExecutionProvider", tokenizer, en_case, zh_case, [160, 224, 256, 320, 512], pad_token_id)
+    q8_res["size_mb"] = round(q8_o + q8_d, 2)
+    return q8_cpu_path, q8_res
+
+
+def _export_q4_from_fp16(model_dir: Path, en_case, zh_case, tokenizer, pad_token_id: int) -> tuple[Path, dict, dict]:
+    onnx_dir = model_dir / "onnx"
+    fp16_path = onnx_dir / "model_fp16_dml.onnx"
+    q4_path = onnx_dir / "model_q4_dml.onnx"
+
+    print(f"[Q4] Loading {fp16_path} and packing 196 FP16 MatMuls into MatMulNBits(bits=4, block=32)...")
+    model = onnx.load(str(fp16_path), load_external_data=True)
+    graph = model.graph
+    init_map = {init.name: init for init in graph.initializer}
+    node_by_output = {}
+    for n in graph.node:
+        for out in n.output:
+            if out:
+                node_by_output[out] = n
+
+    node_idx_by_id = {id(n): i for i, n in enumerate(graph.node)}
+    nodes_to_remove: set[int] = set()
+    nodes_to_insert_before: dict[int, list[onnx.NodeProto]] = {}
+    new_initializers: list[onnx.TensorProto] = []
+
+    for idx, n in enumerate(graph.node):
+        if n.op_type != "MatMul" or len(n.input) != 2:
+            continue
+        a_name, b_name = n.input
+        b_init = init_map.get(b_name)
+        if b_init is None or b_init.data_type != TensorProto.FLOAT16:
+            continue
+        cast_in = node_by_output.get(a_name)
+        if cast_in is None or cast_in.op_type != "Cast":
+            continue
+
+        w_f32 = numpy_helper.to_array(b_init).astype(np.float32)
+        K, N = w_f32.shape
+        if K % BLOCK_SIZE != 0:
+            raise RuntimeError(f"K={K} not divisible by {BLOCK_SIZE} on {n.name}")
+        n_blocks = K // BLOCK_SIZE
+        w_nk = np.ascontiguousarray(w_f32.T).reshape(N, n_blocks, BLOCK_SIZE)
+        w_min = w_nk.min(axis=-1, keepdims=True)
+        w_max = w_nk.max(axis=-1, keepdims=True)
+        scales_f16 = np.maximum((w_max - w_min) / 15.0, 1e-6).astype(np.float16)
+        scales_f32 = scales_f16.astype(np.float32)
+        zp = np.round(-w_min / scales_f32).clip(0, 15).astype(np.uint8)
+        q = np.round(w_nk / scales_f32 + zp.astype(np.float32)).clip(0, 15).astype(np.uint8)
+        packed_b = np.ascontiguousarray((q[..., 0::2] | (q[..., 1::2] << 4)).astype(np.uint8))
+
+        zp_2d = zp[..., 0]
+        if n_blocks % 2 == 1:
+            zp_2d = np.pad(zp_2d, ((0, 0), (0, 1)), constant_values=8)
+        packed_zp = np.ascontiguousarray((zp_2d[:, 0::2] | (zp_2d[:, 1::2] << 4)).astype(np.uint8).reshape(-1))
+
+        proj_prefix = n.name.replace("/MatMul_fp16", "")
+        b_name_q4, s_name_q4, z_name_q4 = f"{proj_prefix}/q4_b", f"{proj_prefix}/q4_scales", f"{proj_prefix}/q4_zp"
+        new_initializers.extend([
+            helper.make_tensor(b_name_q4, TensorProto.UINT8, list(packed_b.shape), packed_b.tobytes(), raw=True),
+            helper.make_tensor(s_name_q4, TensorProto.FLOAT16, [N * n_blocks], scales_f16.reshape(-1).tobytes(), raw=True),
+            helper.make_tensor(z_name_q4, TensorProto.UINT8, list(packed_zp.shape), packed_zp.tobytes(), raw=True),
+        ])
+        nodes_to_remove.add(idx)
+        nodes_to_insert_before.setdefault(idx, []).append(
+            helper.make_node(
+                "MatMulNBits",
+                inputs=[a_name, b_name_q4, s_name_q4, z_name_q4],
+                outputs=[n.output[0]],
+                name=f"{proj_prefix}/MatMulNBits_q4",
+                domain="com.microsoft",
+                K=K,
+                N=N,
+                bits=4,
+                block_size=BLOCK_SIZE,
+                accuracy_level=4,
+            )
+        )
+
+    rebuilt_nodes = []
+    for idx, orig in enumerate(graph.node):
+        if idx in nodes_to_insert_before:
+            rebuilt_nodes.extend(nodes_to_insert_before[idx])
+        if idx not in nodes_to_remove:
+            rebuilt_nodes.append(orig)
+    rebuilt_nodes = _toposort_nodes(rebuilt_nodes, {i.name for i in graph.initializer} | {i.name for i in new_initializers}, {i.name for i in graph.input})
+    del graph.node[:]
+    graph.node.extend(rebuilt_nodes)
+    graph.initializer.extend(new_initializers)
+    _prune_unused_initializers(graph)
+    del graph.value_info[:]
+    model.ir_version = 9
+    q4_o, q4_d = _save_model_with_external_data(model, q4_path)
+    del model
+    gc.collect()
+    print(f"      Saved Q4 DML: {q4_o + q4_d:.2f} MB")
+    seqs = [160, 224, 256, 320, 512]
+    q4_dml_res = _benchmark_variant(q4_path, "DmlExecutionProvider", tokenizer, en_case, zh_case, seqs, pad_token_id)
+    q4_dml_res["size_mb"] = round(q4_o + q4_d, 2)
+    q4_cpu_res = _benchmark_variant(q4_path, "CPUExecutionProvider", tokenizer, en_case, zh_case, [160, 256], pad_token_id)
+    return q4_path, q4_dml_res, q4_cpu_res
+
+
+def _export_from_fp16(model_dir: Path, eval_q4: bool = False) -> int:
+    from tokenizers import Tokenizer
+
+    onnx_dir = model_dir / "onnx"
+    fp16_path = onnx_dir / "model_fp16_dml.onnx"
+    if not fp16_path.exists():
+        print(f"ERROR: Missing FP16 model: {fp16_path}", file=sys.stderr)
+        return 1
+
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    pad_token_id = int(cfg.get("pad_token_id", 151643))
+
+    en_case = (
+        "benefits of green tea polyphenols",
+        [
+            "Green tea catechins and EGCG polyphenols provide antioxidant cardiovascular benefits.",
+            "Quarterly GAAP financial balance sheet overview for municipal utilities.",
+            "绿茶中的茶多酚与儿茶素具有抗氧化与心血管保护作用。",
+            "Windows firewall inbound rule configuration guide for enterprise SMB shares.",
+        ],
+    )
+    zh_case = (
+        "电子病历六级评审标准核心要求",
+        [
+            "国家卫健委电子病历系统功能应用水平分级评价六级要求实现全院级临床数据中心、闭环管理及高级临床决策支持。",
+            "今日食堂午餐供应红烧牛肉面、清炒西兰花与水果拼盘。",
+            "三级公立医院在推进电子病历六级评审时需重点打通检验检查、手术麻醉与护理闭环记录。",
+            "Nvidia RTX driver update release notes for DirectX 12 shader model 6.8.",
+        ],
+    )
+    dml_res = _benchmark_variant(fp16_path, "DmlExecutionProvider", tokenizer, en_case, zh_case, [160, 224, 256, 320, 512], pad_token_id)
+    print(f"  [DML FP16] load={dml_res['load_ms']}ms seq={dml_res['latencies_ms']} en={dml_res['en_scores']} zh={dml_res['zh_scores']}")
+
+    if eval_q4:
+        q4_path, q4_dml, q4_cpu = _export_q4_from_fp16(model_dir, en_case, zh_case, tokenizer, pad_token_id)
+        if "error" not in q4_dml:
+            cos_en = float(np.dot(dml_res["en_emb"].ravel(), q4_dml["en_emb"].ravel()) / (np.linalg.norm(dml_res["en_emb"]) * np.linalg.norm(q4_dml["en_emb"])))
+            cos_zh = float(np.dot(dml_res["zh_emb"].ravel(), q4_dml["zh_emb"].ravel()) / (np.linalg.norm(dml_res["zh_emb"]) * np.linalg.norm(q4_dml["zh_emb"])))
+            print(f"  [DML Q4  ] size={q4_dml['size_mb']}MB load={q4_dml['load_ms']}ms seq={q4_dml['latencies_ms']} cos_vs_fp16=(EN:{cos_en:.6f}, ZH:{cos_zh:.6f}) en={q4_dml['en_scores']} zh={q4_dml['zh_scores']}")
+        else:
+            print(f"  [DML Q4  ] ERROR: {q4_dml['error']}")
+        if "error" not in q4_cpu:
+            print(f"  [CPU Q4  ] load={q4_cpu['load_ms']}ms seq={q4_cpu['latencies_ms']} en={q4_cpu['en_scores']} zh={q4_cpu['zh_scores']}")
+        else:
+            print(f"  [CPU Q4  ] ERROR: {q4_cpu['error']}")
+
+    q8_path, q8_res = _quantize_q8_reduce_range_from_fp16(model_dir, en_case, zh_case, tokenizer, pad_token_id)
+    cos_en_q8 = float(np.dot(dml_res["en_emb"].ravel(), q8_res["en_emb"].ravel()) / (np.linalg.norm(dml_res["en_emb"]) * np.linalg.norm(q8_res["en_emb"])))
+    cos_zh_q8 = float(np.dot(dml_res["zh_emb"].ravel(), q8_res["zh_emb"].ravel()) / (np.linalg.norm(dml_res["zh_emb"]) * np.linalg.norm(q8_res["zh_emb"])))
+    print(f"  [CPU Q8rr] size={q8_res['size_mb']}MB load={q8_res['load_ms']}ms seq={q8_res['latencies_ms']} cos_vs_fp16=(EN:{cos_en_q8:.6f}, ZH:{cos_zh_q8:.6f}) en={q8_res['en_scores']} zh={q8_res['zh_scores']}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Optimize jina-reranker-v3.5-ONNX for DirectML.")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--keep-all", action="store_true", help="Keep both fp16 and q4 DML variants.")
+    parser.add_argument("--export-q8-from-fp16", action="store_true", help="Export compact CPU Q8 graph from existing model_fp16_dml.onnx.")
+    parser.add_argument("--export-q4-from-fp16", action="store_true", help="Export & evaluate both Q4 DML and Q8 CPU from existing model_fp16_dml.onnx.")
     args = parser.parse_args()
 
     model_dir = args.model_dir.resolve()
+    if args.export_q8_from_fp16 or args.export_q4_from_fp16:
+        return _export_from_fp16(model_dir, eval_q4=args.export_q4_from_fp16)
     onnx_dir = model_dir / "onnx"
     src_onnx = onnx_dir / "model_q8.onnx"
     if not src_onnx.exists():

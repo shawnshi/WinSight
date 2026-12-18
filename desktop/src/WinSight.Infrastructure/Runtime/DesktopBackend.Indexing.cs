@@ -146,7 +146,7 @@ public Task IndexAsync(IndexRequest request, IProgress<IndexProgress>? progress 
                     : FilePolicy.InlineEmbeddingCap;
                 var service = new IndexingService(repository, new ContentExtractor(mediaClient), info is null ? null : model,
                     defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                    !approved.Code && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages) : null,
+                    !approved.Code && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages, repository: repository) : null,
                     pages ? new NativePresentationPages(mediaClient!) : null,
                     allowDeferredStages: !pages,
                     reportMissingMediaAsPartial: !approved.Code && !defer && mediaClient is null,
@@ -501,22 +501,37 @@ public async Task<IndexingQueueStatus> GetIndexingQueueStatusAsync(CancellationT
 
 public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationToken = default)
     {
+        IReadOnlyList<IIndexRepository> stores;
+        string idxDir;
+        ReaderLease? readerLease = null;
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            var statuses = new List<EngineStatus>();
-            foreach (var store in await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))
+            stores = (await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false)).ToArray();
+            idxDir = IndexDirectory;
+            readerLease = EnterReader();
+        }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
+        }
+        finally { lifecycle.Release(); }
+
+        using (readerLease)
+        {
+            var statuses = new List<EngineStatus>(stores.Count);
+            foreach (var store in stores)
                 statuses.Add(await store.GetStatusAsync(cancellationToken).ConfigureAwait(false));
             return new EngineStatus(statuses.Sum(s => s.Files), statuses.Sum(s => s.Done),
                 statuses.Sum(s => s.Pending), statuses.Sum(s => s.Partial), statuses.Sum(s => s.Failed),
-                IndexDirectory, "索引数据库已就绪。"
+                idxDir, "索引数据库已就绪。"
                     + (enableBackgroundIndexing ? "" : " 后台增量监听未启用。")
                     + (background?.Failure is null ? "" : " 后台监听异常: " + background.Failure.Message)
                     + (backgroundError is null || (backgroundError.Contains("ObjectDisposedException") && indexing.State == IndexingControlState.Running) ? "" : " " + backgroundError)
                     + (indexing.Failure is { } failure ? " 索引异常: " + failure : ""), indexing.State);
         }
-        finally { lifecycle.Release(); }
     }
 
     public async Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default)
@@ -633,7 +648,7 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                         new ContentExtractor(isCode ? null : mediaClient),
                         info is null ? null : model,
                         isCode || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-                        !isCode && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages) : null,
+                        !isCode && mediaClient is not null ? new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages, repository: sqliteRepo) : null,
                         pages ? new NativePresentationPages(mediaClient!) : null,
                         allowDeferredStages: !pages,
                         reportMissingMediaAsPartial: !isCode && !defer && mediaClient is null,

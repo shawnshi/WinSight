@@ -70,23 +70,7 @@ public sealed record NativeImageInspection(string SourcePath, int Width, int Hei
             Require(detail is null || detail.Length <= 4096, "Image detail exceeds its bound.");
             Require(state == "done" && languages.Count > 0 && frames == 1 && detail == null
                 || state == "partial" && !string.IsNullOrWhiteSpace(detail), "Image completion/coverage contract is inconsistent.");
-            var regions = new List<OcrTextRegion>();
-            var geometry = root.GetProperty("ocrRegions");
-            Require(geometry.ValueKind == JsonValueKind.Array && geometry.GetArrayLength() <= 96, "OCR region count invalid.");
-            int lastLine = -1, lastEnd = 0;
-            foreach (var region in geometry.EnumerateArray())
-            {
-                Require(region.ValueKind == JsonValueKind.Object, "OCR region must be an object.");
-                var keys = new HashSet<string>(["line", "left", "top", "width", "height", "start", "length"], StringComparer.Ordinal);
-                foreach (var property in region.EnumerateObject()) Require(keys.Remove(property.Name), "Unknown/duplicate OCR region member.");
-                Require(keys.Count == 0, "OCR region incomplete.");
-                int line = region.GetProperty("line").GetInt32(), start = region.GetProperty("start").GetInt32(), length = region.GetProperty("length").GetInt32();
-                Require(start >= lastEnd && length > 0 && start <= text.Length - length && !char.IsLowSurrogate(text[start]) && !char.IsHighSurrogate(text[start + length - 1]), "OCR region text range invalid.");
-                double left = region.GetProperty("left").GetDouble(), top = region.GetProperty("top").GetDouble(), w = region.GetProperty("width").GetDouble(), h = region.GetProperty("height").GetDouble();
-                Require(line > lastLine && line <= 5000 && double.IsFinite(left) && double.IsFinite(top) && double.IsFinite(w) && double.IsFinite(h)
-                    && left >= 0 && top >= 0 && w > 0 && h > 0 && left + w <= 1 + 1e-9 && top + h <= 1 + 1e-9, "OCR region bounds/order invalid.");
-                regions.Add(new(line, left, top, w, h, text.Substring(start, length))); lastLine = line; lastEnd = start + length;
-            }
+            var regions = ParseOcrRegions(root.GetProperty("ocrRegions"), text);
             bool geometryTruncated = root.GetProperty("ocrRegionsTruncated").GetBoolean();
             Require(!geometryTruncated || state == "partial", "Truncated geometry cannot claim complete coverage.");
             Require(string.IsNullOrWhiteSpace(text) || regions.Count > 0 || geometryTruncated, "Text has no located OCR regions.");
@@ -98,6 +82,29 @@ public sealed record NativeImageInspection(string SourcePath, int Width, int Hei
         {
             throw new InvalidDataException("Malformed native image response.", error);
         }
+    }
+
+    internal static IReadOnlyList<OcrTextRegion> ParseOcrRegions(JsonElement geometry, string text)
+    {
+        Require(geometry.ValueKind == JsonValueKind.Array && geometry.GetArrayLength() <= 96, "OCR region count invalid.");
+        var regions = new List<OcrTextRegion>();
+        int lastLine = -1, lastEnd = 0;
+        foreach (var region in geometry.EnumerateArray())
+        {
+            Require(region.ValueKind == JsonValueKind.Object, "OCR region must be an object.");
+            var keys = new HashSet<string>(["line", "left", "top", "width", "height", "start", "length"], StringComparer.Ordinal);
+            foreach (var property in region.EnumerateObject()) Require(keys.Remove(property.Name), "Unknown/duplicate OCR region member.");
+            Require(keys.Count == 0, "OCR region incomplete.");
+            int line = region.GetProperty("line").GetInt32(), start = region.GetProperty("start").GetInt32(), length = region.GetProperty("length").GetInt32();
+            Require(start >= lastEnd && length > 0 && start <= text.Length - length && !char.IsLowSurrogate(text[start]) && !char.IsHighSurrogate(text[start + length - 1]), "OCR region text range invalid.");
+            double left = region.GetProperty("left").GetDouble(), top = region.GetProperty("top").GetDouble(), w = region.GetProperty("width").GetDouble(), h = region.GetProperty("height").GetDouble();
+            Require(line > lastLine && line <= 5000 && double.IsFinite(left) && double.IsFinite(top) && double.IsFinite(w) && double.IsFinite(h)
+                && left >= 0 && top >= 0 && w > 0 && h > 0 && left + w <= 1 + 1e-9 && top + h <= 1 + 1e-9, "OCR region bounds/order invalid.");
+            regions.Add(new(line, left, top, w, h, text.Substring(start, length)));
+            lastLine = line;
+            lastEnd = start + length;
+        }
+        return regions;
     }
 
     private static string String(JsonElement root, string name)

@@ -13,7 +13,8 @@ namespace WinSight.App.Services;
 public static class RichDocumentPreviewService
 {
     private const int MaxMarkdownBytes = 512 * 1024;
-    private const int MaxHtmlBytes = 4 * 1024 * 1024;
+    private const int MaxHtmlBytes = 1_536 * 1024;
+    internal const int MaxNavigateHtmlChars = 950_000;
 
     public static bool IsMarkdownPath(string? path)
     {
@@ -73,9 +74,10 @@ public static class RichDocumentPreviewService
             ? $"文档体积较大，已安全预览前 {cap / 1024} KB；点击“打开文件”查看完整内容。"
             : null;
 
-        return isMarkdown
+        string result = isMarkdown
             ? MarkdownHtmlRenderer.RenderMarkdownToHtmlDocument(decoded, darkTheme, query, banner)
             : MarkdownHtmlRenderer.PrepareSandboxedLocalHtml(decoded, darkTheme, banner);
+        return result.Length > MaxNavigateHtmlChars ? null : result;
     }
 }
 
@@ -84,9 +86,17 @@ public sealed class SandboxedWebPreviewHost
     private static readonly object EnvLock = new();
     private static Task<CoreWebView2Environment?>? sharedEnvTask;
     private WebView2? webView;
+    private Border? currentOwnerBorder;
+    private TaskCompletionSource<bool>? pendingNavigationTcs;
+    private Task? pendingInitTask;
+    private ulong expectedNavigationId;
+    private long showSequence;
+    private int activeShowCount;
     private bool initialized;
     private bool unavailable;
     private DateTime lastUsedUtc = DateTime.MinValue;
+
+    internal static event Action<SandboxedWebPreviewHost>? NavigationCompletedForDiagnostics;
 
     public bool IsActive => webView is not null;
 
@@ -116,11 +126,40 @@ public sealed class SandboxedWebPreviewHost
 
     public async Task<bool> ShowHtmlAsync(Border? hostBorder, string html, bool darkTheme, CancellationToken token)
     {
-        if (hostBorder is null || unavailable || string.IsNullOrEmpty(html))
+        if (hostBorder is null || unavailable || string.IsNullOrEmpty(html) || html.Length > RichDocumentPreviewService.MaxNavigateHtmlChars)
             return false;
+
+        long opId = Interlocked.Increment(ref showSequence);
+        Interlocked.Increment(ref activeShowCount);
+        lastUsedUtc = DateTime.UtcNow;
+        bool wasCollapsed = hostBorder.Visibility != Visibility.Visible;
+        void RestoreCollapsedIfCurrent()
+        {
+            if (Volatile.Read(ref showSequence) == opId || ReferenceEquals(currentOwnerBorder, hostBorder))
+            {
+                hostBorder.Opacity = 1;
+                if (wasCollapsed)
+                    hostBorder.Visibility = Visibility.Collapsed;
+            }
+        }
 
         try
         {
+            if (pendingInitTask is { IsCompleted: false } inflightInit)
+            {
+                try { await inflightInit.WaitAsync(token).ConfigureAwait(true); }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+            }
+            if (Volatile.Read(ref showSequence) != opId || unavailable || token.IsCancellationRequested)
+                return false;
+
+            if (wasCollapsed)
+            {
+                // WinUI 3 WebView2 requires a Visible host before EnsureCoreWebView2Async/NavigationCompleted fires.
+                hostBorder.Opacity = 0;
+                hostBorder.Visibility = Visibility.Visible;
+            }
             if (webView is null)
             {
                 var created = new WebView2
@@ -129,69 +168,178 @@ public sealed class SandboxedWebPreviewHost
                     VerticalAlignment = VerticalAlignment.Stretch
                 };
                 hostBorder.Child = created;
+                currentOwnerBorder = hostBorder;
                 webView = created;
             }
-            else if (!ReferenceEquals(hostBorder.Child, webView))
+            else if (!ReferenceEquals(hostBorder.Child, webView) || !ReferenceEquals(currentOwnerBorder, hostBorder))
             {
+                if (currentOwnerBorder is not null && !ReferenceEquals(currentOwnerBorder, hostBorder))
+                {
+                    currentOwnerBorder.Opacity = 1;
+                    currentOwnerBorder.Visibility = Visibility.Collapsed;
+                    if (ReferenceEquals(currentOwnerBorder.Child, webView))
+                        currentOwnerBorder.Child = null;
+                }
                 hostBorder.Child = webView;
+                currentOwnerBorder = hostBorder;
             }
 
             if (!initialized)
             {
-                var env = await GetSharedEnvironmentAsync().ConfigureAwait(true);
-                if (token.IsCancellationRequested) return false;
-                if (env is null)
+                var initTarget = webView;
+                var initCts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                pendingInitTask = initCts.Task;
+                try
                 {
-                    // Never fall back to parameterless EnsureCoreWebView2Async(): it tries to write
-                    // <exe>.WebView2 beside WinSight.App.exe inside read-only Program Files.
-                    unavailable = true;
-                    return false;
+                    var env = await GetSharedEnvironmentAsync().ConfigureAwait(true);
+                    if (token.IsCancellationRequested || !ReferenceEquals(webView, initTarget))
+                    {
+                        RestoreCollapsedIfCurrent();
+                        return false;
+                    }
+                    if (env is null)
+                    {
+                        // Never fall back to parameterless EnsureCoreWebView2Async(): it tries to write
+                        // <exe>.WebView2 beside WinSight.App.exe inside read-only Program Files.
+                        unavailable = true;
+                        RestoreCollapsedIfCurrent();
+                        return false;
+                    }
+                    await initTarget.EnsureCoreWebView2Async(env).AsTask(token);
+
+                    if (token.IsCancellationRequested || !ReferenceEquals(webView, initTarget) || initTarget.CoreWebView2 is null)
+                    {
+                        RestoreCollapsedIfCurrent();
+                        return false;
+                    }
+
+                    ConfigureSandbox(initTarget.CoreWebView2);
+                    initTarget.CoreWebView2.NavigationStarting += (_, args) =>
+                    {
+                        if (!args.Cancel)
+                            expectedNavigationId = args.NavigationId;
+                    };
+                    initTarget.CoreWebView2.NavigationCompleted += (_, args) =>
+                    {
+                        ulong expected = expectedNavigationId;
+                        if (expected == 0 || args.NavigationId == expected)
+                            Interlocked.Exchange(ref pendingNavigationTcs, null)?.TrySetResult(true);
+                        NavigationCompletedForDiagnostics?.Invoke(this);
+                    };
+                    initialized = true;
                 }
-                await webView.EnsureCoreWebView2Async(env).AsTask(token);
-
-                if (token.IsCancellationRequested || webView.CoreWebView2 is null)
-                    return false;
-
-                ConfigureSandbox(webView.CoreWebView2);
-                initialized = true;
+                finally
+                {
+                    pendingInitTask = null;
+                    initCts.TrySetResult();
+                }
             }
 
-            if (token.IsCancellationRequested || webView.CoreWebView2 is null)
+            var activeWebView = webView;
+            if (Volatile.Read(ref showSequence) != opId || token.IsCancellationRequested || activeWebView is null || activeWebView.CoreWebView2 is null)
+            {
+                RestoreCollapsedIfCurrent();
                 return false;
+            }
 
-            webView.DefaultBackgroundColor = darkTheme
+            activeWebView.DefaultBackgroundColor = darkTheme
                 ? Windows.UI.Color.FromArgb(255, 30, 31, 34)
                 : Windows.UI.Color.FromArgb(255, 255, 255, 255);
-            webView.CoreWebView2.Profile.PreferredColorScheme = darkTheme
+            activeWebView.CoreWebView2.Profile.PreferredColorScheme = darkTheme
                 ? CoreWebView2PreferredColorScheme.Dark
                 : CoreWebView2PreferredColorScheme.Light;
 
             lastUsedUtc = DateTime.UtcNow;
-            webView.NavigateToString(html);
+            expectedNavigationId = 0;
+            var navTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var previousNav = Interlocked.Exchange(ref pendingNavigationTcs, navTcs);
+            previousNav?.TrySetCanceled();
+            try
+            {
+                activeWebView.NavigateToString(html);
+            }
+            catch (ArgumentException ex)
+            {
+                Interlocked.CompareExchange(ref pendingNavigationTcs, null, navTcs);
+                AppLog.Warn("Sandboxed WebView2 NavigateToString argument limit exceeded; falling back to text excerpt.", ex);
+                RestoreCollapsedIfCurrent();
+                return false;
+            }
+
+            try
+            {
+                await navTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), token).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                // Non-fatal: allow reveal if navigation event is delayed.
+            }
+            catch (TaskCanceledException) when (!token.IsCancellationRequested)
+            {
+                // Superseded by a newer navigation on the shared WebView2 host.
+                RestoreCollapsedIfCurrent();
+                return false;
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref pendingNavigationTcs, null, navTcs);
+            }
+
+            if (Volatile.Read(ref showSequence) != opId || !ReferenceEquals(webView, activeWebView))
+            {
+                RestoreCollapsedIfCurrent();
+                return false;
+            }
+            lastUsedUtc = DateTime.UtcNow;
+            hostBorder.Opacity = 1;
             return true;
         }
         catch (OperationCanceledException)
         {
+            RestoreCollapsedIfCurrent();
             throw;
         }
         catch (Exception ex)
         {
             AppLog.Warn("Sandboxed WebView2 preview unavailable; falling back to text excerpt.", ex);
             unavailable = true;
+            RestoreCollapsedIfCurrent();
             Dispose(hostBorder);
             return false;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref activeShowCount);
         }
     }
 
     public void Hide(Border? hostBorder)
     {
         if (hostBorder is not null)
+        {
+            hostBorder.Opacity = 1;
             hostBorder.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    public void Detach(Border? hostBorder)
+    {
+        if (hostBorder is not null)
+        {
+            hostBorder.Opacity = 1;
+            hostBorder.Visibility = Visibility.Collapsed;
+            if (ReferenceEquals(hostBorder.Child, webView))
+                hostBorder.Child = null;
+        }
+        if (ReferenceEquals(currentOwnerBorder, hostBorder))
+            currentOwnerBorder = null;
     }
 
     public bool ReleaseIfIdle(Border? hostBorder, TimeSpan idleThreshold, bool force = false)
     {
         if (webView is null) return false;
+        if (!force && (Volatile.Read(ref activeShowCount) > 0 || (currentOwnerBorder is not null && !ReferenceEquals(currentOwnerBorder, hostBorder))))
+            return false;
         if (force || hostBorder is null || hostBorder.Visibility != Visibility.Visible || (DateTime.UtcNow - lastUsedUtc) >= idleThreshold)
         {
             Dispose(hostBorder);
@@ -202,11 +350,24 @@ public sealed class SandboxedWebPreviewHost
 
     public void Dispose(Border? hostBorder)
     {
+        Interlocked.Increment(ref showSequence);
+        Interlocked.Exchange(ref pendingNavigationTcs, null)?.TrySetCanceled();
+        expectedNavigationId = 0;
+        if (currentOwnerBorder is not null && !ReferenceEquals(currentOwnerBorder, hostBorder))
+        {
+            currentOwnerBorder.Opacity = 1;
+            currentOwnerBorder.Visibility = Visibility.Collapsed;
+            if (ReferenceEquals(currentOwnerBorder.Child, webView))
+                currentOwnerBorder.Child = null;
+        }
         if (hostBorder is not null)
         {
+            hostBorder.Opacity = 1;
             hostBorder.Visibility = Visibility.Collapsed;
-            hostBorder.Child = null;
+            if (ReferenceEquals(hostBorder.Child, webView) || hostBorder.Child is WebView2)
+                hostBorder.Child = null;
         }
+        currentOwnerBorder = null;
         if (webView is not null)
         {
             try { webView.Close(); } catch { }

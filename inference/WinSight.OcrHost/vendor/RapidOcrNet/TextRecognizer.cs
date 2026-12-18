@@ -2,6 +2,7 @@
 // Adapted from RapidAI / RapidOCR
 // https://github.com/RapidAI/RapidOCR/blob/92aec2c1234597fa9c3c270efd2600c83feecd8d/dotnet/RapidOcrOnnxCs/OcrLib/CrnnNet.cs
 
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using Microsoft.ML.OnnxRuntime;
@@ -15,12 +16,21 @@ public sealed class TextRecognizer : IDisposable
     private static readonly float[] MeanValues = [127.5F, 127.5F, 127.5F];
     private static readonly float[] NormValues = [1.0F / 127.5F, 1.0F / 127.5F, 1.0F / 127.5F];
     private const int CrnnDstHeight = 48;
-    private const int RecBatchNum = 8;
+    private static readonly int RecBatchNum = ResolveRecBatchNum();
 
     private InferenceSession _crnnNet;
     private string[] _keys;
     private string _inputName;
     private bool _supportsBatch;
+    private int _softmaxDetected;
+
+    private static int ResolveRecBatchNum()
+    {
+        var raw = Environment.GetEnvironmentVariable("WINSIGHT_OCR_REC_BATCH");
+        if (int.TryParse(raw, out int parsed) && parsed > 0)
+            return Math.Clamp(parsed, 1, 32);
+        return 1;
+    }
 
     public void InitModel(string path, string keysPath, SessionOptions op)
     {
@@ -340,21 +350,33 @@ public sealed class TextRecognizer : IDisposable
         int batchBase = batchIndex * h * w;
         int steps = Math.Min(h, validSteps);
 
+        int softmaxMode = Volatile.Read(ref _softmaxDetected);
+        if (softmaxMode == 0 && steps > 0 && w > 0)
+        {
+            var probe = span.Slice(batchBase, w);
+            float sum = 0;
+            float min = float.PositiveInfinity;
+            for (int k = 0; k < probe.Length; k++)
+            {
+                float v = probe[k];
+                sum += v;
+                if (v < min) min = v;
+            }
+            int detected = (min >= -1e-4f && sum >= 0.99f && sum <= 1.01f) ? 1 : -1;
+            Interlocked.CompareExchange(ref _softmaxDetected, detected, 0);
+            softmaxMode = detected;
+        }
+
         for (int i = 0; i < steps; i++)
         {
-            int maxIndex = 0;
-            float maxValue = float.NegativeInfinity;
             int offset = batchBase + i * w;
-
-            for (int j = 0; j < w; j++)
+            if (softmaxMode == 1 && w > 0 && span[offset] > 0.511f)
             {
-                float v = span[offset + j];
-                if (v > maxValue)
-                {
-                    maxIndex = j;
-                    maxValue = v;
-                }
+                lastIndex = 0;
+                continue;
             }
+
+            var (maxIndex, maxValue) = ArgMaxFirst(span.Slice(offset, w));
 
             if (maxIndex > 0 && maxIndex < _keys.Length && !(i > 0 && maxIndex == lastIndex))
             {
@@ -374,6 +396,46 @@ public sealed class TextRecognizer : IDisposable
             ColCount = steps,
             LineTxtLen = steps
         };
+    }
+
+    private static (int Index, float Value) ArgMaxFirst(ReadOnlySpan<float> row)
+    {
+        int maxIndex = 0;
+        float maxValue = float.NegativeInfinity;
+        int j = 0;
+        if (Vector.IsHardwareAccelerated && row.Length >= Vector<float>.Count)
+        {
+            int vecWidth = Vector<float>.Count;
+            int vecLimit = row.Length - vecWidth;
+            var curMaxVec = new Vector<float>(maxValue);
+            for (; j <= vecLimit; j += vecWidth)
+            {
+                var v = new Vector<float>(row.Slice(j, vecWidth));
+                if (Vector.GreaterThan(v, curMaxVec) != Vector<int>.Zero)
+                {
+                    for (int k = 0; k < vecWidth; k++)
+                    {
+                        float scalar = row[j + k];
+                        if (scalar > maxValue)
+                        {
+                            maxValue = scalar;
+                            maxIndex = j + k;
+                        }
+                    }
+                    curMaxVec = new Vector<float>(maxValue);
+                }
+            }
+        }
+        for (; j < row.Length; j++)
+        {
+            float v = row[j];
+            if (v > maxValue)
+            {
+                maxIndex = j;
+                maxValue = v;
+            }
+        }
+        return (maxIndex, maxValue);
     }
 
     public void Dispose()

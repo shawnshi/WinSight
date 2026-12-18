@@ -8,7 +8,8 @@ namespace WinSight.Infrastructure.Search;
 /// </summary>
 public sealed class InferenceHostReranker : ISearchReranker
 {
-    private const int MaxCandidateTextChars = 240;
+    private const int MaxCandidateTextChars = 140;
+    private const int RerankRequestTimeoutMs = 750;
     private readonly IHostRerankClient client;
 
     public InferenceHostReranker(IHostRerankClient client)
@@ -29,7 +30,7 @@ public sealed class InferenceHostReranker : ISearchReranker
         for (int i = 0; i < candidates.Count; i++)
             formatted[i] = FormatCandidateText(query, candidates[i]);
 
-        return await client.RerankAsync(query, formatted, allowColdLoad: false, cancellationToken).ConfigureAwait(false);
+        return await client.RerankAsync(query, formatted, allowColdLoad: false, timeoutMs: RerankRequestTimeoutMs, cancellationToken).ConfigureAwait(false);
     }
 
     internal static string FormatCandidateText(RerankCandidate candidate)
@@ -56,7 +57,7 @@ public sealed class InferenceHostReranker : ISearchReranker
             return $"{prefix} | {excerpt}";
 
         int matchIdx = FindEarliestMatchIndex(excerpt, query);
-        int start = matchIdx > 36 ? Math.Min(matchIdx - 36, excerpt.Length - maxExcerpt) : 0;
+        int start = matchIdx > 24 ? Math.Min(matchIdx - 24, excerpt.Length - maxExcerpt) : 0;
         if (start < 0) start = 0;
         int len = Math.Min(maxExcerpt, excerpt.Length - start);
         string snippet = excerpt.Substring(start, len);

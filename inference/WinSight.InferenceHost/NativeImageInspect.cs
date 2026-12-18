@@ -32,10 +32,18 @@ internal static partial class NativeMediaCommand
 
     internal static Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
         CancellationToken cancellationToken = default) =>
-        RunImageInspectRequestFileAsync(requestPath, null, cancellationToken);
+        RunImageInspectRequestFileAsync(requestPath, (WarmOcrHostClient?)null, cancellationToken);
 
-    internal static async Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
-        WarmOcrHostClient? warmOcr, CancellationToken cancellationToken = default)
+    internal static Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
+        WarmOcrHostClient? warmOcr, CancellationToken cancellationToken = default) =>
+        RunImageInspectRequestFileAsyncCore(requestPath, warmOcr is null ? null : (pixels, ct) => warmOcr.RunAsync(pixels, ct), cancellationToken);
+
+    internal static Task<ImageInspectResult> RunImageInspectRequestFileAsync(string requestPath,
+        WarmOcrHostPool? warmOcrPool, CancellationToken cancellationToken = default) =>
+        RunImageInspectRequestFileAsyncCore(requestPath, warmOcrPool is null ? null : (pixels, ct) => warmOcrPool.RunAsync(pixels, ct), cancellationToken);
+
+    private static async Task<ImageInspectResult> RunImageInspectRequestFileAsyncCore(string requestPath,
+        Func<SoftwareBitmap, CancellationToken, Task<OcrWorkerResult>>? ocrRunner, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = ValidateLocalPath(requestPath, GetDriveType);
@@ -46,11 +54,15 @@ internal static partial class NativeMediaCommand
         if (document.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException("Image request must be an object.");
         var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var property in document.RootElement.EnumerateObject())
-            if (property.Name is not ("inputPath" or "kind") || !fields.TryAdd(property.Name, property.Value))
+            if (property.Name is not ("inputPath" or "kind" or "skipOcr") || !fields.TryAdd(property.Name, property.Value))
                 throw new JsonException("Unknown or duplicate image request member: " + property.Name);
-        if (fields.Count != 2 || !fields.TryGetValue("kind", out var kind) || kind.ValueKind != JsonValueKind.String || kind.GetString() != "image"
+        if (fields.Count is < 2 or > 3 || !fields.TryGetValue("kind", out var kind) || kind.ValueKind != JsonValueKind.String || kind.GetString() != "image"
             || !fields.TryGetValue("inputPath", out var sourceValue) || sourceValue.ValueKind != JsonValueKind.String)
             throw new JsonException("Image request requires inputPath and kind=image.");
+        bool skipOcr = fields.TryGetValue("skipOcr", out var skipEl)
+            && (skipEl.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? skipEl.GetBoolean()
+                : throw new JsonException("skipOcr must be boolean."));
         var sourcePath = ValidateLocalPath(sourceValue.GetString()!, GetDriveType);
         using var sourceLease = OpenPinnedFile(sourcePath, MaxInputBytes);
         var file = await StorageFile.GetFileFromPathAsync(sourcePath).AsTask(cancellationToken);
@@ -87,7 +99,7 @@ internal static partial class NativeMediaCommand
         bool skipDegenerateOcr = minDim < 8 || (maxDim / (double)minDim) > 30.0;
         int ocrWidth, ocrHeight;
         OcrWorkerResult ocr;
-        if (skipDegenerateOcr)
+        if (skipDegenerateOcr || skipOcr)
         {
             ocrWidth = checked((int)Math.Max(1, (uint)Math.Round(width * scale)));
             ocrHeight = checked((int)Math.Max(1, (uint)Math.Round(height * scale)));
@@ -105,8 +117,8 @@ internal static partial class NativeMediaCommand
                 transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(cancellationToken);
             ocrWidth = pixels.PixelWidth;
             ocrHeight = pixels.PixelHeight;
-            ocr = warmOcr is not null
-                ? await warmOcr.RunAsync(pixels, cancellationToken).ConfigureAwait(false)
+            ocr = ocrRunner is not null
+                ? await ocrRunner(pixels, cancellationToken).ConfigureAwait(false)
                 : await RunIsolatedOcrAsync(pixels, cancellationToken).ConfigureAwait(false);
         }
         if (ocr.Truncated) warnings.Add("OCR text exceeded the 8000-character bound.");

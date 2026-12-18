@@ -10,6 +10,41 @@ public static class Stage2Rescorer
     public const int RerankerTopK = 6;
     private static readonly TimeSpan RerankerTimeout = TimeSpan.FromMilliseconds(750);
     private static readonly ConditionalWeakTable<object, RerankScoreLruCache> RerankCaches = new();
+
+    private static long diagTotalCalls;
+    private static long diagConfidenceSkips;
+    private static long diagCacheHits;
+    private static long diagModelRuns;
+    private static long diagTimeouts;
+
+    internal readonly record struct DiagnosticsSnapshot(
+        long TotalCalls,
+        long ConfidenceSkips,
+        long CacheHits,
+        long ModelRuns,
+        long Timeouts);
+
+    internal static DiagnosticsSnapshot GetDiagnosticsSnapshot() => new(
+        Interlocked.Read(ref diagTotalCalls),
+        Interlocked.Read(ref diagConfidenceSkips),
+        Interlocked.Read(ref diagCacheHits),
+        Interlocked.Read(ref diagModelRuns),
+        Interlocked.Read(ref diagTimeouts));
+
+    internal static void ResetDiagnosticsForBenchmark()
+    {
+        Interlocked.Exchange(ref diagTotalCalls, 0);
+        Interlocked.Exchange(ref diagConfidenceSkips, 0);
+        Interlocked.Exchange(ref diagCacheHits, 0);
+        Interlocked.Exchange(ref diagModelRuns, 0);
+        Interlocked.Exchange(ref diagTimeouts, 0);
+    }
+
+    internal static void ClearRerankCacheForBenchmark(object? cacheKey)
+    {
+        if (cacheKey is not null)
+            RerankCaches.Remove(cacheKey);
+    }
     private static readonly string[] ArchivePathTokens =
         ["归档", "历史版本", "archive", "archived", "backup", "deprecated", "废止", "作废", "备份", "回收站"];
     private static readonly string[] ActivePathTokens =
@@ -17,18 +52,44 @@ public static class Stage2Rescorer
 
     private sealed class RerankScoreLruCache
     {
-        private const int MaxEntries = 64;
+        private const int MaxEntries = 512;
         private readonly object gate = new();
         private readonly LinkedList<Entry> lru = new();
         private readonly Dictionary<string, List<LinkedListNode<Entry>>> byQuery = new(StringComparer.Ordinal);
 
         private sealed record Entry(string Query, (long FileId, string Path, string? Excerpt)[] Inputs, double[] Scores);
 
+        private static string NormalizeCacheKey(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return string.Empty;
+            var trimmed = query.AsSpan().Trim();
+            var sb = new StringBuilder(trimmed.Length);
+            bool prevSpace = false;
+            foreach (char c in trimmed)
+            {
+                if (char.IsWhiteSpace(c))
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c <= '\x7f' ? char.ToLowerInvariant(c) : c);
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString();
+        }
+
         public bool TryGet(string query, RerankCandidate[] candidates, out double[] scores)
         {
+            string normKey = NormalizeCacheKey(query);
             lock (gate)
             {
-                if (byQuery.TryGetValue(query, out var list))
+                if (byQuery.TryGetValue(normKey, out var list))
                 {
                     foreach (var node in list)
                     {
@@ -48,6 +109,7 @@ public static class Stage2Rescorer
 
         public void Put(string query, RerankCandidate[] candidates, double[] scores)
         {
+            string normKey = NormalizeCacheKey(query);
             var snapInputs = new (long, string, string?)[candidates.Length];
             for (int i = 0; i < candidates.Length; i++)
                 snapInputs[i] = (candidates[i].FileId, candidates[i].Path, candidates[i].Excerpt);
@@ -55,13 +117,13 @@ public static class Stage2Rescorer
 
             lock (gate)
             {
-                if (byQuery.TryGetValue(query, out var bucket))
+                if (byQuery.TryGetValue(normKey, out var bucket))
                 {
                     foreach (var existing in bucket)
                     {
                         if (Matches(existing.Value.Inputs, candidates))
                         {
-                            existing.Value = new Entry(query, snapInputs, snapScores);
+                            existing.Value = new Entry(normKey, snapInputs, snapScores);
                             lru.Remove(existing);
                             lru.AddFirst(existing);
                             return;
@@ -71,10 +133,10 @@ public static class Stage2Rescorer
                 else
                 {
                     bucket = new List<LinkedListNode<Entry>>(2);
-                    byQuery[query] = bucket;
+                    byQuery[normKey] = bucket;
                 }
 
-                var node = new LinkedListNode<Entry>(new Entry(query, snapInputs, snapScores));
+                var node = new LinkedListNode<Entry>(new Entry(normKey, snapInputs, snapScores));
                 lru.AddFirst(node);
                 bucket.Add(node);
 
@@ -124,7 +186,8 @@ public static class Stage2Rescorer
         QueryIntentProfile intent,
         ISearchFrecencyStore? frecency = null,
         ISearchReranker? reranker = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        double scoreCeiling = 0)
     {
         int total = orderedCandidates.Count;
         if (total == 0) return Array.Empty<double>();
@@ -185,6 +248,7 @@ public static class Stage2Rescorer
 
         if (selectedIndices.Count >= 2 && reranker is { IsAvailable: true } && !string.IsNullOrWhiteSpace(queryText))
         {
+            Interlocked.Increment(ref diagTotalCalls);
             var rerankInputs = new RerankCandidate[selectedIndices.Count];
             for (int i = 0; i < selectedIndices.Count; i++)
             {
@@ -193,7 +257,17 @@ public static class Stage2Rescorer
                 rerankInputs[i] = new RerankCandidate(c.FileId, c.Path, c.Kind, c.Excerpt, c.SegmentKind, scores[idx]);
             }
 
-            if (!ShouldSkipReranker(intent.Intent, normQuery, normQueryCompact, queryIsAscii, orderedCandidates[selectedIndices[0]], scores[selectedIndices[0]], scores[selectedIndices[1]]))
+            double top0Normalized = scoreCeiling > 0
+                ? Math.Min(1.0, orderedCandidates[selectedIndices[0]].BaseScore / scoreCeiling)
+                : scores[selectedIndices[0]];
+            double top1Scaled = scoreCeiling > 0
+                ? (scores[selectedIndices[0]] > 0 ? top0Normalized * (scores[selectedIndices[1]] / scores[selectedIndices[0]]) : 0.0)
+                : scores[selectedIndices[1]];
+            if (ShouldSkipReranker(intent.Intent, normQuery, normQueryCompact, queryIsAscii, orderedCandidates[selectedIndices[0]], top0Normalized, top1Scaled))
+            {
+                Interlocked.Increment(ref diagConfidenceSkips);
+            }
+            else
             {
                 var factors = await ScoreUniqueCandidatesWithRerankerAsync(queryText, rerankInputs, reranker, cancellationToken).ConfigureAwait(false);
                 if (factors is not null)
@@ -254,8 +328,16 @@ public static class Stage2Rescorer
         bool top0Lex = top0.Channels is not null
             ? top0.Channels.Any(ch => !ch.StartsWith("semantic:", StringComparison.Ordinal))
             : top0.MatchType is "keyword" or "hybrid";
-        if (ShouldSkipReranker(intent.Intent, normQuery, normQueryCompact, queryIsAscii, top0.Path, top0Lex, top0.Score, top1.Score))
+        bool top0Sem = top0.Channels is not null
+            ? top0.Channels.Any(ch => ch.StartsWith("semantic:", StringComparison.Ordinal))
+            : top0.MatchType is "semantic" or "hybrid";
+        if (ShouldSkipReranker(intent.Intent, normQuery, normQueryCompact, queryIsAscii, top0.Path, top0Lex, top0Sem, top0.Score, top1.Score))
+        {
+            Interlocked.Increment(ref diagTotalCalls);
+            Interlocked.Increment(ref diagConfidenceSkips);
             return null;
+        }
+        Interlocked.Increment(ref diagTotalCalls);
 
         var rerankInputs = new RerankCandidate[selectedIndices.Count];
         for (int i = 0; i < selectedIndices.Count; i++)
@@ -315,7 +397,7 @@ public static class Stage2Rescorer
         RescoreInput top0,
         double top0Score,
         double top1Score)
-        => ShouldSkipReranker(intentKind, normQuery, normQueryCompact, queryIsAscii, top0.Path, top0.HasLexical, top0Score, top1Score);
+        => ShouldSkipReranker(intentKind, normQuery, normQueryCompact, queryIsAscii, top0.Path, top0.HasLexical, top0.HasSemantic, top0Score, top1Score);
 
     private static bool ShouldSkipReranker(
         QueryIntentKind intentKind,
@@ -324,10 +406,13 @@ public static class Stage2Rescorer
         bool queryIsAscii,
         string top0Path,
         bool top0HasLexical,
+        bool top0HasSemantic,
         double top0Score,
         double top1Score)
     {
         if (intentKind is QueryIntentKind.PathOrFilename or QueryIntentKind.IdentifierCode)
+            return true;
+        if (top0HasLexical && top0HasSemantic && top0Score >= 0.72 && top0Score >= top1Score * 1.45)
             return true;
         if (intentKind is QueryIntentKind.ShortKeyword or QueryIntentKind.MultiTermEntity
             && top0HasLexical
@@ -356,13 +441,20 @@ public static class Stage2Rescorer
         {
             object cacheKey = reranker is InferenceHostReranker ihr ? ihr.CacheKey : reranker;
             var cache = RerankCaches.GetOrCreateValue(cacheKey);
-            if (!cache.TryGet(queryText, rerankInputs, out double[]? modelScores))
+            if (cache.TryGet(queryText, rerankInputs, out double[]? modelScores))
+            {
+                Interlocked.Increment(ref diagCacheHits);
+            }
+            else
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeoutCts.CancelAfter(RerankerTimeout);
                 modelScores = await reranker.ScoreAsync(queryText, rerankInputs, timeoutCts.Token).ConfigureAwait(false);
                 if (modelScores is { Length: > 0 } && modelScores.Length == rerankInputs.Length && AreAllFinite(modelScores))
+                {
+                    Interlocked.Increment(ref diagModelRuns);
                     cache.Put(queryText, rerankInputs, modelScores);
+                }
             }
             if (modelScores is { Length: > 0 } && modelScores.Length == rerankInputs.Length && AreAllFinite(modelScores))
                 return ComputeCalibratedRerankFactors(modelScores);
@@ -370,6 +462,7 @@ public static class Stage2Rescorer
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             // Reranker exceeded its latency budget; keep heuristic Stage-2 scores.
+            Interlocked.Increment(ref diagTimeouts);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

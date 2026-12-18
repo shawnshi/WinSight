@@ -678,6 +678,229 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
         && decodedGb.Contains("电子病历五级评审", StringComparison.Ordinal)
         && !decodedGb.Contains('\uFFFD')
         && decodedUtf8.Contains("# 中文UTF8标题", StringComparison.Ordinal));
+
+    // S0 RankingMetrics & SearchDiagnosticsContext unit tests
+    long[] baseIds = [10, 20, 30, 40, 50];
+    Check("RankingMetrics identical lists return 1.0",
+        Math.Abs(RankingMetrics.ComputeNdcgAtK(baseIds, baseIds, 10) - 1.0) < 1e-9
+        && Math.Abs(RankingMetrics.ComputeRecallAtK(baseIds, baseIds, 10) - 1.0) < 1e-9
+        && Math.Abs(RankingMetrics.ComputeTop1Agreement(baseIds, baseIds) - 1.0) < 1e-9);
+    long[] disjointIds = [101, 102, 103];
+    Check("RankingMetrics disjoint lists return 0.0",
+        Math.Abs(RankingMetrics.ComputeNdcgAtK(baseIds, disjointIds, 10)) < 1e-9
+        && Math.Abs(RankingMetrics.ComputeRecallAtK(baseIds, disjointIds, 10)) < 1e-9
+        && Math.Abs(RankingMetrics.ComputeTop1Agreement(baseIds, disjointIds)) < 1e-9);
+    long[] swappedTop2 = [20, 10, 30, 40, 50];
+    double swappedNdcg = RankingMetrics.ComputeNdcgAtK(baseIds, swappedTop2, 10);
+    Check("RankingMetrics top-2 swap has Recall@10=1.0 and nDCG@10<1.0",
+        Math.Abs(RankingMetrics.ComputeRecallAtK(baseIds, swappedTop2, 10) - 1.0) < 1e-9
+        && swappedNdcg is > 0.9 and < 1.0
+        && Math.Abs(RankingMetrics.ComputeTop1Agreement(baseIds, swappedTop2)) < 1e-9);
+    Check("RankingMetrics empty baseline returns 1.0",
+        Math.Abs(RankingMetrics.ComputeNdcgAtK([], [1, 2], 10) - 1.0) < 1e-9
+        && Math.Abs(RankingMetrics.ComputeRecallAtK([], [1, 2], 10) - 1.0) < 1e-9);
+
+    Check("SearchDiagnosticsContext.Current is null outside scope", SearchDiagnosticsContext.Current is null);
+    using (SearchDiagnosticsContext.BeginScope(out var outerTrace))
+    {
+        outerTrace.FindWordsBranch = "outer";
+        await Task.Yield();
+        Check("SearchDiagnosticsContext flows across await", ReferenceEquals(SearchDiagnosticsContext.Current, outerTrace));
+        using (SearchDiagnosticsContext.BeginScope(out var innerTrace))
+        {
+            innerTrace.FindWordsBranch = "inner";
+            Check("SearchDiagnosticsContext nested scope overrides current", ReferenceEquals(SearchDiagnosticsContext.Current, innerTrace));
+        }
+        Check("SearchDiagnosticsContext outer scope restored on inner dispose", ReferenceEquals(SearchDiagnosticsContext.Current, outerTrace));
+    }
+    Check("SearchDiagnosticsContext restored to null on outer dispose", SearchDiagnosticsContext.Current is null);
+
+    // S3 Preview Prefetch & O(1) Persistent Disk Cache Index tests
+    {
+        string s3Root = Path.Combine(root, "s3-preview");
+        string s3Sources = Path.Combine(s3Root, "sources");
+        string s3Data = Path.Combine(s3Root, "data");
+        string s3Ws = Path.Combine(s3Root, "ws");
+        Directory.CreateDirectory(s3Sources);
+        Directory.CreateDirectory(Path.Combine(s3Data, "index"));
+        Directory.CreateDirectory(s3Ws);
+
+        string txtPath = Path.Combine(s3Sources, "clinical-note.txt");
+        string docxPath = Path.Combine(s3Sources, "speculative-blocked.docx");
+        await File.WriteAllTextAsync(txtPath, "住院电子病历五级评审核心指标与集成平台对账说明。", Encoding.UTF8);
+        using (var z = ZipFile.Open(docxPath, ZipArchiveMode.Create))
+        {
+            using var s = z.CreateEntry("[Content_Types].xml").Open();
+            s.Write(Encoding.UTF8.GetBytes("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"));
+        }
+
+        var s3Settings = new WinSight.Infrastructure.Configuration.JsonSettingsStore(Path.Combine(s3Data, "settings.json"));
+        await s3Settings.SaveAsync(new AppSettings
+        {
+            Folders = [s3Sources],
+            InferenceExecutable = Path.Combine(s3Root, "missing-host.exe"),
+            BackgroundIndexingEnabled = false
+        });
+
+        SearchHit txtHit;
+        SearchHit docxHit;
+        await using (var s3Repo = new SqliteIndexRepository(Path.Combine(s3Data, "index", "index.sqlite")))
+        {
+            string txtHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(txtPath))).ToLowerInvariant();
+            string docxHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(docxPath))).ToLowerInvariant();
+            var tInfo = new FileInfo(txtPath);
+            var dInfo = new FileInfo(docxPath);
+            await s3Repo.UpsertFileAsync(new(0, txtPath, "doc", tInfo.Length, (tInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds, "done", null,
+                JsonSerializer.Serialize(new { sourceSha256V1 = txtHash }),
+                [new("page", "text", 1, null, "住院电子病历五级评审核心指标", null, null)]));
+            await s3Repo.UpsertFileAsync(new(0, docxPath, "doc", dInfo.Length, (dInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds, "done", null,
+                JsonSerializer.Serialize(new { sourceSha256V1 = docxHash }),
+                [new("page", "text", 1, null, "Office speculative prefetch must stay blocked", null, new(new("paragraph", Paragraph: 1, Part: "body")))]));
+            var txtRow = (await s3Repo.GetFileAsync(txtPath))!;
+            var docxRow = (await s3Repo.GetFileAsync(docxPath))!;
+            txtHit = new(txtRow.Id, txtPath, "doc", 1, "keyword", "住院电子病历五级评审核心指标", 1, null, "text", null);
+            docxHit = new(docxRow.Id, docxPath, "doc", 1, "keyword", "Office speculative prefetch must stay blocked", 1, null, "text", new(new("paragraph", Paragraph: 1, Part: "body")));
+        }
+
+        await using var s3Backend = await WinSight.Infrastructure.Runtime.DesktopBackend.CreateAsync(new(s3Data, EnableBackgroundIndexing: false));
+        s3Backend.SetPreviewWorkspaceOverrideForBenchmark(s3Ws);
+
+        // Prefetch plain text silently populates FastTextPreviewCache; speculative Office COM without overridePage stays blocked.
+        s3Backend.PrefetchPreview(docxHit);
+        s3Backend.PrefetchPreview(txtHit);
+        await Task.Delay(250);
+        s3Backend.PrewarmPreviewWorker();
+        await using (var txtPreview = await s3Backend.PreviewSourceAsync(txtHit))
+        {
+            Check("S3-PREFETCH-TEXT-AND-NO-SPECULATIVE-OFFICE",
+                txtPreview.SourceCurrent
+                && txtPreview.Excerpt.Contains("住院电子病历五级评审", StringComparison.Ordinal)
+                && !s3Backend.HasCachedPreview(docxHit)
+                && (!Directory.Exists(Path.Combine(s3Ws)) || !Directory.EnumerateDirectories(s3Ws, "media-*").Any()));
+        }
+
+        // O(1) persistent disk cache index hydrates once, detects external deletion, and resets on benchmark clear.
+        string cacheDir = Path.Combine(s3Ws, "cache");
+        Directory.CreateDirectory(cacheDir);
+        string p1 = $"{WinSight.Infrastructure.Runtime.DesktopBackend.HashCacheKey("k1")}_1";
+        string p2 = $"{WinSight.Infrastructure.Runtime.DesktopBackend.HashCacheKey("k2")}_2";
+        string f1 = Path.Combine(cacheDir, $"{p1}_of_3.png");
+        byte[] minimalPng = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+        await File.WriteAllBytesAsync(f1, minimalPng);
+
+        bool hit1 = s3Backend.TryLookupPersistentDiskCache(cacheDir, p1, out var path1, out var total1);
+        string f2 = Path.Combine(cacheDir, $"{p2}_of_5.png");
+        await File.WriteAllBytesAsync(f2, minimalPng);
+        // Should NOT re-enumerate cacheDir on p2 before cache reset (O(1) index invariant).
+        bool missBeforeReset = !s3Backend.TryLookupPersistentDiskCache(cacheDir, p2, out _, out _);
+        File.Delete(f1);
+        bool deletedHealed = !s3Backend.TryLookupPersistentDiskCache(cacheDir, p1, out _, out _);
+        s3Backend.ClearPreviewMemoryCachesForBenchmark();
+        bool hit2AfterReset = s3Backend.TryLookupPersistentDiskCache(cacheDir, p2, out var path2, out var total2);
+        Check("S3-PERSISTENT-DISK-CACHE-O1-INDEX",
+            hit1 && string.Equals(path1, f1, StringComparison.OrdinalIgnoreCase) && total1 == 3
+            && missBeforeReset
+            && deletedHealed
+            && hit2AfterReset && string.Equals(path2, f2, StringComparison.OrdinalIgnoreCase) && total2 == 5);
+
+        // S4 WIC scaler downscales oversized 2400x1800 PNG directly to 1600x1200 inside WinSight.InferenceHost.
+        string? infHostExe = null;
+        for (DirectoryInfo? probe = new(AppContext.BaseDirectory); probe is not null; probe = probe.Parent)
+        {
+            string candidateCli = Path.Combine(probe.FullName, "desktop", "src", "WinSight.Cli", "bin", "Release", "net11.0-windows10.0.26100.0", "win-x64", "inference", "WinSight.InferenceHost.exe");
+            string candidateRaw = Path.Combine(probe.FullName, "inference", "WinSight.InferenceHost", "bin", "Release", "net11.0-windows10.0.26100.0", "win-x64", "WinSight.InferenceHost.exe");
+            if (File.Exists(candidateCli)) { infHostExe = candidateCli; break; }
+            if (File.Exists(candidateRaw)) { infHostExe = candidateRaw; break; }
+        }
+        Check("S4-WIC-SCALED-DECODE-HOST-PRESENT", infHostExe is not null && File.Exists(infHostExe));
+
+        string wicPng = Path.Combine(s3Root, "large_2400x1800.png");
+        await WriteSyntheticPngAsync(wicPng, 2400, 1800);
+        string wicWs = Path.Combine(s3Root, "wic-ws");
+        Directory.CreateDirectory(wicWs);
+        await using var wicClient = new WinSight.Infrastructure.Runtime.PreviewServerClient(infHostExe!, wicWs);
+        await using var wicLease = await wicClient.RenderRasterPreviewAsync(new(wicPng, 1600), CancellationToken.None);
+        Check("S4-WIC-SCALED-DECODE-2400X1800-TO-1600X1200",
+            wicLease.PixelWidth == 1600
+            && wicLease.PixelHeight == 1200
+            && File.Exists(wicLease.ArtifactPath));
+
+        // M1 Stage2Rescorer: decisive hybrid hit skip, normalized 512-entry cache, and 140-char snippet alignment
+        Stage2Rescorer.ResetDiagnosticsForBenchmark();
+        var countingReranker = new CountingTestReranker();
+        var decisiveInputs = new Stage2Rescorer.RescoreInput[]
+        {
+            new(1, @"C:\docs\emr_spec.md", "doc", "电子病历六级核心评审指标", "chunk", 1_700_000_000, 0.90, HasSemantic: true, HasLexical: true),
+            new(2, @"C:\docs\other.md", "doc", "无关日常备忘录内容", "chunk", 1_700_000_000, 0.40, HasSemantic: true, HasLexical: false),
+        };
+        var intentNorm = QueryIntentClassifier.Classify("电子病历六级核心标准", null, ["电子病历", "六级"]);
+        _ = await Stage2Rescorer.RescoreAsync(decisiveInputs, "电子病历六级核心标准", ["电子病历", "六级"], intentNorm, null, countingReranker);
+        Check("M1-STAGE2-DECISIVE-HYBRID-CONFIDENCE-SKIP", countingReranker.CallCount == 0 && Stage2Rescorer.GetDiagnosticsSnapshot().ConfidenceSkips >= 1);
+
+        var cacheInputs = new Stage2Rescorer.RescoreInput[]
+        {
+            new(10, @"C:\docs\a.md", "doc", "Hospital EMR architecture overview", "chunk", 1_700_000_000, 0.50, HasSemantic: false, HasLexical: true),
+            new(11, @"C:\docs\b.md", "doc", "Hospital EMR integration bus throughput", "chunk", 1_700_000_000, 0.50, HasSemantic: true, HasLexical: true),
+        };
+        _ = await Stage2Rescorer.RescoreAsync(cacheInputs, "Hospital EMR", ["hospital", "emr"], intentNorm, null, countingReranker);
+        int callsAfterFirst = countingReranker.CallCount;
+        _ = await Stage2Rescorer.RescoreAsync(cacheInputs, "  hospital   emr  ", ["hospital", "emr"], intentNorm, null, countingReranker);
+        Check("M1-STAGE2-NORMALIZED-CACHE-HIT", callsAfterFirst == 1 && countingReranker.CallCount == 1);
+
+        string longBody = new string('x', 200) + " TARGET_MATCH_TOKEN " + new string('y', 200);
+        string formatted = InferenceHostReranker.FormatCandidateText("TARGET_MATCH_TOKEN", new RerankCandidate(99, @"C:\dir\report.md", "doc", longBody, "chunk", 0.5));
+        Check("M1-RERANK-SNIPPET-BUDGET-140", formatted.Length <= 140 && formatted.Contains("TARGET_MATCH_TOKEN", StringComparison.Ordinal));
+
+        static async Task WriteSyntheticPngAsync(string outPath, int w, int h)
+        {
+            byte[] rawScanlines = new byte[(w * 3 + 1) * h];
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * (w * 3 + 1);
+                rawScanlines[row] = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    int p = row + 1 + x * 3;
+                    rawScanlines[p] = 48;
+                    rawScanlines[p + 1] = 112;
+                    rawScanlines[p + 2] = 196;
+                }
+            }
+            byte[] idatPayload;
+            using (var ms = new MemoryStream())
+            {
+                using (var z = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                    z.Write(rawScanlines);
+                idatPayload = ms.ToArray();
+            }
+            byte[] ihdr = new byte[13];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), w);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), h);
+            ihdr[8] = 8; ihdr[9] = 2;
+
+            static uint Crc32(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+            {
+                uint c = 0xFFFFFFFFu;
+                foreach (byte v in a) { c ^= v; for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320u : (c >> 1); }
+                foreach (byte v in b) { c ^= v; for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320u : (c >> 1); }
+                return c ^ 0xFFFFFFFFu;
+            }
+            static void WriteChunk(Stream s, ReadOnlySpan<byte> tag, ReadOnlySpan<byte> data)
+            {
+                Span<byte> lenBuf = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(lenBuf, data.Length);
+                s.Write(lenBuf); s.Write(tag); s.Write(data);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(lenBuf, Crc32(tag, data));
+                s.Write(lenBuf);
+            }
+
+            await using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            fs.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+            WriteChunk(fs, "IHDR"u8, ihdr);
+            WriteChunk(fs, "IDAT"u8, idatPayload);
+            WriteChunk(fs, "IEND"u8, []);
+        }
+    }
 }
 var result = new { scope = "synthetic Office + real SQLite/index/search; fake vectors only; no OCR/model/Office process execution", passed = checks.Count, failed = 0, checks };
 await File.WriteAllTextAsync(Path.Combine(root, "results.json"), JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -693,4 +916,17 @@ sealed class SyntheticEmbeddings : IEmbeddingService
         return Task.FromResult<IReadOnlyList<EmbeddingResult>>(values);
     }
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+sealed class CountingTestReranker : ISearchReranker
+{
+    public int CallCount { get; private set; }
+    public bool IsAvailable => true;
+    public Task<double[]?> ScoreAsync(string query, IReadOnlyList<RerankCandidate> candidates, CancellationToken cancellationToken = default)
+    {
+        CallCount++;
+        var res = new double[candidates.Count];
+        for (int i = 0; i < candidates.Count; i++) res[i] = 0.8 - i * 0.1;
+        return Task.FromResult<double[]?>(res);
+    }
 }

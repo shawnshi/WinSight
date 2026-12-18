@@ -18,11 +18,12 @@ try
     if (args.Length == 0 || args[0] is "help" or "--help")
     {
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
-            + "Commands: configure, status, search, index, model-info, backfill, retry-failed, maintain, perf-gate, diagnostics, migrate-schema6\n"
+            + "Commands: configure, status, search, index, model-info, backfill, retry-failed, maintain, perf-gate, eval-ranking, diagnostics, migrate-schema6\n"
             + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH). configure: --root PATH [--root PATH] [--code-root PATH]\n"
             + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
-            + "perf-gate: [--app-dir DIR] [--mode hybrid|keyword] [--iterations N] [--preview-samples N] [--out FILE.json] [--queries-file FILE.json] [--thresholds-file FILE.json] [--strict].\n"
+            + "perf-gate: [--app-dir DIR] [--mode hybrid|keyword] [--iterations N] [--preview-samples N] [--out FILE.json] [--queries-file FILE.json] [--thresholds-file FILE.json] [--strict] [--extended].\n"
+            + "eval-ranking: [--app-dir DIR] [--models DIR] [--mode hybrid|keyword] [--out FILE.json] [--compare BASELINE.json] [--max-drop 0.01] [--queries-file FILE.json].\n"
             + "backfill: [--limit N] generates missing embeddings for indexed segments.\n"
             + "diagnostics: [--out FILE.zip] writes a redacted support bundle (logs, settings, file listing; no documents).\n"
             + "Only explicit index/model-info/backfill/semantic/hybrid requests start the inference host; no personal roots are inferred.");
@@ -34,7 +35,7 @@ try
     {
         var key = args[i];
         if (!key.StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"Unexpected argument {key}.");
-        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" or "--strict" ? "true"
+        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" or "--strict" or "--extended" ? "true"
             : ++i < args.Length ? args[i] : throw new ArgumentException($"Missing value for {key}.");
         if (!options.TryGetValue(key, out var values)) options[key] = values = [];
         values.Add(value);
@@ -45,8 +46,9 @@ try
         "search" => ["--data-dir", "--query", "--mode", "--root", "--kind", "--limit"],
         "index" => ["--data-dir", "--root", "--code", "--force"],
         "status" or "model-info" => ["--data-dir"],
-        "maintain" => ["--data-dir", "--sq4", "--no-vacuum"],
-        "perf-gate" => ["--data-dir", "--app-dir", "--models", "--mode", "--iterations", "--preview-samples", "--out", "--queries-file", "--thresholds-file", "--strict"],
+        "maintain" => ["--data-dir", "--sq4", "--no-vacuum", "--lexbin-out", "--lexbin-min-df"],
+        "perf-gate" => ["--data-dir", "--app-dir", "--models", "--mode", "--iterations", "--preview-samples", "--out", "--queries-file", "--thresholds-file", "--strict", "--extended"],
+        "eval-ranking" => ["--data-dir", "--app-dir", "--models", "--mode", "--out", "--compare", "--max-drop", "--queries-file"],
         "backfill" => ["--data-dir", "--limit"],
         "retry-failed" => ["--data-dir", "--app-dir"],
         "diagnostics" => ["--data-dir", "--out"],
@@ -77,10 +79,12 @@ try
         Console.WriteLine(JsonSerializer.Serialize(new { bundle }, json));
         return 0;
     }
-    bool readOnlyCommand = command is "status" or "search" or "model-info" or "perf-gate";
+    bool readOnlyCommand = command is "status" or "search" or "model-info" or "perf-gate" or "eval-ranking"
+        || (command == "maintain" && options.ContainsKey("--lexbin-out"));
+    bool allowRerankerWarmup = command is "perf-gate" or "eval-ranking";
     var cliAppDir = One("--app-dir");
-    var cliModelDir = command == "perf-gate" && One("--models") is { } pgModels ? ValidateCliPath(pgModels, "--models") : null;
-    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, ApplicationDirectory: cliAppDir, EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand, ModelDirectory: cliModelDir), stop.Token);
+    var cliModelDir = command is "perf-gate" or "eval-ranking" && One("--models") is { } pgModels ? ValidateCliPath(pgModels, "--models") : null;
+    await using var backend = await DesktopBackend.CreateAsync(new DesktopOptions(data, ApplicationDirectory: cliAppDir, EnableBackgroundIndexing: false, ReadOnly: readOnlyCommand, ModelDirectory: cliModelDir, AllowRerankerWarmup: allowRerankerWarmup), stop.Token);
     object response;
     switch (command)
     {
@@ -147,6 +151,18 @@ try
             response = new { ok = true, retried, status = await backend.GetStatusAsync(stop.Token) };
             break;
         case "maintain":
+            if (One("--lexbin-out") is { } rawLexOut)
+            {
+                var lexOutPath = ValidateCliPath(rawLexOut, "--lexbin-out");
+                if (!lexOutPath.EndsWith(".lexbin", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("--lexbin-out must end with .lexbin.");
+                int lexMinDf = LexBinIndex.DefaultMinDf;
+                if (One("--lexbin-min-df") is { } rawMinDf && (!int.TryParse(rawMinDf, out lexMinDf) || lexMinDf < 1))
+                    throw new ArgumentException("--lexbin-min-df must be a positive integer.");
+                var (built, termCount, fileBytes, elapsedMs) = await backend.ExportMainLexBinAsync(lexOutPath, lexMinDf, stop.Token);
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = built, outPath = lexOutPath, minDf = lexMinDf, termCount, fileBytes, elapsedMs = Math.Round(elapsedMs, 1) }, json));
+                return built ? 0 : 1;
+            }
             bool useSq4 = !options.ContainsKey("--sq4") || string.Equals(One("--sq4"), "true", StringComparison.OrdinalIgnoreCase);
             bool useVacuum = !options.ContainsKey("--no-vacuum");
             var maintReports = await backend.MaintainDatabasesAsync(
@@ -169,10 +185,23 @@ try
             var pgOut = One("--out") is { } rawOut ? ValidateCliPath(rawOut, "--out") : null;
             var pgQueries = One("--queries-file") is { } rawQ ? ValidateCliPath(rawQ, "--queries-file") : null;
             var pgThresholds = One("--thresholds-file") is { } rawT ? ValidateCliPath(rawT, "--thresholds-file") : null;
-            var pgOpts = new PerfGateOptions(pgMode, pgIterations, pgSamples, pgOut, pgQueries, pgThresholds, options.ContainsKey("--strict"));
+            var pgOpts = new PerfGateOptions(pgMode, pgIterations, pgSamples, pgOut, pgQueries, pgThresholds, options.ContainsKey("--strict"), options.ContainsKey("--extended"));
             var (pgReport, pgExitCode) = await PerfGateRunner.RunAsync(backend, data, cliAppDir, pgOpts, json, stop.Token);
             Console.WriteLine(JsonSerializer.Serialize(pgReport, json));
             return pgExitCode;
+        case "eval-ranking":
+            var erMode = (One("--mode") ?? "hybrid").ToLowerInvariant();
+            if (erMode is not ("hybrid" or "keyword"))
+                throw new ArgumentException("--mode for eval-ranking must be hybrid or keyword.");
+            var erOut = One("--out") is { } rawErOut ? ValidateCliPath(rawErOut, "--out") : null;
+            var erCompare = One("--compare") is { } rawErCmp ? ValidateCliPath(rawErCmp, "--compare") : null;
+            var erQueries = One("--queries-file") is { } rawErQ ? ValidateCliPath(rawErQ, "--queries-file") : null;
+            double maxDrop = 0.01;
+            if (One("--max-drop") is { } rawDrop && (!double.TryParse(rawDrop, System.Globalization.CultureInfo.InvariantCulture, out maxDrop) || maxDrop < 0 || maxDrop > 1))
+                throw new ArgumentException("--max-drop must be a number in 0..1.");
+            var (erReport, erExitCode) = await RankingEvalRunner.RunAsync(backend, new RankingEvalOptions(erMode, erOut, erCompare, maxDrop, erQueries), json, stop.Token);
+            Console.WriteLine(JsonSerializer.Serialize(erReport, json));
+            return erExitCode;
         default: throw new ArgumentException("Unsupported command.");
     }
     Console.WriteLine(JsonSerializer.Serialize(response, json));

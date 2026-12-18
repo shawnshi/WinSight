@@ -61,7 +61,13 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         idleTimer = new Timer(OnIdleTimerTick, null, timerInterval, timerInterval);
     }
 
-    internal async Task<NativePdfPageLease> RenderPdfPageAsync(NativePdfPageRequest request, CancellationToken token)
+    internal async Task PrewarmAsync(CancellationToken token)
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        _ = await EnsureStartedAsync(token).ConfigureAwait(false);
+    }
+
+    internal async Task<NativePdfPageLease> RenderPdfPageAsync(NativePdfPageRequest request, CancellationToken token, bool isPrefetch = false)
     {
         request.Validate();
         request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
@@ -70,10 +76,11 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             "render-pdf-page",
             TimeSpan.FromSeconds(30),
             (payload, files) => NativePdfPageLease.Parse(payload, request, files, token),
-            token).ConfigureAwait(false);
+            token,
+            isPrefetch).ConfigureAwait(false);
     }
 
-    internal async Task<NativeWordPageLease> RenderWordPageAsync(NativeWordPageRequest request, CancellationToken token)
+    internal async Task<NativeWordPageLease> RenderWordPageAsync(NativeWordPageRequest request, CancellationToken token, bool isPrefetch = false)
     {
         request.Validate();
         request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
@@ -82,10 +89,11 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             "render-word-page",
             TimeSpan.FromSeconds(45),
             (payload, files) => NativeWordPageLease.Parse(payload, request, files, token),
-            token).ConfigureAwait(false);
+            token,
+            isPrefetch).ConfigureAwait(false);
     }
 
-    internal async Task<NativeExcelPageLease> RenderExcelPageAsync(NativeExcelPageRequest request, CancellationToken token)
+    internal async Task<NativeExcelPageLease> RenderExcelPageAsync(NativeExcelPageRequest request, CancellationToken token, bool isPrefetch = false)
     {
         request.Validate();
         request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
@@ -94,10 +102,11 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             "render-excel-page",
             TimeSpan.FromSeconds(45),
             (payload, files) => NativeExcelPageLease.Parse(payload, request, files, token),
-            token).ConfigureAwait(false);
+            token,
+            isPrefetch).ConfigureAwait(false);
     }
 
-    internal async Task<NativePresentationLease> RenderPresentationPageAsync(NativePresentationPageRequest request, CancellationToken token)
+    internal async Task<NativePresentationLease> RenderPresentationPageAsync(NativePresentationPageRequest request, CancellationToken token, bool isPrefetch = false)
     {
         request.Validate();
         request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
@@ -106,10 +115,11 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             "render-presentation-page",
             TimeSpan.FromSeconds(45),
             (payload, files) => NativePresentationLease.ParsePage(payload, request, files, token),
-            token).ConfigureAwait(false);
+            token,
+            isPrefetch).ConfigureAwait(false);
     }
 
-    internal async Task<NativeRasterPreviewLease> RenderRasterPreviewAsync(NativeRasterPreviewRequest request, CancellationToken token)
+    internal async Task<NativeRasterPreviewLease> RenderRasterPreviewAsync(NativeRasterPreviewRequest request, CancellationToken token, bool isPrefetch = false)
     {
         request.Validate();
         request = request with { SourcePath = MediaTaskFiles.LocalPath(request.SourcePath) };
@@ -118,7 +128,8 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             "render-raster-preview",
             TimeSpan.FromSeconds(20),
             (payload, files) => NativeRasterPreviewLease.Parse(payload, request, files, token),
-            token).ConfigureAwait(false);
+            token,
+            isPrefetch).ConfigureAwait(false);
     }
 
     internal Task<string> InvokeForTestAsync(string op, string requestPath, TimeSpan timeout, CancellationToken token = default) =>
@@ -129,14 +140,15 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         string op,
         TimeSpan timeout,
         Func<string, MediaTaskFiles, TLease> parse,
-        CancellationToken token)
+        CancellationToken token,
+        bool isPrefetch = false)
     {
         for (int attempt = 0; ; attempt++)
         {
             Task? remoteInflight = null;
             try
             {
-                var payload = await InvokeAsync(op, files.RequestPath, timeout, task => remoteInflight = task, token).ConfigureAwait(false);
+                var payload = await InvokeAsync(op, files.RequestPath, timeout, task => remoteInflight = task, token, isPrefetch).ConfigureAwait(false);
                 return parse(payload, files);
             }
             catch (IOException) when (attempt == 0 && !token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
@@ -160,7 +172,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         }
     }
 
-    private async Task<string> InvokeAsync(string op, string requestPath, TimeSpan timeout, Action<Task> onRemoteStarted, CancellationToken token)
+    private async Task<string> InvokeAsync(string op, string requestPath, TimeSpan timeout, Action<Task> onRemoteStarted, CancellationToken token, bool isPrefetch = false)
     {
         Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64);
         var session = await EnsureStartedAsync(token).ConfigureAwait(false);
@@ -172,7 +184,9 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         bool callerCancelledWhileInflight = false;
         try
         {
-            var line = JsonSerializer.Serialize(new { id, op, requestPath });
+            var line = isPrefetch
+                ? JsonSerializer.Serialize(new { id, op, requestPath, prefetch = true })
+                : JsonSerializer.Serialize(new { id, op, requestPath });
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(timeout);
 
@@ -214,6 +228,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         {
             // Keep session.Pending[id] registered so ReadStdoutLoopAsync settles tcs.Task only after the remote worker completes.
             callerCancelledWhileInflight = true;
+            _ = SendCancelBestEffortAsync(session, id);
             throw;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -226,6 +241,30 @@ internal sealed class PreviewServerClient : IAsyncDisposable
             Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64);
             if (!callerCancelledWhileInflight)
                 session.Pending.TryRemove(id, out _);
+        }
+    }
+
+    private static async Task SendCancelBestEffortAsync(WorkerSession session, long targetId)
+    {
+        try
+        {
+            if (session.IsClosing) return;
+            var line = JsonSerializer.Serialize(new { op = "cancel", targetId });
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            if (!await session.WriteGate.WaitAsync(TimeSpan.FromMilliseconds(200), cts.Token).ConfigureAwait(false))
+                return;
+            try
+            {
+                if (session.IsClosing) return;
+                await WriteLineAndFlushAsync(session.Stdin, line, cts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.WriteGate.Release();
+            }
+        }
+        catch
+        {
         }
     }
 

@@ -648,6 +648,36 @@ internal sealed partial class Suite
             await index.IndexAsync(new([dir], Force: true));
             Check(model.Inputs.Count == 7, $"Force: true must bypass reuse and embed all 3 chunks (total=7), got {model.Inputs.Count}.");
         });
+        await Test("M3-PERSISTENT-EMBEDDING-CACHE-AND-CROSS-CHUNK-DEDUP eliminates redundant IPC across batches and restarts", async () =>
+        {
+            var docDir = Folder("m3-cache-docs");
+            var f1 = Put(docDir, "copy1.txt", "identical body 1");
+            var f2 = Put(docDir, "copy2.txt", "identical body 2");
+            var f3 = Put(docDir, "copy3.txt", "identical body 3");
+
+            // Give copies 1..3 identical chunk text with shared title
+            var extractor1 = new StubExtractor((p, _) => new([
+                new("chunk", "text", 1, 1, "Shared medical guideline chunk for hospital compliance."),
+                new("chunk", "text", 2, 2, "Shared medical guideline chunk for hospital compliance.")
+            ], "done", Info: """{"title":"UnifiedGuideline"}"""));
+
+            var sharedRepo = new FakeRepository();
+            var model1 = new FakeEmbedding();
+            var idx1 = new IndexingService(sharedRepo, extractor1, model1);
+            await idx1.IndexAsync(new([docDir]));
+            Check(model1.Inputs.Count == 1,
+                $"Expected cross-file/in-batch dedup to invoke embedder 1 time for 6 identical prompts, got {model1.Inputs.Count}.");
+
+            // Add a 4th copy + fresh IndexingService reusing persistent cache on sharedRepo -> 0 IPC calls!
+            var f4 = Put(docDir, "copy4.txt", "identical body 4");
+            var model2 = new FakeEmbedding();
+            var idx2 = new IndexingService(sharedRepo, extractor1, model2);
+            await idx2.IndexAsync(new([docDir]));
+            Check(model2.Inputs.Count == 0,
+                $"Expected persistent embedding_cache hit on copy4 after restart (0 embed calls), got {model2.Inputs.Count}.");
+            Check(sharedRepo.Files.Count == 4 && sharedRepo.Files.Values.All(f => f.State == "done" && f.Segments.Count == 2 && f.Segments.All(s => s.Vector is { Length: 768 })),
+                "All 4 files must persist complete 768-dim vectors after cache hydration.");
+        });
         await RunInvariantRegressionCasesAsync();
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {
@@ -758,6 +788,26 @@ internal sealed class FakeRepository : IIndexRepository
     public Task<IReadOnlyList<KeywordMatch>> KeywordSearchAsync(string query, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     public Task<string?> GetMetaAsync(string key, CancellationToken cancellationToken = default) => Task.FromResult(Meta.GetValueOrDefault(key));
     public Task SetMetaAsync(string key, string value, CancellationToken cancellationToken = default) { cancellationToken.ThrowIfCancellationRequested(); Writes++; Meta[key] = value; return Task.CompletedTask; }
+    internal Dictionary<string, byte[]> EmbeddingCache { get; } = new(StringComparer.Ordinal);
+    public Task<IReadOnlyDictionary<string, byte[]>> ReadEmbeddingCacheAsync(
+        string profileId, IReadOnlyList<byte[]> promptHashes, CancellationToken cancellationToken = default)
+    {
+        var hit = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var h in promptHashes)
+        {
+            var key = profileId + "|" + Convert.ToHexString(h);
+            if (EmbeddingCache.TryGetValue(key, out var blob))
+                hit[Convert.ToHexString(h)] = blob;
+        }
+        return Task.FromResult<IReadOnlyDictionary<string, byte[]>>(hit);
+    }
+    public Task UpsertEmbeddingCacheAsync(
+        string profileId, IReadOnlyList<(byte[] PromptHash, byte[] VecBlob)> entries, CancellationToken cancellationToken = default)
+    {
+        foreach (var (h, b) in entries)
+            EmbeddingCache[profileId + "|" + Convert.ToHexString(h)] = b;
+        return Task.CompletedTask;
+    }
     public Task<EngineStatus> GetStatusAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
 }
 internal sealed class FakeEmbedding : IEmbeddingService

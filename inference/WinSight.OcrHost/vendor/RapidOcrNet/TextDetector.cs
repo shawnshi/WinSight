@@ -12,9 +12,7 @@ namespace RapidOcrNet;
 
 public sealed class TextDetector : IDisposable
 {
-    private const float DilateRadius = 1f;
-    private readonly SKPaint _dilatePaint;
-    private readonly SKImageFilter _dilateFilter;
+    // Retained fields removed: GetTextBoxes now uses zero-Skia 3x3 binary dilation via ArrayPool<byte>.
 
     // NOTE: the PP-OCRv5 detector ONNX bundled with this repo was empirically trained with
     // ImageNet normalization, NOT the (0.5,0.5,0.5)/(0.5,0.5,0.5) constants the Python
@@ -34,11 +32,6 @@ public sealed class TextDetector : IDisposable
 
     public TextDetector()
     {
-        _dilateFilter = SKImageFilter.CreateDilate(DilateRadius, DilateRadius);
-        _dilatePaint = new SKPaint
-        {
-            ImageFilter = _dilateFilter
-        };
     }
 
     public void InitModel(string path, SessionOptions op)
@@ -194,26 +187,32 @@ public sealed class TextDetector : IDisposable
         };
 
         using var predImage = new SKBitmap(gray8);
-        using var thresholdMatBitmap = new SKBitmap(gray8);
 
         SKPoint[][] contours;
 
         Span<byte> cbufMat = predImage.GetPixelSpan();
-        Span<byte> thresholdMat = thresholdMatBitmap.GetPixelSpan();
-
-        for (int i = 0; i < predData.Length; i++)
+        int totalPixels = rows * cols;
+        byte[] threshRent = ArrayPool<byte>.Shared.Rent(totalPixels);
+        byte[] dilatedRent = ArrayPool<byte>.Shared.Rent(totalPixels);
+        try
         {
-            float f = predData[i];
-            cbufMat[i] = (byte)MathF.Round(f * 255f);
-            thresholdMat[i] = f > boxThresh ? (byte)1 : (byte)0; // Thresholding
+            Span<byte> thresholdMat = threshRent.AsSpan(0, totalPixels);
+            Span<byte> dilatedMat = dilatedRent.AsSpan(0, totalPixels);
+
+            for (int i = 0; i < totalPixels; i++)
+            {
+                float f = predData[i];
+                cbufMat[i] = (byte)MathF.Round(f * 255f);
+                thresholdMat[i] = f > boxThresh ? (byte)1 : (byte)0; // Thresholding
+            }
+
+            Dilate3x3Binary(thresholdMat, dilatedMat, rows, cols);
+            contours = FindContours(dilatedMat, rows, cols);
         }
-
-        using (var canvas = new SKCanvas(thresholdMatBitmap))
+        finally
         {
-            canvas.DrawBitmap(thresholdMatBitmap, 0, 0, _dilatePaint);
-            // TODO - Check dilate by rendering thresholdMatBitmap to file
-
-            contours = FindContours(thresholdMat, rows, cols);
+            ArrayPool<byte>.Shared.Return(dilatedRent);
+            ArrayPool<byte>.Shared.Return(threshRent);
         }
 
         for (int i = 0; i < contours.Length; i++)
@@ -601,12 +600,54 @@ public sealed class TextDetector : IDisposable
         return length;
     }
 
+    private static void Dilate3x3Binary(ReadOnlySpan<byte> src, Span<byte> dst, int rows, int cols)
+    {
+        int total = rows * cols;
+        if (total == 0)
+        {
+            return;
+        }
+
+        byte[] tmpArr = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            Span<byte> tmp = tmpArr.AsSpan(0, total);
+            for (int r = 0; r < rows; r++)
+            {
+                int rowOff = r * cols;
+                for (int c = 0; c < cols; c++)
+                {
+                    byte v = src[rowOff + c];
+                    if (v == 0 && c > 0) v = src[rowOff + c - 1];
+                    if (v == 0 && c + 1 < cols) v = src[rowOff + c + 1];
+                    tmp[rowOff + c] = v;
+                }
+            }
+
+            for (int r = 0; r < rows; r++)
+            {
+                int rowOff = r * cols;
+                int upOff = r > 0 ? rowOff - cols : rowOff;
+                int dnOff = r + 1 < rows ? rowOff + cols : rowOff;
+                var rowDst = dst.Slice(rowOff, cols);
+                var rowCur = tmp.Slice(rowOff, cols);
+                var rowUp = tmp.Slice(upOff, cols);
+                var rowDn = tmp.Slice(dnOff, cols);
+                for (int c = 0; c < cols; c++)
+                {
+                    rowDst[c] = (byte)(rowCur[c] | rowUp[c] | rowDn[c]);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(tmpArr);
+        }
+    }
+
     public void Dispose()
     {
-        // See TextRecognizer.Dispose: null until InitModel has run. The Skia fields are
-        // assigned at construction, so they are always safe to dispose.
+        // See TextRecognizer.Dispose: null until InitModel has run.
         _dbNet?.Dispose();
-        _dilatePaint.Dispose();
-        _dilateFilter.Dispose();
     }
 }

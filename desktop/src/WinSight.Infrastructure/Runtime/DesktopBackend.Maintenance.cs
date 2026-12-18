@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -151,7 +152,7 @@ public string RebuildStatus => rebuildStatus;
         bool pages = request.GeneratePageImages && mediaClient is not null;
         var builder = new IndexingService(staging, new ContentExtractor(mediaClient), model,
             request.Code || defer || mediaClient is null ? null : new NativeMediaSamplingService(mediaClient),
-            request.Code || mediaClient is null ? null : new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages),
+            request.Code || mediaClient is null ? null : new NativeDocumentPages(mediaClient!, scanOnlyVisualMode: true, pdfPigFallbackOnly: !pages, repository: staging),
             request.Code || !pages ? null : new NativePresentationPages(mediaClient!),
             allowDeferredStages: !pages);
         await builder.IndexAsync(request, progress, token).ConfigureAwait(false);
@@ -653,27 +654,37 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
     internal async Task<int> RunIdleLexBinMaintenanceCoreAsync(CancellationToken cancellationToken = default)
     {
         if (stopping != 0 || Volatile.Read(ref migrationRunning) != 0 || Volatile.Read(ref rebuildRunning) != 0
-            || indexing.State != IndexingControlState.Running || indexing.HasWork)
+            || indexing.State != IndexingControlState.Running || indexing.HasWork
+            || !isOnAcPower())
             return 0;
 
-        using var runLock = AcquireRunLock();
-        if (runLock is null)
+        if (!await reconfiguration.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             return 0;
-
-        var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
-        int refreshed = 0;
-        foreach (var repo in repos)
+        try
         {
-            if (repo is not SqliteIndexRepository sqliteRepo) continue;
-            if (!await sqliteRepo.InspectLexBinIdleMaintenanceNeededAsync(cancellationToken).ConfigureAwait(false))
-                continue;
-            if (await sqliteRepo.RefreshLexBinAsync(cancellationToken: cancellationToken).ConfigureAwait(false))
+            using var runLock = AcquireRunLock();
+            if (runLock is null)
+                return 0;
+
+            var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+            int refreshed = 0;
+            foreach (var repo in repos)
             {
-                AppLog.Info($"Idle maintenance refreshed .lexbin: {sqliteRepo.DatabasePath}.lexbin");
-                refreshed++;
+                if (repo is not SqliteIndexRepository sqliteRepo) continue;
+                if (!await sqliteRepo.InspectLexBinIdleMaintenanceNeededAsync(cancellationToken).ConfigureAwait(false))
+                    continue;
+                if (await sqliteRepo.RefreshLexBinAsync(cancellationToken: cancellationToken).ConfigureAwait(false))
+                {
+                    AppLog.Info($"Idle maintenance refreshed .lexbin: {sqliteRepo.DatabasePath}.lexbin");
+                    refreshed++;
+                }
             }
+            return refreshed;
         }
-        return refreshed;
+        finally
+        {
+            reconfiguration.Release();
+        }
     }
 
     internal async Task<int> TryUpgradeLegacyVecBinsIdleAsync(CancellationToken cancellationToken = default)
@@ -1319,6 +1330,18 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
             return reports;
         }
         finally { reconfiguration.Release(); }
+    }
+
+    internal async Task<(bool Built, int TermCount, long FileBytes, double ElapsedMs)> ExportMainLexBinAsync(
+        string targetPath,
+        int minDf = LexBinIndex.DefaultMinDf,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        var docRepo = await GetRepositoryAsync(code: false, cancellationToken).ConfigureAwait(false);
+        if (docRepo is SqliteIndexRepository sqliteRepo)
+            return await sqliteRepo.ExportLexBinAsync(targetPath, minDf, cancellationToken).ConfigureAwait(false);
+        return (false, 0, 0, 0);
     }
 
     public async Task<int> CountFolderFilesAsync(string root, CancellationToken cancellationToken = default)

@@ -859,10 +859,11 @@ await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurr
         var warmupBulk = await client.EmbedAsync(bulkInputs, CancellationToken.None, CancellationToken.None, 64);
         Check(warmupBulk.Count == 64 && warmupBulk.All(r => r.Error is null && r.Vector is { Length: 768 }), "Warmup bulk failed.");
     }
-    await Task.Delay(2500); // Wait for background CPU fast-lane warmup + dummy inference pass to settle
+    // Briefly settle before launching concurrent batch64 + interactive preemption check.
+    await Task.Delay(250);
 
-    // Launch a 64-item bulk batch and concurrently fire a distinct interactive query routed to the warm CPU fast-lane
-    var uniquePrompt = "task: search result | query: 医疗临床知识图谱检索 Dual-Lane CPU vs FP16 DirectML parity";
+    // Launch a 64-item bulk batch and concurrently fire a distinct interactive query preempting shared DirectML FP16
+    var uniquePrompt = "task: search result | query: 医疗临床知识图谱检索 Shared DirectML FP16 Preemption parity";
     var bulkTask = Task.Run(async () =>
     {
         var sw = Stopwatch.StartNew();
@@ -881,15 +882,30 @@ await Test("PERF-09 real InferenceHost shm_v1 zero-copy and dual_lane_v1 concurr
     Check(bulkRes.Count == 64 && bulkRes.All(r => r.Error is null && r.Vector is { Length: 768 }),
         "SHM batch64 failed or returned invalid vectors.");
 
-    // Compute exact same prompt on DirectML FP16 GPU (idle bulkGpuActive == 0) to verify genuine CPU-vs-GPU cosine parity >= 0.995
+    // Compute exact same prompt on idle DirectML FP16 GPU to verify zero FP32/FP16 skew (shared DML FP16) and preemptive overtake
     var viaGpu = (await client.EmbedAsync([new("text", uniquePrompt)], CancellationToken.None, CancellationToken.None, 64))[0].Vector!;
-    var viaConcurrentCpu = interactiveRes[0].Vector!;
-    Check(!viaGpu.SequenceEqual(viaConcurrentCpu), "Concurrent interactive query matched GPU FP16 bits identically (expected CPU FP32 fast-lane execution).");
+    var viaInteractive = interactiveRes[0].Vector!;
     double dot = 0;
-    for (int d = 0; d < 768; d++) dot += (double)viaGpu[d] * viaConcurrentCpu[d];
-    Check(dot >= 0.995, $"Concurrent CPU fast-lane vs DirectML FP16 cosine drift: {dot:F7}.");
+    for (int d = 0; d < 768; d++) dot += (double)viaGpu[d] * viaInteractive[d];
+    Check(dot >= 0.99999, $"Shared DirectML FP16 interactive vs bulk cosine drift: {dot:F7} (expected >= 0.99999).");
     Check(swInteractive.Elapsed.TotalMilliseconds < bulkMs * 0.75,
-        $"Dual-lane concurrent interactive ({swInteractive.Elapsed.TotalMilliseconds:F1}ms) did not overtake batch64 ({bulkMs:F1}ms).");
+        $"Preemptive interactive ({swInteractive.Elapsed.TotalMilliseconds:F1}ms) did not overtake batch64 ({bulkMs:F1}ms).");
+    var infoAfter = await client.GetInfoAsync();
+    using (var bsDoc = JsonDocument.Parse(infoAfter.BackendStatus))
+    {
+        var graphs = bsDoc.RootElement.GetProperty("graphs").EnumerateArray().ToArray();
+        var d256 = graphs.FirstOrDefault(g => g.GetProperty("graph").GetString() == "model_text_d256.onnx");
+        var fp16 = graphs.FirstOrDefault(g => g.GetProperty("graph").GetString() == "model_text_d256_fp16.onnx");
+        if (fp16.ValueKind == JsonValueKind.Object)
+        {
+            Check((fp16.GetProperty("last_execution").GetString() ?? "").Contains("DirectML", StringComparison.OrdinalIgnoreCase),
+                $"Expected model_text_d256_fp16.onnx on DirectML, got '{fp16.GetProperty("last_execution").GetString()}'.");
+            Check(d256.ValueKind != JsonValueKind.Object || d256.GetProperty("qualified_input_contract").ValueKind == JsonValueKind.Null,
+                "FP32 model_text_d256.onnx CPU slot must remain unloaded/unused when FP16 DirectML handles interactive queries.");
+        }
+        Check(!infoAfter.BackendStatus.Contains("CPUExecutionProvider (Interactive", StringComparison.Ordinal),
+            "Legacy CPU Interactive Fast-Lane must remain off by default in M2.");
+    }
     // Also verify live 256-item text batch accepted cleanly via shm_v1 + StdioServer (Path A+B maxTextBatch parity)
     var batch256 = Enumerable.Range(0, 256)
         .Select(i => new EmbeddingInput("text", $"title: batch256_{i}.md | text: 256批量文本向量编码一致性与边界回归测试样本 {i}。"))
@@ -981,20 +997,63 @@ await Test("NPU-WS-MIXED-BATCH-B4X128-WORK-STEALING drains long s256 then short 
         $"Expected all 64 jobs covered with 0 remaining, got {npuSeen.Count}+{gpuSeen.Count}, rem={queue.RemainingCount}");
     return Task.CompletedTask;
 });
-await Test("P0-02 SnapDynamicBatchSize snaps to compact {1,4,16,32,64} ladder", () =>
+await Test("P0-02 SnapDynamicBatchSize snaps to {1,2,4,8,16,32,64} ladder", () =>
 {
     Check(EpPlacementPolicy.SnapDynamicBatchSize(1, 64) == 1, "1 must snap to 1.");
-    Check(EpPlacementPolicy.SnapDynamicBatchSize(2, 64) == 1, "2 must snap to 1 (avoiding 2-batch DML shape cache bloat).");
-    Check(EpPlacementPolicy.SnapDynamicBatchSize(3, 64) == 1, "3 must snap to 1.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(2, 64) == 2, "2 must snap to 2.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(3, 64) == 2, "3 must snap to 2.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(4, 64) == 4, "4 must snap to 4.");
-    Check(EpPlacementPolicy.SnapDynamicBatchSize(8, 64) == 4, "8 must snap to 4 (avoiding 8-batch DML shape cache bloat).");
-    Check(EpPlacementPolicy.SnapDynamicBatchSize(15, 64) == 4, "15 must snap to 4.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(7, 64) == 4, "7 must snap to 4.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(8, 64) == 8, "8 must snap to 8.");
+    Check(EpPlacementPolicy.SnapDynamicBatchSize(15, 64) == 8, "15 must snap to 8.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(16, 64) == 16, "16 must snap to 16.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(31, 64) == 16, "31 must snap to 16.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(32, 64) == 32, "32 must snap to 32.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(64, 32) == 32, "64 capped at 32 must yield 32.");
     Check(EpPlacementPolicy.SnapDynamicBatchSize(64, 64) == 64, "64 capped at 64 must yield 64.");
     return Task.CompletedTask;
+});
+await Test("M2-AUDIO-3000-FRAME-TAIL-SKIP-PARITY skips <=32-frame trailing remainder cleanly", async () =>
+{
+    var hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Release/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    var modelDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/RyzenAI"));
+    var manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/model-manifest.json"));
+    if (!File.Exists(hostExe) || !Directory.Exists(modelDir) || !File.Exists(manifestPath))
+    {
+        Console.WriteLine("SKIP M2-AUDIO-3000-FRAME-TAIL-SKIP-PARITY (InferenceHost or RyzenAI models absent).");
+        return;
+    }
+
+    static void WriteSineWav16k(string path, int sampleCount)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs);
+        int dataBytes = sampleCount * 2;
+        bw.Write("RIFF"u8); bw.Write(36 + dataBytes); bw.Write("WAVE"u8);
+        bw.Write("fmt "u8); bw.Write(16); bw.Write((short)1); bw.Write((short)1);
+        bw.Write(16000); bw.Write(32000); bw.Write((short)2); bw.Write((short)16);
+        bw.Write("data"u8); bw.Write(dataBytes);
+        for (int i = 0; i < sampleCount; i++)
+        {
+            short s = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 16000.0) * 12000.0);
+            bw.Write(s);
+        }
+    }
+
+    var dir = Scenario("m2-audio-tail");
+    var wav2997 = Path.Combine(dir, "clip_2997.wav");
+    var wav3000 = Path.Combine(dir, "clip_3000.wav");
+    WriteSineWav16k(wav2997, 479521); // 2997 frames (exact 3 x 999 windows)
+    WriteSineWav16k(wav3000, 480000); // 3000 frames (3 x 999 + 3 trailing frames <= 32)
+
+    await using var client = new InferenceHostClient(hostExe, modelDir, manifestPath, "auto",
+        TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(120));
+    var res = await client.EmbedAsync([new("audio", wav2997), new("audio", wav3000)]);
+    Check(res.Count == 2 && res[0].Error is null && res[1].Error is null && res[0].Vector is { Length: 768 } && res[1].Vector is { Length: 768 },
+        $"Audio 3000-frame tail skip parity call failed: {res[0].Error ?? res[1].Error}");
+    double audioDot = 0;
+    for (int d = 0; d < 768; d++) audioDot += (double)res[0].Vector![d] * res[1].Vector![d];
+    Check(audioDot >= 0.99999, $"3000-frame (3-frame tail skipped) vs 2997-frame parity drift: {audioDot:F7}");
 });
 await Test("P2-RERANKER-V35-LIVE-DIRECTML listwise sibling discovery, EN/ZH ranking, Top-12 latency & info probe", async () =>
 {
@@ -1178,6 +1237,113 @@ await Test("PERF-23-RERANKER-BUCKETED-DIRECTML-PARITY", async () =>
     Check(enScores is { Length: 6 } && Array.IndexOf(enScores!, enScores!.Max()) == 5,
         $"Expected green tea doc index 5 at #1, got {Array.IndexOf(enScores!, enScores!.Max())}.");
     Console.WriteLine($"INFO PERF-23 coldSkipMs={swColdSkip.Elapsed.TotalMilliseconds:F1}ms warmTop6Ms={swWarm.Elapsed.TotalMilliseconds:F1}ms bestZh={bestZh}");
+});
+await Test("M1-RERANKER-CLI-ZERO-WARMUP-DEADLINE-AND-CPU-Q8", async () =>
+{
+    var hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Debug/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    if (!File.Exists(hostExe))
+        hostExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/bin/Release/net11.0-windows10.0.26100.0/win-x64/WinSight.InferenceHost.exe"));
+    var modelDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/RyzenAI"));
+    var manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../inference/WinSight.InferenceHost/model-manifest.json"));
+    var q8Path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../models/reranker-v3.5-ONNX/onnx/model_q8_cpu.onnx"));
+    if (!File.Exists(hostExe) || !Directory.Exists(modelDir) || !File.Exists(manifestPath) || !File.Exists(q8Path))
+    {
+        Console.WriteLine("SKIP M1-RERANKER-CLI-ZERO-WARMUP-DEADLINE-AND-CPU-Q8 (assets absent).");
+        return;
+    }
+
+    // 1. AllowRerankerWarmup=false must return skipped_cold AND leave background_warmups=0 + loaded=false
+    await using (var cliClient = new InferenceHostClient(hostExe, modelDir, manifestPath, "auto",
+        TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(120)) { AllowRerankerWarmup = false })
+    {
+        string[] cands = ["a.txt | alpha content", "b.txt | beta content"];
+        var res = await cliClient.RerankAsync("alpha", cands, allowColdLoad: false, timeoutMs: 750);
+        Check(res is null, "AllowRerankerWarmup=false cold rerank must return null.");
+        await Task.Delay(300);
+    }
+
+    // Wire-level verification of allow_warmup=false, timeout_ms=50 (deadline drop), trim hysteresis, and CPU-Q8 fallback
+    var psi = new ProcessStartInfo(hostExe)
+    {
+        UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
+    };
+    psi.ArgumentList.Add("--stdio"); psi.ArgumentList.Add("--models"); psi.ArgumentList.Add(modelDir);
+    psi.ArgumentList.Add("--manifest"); psi.ArgumentList.Add(manifestPath); psi.ArgumentList.Add("--device"); psi.ArgumentList.Add("cpu");
+    using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start InferenceHost");
+    try
+    {
+        _ = await proc.StandardOutput.ReadLineAsync();
+        await proc.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            id = 10, op = "rerank", query = "alpha", candidates = new[] { "alpha", "beta" },
+            allow_cold_load = false, allow_warmup = false, timeout_ms = 750
+        }));
+        await proc.StandardInput.FlushAsync();
+        var line1 = await proc.StandardOutput.ReadLineAsync();
+        using (var d1 = JsonDocument.Parse(line1!))
+            Check(d1.RootElement.GetProperty("skipped_cold").GetBoolean(), "Expected skipped_cold=true");
+
+        await Task.Delay(250);
+        await proc.StandardInput.WriteLineAsync("{\"id\":11,\"op\":\"info\"}");
+        await proc.StandardInput.FlushAsync();
+        var info1 = await proc.StandardOutput.ReadLineAsync();
+        using (var i1 = JsonDocument.Parse(info1!))
+        {
+            var rr1 = i1.RootElement.GetProperty("info").GetProperty("reranker");
+            Check(!rr1.GetProperty("loaded").GetBoolean(), "allow_warmup=false must NOT load reranker in background.");
+            Check(rr1.GetProperty("background_warmups").GetInt64() == 0, "Expected background_warmups=0.");
+            Check(rr1.GetProperty("cold_skips").GetInt64() >= 1, "Expected cold_skips>=1.");
+        }
+
+        // Expired/tight timeout_ms=50 (<120ms floor) must short-circuit with skipped_deadline=true
+        await proc.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            id = 12, op = "rerank", query = "电子病历六级",
+            candidates = new[] { "电子病历六级闭环", "午餐菜单" },
+            allow_cold_load = true, timeout_ms = 50
+        }));
+        await proc.StandardInput.FlushAsync();
+        var line2 = await proc.StandardOutput.ReadLineAsync();
+        using (var d2 = JsonDocument.Parse(line2!))
+            Check(d2.RootElement.GetProperty("skipped_deadline").GetBoolean(), "Expected skipped_deadline=true for 50ms timeout.");
+
+        // CPU device must load compact CPU-Q8 model and survive default trim hysteresis (600s)
+        var swQ8 = Stopwatch.StartNew();
+        await proc.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+        {
+            id = 13, op = "rerank", query = "benefits of green tea polyphenols",
+            candidates = new[] { "Monthly budget sheet", "Green tea catechins provide antioxidant benefits." },
+            allow_cold_load = true, timeout_ms = 10000
+        }));
+        await proc.StandardInput.FlushAsync();
+        var line3 = await proc.StandardOutput.ReadLineAsync();
+        swQ8.Stop();
+        using (var d3 = JsonDocument.Parse(line3!))
+        {
+            var sc = d3.RootElement.GetProperty("scores");
+            Check(sc.GetArrayLength() == 2 && sc[1].GetDouble() > sc[0].GetDouble(), "CPU-Q8 must rank doc 1 above doc 0.");
+        }
+
+        await proc.StandardInput.WriteLineAsync("{\"id\":14,\"op\":\"trim\"}");
+        await proc.StandardInput.FlushAsync();
+        _ = await proc.StandardOutput.ReadLineAsync();
+
+        await proc.StandardInput.WriteLineAsync("{\"id\":15,\"op\":\"info\"}");
+        await proc.StandardInput.FlushAsync();
+        var info2 = await proc.StandardOutput.ReadLineAsync();
+        using (var i2 = JsonDocument.Parse(info2!))
+        {
+            var rr2 = i2.RootElement.GetProperty("info").GetProperty("reranker");
+            Check(rr2.GetProperty("loaded").GetBoolean(), "Default trim must preserve recently used reranker (600s hysteresis).");
+            Check(string.Equals(rr2.GetProperty("provider").GetString(), "CPU-Q8", StringComparison.Ordinal),
+                $"Expected provider=CPU-Q8 on --device cpu, got {rr2.GetProperty("provider").GetString()}.");
+        }
+    }
+    finally
+    {
+        try { proc.StandardInput.Close(); } catch { }
+        if (!proc.WaitForExit(3000)) { try { proc.Kill(true); } catch { } }
+    }
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; synthetic-only; artifacts={testRoot}");
 if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") != "1")

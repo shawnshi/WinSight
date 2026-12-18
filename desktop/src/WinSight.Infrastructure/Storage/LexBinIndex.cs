@@ -9,14 +9,16 @@ using WinSight.Infrastructure.Search;
 namespace WinSight.Infrastructure.Storage;
 
 /// <summary>
-/// High-frequency lexical term zero-copy mmap sidecar (<c>.lexbin</c> v1, magic <c>WSLX</c>).
-/// Accelerates zipfian head terms (df >= 100,000) via O(1) pre-sorted Top-K single-term lookup
-/// and 128-doc block-compressed Block-Max WAND (BMW) multi-term conjunctions.
+/// High-frequency lexical term zero-copy mmap sidecar (<c>.lexbin</c> v1/v2, magic <c>WSLX</c>).
+/// Accelerates head and mid-frequency terms (v2 default df >= 3,000, uint16 quantized impacts,
+/// CJK-only seg postings, tiered Top-K) via O(1) Top-K lookup, BMW conjunctions, and hybrid intersections.
 /// </summary>
 internal sealed unsafe class LexBinIndex : IDisposable
 {
-    internal const int DefaultMinDf = 100_000;
+    internal const int DefaultMinDf = 3_000;
+    internal const int HighDfTopKThreshold = 30_000;
     internal const int DefaultTopKCount = 2000;
+    internal const int MidDfTopKCount = 400;
     internal const int BlockSize = 128;
     internal const long MaxDeltaSegSpan = 10_000;
 
@@ -25,7 +27,8 @@ internal sealed unsafe class LexBinIndex : IDisposable
 
     private const uint LexBinMagic = 0x584C5357; // "WSLX"
     private const uint LexBinEndMagic = 0x454C5357; // "WSLE"
-    private const int LexBinVersion = 1;
+    internal const int LexBinVersionV1 = 1;
+    internal const int CurrentVersion = 2;
     private const int HeaderSize = 72;
     private const int FooterSize = 16;
 
@@ -35,16 +38,14 @@ internal sealed unsafe class LexBinIndex : IDisposable
         public readonly long MaxSegId;
         public readonly uint PayloadRelOffset;
         public readonly ushort Count;
-        public readonly byte BlockMaxQ;
-        public readonly byte Reserved;
+        public readonly ushort BlockMaxQ16;
 
-        public BlockHeader(long maxSegId, uint payloadRelOffset, ushort count, byte blockMaxQ)
+        public BlockHeader(long maxSegId, uint payloadRelOffset, ushort count, ushort blockMaxQ16)
         {
             MaxSegId = maxSegId;
             PayloadRelOffset = payloadRelOffset;
             Count = count;
-            BlockMaxQ = blockMaxQ;
-            Reserved = 0;
+            BlockMaxQ16 = blockMaxQ16;
         }
     }
 
@@ -89,6 +90,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
     private bool pointerAcquired;
     private bool released;
 
+    internal int Version { get; }
     internal int MinDf { get; }
     internal int TopKCount { get; }
     internal long LexEpoch { get; }
@@ -101,6 +103,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
         MemoryMappedViewAccessor accessor,
         byte* basePtr,
         long fileLength,
+        int version,
         int minDf,
         int topKCount,
         long lexEpoch,
@@ -113,6 +116,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
         this.basePtr = basePtr;
         this.fileLength = fileLength;
         pointerAcquired = true;
+        Version = version;
         MinDf = minDf;
         TopKCount = topKCount;
         LexEpoch = lexEpoch;
@@ -132,6 +136,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
         MemoryMappedViewAccessor? accessor = null;
         byte* ptr = null;
         bool acquired = false;
+        bool transferred = false;
         try
         {
             fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
@@ -149,7 +154,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
 
             uint magic = Unsafe.ReadUnaligned<uint>(ptr);
             int version = Unsafe.ReadUnaligned<int>(ptr + 4);
-            if (magic != LexBinMagic || version != LexBinVersion)
+            if (magic != LexBinMagic || version is not (LexBinVersionV1 or CurrentVersion))
                 return false;
 
             int minDf = Unsafe.ReadUnaligned<int>(ptr + 8);
@@ -165,8 +170,12 @@ internal sealed unsafe class LexBinIndex : IDisposable
 
             if (minDf < 1 || topKCount < 1 || termCount <= 0 || blockSize != BlockSize
                 || dataOffset != HeaderSize
-                || dirOffset < dataOffset || dirOffset > footerOffset
-                || footerOffset + FooterSize > len)
+                || dirOffset < dataOffset || footerOffset < dirOffset
+                || footerOffset > len - FooterSize)
+                return false;
+
+            long dirBytes = footerOffset - dirOffset;
+            if (termCount > dirBytes / 63L)
                 return false;
 
             ulong footerPayloadBytes = Unsafe.ReadUnaligned<ulong>(ptr + footerOffset);
@@ -181,13 +190,13 @@ internal sealed unsafe class LexBinIndex : IDisposable
                 // Fixed directory record body before variable UTF-8 term:
                 // colGroup(1) + utf8Len(2) + df(4) + topKLen(4) + blockCount(4)
                 // + termScale(8) + maxPosBm25(8) + topKOff(8) + blocksOff(8) + postingsOff(8) + postingsLen(8) = 63 bytes
-                if (pos + 63 > footerOffset)
+                if (footerOffset - pos < 63L)
                     return false;
 
                 byte colGroup = ptr[pos];
                 ushort utf8Len = Unsafe.ReadUnaligned<ushort>(ptr + pos + 1);
                 pos += 3;
-                if (utf8Len == 0 || pos + utf8Len + 60 > footerOffset)
+                if (utf8Len == 0 || footerOffset - pos < (long)utf8Len + 60L)
                     return false;
 
                 string term = Encoding.UTF8.GetString(new ReadOnlySpan<byte>(ptr + pos, utf8Len));
@@ -208,10 +217,13 @@ internal sealed unsafe class LexBinIndex : IDisposable
                     || !double.IsFinite(termScale) || termScale <= 0
                     || !double.IsFinite(maxPos) || maxPos <= 0
                     || topKOffset < dataOffset
-                    || topKOffset + (long)topKLen * 16 > blocksOffset
-                    || blocksOffset + (long)blockCount * sizeof(BlockHeader) > postingsOffset
-                    || postingsOffset + postingsByteLen > dirOffset
-                    || postingsByteLen <= 0)
+                    || topKOffset > blocksOffset
+                    || (long)topKLen * 16L > blocksOffset - topKOffset
+                    || blocksOffset > postingsOffset
+                    || (long)blockCount * sizeof(BlockHeader) > postingsOffset - blocksOffset
+                    || postingsOffset > dirOffset
+                    || postingsByteLen <= 0
+                    || postingsByteLen > dirOffset - postingsOffset)
                     return false;
 
                 dir[(colGroup, term)] = new TermEntry
@@ -233,19 +245,26 @@ internal sealed unsafe class LexBinIndex : IDisposable
             if (pos != footerOffset)
                 return false;
 
-            index = new LexBinIndex(mmf, accessor, ptr, len, minDf, topKCount, lexEpoch, maxIndexedSegId, totalSegs, dir);
+            index = new LexBinIndex(mmf, accessor, ptr, len, version, minDf, topKCount, lexEpoch, maxIndexedSegId, totalSegs, dir);
+            transferred = true;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
         {
-            if (acquired && accessor is not null)
-            {
-                try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
-            }
-            accessor?.Dispose();
-            mmf?.Dispose();
-            fs?.Dispose();
             return false;
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                if (acquired && accessor is not null)
+                {
+                    try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+                }
+                accessor?.Dispose();
+                mmf?.Dispose();
+                fs?.Dispose();
+            }
         }
     }
 
@@ -309,6 +328,29 @@ internal sealed unsafe class LexBinIndex : IDisposable
     internal int GetTermDf(byte colGroup, string term) =>
         directory.TryGetValue((colGroup, term), out var entry) ? entry.Df : 0;
 
+    internal IReadOnlyList<string> ExpandPrefixTerms(byte colGroup, string prefix, int maxExpansions = 8)
+    {
+        if (string.IsNullOrEmpty(prefix) || maxExpansions <= 0 || directory.Count == 0)
+            return [];
+        var matches = new List<(string Term, int Df)>();
+        foreach (var kv in directory)
+        {
+            if (kv.Key.ColGroup == colGroup && kv.Key.Term.StartsWith(prefix, StringComparison.Ordinal))
+                matches.Add((kv.Key.Term, kv.Value.Df));
+        }
+        if (matches.Count == 0) return [];
+        matches.Sort(static (a, b) =>
+        {
+            int cmp = b.Df.CompareTo(a.Df);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Term, b.Term);
+        });
+        int count = Math.Min(maxExpansions, matches.Count);
+        var result = new string[count];
+        for (int i = 0; i < count; i++)
+            result[i] = matches[i].Term;
+        return result;
+    }
+
     /// <summary>
     /// Intersects a high-DF term's 128-doc LEB128 blocks in memory against a pre-sorted segment ID list,
     /// skipping full SQLite FTS5 posting scans during multi-term Coverage computation.
@@ -331,6 +373,9 @@ internal sealed unsafe class LexBinIndex : IDisposable
             BlockHeader* blocks = (BlockHeader*)(basePtr + entry.BlocksOffset);
             int blockCount = entry.BlockCount;
             long lastBlockMax = Unsafe.ReadUnaligned<BlockHeader>(blocks + (blockCount - 1)).MaxSegId;
+            int impactBytes = Version >= CurrentVersion ? 2 : 1;
+            byte* postingsBase = basePtr + entry.PostingsOffset;
+            byte* postingsEnd = postingsBase + entry.PostingsByteLen;
 
             int sIdx = 0;
             int sLen = sortedSegIds.Length;
@@ -358,9 +403,11 @@ internal sealed unsafe class LexBinIndex : IDisposable
                 bIdx = lo;
 
                 BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + bIdx);
+                if (hdr.Count == 0 || hdr.Count > BlockSize || (ulong)hdr.PayloadRelOffset >= (ulong)entry.PostingsByteLen)
+                    break;
                 long blockMax = hdr.MaxSegId;
                 long prevSeg = bIdx == 0 ? 0L : Unsafe.ReadUnaligned<BlockHeader>(blocks + (bIdx - 1)).MaxSegId;
-                byte* p = basePtr + entry.PostingsOffset + hdr.PayloadRelOffset;
+                byte* p = postingsBase + hdr.PayloadRelOffset;
                 int count = hdr.Count;
 
                 for (int i = 0; i < count; i++)
@@ -369,14 +416,18 @@ internal sealed unsafe class LexBinIndex : IDisposable
                     int shift = 0;
                     while (true)
                     {
+                        if (p >= postingsEnd || shift > 63)
+                            return;
                         byte b = *p++;
                         delta |= (ulong)(b & 0x7F) << shift;
                         if ((b & 0x80) == 0)
                             break;
                         shift += 7;
                     }
+                    if (postingsEnd - p < impactBytes)
+                        return;
                     prevSeg += (long)delta;
-                    p++; // skip impactQ byte
+                    p += impactBytes;
 
                     while (sIdx < sLen && sortedSegIds[sIdx] < prevSeg)
                         sIdx++;
@@ -396,23 +447,205 @@ internal sealed unsafe class LexBinIndex : IDisposable
         }
     }
 
-    internal List<(long SegId, double PositiveBm25)> QuerySingleTerm(byte colGroup, string term, int cap)
+    internal List<(long SegId, double Score)> IntersectSegIdsWithScores(
+        byte colGroup,
+        string term,
+        ReadOnlySpan<long> sortedSegIds,
+        ReadOnlySpan<double> baseScores,
+        CancellationToken ct = default)
+    {
+        var results = new List<(long SegId, double Score)>();
+        if (sortedSegIds.Length == 0 || sortedSegIds.Length != baseScores.Length
+            || !directory.TryGetValue((colGroup, term), out var entry) || entry.BlockCount <= 0)
+            return results;
+
+        if (!TryPinMmap(out var lease) || lease is null)
+            return results;
+
+        using (lease)
+        {
+            BlockHeader* blocks = (BlockHeader*)(basePtr + entry.BlocksOffset);
+            int blockCount = entry.BlockCount;
+            long lastBlockMax = Unsafe.ReadUnaligned<BlockHeader>(blocks + (blockCount - 1)).MaxSegId;
+            bool isV2 = Version >= CurrentVersion;
+            int impactBytes = isV2 ? 2 : 1;
+            double scale = entry.TermScale;
+            byte* postingsBase = basePtr + entry.PostingsOffset;
+            byte* postingsEnd = postingsBase + entry.PostingsByteLen;
+
+            int sIdx = 0;
+            int sLen = sortedSegIds.Length;
+            int bIdx = 0;
+            int blockOps = 0;
+
+            while (sIdx < sLen && bIdx < blockCount)
+            {
+                if ((blockOps++ & 15) == 0)
+                    ct.ThrowIfCancellationRequested();
+
+                long target = sortedSegIds[sIdx];
+                if (target > lastBlockMax)
+                    break;
+
+                int lo = bIdx;
+                int hi = blockCount - 1;
+                while (lo < hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    long midMax = Unsafe.ReadUnaligned<BlockHeader>(blocks + mid).MaxSegId;
+                    if (midMax < target)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                bIdx = lo;
+
+                BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + bIdx);
+                if (hdr.Count == 0 || hdr.Count > BlockSize || (ulong)hdr.PayloadRelOffset >= (ulong)entry.PostingsByteLen)
+                    break;
+                long blockMax = hdr.MaxSegId;
+                long prevSeg = bIdx == 0 ? 0L : Unsafe.ReadUnaligned<BlockHeader>(blocks + (bIdx - 1)).MaxSegId;
+                byte* p = postingsBase + hdr.PayloadRelOffset;
+                int count = hdr.Count;
+
+                for (int i = 0; i < count; i++)
+                {
+                    ulong delta = 0;
+                    int shift = 0;
+                    while (true)
+                    {
+                        if (p >= postingsEnd || shift > 63)
+                            return results;
+                        byte b = *p++;
+                        delta |= (ulong)(b & 0x7F) << shift;
+                        if ((b & 0x80) == 0)
+                            break;
+                        shift += 7;
+                    }
+                    if (postingsEnd - p < impactBytes)
+                        return results;
+                    prevSeg += (long)delta;
+                    uint impactQ;
+                    if (isV2)
+                    {
+                        impactQ = Unsafe.ReadUnaligned<ushort>(p);
+                        p += 2;
+                    }
+                    else
+                    {
+                        impactQ = *p++;
+                    }
+
+                    while (sIdx < sLen && sortedSegIds[sIdx] < prevSeg)
+                        sIdx++;
+                    if (sIdx < sLen && sortedSegIds[sIdx] == prevSeg)
+                    {
+                        results.Add((prevSeg, baseScores[sIdx] + impactQ * scale));
+                        sIdx++;
+                    }
+                    if (sIdx >= sLen)
+                        break;
+                }
+
+                while (sIdx < sLen && sortedSegIds[sIdx] <= blockMax)
+                    sIdx++;
+                bIdx++;
+            }
+        }
+        return results;
+    }
+
+    internal List<(long SegId, double PositiveBm25)> QuerySingleTerm(byte colGroup, string term, int cap, CancellationToken ct = default)
     {
         var results = new List<(long SegId, double PositiveBm25)>();
         if (cap <= 0 || !directory.TryGetValue((colGroup, term), out var entry))
             return results;
 
-        int take = Math.Min(cap, entry.TopKLen);
-        byte* cur = basePtr + entry.TopKOffset;
-        results.EnsureCapacity(take);
-        for (int i = 0; i < take; i++)
+        if (!TryPinMmap(out var lease) || lease is null)
+            return results;
+
+        using (lease)
         {
-            long segId = Unsafe.ReadUnaligned<long>(cur);
-            double score = Unsafe.ReadUnaligned<double>(cur + 8);
-            results.Add((segId, score));
-            cur += 16;
+            if (cap <= entry.TopKLen || entry.TopKLen >= entry.Df)
+            {
+                int take = Math.Min(cap, entry.TopKLen);
+                byte* cur = basePtr + entry.TopKOffset;
+                results.EnsureCapacity(take);
+                for (int i = 0; i < take; i++)
+                {
+                    long segId = Unsafe.ReadUnaligned<long>(cur);
+                    double score = Unsafe.ReadUnaligned<double>(cur + 8);
+                    results.Add((segId, score));
+                    cur += 16;
+                }
+                return results;
+            }
+
+            var heap = new PriorityQueue<(long SegId, double Score), (double Score, long SegId)>(
+                cap + 1,
+                Comparer<(double Score, long SegId)>.Create(static (a, b) =>
+                {
+                    int cmp = a.Score.CompareTo(b.Score);
+                    return cmp != 0 ? cmp : b.SegId.CompareTo(a.SegId);
+                }));
+            var segBuf = new long[BlockSize];
+            var scoreBuf = new double[BlockSize];
+            BlockHeader* blocks = (BlockHeader*)(basePtr + entry.BlocksOffset);
+            double scale = entry.TermScale;
+            bool isV2 = Version >= CurrentVersion;
+            double threshold = 0.0;
+            bool heapFull = false;
+
+            for (int b = 0; b < entry.BlockCount; b++)
+            {
+                if ((b & 15) == 0)
+                    ct.ThrowIfCancellationRequested();
+
+                BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + b);
+                uint bMaxQ = isV2 ? hdr.BlockMaxQ16 : (byte)hdr.BlockMaxQ16;
+                if (heapFull && bMaxQ * scale < threshold - 1e-12)
+                    continue;
+
+                int cnt = DecodeBlock(entry, b, segBuf, scoreBuf);
+                for (int i = 0; i < cnt; i++)
+                {
+                    double sc = scoreBuf[i];
+                    long sid = segBuf[i];
+                    if (heap.Count < cap)
+                    {
+                        heap.Enqueue((sid, sc), (sc, sid));
+                        if (heap.Count == cap)
+                        {
+                            heapFull = true;
+                            threshold = heap.Peek().Score;
+                        }
+                    }
+                    else
+                    {
+                        var worst = heap.Peek();
+                        if (sc > worst.Score || (sc == worst.Score && sid < worst.SegId))
+                        {
+                            heap.Dequeue();
+                            heap.Enqueue((sid, sc), (sc, sid));
+                            threshold = heap.Peek().Score;
+                        }
+                    }
+                }
+            }
+
+            if (heap.Count == 0)
+                return results;
+
+            results.EnsureCapacity(heap.Count);
+            while (heap.Count > 0)
+                results.Add(heap.Dequeue());
+            results.Sort(static (a, b) =>
+            {
+                int cmp = b.PositiveBm25.CompareTo(a.PositiveBm25);
+                return cmp != 0 ? cmp : a.SegId.CompareTo(b.SegId);
+            });
+            return results;
         }
-        return results;
     }
 
     internal List<(long SegId, double PositiveBm25)> QueryConjunctionBmwArray(
@@ -431,8 +664,13 @@ internal sealed unsafe class LexBinIndex : IDisposable
         if (cap <= 0 || k == 0)
             return results;
         if (k == 1)
-            return QuerySingleTerm(terms[0].ColGroup, terms[0].Term, cap);
+            return QuerySingleTerm(terms[0].ColGroup, terms[0].Term, cap, ct);
 
+        if (!TryPinMmap(out var lease) || lease is null)
+            return results;
+
+        using (lease)
+        {
         var entries = new TermEntry[k];
         for (int i = 0; i < k; i++)
         {
@@ -478,17 +716,18 @@ internal sealed unsafe class LexBinIndex : IDisposable
         TermEntry c0 = entries[0];
         BlockHeader* blocks0 = (BlockHeader*)(basePtr + c0.BlocksOffset);
         double scale0 = c0.TermScale;
+        bool isV2 = Version >= CurrentVersion;
 
         for (int b0 = 0; b0 < c0.BlockCount; b0++)
         {
-            if ((b0 & 63) == 0)
+            if ((b0 & 15) == 0)
                 ct.ThrowIfCancellationRequested();
 
             BlockHeader blk0 = Unsafe.ReadUnaligned<BlockHeader>(blocks0 + b0);
             long minSeg0 = b0 == 0 ? 1L : Unsafe.ReadUnaligned<BlockHeader>(blocks0 + (b0 - 1)).MaxSegId + 1L;
             long maxSeg0 = blk0.MaxSegId;
 
-            double ub = blk0.BlockMaxQ * scale0;
+            double ub = (isV2 ? blk0.BlockMaxQ16 : (byte)blk0.BlockMaxQ16) * scale0;
             bool skipBlock = false;
             bool exhausted = false;
 
@@ -516,7 +755,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
                     break;
                 }
 
-                byte maxQ = 0;
+                ushort maxQ = 0;
                 int j = idx;
                 int last = idx;
                 while (j < cnt)
@@ -524,7 +763,8 @@ internal sealed unsafe class LexBinIndex : IDisposable
                     long jMin = j == 0 ? 1L : Unsafe.ReadUnaligned<BlockHeader>(blocksi + (j - 1)).MaxSegId + 1L;
                     if (jMin > maxSeg0)
                         break;
-                    byte q = Unsafe.ReadUnaligned<BlockHeader>(blocksi + j).BlockMaxQ;
+                    ushort qRaw = Unsafe.ReadUnaligned<BlockHeader>(blocksi + j).BlockMaxQ16;
+                    ushort q = isV2 ? qRaw : (byte)qRaw;
                     if (q > maxQ) maxQ = q;
                     last = j;
                     j++;
@@ -669,6 +909,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
             return cmp != 0 ? cmp : a.SegId.CompareTo(b.SegId);
         });
         return results;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -676,10 +917,17 @@ internal sealed unsafe class LexBinIndex : IDisposable
     {
         BlockHeader* blocks = (BlockHeader*)(basePtr + entry.BlocksOffset);
         BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + blockIdx);
+        if (hdr.Count == 0 || hdr.Count > BlockSize || (ulong)hdr.PayloadRelOffset >= (ulong)entry.PostingsByteLen)
+            return 0;
+
         long prevSeg = blockIdx == 0 ? 0L : Unsafe.ReadUnaligned<BlockHeader>(blocks + (blockIdx - 1)).MaxSegId;
-        byte* p = basePtr + entry.PostingsOffset + hdr.PayloadRelOffset;
+        byte* postingsBase = basePtr + entry.PostingsOffset;
+        byte* postingsEnd = postingsBase + entry.PostingsByteLen;
+        byte* p = postingsBase + hdr.PayloadRelOffset;
         double scale = entry.TermScale;
         int count = hdr.Count;
+        bool isV2 = Version >= CurrentVersion;
+        int impactBytes = isV2 ? 2 : 1;
 
         for (int i = 0; i < count; i++)
         {
@@ -687,18 +935,45 @@ internal sealed unsafe class LexBinIndex : IDisposable
             int shift = 0;
             while (true)
             {
+                if (p >= postingsEnd || shift > 63)
+                    return 0;
                 byte b = *p++;
                 delta |= (ulong)(b & 0x7F) << shift;
                 if ((b & 0x80) == 0)
                     break;
                 shift += 7;
             }
+            if (postingsEnd - p < impactBytes)
+                return 0;
             prevSeg += (long)delta;
-            byte impactQ = *p++;
+            uint impactQ;
+            if (isV2)
+            {
+                impactQ = Unsafe.ReadUnaligned<ushort>(p);
+                p += 2;
+            }
+            else
+            {
+                impactQ = *p++;
+            }
             segOut[i] = prevSeg;
             scoreOut[i] = impactQ * scale;
         }
         return count;
+    }
+
+    private static bool ContainsCjk(string s)
+    {
+        foreach (var r in s.EnumerateRunes())
+        {
+            int v = r.Value;
+            if ((v >= 0x2E80 && v <= 0x9FFF)
+                || (v >= 0xF900 && v <= 0xFAFF)
+                || (v >= 0x3400 && v <= 0x4DBF)
+                || (v >= 0x20000 && v <= 0x323AF))
+                return true;
+        }
+        return false;
     }
 
     internal static bool BuildFromSqlite(
@@ -707,10 +982,13 @@ internal sealed unsafe class LexBinIndex : IDisposable
         string targetPath,
         int minDf = DefaultMinDf,
         long lexEpoch = 0,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int version = CurrentVersion)
     {
         if (string.IsNullOrWhiteSpace(targetPath))
             return false;
+        if (version is not (LexBinVersionV1 or CurrentVersion))
+            throw new ArgumentOutOfRangeException(nameof(version));
 
         // Require unified Schema 6 FTS5 (name, body, seg).
         bool hasSegCol = false;
@@ -766,6 +1044,8 @@ internal sealed unsafe class LexBinIndex : IDisposable
                 while (r.Read())
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (r.IsDBNull(0) || r.IsDBNull(1) || r.IsDBNull(2))
+                        continue;
                     string col = r.GetString(0);
                     string term = r.GetString(1);
                     int estDf = r.GetInt32(2);
@@ -774,6 +1054,8 @@ internal sealed unsafe class LexBinIndex : IDisposable
 
                     if (string.Equals(col, "seg", StringComparison.Ordinal))
                     {
+                        if (version >= CurrentVersion && !ContainsCjk(term))
+                            continue;
                         candidates.Add((ColGroupSeg, term, estDf));
                     }
                     else
@@ -826,13 +1108,22 @@ internal sealed unsafe class LexBinIndex : IDisposable
                 // Reserve 72-byte header
                 fs.Position = HeaderSize;
 
-                foreach (var (colGroup, term, _) in candidates)
+                foreach (var (colGroup, term, estDf) in candidates)
                 {
                     ct.ThrowIfCancellationRequested();
 
-                    string matchExpr = colGroup == ColGroupSeg
-                        ? "seg : " + SearchText.Quote(term)
-                        : "{name body} : " + SearchText.Quote(term);
+                    string matchExpr;
+                    if (colGroup == ColGroupSeg)
+                    {
+                        matchExpr = "seg : " + SearchText.Quote(term);
+                    }
+                    else
+                    {
+                        string? queryWord = Fts5PorterStemmer.FindFtsQueryPreimage(term);
+                        if (queryWord is null)
+                            continue;
+                        matchExpr = "{name body} : " + SearchText.Quote(queryWord);
+                    }
 
                     int count = 0;
                     double maxPos = 0.0;
@@ -890,7 +1181,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
                         }
                     }
 
-                    if (count == 0 || maxPos <= 0.0)
+                    if (count == 0 || maxPos <= 0.0 || count < estDf)
                         continue;
 
                     if (needSort)
@@ -898,8 +1189,9 @@ internal sealed unsafe class LexBinIndex : IDisposable
                         Array.Sort(segBuf, scoreBuf, 0, count);
                     }
 
-                    int topKLen = topKHeap.Count;
-                    var topKList = new List<(long SegId, double Score)>(topKLen);
+                    int maxTopKForTerm = (version >= CurrentVersion && count < HighDfTopKThreshold) ? MidDfTopKCount : DefaultTopKCount;
+                    int topKLen = Math.Min(topKHeap.Count, maxTopKForTerm);
+                    var topKList = new List<(long SegId, double Score)>(topKHeap.Count);
                     while (topKHeap.Count > 0)
                         topKList.Add(topKHeap.Dequeue());
                     topKList.Sort(static (a, b) =>
@@ -908,7 +1200,8 @@ internal sealed unsafe class LexBinIndex : IDisposable
                         return cmp != 0 ? cmp : a.SegId.CompareTo(b.SegId);
                     });
 
-                    double termScale = maxPos / 255.0;
+                    bool isV2Build = version >= CurrentVersion;
+                    double termScale = maxPos / (isV2Build ? 65535.0 : 255.0);
                     double invScale = 1.0 / termScale;
 
                     blockHeaders.Clear();
@@ -920,7 +1213,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
                         int blkEnd = Math.Min(count, blkStart + BlockSize);
                         ushort blkCount = (ushort)(blkEnd - blkStart);
                         uint relOff = (uint)payloadStream.Position;
-                        byte blockMaxQ = 0;
+                        ushort blockMaxQ = 0;
                         long blockMaxSeg = 0;
 
                         for (int i = blkStart; i < blkEnd; i++)
@@ -937,9 +1230,19 @@ internal sealed unsafe class LexBinIndex : IDisposable
                             }
                             payloadStream.WriteByte((byte)delta);
 
-                            byte impactQ = (byte)Math.Clamp((int)Math.Ceiling(scoreBuf[i] * invScale), 1, 255);
-                            if (impactQ > blockMaxQ) blockMaxQ = impactQ;
-                            payloadStream.WriteByte(impactQ);
+                            if (isV2Build)
+                            {
+                                ushort impactQ16 = (ushort)Math.Clamp((int)Math.Ceiling(scoreBuf[i] * invScale), 1, 65535);
+                                if (impactQ16 > blockMaxQ) blockMaxQ = impactQ16;
+                                payloadStream.WriteByte((byte)(impactQ16 & 0xFF));
+                                payloadStream.WriteByte((byte)(impactQ16 >> 8));
+                            }
+                            else
+                            {
+                                byte impactQ8 = (byte)Math.Clamp((int)Math.Ceiling(scoreBuf[i] * invScale), 1, 255);
+                                if (impactQ8 > blockMaxQ) blockMaxQ = impactQ8;
+                                payloadStream.WriteByte(impactQ8);
+                            }
                         }
 
                         blockHeaders.Add(new BlockHeader(blockMaxSeg, relOff, blkCount, blockMaxQ));
@@ -1017,7 +1320,7 @@ internal sealed unsafe class LexBinIndex : IDisposable
                 // Write 72-byte header at offset 0
                 fs.Position = 0;
                 bw.Write(LexBinMagic);
-                bw.Write(LexBinVersion);
+                bw.Write(version);
                 bw.Write(minDf);
                 bw.Write(DefaultTopKCount);
                 bw.Write(lexEpoch);
