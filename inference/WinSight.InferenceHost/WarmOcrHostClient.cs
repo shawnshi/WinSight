@@ -425,9 +425,8 @@ internal sealed class WarmOcrHostPool : IAsyncDisposable
 
     internal WarmOcrHostPool(int? maxWorkersOverride = null)
     {
-        MaxWorkers = maxWorkersOverride is > 0
-            ? Math.Clamp(maxWorkersOverride.Value, 1, 4)
-            : ResolveDefaultWorkerCount();
+        MaxWorkers = TryReadEnvWorkerCount()
+            ?? (maxWorkersOverride is > 0 ? Math.Clamp(maxWorkersOverride.Value, 1, 4) : 2);
         int perWorkerThreads = Math.Clamp(Environment.ProcessorCount / MaxWorkers, 2, 8);
         workers = new WarmOcrHostClient[MaxWorkers];
         slotBusy = new bool[MaxWorkers];
@@ -437,13 +436,15 @@ internal sealed class WarmOcrHostPool : IAsyncDisposable
         idleTimer = new Timer(_ => _ = TrimIdleExcessAsync(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
     }
 
-    internal static int ResolveDefaultWorkerCount()
+    internal static int? TryReadEnvWorkerCount()
     {
         var raw = Environment.GetEnvironmentVariable("WINSIGHT_OCR_WORKERS");
         if (int.TryParse(raw, out int parsed) && parsed > 0)
             return Math.Clamp(parsed, 1, 4);
-        return 2;
+        return null;
     }
+
+    internal static int ResolveDefaultWorkerCount() => TryReadEnvWorkerCount() ?? 2;
 
     internal async Task<OcrWorkerResult> RunAsync(SoftwareBitmap pixels, CancellationToken cancellationToken, bool uprightHint = false)
     {

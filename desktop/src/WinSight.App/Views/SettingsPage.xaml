@@ -126,6 +126,28 @@
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
                     </Grid>
+
+                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="离电高电量时允许 NPU 静音补齐" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="电量 >= 60% 且未开启省电模式时，允许利用低功耗 NPU 后台推进向量回填（默认关闭）。"
+                                       TextWrapping="Wrap"
+                                       Style="{ThemeResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        </StackPanel>
+                        <ToggleSwitch Grid.Column="1"
+                                      AutomationProperties.AutomationId="BatteryNpuQuietBackfillToggle"
+                                      AutomationProperties.Name="Allow NPU quiet backfill on battery when charge is at least 60%"
+                                      IsOn="{x:Bind ViewModel.AllowBatteryNpuQuietBackfill, Mode=TwoWay}"
+                                      OnContent="已开启" OffContent="已关闭" MinWidth="0"
+                                      Toggled="OnAutoSaveToggled"/>
+                    </Grid>
                 </StackPanel>
             </Border>
 

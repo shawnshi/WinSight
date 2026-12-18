@@ -9,11 +9,126 @@ public enum HardwareTier
     Workstation
 }
 
+public sealed record ResidentHostState(
+    bool EmbeddingActive,
+    bool RerankerActive,
+    int OcrWorkerSlots,
+    bool PreviewServerActive,
+    bool NpuQuietActive);
+
+public static class CrossHostMemoryAdmission
+{
+    private const ulong MiB = 1024UL * 1024;
+    private const ulong GiB = 1024UL * MiB;
+
+    public const ulong EmbeddingTextResidentBytes = 440UL * MiB;
+    public const ulong RerankerResidentBytes = 640UL * MiB;
+    public const ulong OcrWorkerSlotBytes = 260UL * MiB;
+    public const ulong PreviewServerBytes = 120UL * MiB;
+    public const ulong NpuQuietSessionBytes = 320UL * MiB;
+
+    public static MemoryAdmissionSnapshot Evaluate(
+        SystemMemoryInfo memory,
+        SystemHardwareProfile hardware,
+        ResidentHostState resident,
+        ulong requestedExtraBytes = 0,
+        ulong requestedNpuBytes = 0)
+    {
+        ArgumentNullException.ThrowIfNull(memory);
+        ArgumentNullException.ThrowIfNull(hardware);
+        ArgumentNullException.ThrowIfNull(resident);
+
+        var activeHosts = new List<ResidentHostEstimate>(5);
+        ulong estimatedResident = 0;
+        ulong currentNpuBytes = 0;
+
+        if (resident.EmbeddingActive)
+        {
+            activeHosts.Add(new ResidentHostEstimate("EmbeddingHost", (long)EmbeddingTextResidentBytes, 1));
+            estimatedResident += EmbeddingTextResidentBytes;
+        }
+        if (resident.RerankerActive)
+        {
+            activeHosts.Add(new ResidentHostEstimate("RerankerGraph", (long)RerankerResidentBytes, 1));
+            estimatedResident += RerankerResidentBytes;
+        }
+        int ocrSlots = Math.Max(0, resident.OcrWorkerSlots);
+        if (ocrSlots > 0)
+        {
+            ulong ocrBytes = (ulong)ocrSlots * OcrWorkerSlotBytes;
+            activeHosts.Add(new ResidentHostEstimate("OcrHostPool", (long)ocrBytes, ocrSlots));
+            estimatedResident += ocrBytes;
+        }
+        if (resident.PreviewServerActive)
+        {
+            activeHosts.Add(new ResidentHostEstimate("PreviewHost", (long)PreviewServerBytes, 1));
+            estimatedResident += PreviewServerBytes;
+        }
+        if (resident.NpuQuietActive)
+        {
+            activeHosts.Add(new ResidentHostEstimate("NpuQuietSession", (long)NpuQuietSessionBytes, 1));
+            estimatedResident += NpuQuietSessionBytes;
+            currentNpuBytes += NpuQuietSessionBytes;
+        }
+
+        ulong totalPhysical = hardware.TotalPhysicalBytes;
+        ulong npuSharedCap = totalPhysical / 2;
+        ulong osFloor = totalPhysical > 0
+            ? Math.Clamp(totalPhysical / 8, 2UL * GiB, 4UL * GiB)
+            : 2UL * GiB;
+        ulong staticBudget = totalPhysical > osFloor ? totalPhysical - osFloor : 0UL;
+        ulong dynamicTotal = memory.AvailablePhysicalBytes + estimatedResident;
+        ulong dynamicBudget = dynamicTotal > 1UL * GiB ? dynamicTotal - 1UL * GiB : 0UL;
+        ulong safeResidentBudget = totalPhysical > 0 ? Math.Min(staticBudget, dynamicBudget) : dynamicBudget;
+        ulong remainingHeadroom = safeResidentBudget > estimatedResident ? safeResidentBudget - estimatedResident : 0UL;
+
+        int recommendedOcrWorkers = (totalPhysical > 0 && totalPhysical < 12UL * GiB)
+            || memory.AvailablePhysicalBytes < 3UL * GiB
+            || memory.CommitPercent >= 80.0
+            || remainingHeadroom < 520UL * MiB
+            ? 1
+            : 2;
+
+        bool npuDenied = requestedNpuBytes > 0
+            && npuSharedCap > 0
+            && (currentNpuBytes + requestedNpuBytes) > npuSharedCap;
+
+        bool trimRecommended = !npuDenied
+            && (requestedExtraBytes > remainingHeadroom
+                || memory.AvailablePhysicalBytes < 2UL * GiB
+                || memory.CommitPercent >= 82.0);
+
+        string verdict = npuDenied
+            ? "denied-npu-shared-cap"
+            : trimRecommended
+                ? "trim-before-admit"
+                : recommendedOcrWorkers < 2
+                    ? "degrade-single-ocr"
+                    : "admitted";
+
+        return new MemoryAdmissionSnapshot(
+            TotalPhysicalBytes: totalPhysical,
+            AvailablePhysicalBytes: memory.AvailablePhysicalBytes,
+            CommitPercent: Math.Round(memory.CommitPercent, 2),
+            NpuSharedCapBytes: npuSharedCap,
+            OsFloorBytes: osFloor,
+            SafeResidentBudgetBytes: safeResidentBudget,
+            EstimatedResidentBytes: estimatedResident,
+            RemainingHeadroomBytes: remainingHeadroom,
+            RecommendedOcrWorkers: recommendedOcrWorkers,
+            TrimRecommended: trimRecommended,
+            Verdict: verdict,
+            ActiveHosts: activeHosts);
+    }
+}
+
 public sealed class ResourceBudgetController
 {
+    public const int MinBatteryPercentForNpuQuiet = 60;
     private const ulong GiB = 1024UL * 1024 * 1024;
     private readonly HostSignals hostSignals;
     private readonly Action? onMemoryPressure;
+    private readonly Func<bool>? allowBatteryNpuQuietBackfill;
     private readonly object sync = new();
     private CancellationTokenSource backfillInferenceCts = new();
     private CancellationTokenSource complexParseInferenceCts = new();
@@ -30,10 +145,21 @@ public sealed class ResourceBudgetController
         return HardwareTier.Constrained;
     }
 
-    public ResourceBudgetController(HostSignals hostSignals, Action? onMemoryPressure = null)
+    public ResourceBudgetController(
+        HostSignals hostSignals,
+        Action? onMemoryPressure = null,
+        Func<bool>? allowBatteryNpuQuietBackfill = null)
     {
         this.hostSignals = hostSignals ?? throw new ArgumentNullException(nameof(hostSignals));
         this.onMemoryPressure = onMemoryPressure;
+        this.allowBatteryNpuQuietBackfill = allowBatteryNpuQuietBackfill;
+    }
+
+    private static bool SafeReadFlag(Func<bool>? flagProvider)
+    {
+        if (flagProvider is null) return false;
+        try { return flagProvider(); }
+        catch { return false; }
     }
 
     public CancellationToken BackfillInferenceToken
@@ -128,6 +254,21 @@ public sealed class ResourceBudgetController
                 complexExtract = 0;
                 complexInference = 0;
                 complexState = "paused:power";
+            }
+            else if (SafeReadFlag(allowBatteryNpuQuietBackfill)
+                && power.BatteryPercent >= MinBatteryPercentForNpuQuiet
+                && hardware.NpuQuietAvailable
+                && !hasMemoryPressure
+                && memory.AvailablePhysicalBytes >= 4UL * GiB
+                && memory.CommitPercent < 75.0)
+            {
+                backfillExtract = 1;
+                backfillInference = 1;
+                backfillState = "active:npu-quiet-battery";
+
+                complexExtract = 0;
+                complexInference = 0;
+                complexState = "paused:battery";
             }
             else
             {

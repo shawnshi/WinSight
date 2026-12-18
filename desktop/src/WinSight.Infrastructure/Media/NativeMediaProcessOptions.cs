@@ -11,5 +11,6 @@ public sealed class NativeMediaProcessOptions
     public TimeSpan TerminationTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public int MaxOutputBytes { get; init; } = 65536;
     public bool UseWarmImageWorker { get; init; }
+    public int? MaxOcrWorkers { get; init; }
     internal bool ForceUnconfirmedTerminationForTesting { get; init; }
 }

@@ -72,7 +72,8 @@ public sealed record IndexRequest(IReadOnlyList<string> Roots, IReadOnlyList<str
     long MaxFileBytes = 32 * 1024 * 1024, DocumentExtractionOptions? Documents = null, bool AllowPowerPointAutomation = false,
     bool DeferComplexParse = true, int MaxFileSeconds = 25, bool GeneratePageImages = false);
 public sealed record EngineStatus(int Files, int Done, int Pending, int Partial, int Failed,
-    string IndexPath, string? Detail = null, IndexingControlState IndexingState = IndexingControlState.Running);
+    string IndexPath, string? Detail = null, IndexingControlState IndexingState = IndexingControlState.Running,
+    SystemResourceDiagnostics? Resources = null);
 public sealed record FoundryProbe(string Sdk, IReadOnlyList<string> DeviceTypes, IReadOnlyList<FoundryProvider> Providers, string? Error = null);
 public sealed record FoundryProvider(string Name, bool Registered);
 public sealed record McpConsoleStatus(int Pending, int Claimed, int Completed, IReadOnlyList<string> Recent,
@@ -91,6 +92,15 @@ public sealed record WinMlDevice(string Ep, string Type, int DeviceId, int Vendo
 public sealed record FoundryInstallResult(bool Success, string Status, IReadOnlyList<string> Registered, IReadOnlyList<string> Failed, string? Error = null);
 
 public sealed record IndexBudgetState(string Class, int ExtractConcurrency, int InferenceConcurrency, string State);
+public sealed record NpuDriverDiagnostic(bool Detected, string DeviceName, string? ProviderName,
+    string? DriverVersion, string? MatchingDeviceId, bool? MeetsAmdXdna2Baseline, string Status);
+public sealed record ResidentHostEstimate(string Host, long EstimatedBytes, int ActiveSlots);
+public sealed record MemoryAdmissionSnapshot(ulong TotalPhysicalBytes, ulong AvailablePhysicalBytes, double CommitPercent,
+    ulong NpuSharedCapBytes, ulong OsFloorBytes, ulong SafeResidentBudgetBytes, ulong EstimatedResidentBytes,
+    ulong RemainingHeadroomBytes, int RecommendedOcrWorkers, bool TrimRecommended, string Verdict,
+    IReadOnlyList<ResidentHostEstimate> ActiveHosts);
+public sealed record SystemResourceDiagnostics(string HardwareTier, NpuDriverDiagnostic Npu,
+    MemoryAdmissionSnapshot Admission, bool AllowBatteryNpuQuietBackfill);
 public sealed record IndexingQueueStatus(int Pending, int Stabilizing, int Ready, int Running, int Failed, int Deferred, long Dropped,
     long WatcherOverflows, DateTimeOffset? LastReconcileUtc, string UsnState, IReadOnlyList<IndexBudgetState> Budgets);
 public sealed record FailedFileRecord(string Path, string Kind, long Size, string Detail);
@@ -344,6 +354,8 @@ public sealed class AppSettings
     // Downloads components over the network, so it is opt-in. Settings files written before this field existed stay off.
     public bool InstallExecutionProviders { get; set; } = false;
     public bool EnableMcpServer { get; set; } = false;
+    /// <summary>Opt-in: allow low-power NPU quiet vector backfill on battery when charge >= 60% and battery saver is off.</summary>
+    public bool AllowBatteryNpuQuietBackfill { get; set; } = false;
 }
 public sealed class IndexHours
 {
@@ -441,6 +453,8 @@ public interface IIndexingBackend
     Task<int> ResetFailedFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
     Task SetIndexingPausedAsync(bool paused, CancellationToken cancellationToken = default);
     Task TrimIdleMemoryAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    Task<SystemResourceDiagnostics?> GetResourceDiagnosticsAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult<SystemResourceDiagnostics?>(null);
     Task<string> DescribeVectorScaleAsync(CancellationToken cancellationToken = default) => Task.FromResult(string.Empty);
     Task<StorageMetrics?> GetStorageMetricsAsync(CancellationToken cancellationToken = default) => Task.FromResult<StorageMetrics?>(null);
     Task<int> RunVectorBackfillAsync(int maxSegments = 0, IProgress<(int Processed, int Remaining)>? progress = null, CancellationToken cancellationToken = default) => Task.FromResult(0);

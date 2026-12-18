@@ -13,8 +13,9 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
     private readonly int maxOutputBytes;
     private readonly bool forceUnconfirmedTerminationForTesting;
     private readonly bool useWarmImageWorker;
+    private readonly int? maxOcrWorkers;
     private readonly SemaphoreSlim worker = new(1, 1);
-    private readonly SemaphoreSlim warmGate = new(ResolveWarmConcurrency(), ResolveWarmConcurrency());
+    private readonly SemaphoreSlim warmGate;
     private sealed class WarmWaiterEntry
     {
         internal readonly TaskCompletionSource<string> Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -39,12 +40,18 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
     private bool disposed;
     private Task? disposal;
 
-    public static int ResolveWarmConcurrency()
+    public static int ResolveWarmConcurrency() => ResolveWarmConcurrency(null);
+
+    public static int ResolveWarmConcurrency(int? maxWorkersOverride)
     {
         if (int.TryParse(Environment.GetEnvironmentVariable("WINSIGHT_OCR_WORKERS"), out int explicitWorkers) && explicitWorkers >= 1)
             return Math.Clamp(explicitWorkers, 1, 4);
+        if (maxWorkersOverride is > 0)
+            return Math.Clamp(maxWorkersOverride.Value, 1, 4);
         return Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
     }
+
+    internal int EffectiveOcrWorkerSlots => maxOcrWorkers ?? 2;
 
     internal bool HasUnsettledResources
     {
@@ -64,6 +71,9 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         maxOutputBytes = options.MaxOutputBytes;
         forceUnconfirmedTerminationForTesting = options.ForceUnconfirmedTerminationForTesting;
         useWarmImageWorker = options.UseWarmImageWorker;
+        maxOcrWorkers = options.MaxOcrWorkers is > 0 ? Math.Clamp(options.MaxOcrWorkers.Value, 1, 4) : null;
+        int warmConcurrency = ResolveWarmConcurrency(maxOcrWorkers);
+        warmGate = new SemaphoreSlim(warmConcurrency, warmConcurrency);
     }
 
     public Task<NativeMediaArtifactLease> ExtractAsync(NativeMediaProcessRequest request, CancellationToken cancellationToken = default) =>
@@ -588,8 +598,11 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
         WindowsPersistentStdioWorker? candidate = null;
         try
         {
+            string imageStdioArgs = maxOcrWorkers is { } slots
+                ? $"--image-stdio --ocr-workers {slots}"
+                : "--image-stdio";
             candidate = WindowsPersistentStdioWorker.Start(
-                hostPath, "--image-stdio", workspacePath, terminationTimeout,
+                hostPath, imageStdioArgs, workspacePath, terminationTimeout,
                 forceUnconfirmedTerminationForTesting: forceUnconfirmedTerminationForTesting);
             var startLimit = requestTimeout < TimeSpan.FromSeconds(15) ? requestTimeout : TimeSpan.FromSeconds(15);
             using var startDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);

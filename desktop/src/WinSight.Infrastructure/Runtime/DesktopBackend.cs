@@ -87,7 +87,10 @@ private string? mcpSearchHostIndexDir;
 
 private int activeNewFileIndexWaiting;
 
+private readonly Func<bool>? customIsOnAcPower;
 private readonly Func<bool> isOnAcPower;
+private readonly HostSignals runtimeHostSignals;
+private long lastPreflightTrimTick64 = long.MinValue;
 
 private readonly List<IIndexRepository> repositories = [];
 private IIndexRepository? docRepository;
@@ -134,7 +137,17 @@ private DesktopBackend(DesktopOptions options, JsonSettingsStore store, AppSetti
         enableMcpSearchHost = options.EnableMcpSearchHost ?? (options.EnableBackgroundIndexing && !options.ReadOnly);
         embeddingFactory = options.EmbeddingFactory;
         allowRerankerWarmup = options.AllowRerankerWarmup;
+        customIsOnAcPower = options.IsOnAcPower;
         isOnAcPower = options.IsOnAcPower ?? PowerSource.IsOnAcPower;
+        runtimeHostSignals = new HostSignals(
+            powerStatus: customIsOnAcPower is not null ? () => new SystemPowerInfo(customIsOnAcPower(), false, 100) : null,
+            hardwareProfile: HostSignals.ProbeSystemHardwareProfile,
+            npuQuietAvailable: IsNpuQuietBackfillAvailable,
+            onError: error =>
+            {
+                if (error is not ObjectDisposedException)
+                    backgroundError = error.GetType().Name + ": " + error.Message;
+            });
         maintenancePoll = options.MaintenancePollInterval ?? TimeSpan.FromSeconds(20);
         this.settings = settings;
     }
@@ -507,15 +520,6 @@ private async Task StartWatchingAsync()
             await codeRepository.ResetHangingTasksAsync(lifetimeStop.Token).ConfigureAwait(false);
 
             var mediaHostPath = settings.InferenceExecutable ?? Path.Combine(applicationDirectory, "inference", "WinSight.InferenceHost.exe");
-            var hostSignals = new HostSignals(
-                powerStatus: () => new SystemPowerInfo(isOnAcPower(), false, 100),
-                hardwareProfile: HostSignals.ProbeSystemHardwareProfile,
-                npuQuietAvailable: IsNpuQuietBackfillAvailable,
-                onError: error =>
-                {
-                    if (error is not ObjectDisposedException)
-                        backgroundError = error.GetType().Name + ": " + error.Message;
-                });
             background = new BackgroundIndexCoordinator(
                 settings,
                 async (request, token) =>
@@ -534,7 +538,7 @@ private async Task StartWatchingAsync()
                 isOnAcPower: isOnAcPower,
                 repository: repository,
                 indexPaths: IndexPathsBackgroundAsync,
-                hostSignals: hostSignals,
+                hostSignals: runtimeHostSignals,
                 indexPathsWithTasks: IndexPathsBackgroundWithTasksAsync,
                 releaseCaches: ReleaseCachesForMemoryPressureAsync,
                 codeRepository: codeRepository,
@@ -549,6 +553,56 @@ private async Task StartWatchingAsync()
         {
             watchingLock.Release();
         }
+    }
+
+    private ResidentHostState CaptureResidentHostState()
+    {
+        bool embeddingActive = false;
+        bool rerankerActive = false;
+        bool npuQuietActive = false;
+        lock (embeddingsSync)
+        {
+            if (embeddings is InferenceHostClient hc)
+            {
+                embeddingActive = hc.IsSessionLive;
+                rerankerActive = hc.IsRerankerWarm;
+                npuQuietActive = hc.SupportsNpuQuiet && embeddingActive;
+            }
+            else if (embeddings is not null)
+            {
+                embeddingActive = true;
+            }
+        }
+
+        int ocrSlots = 0;
+        lock (backgroundMediaGate)
+        {
+            if (backgroundMediaClient is not null)
+                ocrSlots = backgroundMediaClient.EffectiveOcrWorkerSlots;
+        }
+
+        bool previewActive;
+        lock (previewServerLock)
+            previewActive = previewServer is not null;
+
+        return new ResidentHostState(embeddingActive, rerankerActive, ocrSlots, previewActive, npuQuietActive);
+    }
+
+    internal SystemResourceDiagnostics BuildResourceDiagnosticsSnapshot()
+    {
+        var memory = runtimeHostSignals.GetMemoryInfo();
+        var hardware = runtimeHostSignals.GetHardwareProfile();
+        var npu = runtimeHostSignals.GetNpuDriverDiagnostic();
+        var tier = ResourceBudgetController.ClassifyTier(hardware.TotalPhysicalBytes, hardware.LogicalProcessorCount);
+        var admission = CrossHostMemoryAdmission.Evaluate(memory, hardware, CaptureResidentHostState());
+        return new SystemResourceDiagnostics(tier.ToString(), npu, admission, settings.AllowBatteryNpuQuietBackfill);
+    }
+
+    public Task<SystemResourceDiagnostics?> GetResourceDiagnosticsAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(stopping != 0 || Volatile.Read(ref disposed), this);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<SystemResourceDiagnostics?>(BuildResourceDiagnosticsSnapshot());
     }
 
     private bool IsNpuQuietBackfillAvailable()
@@ -622,6 +676,39 @@ private async Task StopWatchingAsync()
         if (staleClient is not null)
             await DisposeTrackedBackgroundMediaClientAsync(staleClient, staleTcs!, reportUnsettled: true).ConfigureAwait(false);
 
+        var preflightMemory = runtimeHostSignals.GetMemoryInfo();
+        var preflightHardware = runtimeHostSignals.GetHardwareProfile();
+        var admission = CrossHostMemoryAdmission.Evaluate(
+            preflightMemory,
+            preflightHardware,
+            CaptureResidentHostState(),
+            requestedExtraBytes: 520UL * 1024 * 1024);
+        if (admission.TrimRecommended)
+        {
+            long nowTick = Environment.TickCount64;
+            long prevTrim = Interlocked.Read(ref lastPreflightTrimTick64);
+            if (prevTrim == long.MinValue || nowTick - prevTrim >= 30_000)
+            {
+                if (Interlocked.CompareExchange(ref lastPreflightTrimTick64, nowTick, prevTrim) == prevTrim)
+                {
+                    IEmbeddingService? currentEmbeddings;
+                    lock (embeddingsSync) { currentEmbeddings = embeddings; }
+                    if (currentEmbeddings is InferenceHostClient { IsSessionLive: true } hostClient)
+                    {
+                        try { await hostClient.TrimIdleSessionsAsync(lifetimeStop.Token).ConfigureAwait(false); }
+                        catch { }
+                    }
+                    try { await RetirePreviewServerIfIdleAsync().ConfigureAwait(false); } catch { }
+                    preflightMemory = runtimeHostSignals.GetMemoryInfo();
+                    admission = CrossHostMemoryAdmission.Evaluate(
+                        preflightMemory,
+                        preflightHardware,
+                        CaptureResidentHostState(),
+                        requestedExtraBytes: 520UL * 1024 * 1024);
+                }
+            }
+        }
+
         var workspace = MediaTaskFiles.LocalPath(Path.Combine(dataDirectory, "media-tasks"));
         using var dataPin = SafeFile.Open(dataDirectory, directory: true);
         Directory.CreateDirectory(workspace);
@@ -630,7 +717,8 @@ private async Task StopWatchingAsync()
         {
             HostExecutable = mediaHost,
             WorkspaceRoot = workspace,
-            UseWarmImageWorker = true
+            UseWarmImageWorker = true,
+            MaxOcrWorkers = admission.RecommendedOcrWorkers
         });
 
         NativeMediaProcessClient? discardCreated = null;

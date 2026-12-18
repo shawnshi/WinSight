@@ -770,10 +770,12 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
 
         var budgets = coord.BudgetController.ComputeBudgets();
         var backfillBudget = budgets.FirstOrDefault(b => b.Class == "Backfill");
+        bool npuQuietAc = backfillBudget?.State == "active:npu-quiet";
+        bool npuQuietBattery = backfillBudget?.State == "active:npu-quiet-battery";
+        bool npuQuiet = npuQuietAc || npuQuietBattery;
         if (backfillBudget is not { InferenceConcurrency: > 0 }
-            || (backfillBudget.State != "active" && backfillBudget.State != "active:npu-quiet"))
+            || (backfillBudget.State != "active" && !npuQuiet))
             return 0;
-        bool npuQuiet = backfillBudget.State == "active:npu-quiet";
 
         var qStatus = await coord.GetIndexingQueueStatusAsync(cancellationToken).ConfigureAwait(false);
         long queuedBacklog = (long)qStatus.Pending + qStatus.Stabilizing + qStatus.Ready;
@@ -793,9 +795,11 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         }
         if (!hasPending) return 0;
 
-        int effectiveMax = npuQuiet
-            ? Math.Min(maxSegments, 64)
-            : (fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments);
+        int effectiveMax = npuQuietBattery
+            ? Math.Min(maxSegments, 32)
+            : npuQuietAc
+                ? Math.Min(maxSegments, 64)
+                : (fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments);
         return await BackfillMissingEmbeddingsCoreAsync(effectiveMax, null, npuQuiet ? 16 : 256, npuQuiet, cancellationToken).ConfigureAwait(false);
     }
 

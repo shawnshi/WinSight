@@ -44,6 +44,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
     private int pending, disposed, interactiveWaiting;
     private int supportsNpuQuiet;
     private int supportsRerank;
+    private int rerankerWarm;
     private long nextId, lastInteractiveTick = -10000;
     private long lastActivityTick = Environment.TickCount64;
     private long lastIdleTrimActivityTick = -1;
@@ -54,6 +55,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
 
     public bool SupportsNpuQuiet => Volatile.Read(ref supportsNpuQuiet) != 0;
     public bool SupportsRerank => Volatile.Read(ref supportsRerank) != 0;
+    public bool IsSessionLive => session is not null && Volatile.Read(ref disposed) == 0;
+    public bool IsRerankerWarm => Volatile.Read(ref rerankerWarm) != 0 && IsSessionLive;
     internal bool HasPendingInteractiveRequest => Volatile.Read(ref interactiveWaiting) > 0;
 
     public InferenceHostClient(string executable, string modelDirectory, string manifestPath,
@@ -132,6 +135,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                 if (session is null) return 0;
                 var reqId = Interlocked.Increment(ref nextId);
                 using var reply = await ExchangeAsync(new { id = reqId, op = "trim" }, reqId, token);
+                Volatile.Write(ref rerankerWarm, 0);
                 return 0;
             }, cancellationToken, start: false, interactive: false, recordActivity: false).ConfigureAwait(false);
         }
@@ -327,7 +331,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                     }
                     using (reply)
                     {
-                        return ReadRerankScores(reply.RootElement, candidateArray.Length);
+                        var scores = ReadRerankScores(reply.RootElement, candidateArray.Length);
+                        if (scores is { Length: > 0 })
+                            Volatile.Write(ref rerankerWarm, 1);
+                        return scores;
                     }
                 }
             }
@@ -353,7 +360,10 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             if (payload.Length > MaxLineBytes)
                 throw new PreWireValidationException(new ArgumentException("Rerank request exceeds the bounded JSONL size."));
             using var reply = await ExchangeBytesAsync(payload, reqId, token).ConfigureAwait(false);
-            return ReadRerankScores(reply.RootElement, candidateArray.Length);
+            var scores = ReadRerankScores(reply.RootElement, candidateArray.Length);
+            if (scores is { Length: > 0 })
+                Volatile.Write(ref rerankerWarm, 1);
+            return scores;
         }, cancellationToken, start: true, interactive: true).ConfigureAwait(false);
     }
 
@@ -962,6 +972,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         verifiedIdentity = null;
         Volatile.Write(ref supportsNpuQuiet, 0);
         Volatile.Write(ref supportsRerank, 0);
+        Volatile.Write(ref rerankerWarm, 0);
         ClearQueryCache();
         old.Dispose();
     }

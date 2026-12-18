@@ -362,6 +362,151 @@ internal static class BudgetPreemptionCases
                 $"Expected a real USN state, got {status.UsnState}");
             Require(status.Budgets.Count == 4, $"Expected 4 budgets, got {status.Budgets.Count}");
         });
+
+        await test("P2-BUDGET-BATTERY-NPU-QUIET gates battery NPU quiet backfill behind opt-in, >=60% charge, no saver, and healthy RAM", () =>
+        {
+            const ulong GiB = 1024UL * 1024 * 1024;
+            bool allowBatteryNpu = false;
+            bool isSaver = false;
+            int batteryPct = 80;
+            ulong availMem = 8UL * GiB;
+            double commitPct = 50.0;
+            bool npuAvailable = true;
+
+            var signals = new HostSignals(
+                powerStatus: () => new SystemPowerInfo(IsAcPower: false, IsBatterySaver: isSaver, BatteryPercent: batteryPct),
+                idleTime: () => TimeSpan.FromMinutes(1),
+                memoryStatus: () => new SystemMemoryInfo(AvailablePhysicalBytes: availMem, CommitPercent: commitPct),
+                hardwareProfile: () => new SystemHardwareProfile(TotalPhysicalBytes: 32UL * GiB, LogicalProcessorCount: 20),
+                npuQuietAvailable: () => npuAvailable);
+
+            var controller = new ResourceBudgetController(signals, allowBatteryNpuQuietBackfill: () => allowBatteryNpu);
+
+            var defaultOff = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(defaultOff.State == "paused:battery" && defaultOff.InferenceConcurrency == 0,
+                $"Opt-in default off must stay paused:battery, got {defaultOff.State}.");
+
+            allowBatteryNpu = true;
+            var batteryActive = controller.ComputeBudgets();
+            var bfActive = batteryActive.First(b => b.Class == "Backfill");
+            var cpActive = batteryActive.First(b => b.Class == "ComplexParse");
+            Require(bfActive.ExtractConcurrency == 1 && bfActive.InferenceConcurrency == 1 && bfActive.State == "active:npu-quiet-battery",
+                $"Expected active:npu-quiet-battery 1/1, got {bfActive.ExtractConcurrency}/{bfActive.InferenceConcurrency} {bfActive.State}.");
+            Require(cpActive.State == "paused:battery" && cpActive.ExtractConcurrency == 0,
+                $"ComplexParse must remain paused:battery, got {cpActive.State}.");
+
+            batteryPct = 59;
+            var lowCharge = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(lowCharge.State == "paused:battery" && lowCharge.InferenceConcurrency == 0,
+                $"Charge 59% must stay paused:battery, got {lowCharge.State}.");
+
+            batteryPct = 85;
+            isSaver = true;
+            var saverOn = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(saverOn.State == "paused:power" && saverOn.InferenceConcurrency == 0,
+                $"Battery saver active must pause with paused:power, got {saverOn.State}.");
+
+            isSaver = false;
+            availMem = 3UL * GiB;
+            var lowRam = controller.ComputeBudgets().First(b => b.Class == "Backfill");
+            Require(lowRam.State == "paused:battery" && lowRam.InferenceConcurrency == 0,
+                $"Available RAM < 4 GiB must stay paused:battery, got {lowRam.State}.");
+
+            return Task.CompletedTask;
+        });
+
+        await test("P2-ADMISSION-PREFLIGHT-LEDGER enforces cross-host RAM budget, 16GB/8GB OCR scaling, and 50% NPU shared cap", () =>
+        {
+            const ulong MiB = 1024UL * 1024;
+            const ulong GiB = 1024UL * MiB;
+
+            // 1. Healthy 32 GB workstation: admits 2 OCR workers with trim not needed
+            var wsSnap = CrossHostMemoryAdmission.Evaluate(
+                new SystemMemoryInfo(12UL * GiB, 45.0),
+                new SystemHardwareProfile(32UL * GiB, 20),
+                new ResidentHostState(EmbeddingActive: true, RerankerActive: false, OcrWorkerSlots: 0, PreviewServerActive: false, NpuQuietActive: false),
+                requestedExtraBytes: 520UL * MiB);
+            Require(wsSnap.RecommendedOcrWorkers == 2 && !wsSnap.TrimRecommended && wsSnap.Verdict == "admitted",
+                $"Expected 32GB workstation admitted/2 OCR, got {wsSnap.Verdict}/{wsSnap.RecommendedOcrWorkers}.");
+            Require(wsSnap.NpuSharedCapBytes == 16UL * GiB,
+                $"Expected 16 GiB 50% NPU shared cap, got {wsSnap.NpuSharedCapBytes}.");
+
+            // 2. 8 GB constrained host forces single OCR worker even before pressure
+            var constrainedSnap = CrossHostMemoryAdmission.Evaluate(
+                new SystemMemoryInfo(4UL * GiB, 55.0),
+                new SystemHardwareProfile(8UL * GiB, 8),
+                new ResidentHostState(EmbeddingActive: false, RerankerActive: false, OcrWorkerSlots: 0, PreviewServerActive: false, NpuQuietActive: false));
+            Require(constrainedSnap.RecommendedOcrWorkers == 1 && constrainedSnap.Verdict == "degrade-single-ocr",
+                $"Expected 8GB constrained degrade-single-ocr/1, got {constrainedSnap.Verdict}/{constrainedSnap.RecommendedOcrWorkers}.");
+
+            // 3. 16 GB host with Embedding + Reranker warm and 1.5 GiB available requesting 520 MiB OCR -> trim-before-admit & 1 OCR
+            var tightSnap = CrossHostMemoryAdmission.Evaluate(
+                new SystemMemoryInfo(1536UL * MiB, 84.0),
+                new SystemHardwareProfile(16UL * GiB, 12),
+                new ResidentHostState(EmbeddingActive: true, RerankerActive: true, OcrWorkerSlots: 0, PreviewServerActive: false, NpuQuietActive: false),
+                requestedExtraBytes: 520UL * MiB);
+            Require(tightSnap.TrimRecommended && tightSnap.RecommendedOcrWorkers == 1 && tightSnap.Verdict == "trim-before-admit",
+                $"Expected tight host trim-before-admit/1, got {tightSnap.Verdict}/{tightSnap.RecommendedOcrWorkers} (trim={tightSnap.TrimRecommended}).");
+
+            // 4. NPU request exceeding 50% shared memory cap on 32 GB (16 GiB limit) is denied
+            var npuDenied = CrossHostMemoryAdmission.Evaluate(
+                new SystemMemoryInfo(16UL * GiB, 35.0),
+                new SystemHardwareProfile(32UL * GiB, 20),
+                new ResidentHostState(EmbeddingActive: true, RerankerActive: false, OcrWorkerSlots: 0, PreviewServerActive: false, NpuQuietActive: true),
+                requestedNpuBytes: 16UL * GiB);
+            Require(npuDenied.Verdict == "denied-npu-shared-cap" && !npuDenied.TrimRecommended,
+                $"Expected denied-npu-shared-cap, got {npuDenied.Verdict}.");
+
+            return Task.CompletedTask;
+        });
+
+        await test("P2-NPU-DRIVER-BASELINE-PARSE evaluates four-part driver versions and probes host safely", () =>
+        {
+            Require(HostSignals.EvaluateAmdXdna2Baseline("AMD", @"PCI\VEN_1022&DEV_17F0", "32.0.20102.4480") == true,
+                "32.0.20102.4480 must meet >= 32.0.203.311 baseline.");
+            Require(HostSignals.EvaluateAmdXdna2Baseline("AMD", @"PCI\VEN_1022&DEV_17F0", "32.0.203.311") == true,
+                "Exact 32.0.203.311 baseline must pass.");
+            Require(HostSignals.EvaluateAmdXdna2Baseline("AMD", @"PCI\VEN_1022&DEV_17F0", "32.0.203.310") == false,
+                "32.0.203.310 must fail baseline check.");
+            Require(HostSignals.EvaluateAmdXdna2Baseline("Intel Corporation", @"PCI\VEN_8086&DEV_7D1D", "32.0.100.1234") is null,
+                "Non-AMD NPU must return null baseline verdict.");
+            Require(HostSignals.CompareFourPartVersion("invalid-ver", 32, 0, 203, 311) is null,
+                "Malformed driver version must return null.");
+
+            var hostProbe = HostSignals.ProbeNpuDriverDiagnostic();
+            Require(hostProbe is not null && !string.IsNullOrWhiteSpace(hostProbe.Status) && !string.IsNullOrWhiteSpace(hostProbe.DeviceName),
+                "Host NPU diagnostic probe must return a non-empty status without throwing.");
+
+            return Task.CompletedTask;
+        });
+
+        await test("P2-SETTINGS-BATTERY-NPU-QUIET-ROUNDTRIP defaults legacy settings to false and persists true", async () =>
+        {
+            var settingsPath = Path.Combine(root, "battery-npu-settings.json");
+            await File.WriteAllTextAsync(settingsPath, """
+            {
+              "version": 1,
+              "revision": 3,
+              "folders": [],
+              "skipped": [],
+              "skipTypes": [],
+              "codeFolders": [],
+              "codeSkipped": []
+            }
+            """);
+
+            var store = new WinSight.Infrastructure.Configuration.JsonSettingsStore(settingsPath);
+            var loadedLegacy = await store.LoadAsync();
+            Require(!loadedLegacy.AllowBatteryNpuQuietBackfill,
+                "Legacy settings without allowBatteryNpuQuietBackfill must default to false.");
+
+            loadedLegacy.AllowBatteryNpuQuietBackfill = true;
+            await store.SaveAsync(loadedLegacy);
+
+            var reloaded = await store.LoadAsync();
+            Require(reloaded.AllowBatteryNpuQuietBackfill,
+                "AllowBatteryNpuQuietBackfill=true must persist across roundtrip.");
+        });
     }
 
     private static void Require(bool condition, string message)

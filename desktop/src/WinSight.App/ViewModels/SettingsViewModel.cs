@@ -31,6 +31,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     private bool installExecutionProviders = true;
     private bool generatePageImages;
     private bool enableMcpServer;
+    private bool allowBatteryNpuQuietBackfill;
     private bool hasHotkeyConflict;
     private string? hotkeyConflictMessage;
     private string statusMessage = string.Empty;
@@ -138,6 +139,12 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         set => SetProperty(ref enableMcpServer, value);
     }
 
+    public bool AllowBatteryNpuQuietBackfill
+    {
+        get => allowBatteryNpuQuietBackfill;
+        set => SetProperty(ref allowBatteryNpuQuietBackfill, value);
+    }
+
     public bool HasHotkeyConflict
     {
         get => hasHotkeyConflict;
@@ -201,6 +208,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         installExecutionProviders = s.InstallExecutionProviders;
         generatePageImages = s.GeneratePageImages;
         enableMcpServer = s.EnableMcpServer;
+        allowBatteryNpuQuietBackfill = s.AllowBatteryNpuQuietBackfill;
 
         OnPropertyChanged(nameof(Hotkey));
         OnPropertyChanged(nameof(BackgroundIndexingEnabled));
@@ -219,6 +227,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(InstallExecutionProviders));
         OnPropertyChanged(nameof(GeneratePageImages));
         OnPropertyChanged(nameof(EnableMcpServer));
+        OnPropertyChanged(nameof(AllowBatteryNpuQuietBackfill));
     }
 
     public async Task<bool> SaveAsync()
@@ -241,7 +250,8 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             Accelerator = accelerator,
             InstallExecutionProviders = installExecutionProviders,
             GeneratePageImages = generatePageImages,
-            EnableMcpServer = enableMcpServer
+            EnableMcpServer = enableMcpServer,
+            AllowBatteryNpuQuietBackfill = allowBatteryNpuQuietBackfill
         };
         await saveGate.WaitAsync();
         string? previousHotkey = null;
@@ -305,6 +315,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             latest.InstallExecutionProviders = input.InstallExecutionProviders;
             latest.GeneratePageImages = input.GeneratePageImages;
             latest.EnableMcpServer = input.EnableMcpServer;
+            latest.AllowBatteryNpuQuietBackfill = input.AllowBatteryNpuQuietBackfill;
             await backend.SaveSettingsAsync(latest);
             settings = latest;
             if (backgroundEditRevision == input.BackgroundRevision) backgroundIndexingTouched = false;
@@ -342,6 +353,24 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             return string.IsNullOrWhiteSpace(informational)
                 ? assembly.GetName().Version?.ToString() ?? "unknown"
                 : informational;
+        }
+    }
+
+    public async Task<string?> GetResourceDiagnosticsJsonAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var diag = await backend.GetResourceDiagnosticsAsync(cancellationToken).ConfigureAwait(false);
+            if (diag is null) return null;
+            return JsonSerializer.Serialize(diag, new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                WriteIndented = true
+            });
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException)
+        {
+            return null;
         }
     }
 

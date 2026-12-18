@@ -84,6 +84,7 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
 
         ReaderLease? readerLease = null;
         ISearchReranker? reranker = null;
+        bool shouldTrimIdleHosts = false;
         if (SearchDiagnosticsContext.Current is { } rrTrace)
         {
             long tLc = Stopwatch.GetTimestamp();
@@ -100,6 +101,15 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
             var embeddings = GetEmbeddings();
             if (embeddings is not InferenceHostClient hostClient || !hostClient.SupportsRerank)
                 return null;
+            if (!hostClient.IsRerankerWarm)
+            {
+                var admission = CrossHostMemoryAdmission.Evaluate(
+                    runtimeHostSignals.GetMemoryInfo(),
+                    runtimeHostSignals.GetHardwareProfile(),
+                    CaptureResidentHostState(),
+                    requestedExtraBytes: CrossHostMemoryAdmission.RerankerResidentBytes);
+                shouldTrimIdleHosts = admission.TrimRecommended;
+            }
             reranker = new InferenceHostReranker(hostClient);
             readerLease = EnterReader();
         }
@@ -112,6 +122,14 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
 
         using (readerLease)
         {
+            if (shouldTrimIdleHosts)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await RetirePreviewServerIfIdleAsync().ConfigureAwait(false); } catch { }
+                    try { await DisposeBackgroundMediaClientAsync(reportUnsettled: false, onlyIfIdle: true).ConfigureAwait(false); } catch { }
+                });
+            }
             var clock = Stopwatch.StartNew();
             var refined = await SearchService.RefineHitsWithRerankerAsync(query, hits, reranker, filters, cancellationToken).ConfigureAwait(false);
             return refined is null ? null : refined with { Elapsed = clock.Elapsed };

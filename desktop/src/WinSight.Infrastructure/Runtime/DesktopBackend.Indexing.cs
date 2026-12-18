@@ -530,7 +530,8 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                     + (enableBackgroundIndexing ? "" : " 后台增量监听未启用。")
                     + (background?.Failure is null ? "" : " 后台监听异常: " + background.Failure.Message)
                     + (backgroundError is null || (backgroundError.Contains("ObjectDisposedException") && indexing.State == IndexingControlState.Running) ? "" : " " + backgroundError)
-                    + (indexing.Failure is { } failure ? " 索引异常: " + failure : ""), indexing.State);
+                    + (indexing.Failure is { } failure ? " 索引异常: " + failure : ""), indexing.State,
+                BuildResourceDiagnosticsSnapshot());
         }
     }
 

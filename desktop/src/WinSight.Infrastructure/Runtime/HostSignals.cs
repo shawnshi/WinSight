@@ -1,5 +1,7 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using WinSight.Core;
 
 namespace WinSight.Infrastructure.Runtime;
 
@@ -9,13 +11,18 @@ public sealed record SystemHardwareProfile(ulong TotalPhysicalBytes, int Logical
 
 public sealed class HostSignals
 {
+    public const string AmdXdna2RecommendedBaselineVersion = "32.0.203.311";
+    private const string ComputeAcceleratorClassKeyPath = @"SYSTEM\CurrentControlSet\Control\Class\{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}";
+
     private readonly Func<SystemPowerInfo>? powerStatusDouble;
     private readonly Func<TimeSpan>? idleTimeDouble;
     private readonly Func<SystemMemoryInfo>? memoryStatusDouble;
     private readonly Func<SystemHardwareProfile>? hardwareProfileDouble;
+    private readonly Func<NpuDriverDiagnostic>? npuDriverDouble;
     private readonly Action<Exception>? onError;
     private Func<bool>? npuQuietDouble;
     private SystemHardwareProfile? cachedWindowsHardwareProfile;
+    private NpuDriverDiagnostic? cachedNpuDriverDiagnostic;
 
     public HostSignals(
         Func<SystemPowerInfo>? powerStatus = null,
@@ -23,7 +30,8 @@ public sealed class HostSignals
         Func<SystemMemoryInfo>? memoryStatus = null,
         Action<Exception>? onError = null,
         Func<SystemHardwareProfile>? hardwareProfile = null,
-        Func<bool>? npuQuietAvailable = null)
+        Func<bool>? npuQuietAvailable = null,
+        Func<NpuDriverDiagnostic>? npuDriverDiagnostic = null)
     {
         powerStatusDouble = powerStatus;
         idleTimeDouble = idleTime;
@@ -31,6 +39,7 @@ public sealed class HostSignals
         this.onError = onError;
         hardwareProfileDouble = hardwareProfile;
         npuQuietDouble = npuQuietAvailable;
+        npuDriverDouble = npuDriverDiagnostic;
     }
 
     public void SetNpuQuietProvider(Func<bool>? provider) => Volatile.Write(ref npuQuietDouble, provider);
@@ -65,6 +74,118 @@ public sealed class HostSignals
 
         var baseline = cachedWindowsHardwareProfile ??= ProbeSystemHardwareProfile();
         return baseline with { NpuQuietAvailable = npuQuiet };
+    }
+
+    public NpuDriverDiagnostic GetNpuDriverDiagnostic()
+    {
+        if (npuDriverDouble != null)
+        {
+            try { return npuDriverDouble(); }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex);
+                return new NpuDriverDiagnostic(false, "Probe error", null, null, null, null, "probe-error");
+            }
+        }
+
+        if (cachedNpuDriverDiagnostic is { } cached)
+            return cached;
+
+        try
+        {
+            var probed = ProbeNpuDriverDiagnostic();
+            cachedNpuDriverDiagnostic = probed;
+            return probed;
+        }
+        catch (Exception ex)
+        {
+            onError?.Invoke(ex);
+            return new NpuDriverDiagnostic(false, "Probe error", null, null, null, null, "probe-error");
+        }
+    }
+
+    public static NpuDriverDiagnostic ProbeNpuDriverDiagnostic()
+    {
+        if (!OperatingSystem.IsWindows())
+            return new NpuDriverDiagnostic(false, "Unavailable (non-Windows)", null, null, null, null, "unsupported-os");
+
+        using var baseKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(ComputeAcceleratorClassKeyPath);
+        if (baseKey is null)
+            return new NpuDriverDiagnostic(false, "Not detected", null, null, null, null, "not-detected");
+
+        NpuDriverDiagnostic? firstMatch = null;
+        foreach (var subName in baseKey.GetSubKeyNames())
+        {
+            if (subName.Length != 4 || !subName.All(char.IsAsciiDigit))
+                continue;
+
+            using var subKey = baseKey.OpenSubKey(subName);
+            if (subKey is null)
+                continue;
+
+            var desc = subKey.GetValue("DriverDesc")?.ToString()?.Trim();
+            if (string.IsNullOrWhiteSpace(desc))
+                continue;
+
+            var provider = subKey.GetValue("ProviderName")?.ToString()?.Trim();
+            var version = subKey.GetValue("DriverVersion")?.ToString()?.Trim();
+            var deviceId = subKey.GetValue("MatchingDeviceId")?.ToString()?.Trim();
+            bool isAmd = IsAmdNpu(provider, deviceId);
+            bool? meetsBaseline = EvaluateAmdXdna2Baseline(provider, deviceId, version);
+            string status = isAmd
+                ? meetsBaseline switch
+                {
+                    true => "ok",
+                    false => "driver-below-baseline",
+                    null => "driver-version-unknown"
+                }
+                : "detected";
+
+            var candidate = new NpuDriverDiagnostic(true, desc, provider, version, deviceId, meetsBaseline, status);
+            if (isAmd)
+                return candidate;
+
+            firstMatch ??= candidate;
+        }
+
+        return firstMatch ?? new NpuDriverDiagnostic(false, "Not detected", null, null, null, null, "not-detected");
+    }
+
+    private static bool IsAmdNpu(string? providerName, string? matchingDeviceId) =>
+        (!string.IsNullOrWhiteSpace(providerName) && providerName.Contains("AMD", StringComparison.OrdinalIgnoreCase))
+        || (!string.IsNullOrWhiteSpace(matchingDeviceId) && matchingDeviceId.Contains("VEN_1022", StringComparison.OrdinalIgnoreCase));
+
+    public static bool? EvaluateAmdXdna2Baseline(string? providerName, string? matchingDeviceId, string? driverVersion)
+    {
+        if (!IsAmdNpu(providerName, matchingDeviceId))
+            return null;
+        int? cmp = CompareFourPartVersion(driverVersion, 32, 0, 203, 311);
+        return cmp.HasValue ? cmp.Value >= 0 : null;
+    }
+
+    public static int? CompareFourPartVersion(string? version, int minMajor, int minMinor, int minBuild, int minRevision)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return null;
+        var parts = version.Trim().Split('.');
+        if (parts.Length != 4)
+            return null;
+
+        Span<int> actual = stackalloc int[4];
+        for (int i = 0; i < 4; i++)
+        {
+            if (!int.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out actual[i]))
+                return null;
+        }
+
+        Span<int> baseline = [minMajor, minMinor, minBuild, minRevision];
+        for (int i = 0; i < 4; i++)
+        {
+            int cmp = actual[i].CompareTo(baseline[i]);
+            if (cmp != 0)
+                return cmp;
+        }
+        return 0;
     }
 
     public static SystemHardwareProfile ProbeSystemHardwareProfile()

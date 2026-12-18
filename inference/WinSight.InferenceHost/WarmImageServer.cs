@@ -33,9 +33,9 @@ internal static class WarmImageServer
         }
     }
 
-    internal static int Run()
+    internal static int Run(int? maxOcrWorkers = null)
     {
-        var warmOcrPool = new WarmOcrHostPool();
+        var warmOcrPool = new WarmOcrHostPool(maxOcrWorkers);
         var pdfCache = new PdfCacheState();
         using var inflightGate = new SemaphoreSlim(warmOcrPool.MaxWorkers, warmOcrPool.MaxWorkers);
         var activeTasks = new HashSet<Task>();

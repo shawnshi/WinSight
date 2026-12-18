@@ -23,7 +23,13 @@ internal static class Program
             }
             if (args is ["--image-stdio"])
             {
-                return RunImageStdio();
+                return RunImageStdio(null);
+            }
+            if (args is ["--image-stdio", "--ocr-workers", var rawWorkers])
+            {
+                if (!int.TryParse(rawWorkers, out int parsedWorkers) || parsedWorkers is < 1 or > 4)
+                    throw new ArgumentException("--ocr-workers must be an integer in 1..4.");
+                return RunImageStdio(parsedWorkers);
             }
             if (args.Length > 0 && args[0] is "extract-media" or "render-pdf-page" or "render-presentation-page" or "render-raster-preview" or "render-word-page" or "render-excel-page" or "navigate-office" or "render-presentation" or "extract-legacy-text" or "inspect-image" or "inspect-media" or "extract-soundtrack")
             {
@@ -72,8 +78,8 @@ internal static class Program
         => PreviewServer.Run();
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int RunImageStdio()
-        => WarmImageServer.Run();
+    private static int RunImageStdio(int? maxOcrWorkers)
+        => WarmImageServer.Run(maxOcrWorkers);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunMediaCliCommand(string[] args)

@@ -185,7 +185,11 @@ public sealed partial class SettingsPage : Page
         try
         {
             DiagnosticsStatus.Text = "正在收集脱敏诊断日志…";
-            var path = await Task.Run(() => DiagnosticsBundle.Create(dataDirectory));
+            var resourceJson = await ViewModel.GetResourceDiagnosticsJsonAsync();
+            Dictionary<string, string>? extra = string.IsNullOrWhiteSpace(resourceJson)
+                ? null
+                : new Dictionary<string, string>(StringComparer.Ordinal) { ["resource-diagnostics.json"] = resourceJson };
+            var path = await Task.Run(() => DiagnosticsBundle.Create(dataDirectory, extra: extra));
             DiagnosticsStatus.Text = "已保存至 " + path + "（仅包含日志、配置与脱敏路径，不含文档原文与索引内容）。";
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
         }

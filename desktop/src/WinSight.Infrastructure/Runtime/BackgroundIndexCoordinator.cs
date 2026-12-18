@@ -157,7 +157,8 @@ public sealed class BackgroundIndexCoordinator : IAsyncDisposable
         }
 
         this.budgetController = budgetController ?? new ResourceBudgetController(this.hostSignals,
-            onMemoryPressure: releaseCaches is null ? null : OnMemoryPressureTriggered);
+            onMemoryPressure: releaseCaches is null ? null : OnMemoryPressureTriggered,
+            allowBatteryNpuQuietBackfill: () => this.settings.AllowBatteryNpuQuietBackfill);
         if (this.queue != null)
         {
             this.queue.IsBattery = () => !this.hostSignals.GetPowerInfo().IsAcPower;

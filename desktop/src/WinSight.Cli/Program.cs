@@ -20,7 +20,7 @@ try
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
             + "Commands: configure, status, search, index, model-info, backfill, retry-failed, maintain, perf-gate, eval-ranking, diagnostics, migrate-schema6\n"
             + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH). configure: --root PATH [--root PATH] [--code-root PATH]\n"
-            + "[--host EXE --models DIR --manifest JSON]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
+            + "[--host EXE --models DIR --manifest JSON --battery-npu-quiet true|false]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
             + "perf-gate: [--app-dir DIR] [--mode hybrid|keyword] [--iterations N] [--preview-samples N] [--out FILE.json] [--queries-file FILE.json] [--thresholds-file FILE.json] [--strict] [--extended].\n"
             + "eval-ranking: [--app-dir DIR] [--models DIR] [--mode hybrid|keyword] [--out FILE.json] [--compare BASELINE.json] [--max-drop 0.01] [--queries-file FILE.json].\n"
@@ -42,7 +42,7 @@ try
     }
     var allowed = command switch
     {
-        "configure" => new[] { "--data-dir", "--root", "--code-root", "--host", "--models", "--manifest" },
+        "configure" => new[] { "--data-dir", "--root", "--code-root", "--host", "--models", "--manifest", "--battery-npu-quiet" },
         "search" => ["--data-dir", "--query", "--mode", "--root", "--kind", "--limit"],
         "index" => ["--data-dir", "--root", "--code", "--force"],
         "status" or "model-info" => ["--data-dir"],
@@ -75,7 +75,25 @@ try
     AppLog.InstallGlobalHandlers();
     if (command == "diagnostics")
     {
-        var bundle = DiagnosticsBundle.Create(data, One("--out"));
+        var hostSignals = new HostSignals(hardwareProfile: HostSignals.ProbeSystemHardwareProfile);
+        var memory = hostSignals.GetMemoryInfo();
+        var hardware = hostSignals.GetHardwareProfile();
+        var npu = hostSignals.GetNpuDriverDiagnostic();
+        var tier = ResourceBudgetController.ClassifyTier(hardware.TotalPhysicalBytes, hardware.LogicalProcessorCount);
+        var admission = CrossHostMemoryAdmission.Evaluate(memory, hardware, new ResidentHostState(false, false, 0, false, false));
+        bool allowBatteryNpu = false;
+        try
+        {
+            var cfg = await new WinSight.Infrastructure.Configuration.JsonSettingsStore(Path.Combine(data, "settings.json")).LoadAsync(stop.Token);
+            allowBatteryNpu = cfg.AllowBatteryNpuQuietBackfill;
+        }
+        catch { }
+        var resourceDiag = new SystemResourceDiagnostics(tier.ToString(), npu, admission, allowBatteryNpu);
+        var extra = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["resource-diagnostics.json"] = JsonSerializer.Serialize(resourceDiag, json)
+        };
+        var bundle = DiagnosticsBundle.Create(data, One("--out"), extra);
         Console.WriteLine(JsonSerializer.Serialize(new { bundle }, json));
         return 0;
     }
@@ -103,9 +121,15 @@ try
             if (One("--host") is { } hostPath) settings.InferenceExecutable = ValidateCliPath(hostPath, "--host");
             if (One("--models") is { } modelsPath) settings.ModelDirectory = ValidateCliPath(modelsPath, "--models");
             if (One("--manifest") is { } manifestPath) settings.ManifestPath = ValidateCliPath(manifestPath, "--manifest");
+            if (One("--battery-npu-quiet") is { } batteryNpuQuietRaw)
+            {
+                if (!bool.TryParse(batteryNpuQuietRaw, out bool parsedBatteryNpu))
+                    throw new ArgumentException("--battery-npu-quiet must be true or false.");
+                settings.AllowBatteryNpuQuietBackfill = parsedBatteryNpu;
+            }
             settings.SetUp = true;
             await backend.SaveSettingsAsync(settings, stop.Token);
-            response = new { configured = true, backgroundIndexing = settings.BackgroundIndexingEnabled };
+            response = new { configured = true, backgroundIndexing = settings.BackgroundIndexingEnabled, allowBatteryNpuQuietBackfill = settings.AllowBatteryNpuQuietBackfill };
             break;
         case "status": response = await backend.GetStatusAsync(stop.Token); break;
         case "search":
