@@ -425,6 +425,21 @@ internal sealed class RerankerEngine : IDisposable
     private static bool IsDeadlineNear(long? deadlineTickMs) =>
         deadlineTickMs.HasValue && (deadlineTickMs.Value - Environment.TickCount64) < MinRemainingDeadlineMs;
 
+    private long[][]? cachedPassageHeaderTokens;
+
+    private long[][] GetCachedPassageHeaderTokens(int count)
+    {
+        if (cachedPassageHeaderTokens is null || cachedPassageHeaderTokens.Length < count)
+        {
+            int alloc = Math.Max(16, count);
+            var headers = new string[alloc];
+            for (int i = 0; i < alloc; i++)
+                headers[i] = $"passage\n[{i + 1}] ";
+            cachedPassageHeaderTokens = tokenizer!.EncodeBatch(headers, addSpecialTokens: false);
+        }
+        return cachedPassageHeaderTokens;
+    }
+
     private double[] ScoreListwiseLocked(string query, IReadOnlyList<string> candidates, long? deadlineTickMs, out bool droppedDeadline)
     {
         droppedDeadline = false;
@@ -437,37 +452,35 @@ internal sealed class RerankerEngine : IDisposable
         int promptCap = Math.Min(maxPromptTokens, maxLength);
         int querySegmentLen = 1 + queryPrefixTokens!.Length + queryTokens.Length + 2 + newlineTokens!.Length;
         int fixedOverhead = headerTokens!.Length + querySegmentLen + assistantSuffixTokens!.Length;
+        var cachedHeaders = GetCachedPassageHeaderTokens(Math.Min(maxCandidatesPerBatch, candidates.Count));
 
         for (int offset = 0; offset < candidates.Count; offset += maxCandidatesPerBatch)
         {
             int batchCount = Math.Min(maxCandidatesPerBatch, candidates.Count - offset);
             string[] sanitized = new string[batchCount];
-            string[] passageHeaders = new string[batchCount];
             for (int i = 0; i < batchCount; i++)
             {
                 string raw = candidates[offset + i];
                 sanitized[i] = string.IsNullOrWhiteSpace(raw) ? " " : raw.Trim();
-                passageHeaders[i] = $"passage\n[{i + 1}] ";
             }
 
             long[][] candIdsList = tokenizer.EncodeBatch(sanitized, addSpecialTokens: false);
-            long[][] headerPrefixes = tokenizer.EncodeBatch(passageHeaders, addSpecialTokens: false);
 
             int totalWrapperTokens = fixedOverhead;
             for (int i = 0; i < batchCount; i++)
-                totalWrapperTokens += 1 + headerPrefixes[i].Length + 2 + newlineTokens.Length; // [im_start] + header + [embed, im_end] + \n
+                totalWrapperTokens += 1 + cachedHeaders[i].Length + 2 + newlineTokens.Length; // [im_start] + header + [embed, im_end] + \n
 
-            int effectivePromptCap = Math.Min(promptCap, batchCount <= 6 ? 320 : 512);
-            int perDocBudget = Math.Clamp((effectivePromptCap - totalWrapperTokens) / Math.Max(1, batchCount), 12, 128);
+            int effectivePromptCap = Math.Min(promptCap, batchCount <= 6 ? 320 : batchCount <= 8 ? 416 : 512);
+            int perDocBudget = Math.Clamp((effectivePromptCap - totalWrapperTokens) / Math.Max(1, batchCount), 14, 96);
 
-            var seq = new List<long>(Math.Min(effectivePromptCap, 768));
+            var seq = new List<long>(Math.Min(effectivePromptCap, 1024));
             var anchors = new long[batchCount + 1];
 
             seq.AddRange(headerTokens);
             for (int i = 0; i < batchCount; i++)
             {
                 seq.Add(imStartTokenId);
-                seq.AddRange(headerPrefixes[i]);
+                seq.AddRange(cachedHeaders[i]);
                 long[] docIds = candIdsList[i];
                 int take = Math.Min(docIds.Length, perDocBudget);
                 for (int t = 0; t < take; t++)

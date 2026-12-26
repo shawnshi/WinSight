@@ -48,7 +48,10 @@ public sealed record McpCallToolResult(
     [property: JsonPropertyName("jobId")] string? JobId = null,
     [property: JsonPropertyName("actualMode")] string? ActualMode = null,
     [property: JsonPropertyName("semanticAvailable")] bool? SemanticAvailable = null,
-    [property: JsonPropertyName("degradedReason")] string? DegradedReason = null);
+    [property: JsonPropertyName("degradedReason")] string? DegradedReason = null,
+    [property: JsonPropertyName("structuredContent")] object? StructuredContent = null,
+    [property: JsonPropertyName("anchor")] object? Anchor = null,
+    [property: JsonPropertyName("roots")] object? Roots = null);
 
 public sealed record McpToolDefinition(
     [property: JsonPropertyName("name")] string Name,
@@ -67,6 +70,18 @@ public sealed record McpServerInfo(
 public sealed record McpToolsListResult(
     [property: JsonPropertyName("tools")] IReadOnlyList<McpToolDefinition> Tools);
 
+public sealed record HitAnchor(
+    string Kind,
+    int? Page = null,
+    int? EndPage = null,
+    string? Sheet = null,
+    string? Range = null,
+    int? StartLine = null,
+    int? EndLine = null,
+    double? StartSec = null,
+    double? EndSec = null,
+    string? Channel = null);
+
 public sealed record FileHit(
     string Path,
     string Kind,
@@ -75,7 +90,8 @@ public sealed record FileHit(
     string Excerpt,
     int? Page,
     int? Paragraph,
-    string Version);
+    string Version,
+    HitAnchor? Anchor = null);
 
 public sealed record FileContextResult(
     string Path,
@@ -96,6 +112,36 @@ public sealed record SearchFilesOutcome(
     bool SemanticAvailable,
     string? DegradedReason = null);
 
+public sealed record DocumentAnchorResult(
+    string Path,
+    string AnchorKind,
+    int? Page,
+    int? EndPage,
+    string? Sheet,
+    string? Range,
+    int? StartLine,
+    int? EndLine,
+    double? StartSec,
+    double? EndSec,
+    string Version,
+    string Content,
+    int SegmentCount,
+    bool Truncated,
+    bool IndexStale);
+
+public sealed record AuthorizedRootInfo(
+    string Path,
+    string Scope,
+    int IndexedFileCount);
+
+public sealed record AuthorizedRootsResult(
+    IReadOnlyList<AuthorizedRootInfo> DocRoots,
+    IReadOnlyList<AuthorizedRootInfo> CodeRoots,
+    IReadOnlyList<string> SkippedFolders,
+    IReadOnlyList<string> SkipTypes,
+    bool CodeIndexMounted,
+    bool PolicyEnforced);
+
 public sealed record IndexStatusResult(
     IReadOnlyList<string> Modalities,
     int FileCount,
@@ -106,4 +152,7 @@ public sealed record IndexStatusResult(
     int MonitoredDirectoryCount,
     string Http,
     string State,
-    bool SemanticHostOnline = false);
+    bool SemanticHostOnline = false,
+    bool CodeIndexMounted = false,
+    int CodeFileCount = 0,
+    int CodeChunkCount = 0);

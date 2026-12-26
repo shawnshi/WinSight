@@ -6,30 +6,34 @@ namespace WinSight.Infrastructure.Search;
 
 public static class Stage2Rescorer
 {
-    public const int WindowSize = 60;
-    public const int RerankerTopK = 6;
+    public const int WindowSize = 100;
+    public const int RerankerTopK = 8;
     private static readonly TimeSpan RerankerTimeout = TimeSpan.FromMilliseconds(750);
     private static readonly ConditionalWeakTable<object, RerankScoreLruCache> RerankCaches = new();
+    internal static Action<string, Exception?>? OnWarning { get; set; }
 
     private static long diagTotalCalls;
     private static long diagConfidenceSkips;
     private static long diagCacheHits;
     private static long diagModelRuns;
     private static long diagTimeouts;
+    private static long diagErrors;
 
     internal readonly record struct DiagnosticsSnapshot(
         long TotalCalls,
         long ConfidenceSkips,
         long CacheHits,
         long ModelRuns,
-        long Timeouts);
+        long Timeouts,
+        long Errors = 0);
 
     internal static DiagnosticsSnapshot GetDiagnosticsSnapshot() => new(
         Interlocked.Read(ref diagTotalCalls),
         Interlocked.Read(ref diagConfidenceSkips),
         Interlocked.Read(ref diagCacheHits),
         Interlocked.Read(ref diagModelRuns),
-        Interlocked.Read(ref diagTimeouts));
+        Interlocked.Read(ref diagTimeouts),
+        Interlocked.Read(ref diagErrors));
 
     internal static void ResetDiagnosticsForBenchmark()
     {
@@ -38,6 +42,7 @@ public static class Stage2Rescorer
         Interlocked.Exchange(ref diagCacheHits, 0);
         Interlocked.Exchange(ref diagModelRuns, 0);
         Interlocked.Exchange(ref diagTimeouts, 0);
+        Interlocked.Exchange(ref diagErrors, 0);
     }
 
     internal static void ClearRerankCacheForBenchmark(object? cacheKey)
@@ -343,7 +348,7 @@ public static class Stage2Rescorer
         for (int i = 0; i < selectedIndices.Count; i++)
         {
             var h = hits[selectedIndices[i]];
-            rerankInputs[i] = new RerankCandidate(h.FileId, h.Path, h.Kind, h.Excerpt, h.SegmentKind, h.Score);
+            rerankInputs[i] = new RerankCandidate(h.FileId, h.Path, h.Kind, h.Excerpt, h.SegmentKind, h.Score, h.Source);
         }
 
         var factors = await ScoreUniqueCandidatesWithRerankerAsync(queryText, rerankInputs, reranker, cancellationToken).ConfigureAwait(false);
@@ -461,12 +466,15 @@ public static class Stage2Rescorer
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // Reranker exceeded its latency budget; keep heuristic Stage-2 scores.
+            // Reranker exceeded its latency budget; keep heuristic Stage-2 scores and log visibly.
             Interlocked.Increment(ref diagTimeouts);
+            OnWarning?.Invoke($"Reranker timed out after {RerankerTimeout.TotalMilliseconds:F0}ms; kept Stage-2 scores.", null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Faulty or unavailable reranker degrades silently to Stage-2 heuristic scores.
+            // Faulty or unavailable reranker degrades to Stage-2 heuristic scores with counter + warning.
+            Interlocked.Increment(ref diagErrors);
+            OnWarning?.Invoke("Reranker failed; kept Stage-2 scores.", ex);
         }
         return null;
     }
@@ -512,13 +520,18 @@ public static class Stage2Rescorer
         return factors;
     }
 
-    private static bool ShouldSuppressArchivePenalty(string queryText)
+    public static bool ShouldSuppressArchivePenalty(string queryText)
     {
         if (string.IsNullOrWhiteSpace(queryText)) return false;
         if (DocumentVersionGrouper.ShouldDisableFolding(queryText, null)) return true;
         return queryText.Contains("归档", StringComparison.OrdinalIgnoreCase)
             || queryText.Contains("历史", StringComparison.OrdinalIgnoreCase)
+            || queryText.Contains("废止", StringComparison.OrdinalIgnoreCase)
+            || queryText.Contains("作废", StringComparison.OrdinalIgnoreCase)
+            || queryText.Contains("回收站", StringComparison.OrdinalIgnoreCase)
             || queryText.Contains("archive", StringComparison.OrdinalIgnoreCase)
+            || queryText.Contains("archived", StringComparison.OrdinalIgnoreCase)
+            || queryText.Contains("deprecated", StringComparison.OrdinalIgnoreCase)
             || queryText.Contains("backup", StringComparison.OrdinalIgnoreCase)
             || queryText.Contains("草稿", StringComparison.OrdinalIgnoreCase)
             || queryText.Contains("draft", StringComparison.OrdinalIgnoreCase)

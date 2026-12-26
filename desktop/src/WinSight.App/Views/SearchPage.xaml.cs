@@ -400,11 +400,31 @@ public sealed partial class SearchPage : Page
                 if (rapidBurst && !overridePage.HasValue && !ViewModel.HasCachedPreview(selected, overridePage))
                     await Task.Delay(25, ct);
                 if (!overridePage.HasValue
-                    && RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path)
+                    && RichDocumentPreviewService.IsMarkdownPath(selected.Path)
+                    && File.Exists(selected.Path))
+                {
+                    string mdPath = selected.Path;
+                    string mdQuery = ViewModel.Query;
+                    string mdText = await Task.Run(() => ReadBoundedMarkdownText(mdPath), ct);
+                    if (!ct.IsCancellationRequested && DocumentExcerptScroll != null && !string.IsNullOrEmpty(mdText))
+                    {
+                        var nativeMd = MarkdownNativeRenderer.BuildPreviewElement(mdText, mdQuery, this, out var firstMatch);
+                        DocumentExcerptScroll.Content = nativeMd;
+                        DocumentExcerptScroll.Visibility = Visibility.Visible;
+                        if (firstMatch is not null)
+                            DispatcherQueue.TryEnqueue(() => firstMatch.StartBringIntoView());
+                    }
+                }
+                else if (!overridePage.HasValue
+                    && RichDocumentPreviewService.IsHtmlPath(selected.Path)
                     && File.Exists(selected.Path))
                 {
                     string queryText = ViewModel.Query;
                     webHtmlTask = Task.Run(() => RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, webDark, queryText, ct), ct);
+                }
+                else if (DocumentExcerptScroll != null && CanvasExcerptBlock != null && !ReferenceEquals(DocumentExcerptScroll.Content, CanvasExcerptBlock))
+                {
+                    DocumentExcerptScroll.Content = CanvasExcerptBlock;
                 }
                 _ = Task.Run(async () =>
                 {
@@ -1227,12 +1247,38 @@ public sealed partial class SearchPage : Page
         return false;
     }
 
+    private static string ReadBoundedMarkdownText(string path)
+    {
+        const int maxBytes = 512 * 1024;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 32768, FileOptions.SequentialScan);
+        int toRead = (int)Math.Min(fs.Length, maxBytes);
+        if (toRead <= 0) return string.Empty;
+        var buf = new byte[toRead];
+        int read = 0;
+        while (read < toRead)
+        {
+            int n = fs.Read(buf, read, toRead - read);
+            if (n == 0) break;
+            read += n;
+        }
+        return read > 0 ? MarkdownHtmlRenderer.DecodeFileBytes(buf.AsSpan(0, read).ToArray()) : string.Empty;
+    }
+
     private async void OnPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        // Guard active Chinese/CJK IME composition so shortcuts never steal candidate selection or confirm.
+        if (e.OriginalKey == ImeCompositionTracker.ProcessKey || e.Key == ImeCompositionTracker.ProcessKey) return;
+
         bool ctrl = IsKeyDown(VirtualKey.Control);
         bool shift = IsKeyDown(VirtualKey.Shift);
         bool alt = IsKeyDown(VirtualKey.Menu);
 
+        if (alt && !ctrl && !shift && e.Key == VirtualKey.R && !previewSessionOpen && ViewModel.HasPendingSemanticRefinement)
+        {
+            e.Handled = true;
+            ViewModel.ApplyPendingSemanticRefinement();
+            return;
+        }
         if (alt && !ctrl && !shift && e.Key == VirtualKey.K && !previewSessionOpen && ViewModel.SelectedItem is not null)
         {
             e.Handled = true;
@@ -1245,14 +1291,9 @@ public sealed partial class SearchPage : Page
             CopyCitation(ViewModel.SelectedItem);
             return;
         }
-        if (e.Key == VirtualKey.Tab && !HasKeyModifier() && !previewSessionOpen)
+        // Keep bare Tab for standard WCAG 2.1.2 keyboard focus traversal; accept suggestions with Alt+Tab.
+        if (e.Key == VirtualKey.Tab && alt && !ctrl && !shift && !previewSessionOpen)
         {
-            if (ViewModel.HasPendingSemanticRefinement)
-            {
-                e.Handled = true;
-                ViewModel.ApplyPendingSemanticRefinement();
-                return;
-            }
             var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
             if (suggestions.Count > 0)
             {

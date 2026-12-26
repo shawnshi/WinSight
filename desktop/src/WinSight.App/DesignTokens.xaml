@@ -7,8 +7,8 @@
         <ResourceDictionary x:Key="Default">
             <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#5CF59E0B"/>
             <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FF1E2025"/>
-            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#9E1B1D23"/>
-            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#B220232A"/>
+            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#DB1B1D23"/>
+            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#EB20232A"/>
 
             <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Dark) -->
             <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="#FFFCD34D"/>
@@ -42,19 +42,19 @@
         <ResourceDictionary x:Key="Light">
             <SolidColorBrush x:Key="WsMatchHighlightFillBrush" Color="#78FEF08A"/>
             <SolidColorBrush x:Key="WsStageSurfaceBrush" Color="#FFFCFCFD"/>
-            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#B2FFFFFF"/>
-            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#CCFFFFFF"/>
+            <SolidColorBrush x:Key="WsAcrylicPaneOverlayBrush" Color="#E6FFFFFF"/>
+            <SolidColorBrush x:Key="WsAcrylicHeaderOverlayBrush" Color="#F0FFFFFF"/>
 
-            <!-- Semantic File-Type Badge Tokens (WCAG >= 4.5:1 Light) -->
-            <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="#FFB45309"/>
-            <SolidColorBrush x:Key="WsBadgeFolderBgBrush" Color="#18D97706"/>
+            <!-- Semantic File-Type Badge Tokens (WCAG >= 5.5:1 Light, including on card alt surface) -->
+            <SolidColorBrush x:Key="WsBadgeFolderFgBrush" Color="#FF92400E"/>
+            <SolidColorBrush x:Key="WsBadgeFolderBgBrush" Color="#1AD97706"/>
             <SolidColorBrush x:Key="WsBadgePdfFgBrush" Color="#FFB91C1C"/>
             <SolidColorBrush x:Key="WsBadgePdfBgBrush" Color="#18DC2626"/>
             <SolidColorBrush x:Key="WsBadgeWordFgBrush" Color="#FF1D4ED8"/>
             <SolidColorBrush x:Key="WsBadgeWordBgBrush" Color="#182563EB"/>
-            <SolidColorBrush x:Key="WsBadgeExcelFgBrush" Color="#FF15803D"/>
+            <SolidColorBrush x:Key="WsBadgeExcelFgBrush" Color="#FF166534"/>
             <SolidColorBrush x:Key="WsBadgeExcelBgBrush" Color="#1816A34A"/>
-            <SolidColorBrush x:Key="WsBadgePptFgBrush" Color="#FFC2410C"/>
+            <SolidColorBrush x:Key="WsBadgePptFgBrush" Color="#FF9A3412"/>
             <SolidColorBrush x:Key="WsBadgePptBgBrush" Color="#18EA580C"/>
             <SolidColorBrush x:Key="WsBadgeCodeFgBrush" Color="#FF6D28D9"/>
             <SolidColorBrush x:Key="WsBadgeCodeBgBrush" Color="#187C3AED"/>

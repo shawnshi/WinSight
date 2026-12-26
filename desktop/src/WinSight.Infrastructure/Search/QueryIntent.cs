@@ -32,20 +32,32 @@ public static partial class QueryIntentClassifier
     private static readonly HashSet<string> KnownFileExtensions = new(
     [
         ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
-        ".md", ".txt", ".csv", ".json", ".xml", ".yaml", ".yml",
-        ".cs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cpp", ".h", ".sql", ".xaml",
+        ".wps", ".et", ".dps", ".ofd", ".eml", ".epub",
+        ".md", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".log",
+        ".cs", ".csproj", ".props", ".targets", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cpp", ".h", ".sql", ".xaml",
+        ".sh", ".ps1", ".bat", ".cmd", ".java", ".kt", ".swift", ".rb", ".php", ".vue", ".svelte", ".css", ".scss", ".html", ".htm", ".svg",
+        ".ipynb", ".onnx", ".sqlite", ".db", ".parquet",
         ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
         ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".wav", ".m4a", ".zip", ".rtf", ".odt"
     ], StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] QuestionCues =
     [
-        "如何", "怎么", "怎样", "为什么", "为何", "区别", "对比", "比较", "哪些", "多少", "什么", "是否", "能否", "方案", "架构", "原因",
+        "如何", "怎么", "怎样", "为什么", "为何", "区别", "对比", "比较", "哪些", "多少", "什么", "是否", "能否",
         "how ", "what ", "why ", "which ", "when ", "where ", "compare ", "difference ", "explain ", "guide "
     ];
 
-    [GeneratedRegex(@"(?:[A-Za-z]{1,12}[-_][0-9A-Za-z]{1,24}(?:[-_.][0-9A-Za-z]{1,24})*)|(?:v?\d+(?:\.\d+){1,3})|(?:GB/T\s*\d+)|(?:\b\d{4,}\b)|(?:[a-z]+[A-Z][A-Za-z0-9]*)", RegexOptions.CultureInvariant, 500)]
-    private static partial Regex IdentifierTokenRegex();
+    // Require a digit in hyphenated codes so ordinary compounds (e.g., "Zero-Copy", "Local-First") stay non-identifier,
+    // while codes with alphanumeric prefixes (e.g., "WS445-2014", "ICD10-I10", "HIS-2026-041", "ERR-404") match.
+    // Exclude standalone 4-digit calendar years (1900..2199) so "2026 预算" is not misclassified as IdentifierCode.
+    [GeneratedRegex(@"(?:\b(?=[A-Za-z0-9-]*\d)[A-Za-z]{1,12}\d{0,6}-[0-9A-Za-z]{1,24}(?:[-_.][0-9A-Za-z]{1,24})*\b)|(?:\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b)|(?:\b[A-Z]{2,4}\d{0,2}/[TZ]\s*\d+\b)|(?:\b(?!19\d{2}\b|20\d{2}\b|21\d{2}\b)\d{4,}\b)", RegexOptions.CultureInvariant, 500)]
+    private static partial Regex StrongIdentifierTokenRegex();
+
+    [GeneratedRegex(@"\bv?\d+(?:\.\d+){1,3}\b", RegexOptions.CultureInvariant, 500)]
+    private static partial Regex VersionIdentifierRegex();
+
+    [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*(?:[a-z][A-Z]|[0-9][A-Z])[A-Za-z0-9_]*$", RegexOptions.CultureInvariant, 500)]
+    private static partial Regex StandaloneCamelCaseRegex();
 
     public static QueryIntentProfile Classify(string queryText, IReadOnlyList<SearchField>? filters, IReadOnlyList<string> lexicalTokens)
     {
@@ -72,7 +84,7 @@ public static partial class QueryIntentClassifier
         }
 
         bool isSentenceOrQuestion = IsNaturalLanguageIntent(text, lexicalCount, hasCjk);
-        if (!isSentenceOrQuestion && IsIdentifierIntent(text))
+        if (!isSentenceOrQuestion && IsIdentifierIntent(text, lexicalCount, hasCjk))
         {
             return new QueryIntentProfile(
                 QueryIntentKind.IdentifierCode,
@@ -142,14 +154,20 @@ public static partial class QueryIntentClassifier
             RrfK: 50.0);
     }
 
+    [GeneratedRegex(@"^(?:[A-Za-z]:[\\/]|\\\\|/|~[\\/])", RegexOptions.CultureInvariant, 200)]
+    private static partial Regex ExplicitPathPrefixRegex();
+
     private static bool IsPathOrFilenameIntent(string text, IReadOnlyList<SearchField>? filters, int lexicalCount)
     {
-        if (text.IndexOfAny(['\\', '/']) >= 0 && !text.Contains("GB/T", StringComparison.OrdinalIgnoreCase))
-            return true;
-
         if (text.Length > 0)
         {
-            var ext = Path.GetExtension(text.TrimEnd('"', '\''));
+            // Only treat slashes as paths when matching genuine path syntax (drive letter, UNC, leading slash, or file extension).
+            // Domain ratios/pairs such as "DRG/DIP", "HIS/EMR", "C/S", "A/B" stay entity/NL queries and keep reranking enabled.
+            if (text.Contains('\\') || ExplicitPathPrefixRegex().IsMatch(text))
+                return true;
+
+            var trimmed = text.TrimEnd('"', '\'');
+            var ext = Path.GetExtension(trimmed);
             if (!string.IsNullOrEmpty(ext) && KnownFileExtensions.Contains(ext))
                 return true;
         }
@@ -176,15 +194,17 @@ public static partial class QueryIntentClassifier
                     return true;
             }
         }
-        if (lexicalCount >= 5) return true;
-        if (hasCjk && !text.Contains(' ') && text.Length >= 12 && lexicalCount >= 3) return true;
-        return !hasCjk && lexicalCount >= 4;
+        if (!hasCjk) return lexicalCount >= 4;
+        if (!text.Contains(' ') && text.Length >= 14 && lexicalCount >= 4) return true;
+        return lexicalCount >= 8;
     }
 
-    private static bool IsIdentifierIntent(string text)
+    private static bool IsIdentifierIntent(string text, int lexicalCount, bool hasCjk)
     {
         if (text.Length == 0) return false;
         if (text.IndexOf('"') >= 0) return true;
-        return IdentifierTokenRegex().IsMatch(text);
+        if (StrongIdentifierTokenRegex().IsMatch(text)) return true;
+        if (!(hasCjk && lexicalCount >= 4) && VersionIdentifierRegex().IsMatch(text)) return true;
+        return !hasCjk && StandaloneCamelCaseRegex().IsMatch(text);
     }
 }

@@ -24,6 +24,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
 
     private readonly string databasePath;
     private readonly string indexDirectory;
+    private readonly string? siblingCodePath;
     private readonly string? dataDirectory;
     private readonly bool requireSettingsFile;
     private readonly string httpStatus;
@@ -40,6 +41,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         this.databasePath = Path.GetFullPath(databasePath);
         this.indexDirectory = Path.GetDirectoryName(this.databasePath) ?? this.databasePath;
+        this.siblingCodePath = string.Equals(Path.GetFileName(this.databasePath), "index.sqlite", StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(this.indexDirectory, "code.sqlite")
+            : null;
         this.dataDirectory = string.IsNullOrWhiteSpace(dataDirectory) ? null : Path.GetFullPath(dataDirectory);
         this.requireSettingsFile = requireSettingsFile;
         this.httpStatus = string.IsNullOrWhiteSpace(httpStatus) ? "disabled" : httpStatus;
@@ -132,7 +136,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
     }
 
-    private bool IsPathAuthorized(string path, AppSettings? settings)
+    private string? TryGetFederatedCodePath() =>
+        siblingCodePath is not null && File.Exists(siblingCodePath) ? siblingCodePath : null;
+
+    private bool IsPathAuthorized(string path, AppSettings? settings, bool? isCodeOverride = null)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         string target;
@@ -148,6 +155,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
             if (target.Equals(dbCanon, StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-wal", StringComparison.OrdinalIgnoreCase)
                 || target.Equals(dbCanon + "-shm", StringComparison.OrdinalIgnoreCase)
+                || (siblingCodePath is not null && (
+                    target.Equals(PathAuthorization.Canonical(siblingCodePath), StringComparison.OrdinalIgnoreCase)
+                    || target.Equals(PathAuthorization.Canonical(siblingCodePath) + "-wal", StringComparison.OrdinalIgnoreCase)
+                    || target.Equals(PathAuthorization.Canonical(siblingCodePath) + "-shm", StringComparison.OrdinalIgnoreCase)))
                 || string.Equals(Path.GetFileName(target), "maintenance-grant.json", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(Path.GetFileName(target), McpSearchIpc.EndpointFileName, StringComparison.OrdinalIgnoreCase))
             {
@@ -161,7 +172,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
         if (settings.IndexDirectory is { Length: > 0 } configuredIndex && PathAuthorization.Within(target, PathAuthorization.Canonical(configuredIndex)))
             return false;
 
-        bool isCodeIndex = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        bool isCodeIndex = isCodeOverride ?? string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
         if (!isCodeIndex && SkipTypesPolicy.MatchesPath(target, settings.SkipTypes))
             return false;
 
@@ -216,7 +227,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
         private int released;
         internal SqliteConnection Connection { get; } = connection;
 
-        public void Dispose()
+    public void Dispose()
         {
             if (Interlocked.Exchange(ref released, 1) != 0) return;
             try { Connection.Dispose(); }
@@ -224,12 +235,12 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
     }
 
-    private ConnectionScope OpenReadOnlyConnectionScope(CancellationToken ct)
+    private ConnectionScope OpenReadOnlyConnectionScope(CancellationToken ct, string? targetDbPath = null)
     {
         queryGate.Wait(ct);
         try
         {
-            return new ConnectionScope(OpenReadOnlyConnection(), queryGate);
+            return new ConnectionScope(OpenReadOnlyConnection(targetDbPath), queryGate);
         }
         catch
         {
@@ -238,16 +249,17 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
     }
 
-    private SqliteConnection OpenReadOnlyConnection()
+    private SqliteConnection OpenReadOnlyConnection(string? targetDbPath = null)
     {
-        if (!File.Exists(databasePath))
+        string pathToOpen = targetDbPath ?? databasePath;
+        if (!File.Exists(pathToOpen))
         {
-            throw new McpException(McpErrors.IndexIncompatible, $"Index database '{Path.GetFileName(databasePath)}' was not found.");
+            throw new McpException(McpErrors.IndexIncompatible, $"Index database '{Path.GetFileName(pathToOpen)}' was not found.");
         }
 
         var connectionString = new SqliteConnectionStringBuilder
         {
-            DataSource = databasePath,
+            DataSource = pathToOpen,
             Mode = SqliteOpenMode.ReadOnly,
             Pooling = false,
             DefaultTimeout = 5
@@ -446,6 +458,84 @@ public sealed class ReadOnlyIndexReader : IDisposable
 
             bool lexicalDegraded = !NativeSegmenter.IsAvailable || lexiconSchema != IndexRebuildCoordinator.LexiconSchema;
 
+            bool codeIndexMounted = false;
+            int codeFileCount = 0;
+            int codeChunkCount = 0;
+            if (TryGetFederatedCodePath() is { } fedCodePath)
+            {
+                try
+                {
+                    using var codeScope = OpenReadOnlyConnectionScope(ct, fedCodePath);
+                    var codeConn = codeScope.Connection;
+                    codeIndexMounted = true;
+                    if (policySettings is not null)
+                    {
+                        var authCodeIds = new HashSet<long>();
+                        using (var cmd = codeConn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT id, path, state FROM files";
+                            using var rdr = cmd.ExecuteReader();
+                            while (rdr.Read())
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                long id = rdr.GetInt64(0);
+                                string p = rdr.IsDBNull(1) ? "" : rdr.GetString(1);
+                                if (!IsPathAuthorized(p, policySettings, isCodeOverride: true)) continue;
+                                authCodeIds.Add(id);
+                                string st = rdr.IsDBNull(2) ? "unknown" : rdr.GetString(2);
+                                statusDistribution[st] = statusDistribution.TryGetValue(st, out var ec) ? ec + 1 : 1;
+                                codeFileCount++;
+                            }
+                        }
+                        if (authCodeIds.Count > 0)
+                        {
+                            long totalCodeChunks = 0;
+                            using var cmd = codeConn.CreateCommand();
+                            cmd.CommandText = "SELECT file, modality, COUNT(*) FROM segments GROUP BY file, modality";
+                            using var rdr = cmd.ExecuteReader();
+                            while (rdr.Read())
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                if (!authCodeIds.Contains(rdr.GetInt64(0))) continue;
+                                totalCodeChunks += rdr.GetInt64(2);
+                                if (!rdr.IsDBNull(1))
+                                {
+                                    string mod = rdr.GetString(1);
+                                    if (mod.Length > 0 && !modalities.Contains(mod, StringComparer.Ordinal))
+                                        modalities.Add(mod);
+                                }
+                            }
+                            codeChunkCount = (int)Math.Min(int.MaxValue, totalCodeChunks);
+                        }
+                    }
+                    else
+                    {
+                        using (var cmd = codeConn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT state, count(*) FROM files GROUP BY state";
+                            using var rdr = cmd.ExecuteReader();
+                            while (rdr.Read())
+                            {
+                                string st = rdr.IsDBNull(0) ? "unknown" : rdr.GetString(0);
+                                int c = rdr.GetInt32(1);
+                                statusDistribution[st] = statusDistribution.TryGetValue(st, out var ec) ? ec + c : c;
+                                codeFileCount += c;
+                            }
+                        }
+                        using (var cmd = codeConn.CreateCommand())
+                        {
+                            cmd.CommandText = "SELECT count(*) FROM segments";
+                            codeChunkCount = Convert.ToInt32(cmd.ExecuteScalar());
+                        }
+                    }
+                    fileCount += codeFileCount;
+                    chunkCount = (int)Math.Min(int.MaxValue, (long)chunkCount + codeChunkCount);
+                    modalities.Sort(StringComparer.Ordinal);
+                }
+                catch (McpException) { codeIndexMounted = false; }
+                catch (SqliteException) { codeIndexMounted = false; }
+            }
+
             return new IndexStatusResult(
                 Modalities: modalities,
                 FileCount: fileCount,
@@ -456,7 +546,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 MonitoredDirectoryCount: monitoredDirectoryCount,
                 Http: httpStatus,
                 State: stateMachine.CurrentState.ToString(),
-                SemanticHostOnline: HostSearchClient.IsEndpointAvailable(dataDirectory, databasePath)
+                SemanticHostOnline: HostSearchClient.IsEndpointAvailable(dataDirectory, databasePath),
+                CodeIndexMounted: codeIndexMounted,
+                CodeFileCount: codeFileCount,
+                CodeChunkCount: codeChunkCount
             );
         }, ct);
     }
@@ -479,9 +572,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
         string? mode = null,
         string? root = null,
         int topK = 8,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? scope = null)
     {
-        var outcome = await SearchFilesWithMetadataAsync(query, mode, root, topK, ct).ConfigureAwait(false);
+        var outcome = await SearchFilesWithMetadataAsync(query, mode, root, topK, ct, scope).ConfigureAwait(false);
         return outcome.Hits;
     }
 
@@ -490,7 +584,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
         string? mode = null,
         string? root = null,
         int topK = 8,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? scope = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -510,14 +605,28 @@ public sealed class ReadOnlyIndexReader : IDisposable
         {
             throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'keyword' or 'hybrid'.");
         }
+        if (scope != null && scope is not ("all" or "docs" or "code"))
+        {
+            throw new McpException(McpErrors.ValidationError, $"scope '{scope}' is invalid; must be 'all', 'docs', or 'code'.");
+        }
+
+        string effectiveQuery = query.Trim();
+        string effectiveScope = scope ?? "all";
+        if (effectiveQuery.StartsWith("code:", StringComparison.OrdinalIgnoreCase))
+        {
+            effectiveScope = "code";
+            effectiveQuery = effectiveQuery[5..].Trim();
+            if (effectiveQuery.Length == 0)
+                throw new McpException(McpErrors.ValidationError, "Query after 'code:' prefix cannot be empty.");
+        }
 
         var policySettings = EnsureMcpEnabled();
         string requestedMode = mode ?? "keyword";
         string? degradedReason = null;
 
-        if (requestedMode == "hybrid")
+        if (requestedMode == "hybrid" && effectiveScope != "code")
         {
-            var attempt = await HostSearchClient.TrySearchHybridAsync(dataDirectory, databasePath, query.Trim(), root, topK, ct).ConfigureAwait(false);
+            var attempt = await HostSearchClient.TrySearchHybridAsync(dataDirectory, databasePath, effectiveQuery, root, topK, ct).ConfigureAwait(false);
             if (attempt.Response is { Ok: true, SemanticAvailable: true, Hits: { } hostHits })
             {
                 var verifiedHits = await Task.Run(() => VerifyAndRegisterHostHits(hostHits, policySettings, root, topK, ct), ct).ConfigureAwait(false);
@@ -526,7 +635,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
             degradedReason = attempt.DegradedReason ?? "desktop_host_offline";
         }
 
-        var lexicalHits = await Task.Run(() => SearchLexicalInternal(policySettings, query, root, topK, ct), ct).ConfigureAwait(false);
+        var lexicalHits = await Task.Run(() => SearchLexicalFederated(policySettings, effectiveQuery, root, topK, effectiveScope, ct), ct).ConfigureAwait(false);
         return new SearchFilesOutcome(lexicalHits, requestedMode, ActualMode: "keyword", SemanticAvailable: false, DegradedReason: degradedReason);
     }
 
@@ -557,6 +666,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
         var seen = new HashSet<string>(comparer);
         var results = new List<FileHit>(Math.Min(topK, hostHits.Count));
 
+        string? fedCodePath = TryGetFederatedCodePath();
         using var scope = OpenReadOnlyConnectionScope(ct);
         using var cmd = scope.Connection.CreateCommand();
         cmd.CommandText = "SELECT mtime, size, kind FROM files WHERE path = $path";
@@ -564,11 +674,21 @@ public sealed class ReadOnlyIndexReader : IDisposable
         pathParam.ParameterName = "$path";
         cmd.Parameters.Add(pathParam);
 
+        using var codeScope = fedCodePath is not null ? OpenReadOnlyConnectionScope(ct, fedCodePath) : null;
+        using var codeCmd = codeScope?.Connection.CreateCommand();
+        SqliteParameter? codePathParam = null;
+        if (codeCmd is not null)
+        {
+            codeCmd.CommandText = "SELECT mtime, size, kind FROM files WHERE path = $path";
+            codePathParam = codeCmd.CreateParameter();
+            codePathParam.ParameterName = "$path";
+            codeCmd.Parameters.Add(codePathParam);
+        }
+
         foreach (var hit in hostHits)
         {
             ct.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(hit.Path)) continue;
-            if (!IsPathAuthorized(hit.Path, policySettings)) continue;
 
             if (canonRoot is not null)
             {
@@ -580,28 +700,62 @@ public sealed class ReadOnlyIndexReader : IDisposable
 
             if (!seen.Add(hit.Path)) continue;
 
-            pathParam.Value = hit.Path;
-            using var dbReader = cmd.ExecuteReader();
-            if (!dbReader.Read()) continue;
+            bool matched = false;
+            double mtime = 0;
+            long size = 0;
+            string dbKind = hit.Kind ?? "file";
 
-            double mtime = dbReader.IsDBNull(0) ? 0 : dbReader.GetDouble(0);
-            long size = dbReader.IsDBNull(1) ? 0 : dbReader.GetInt64(1);
-            string dbKind = dbReader.IsDBNull(2) ? (hit.Kind ?? "file") : dbReader.GetString(2);
+            if (IsPathAuthorized(hit.Path, policySettings, isCodeOverride: null))
+            {
+                pathParam.Value = hit.Path;
+                using var dbReader = cmd.ExecuteReader();
+                if (dbReader.Read())
+                {
+                    matched = true;
+                    mtime = dbReader.IsDBNull(0) ? 0 : dbReader.GetDouble(0);
+                    size = dbReader.IsDBNull(1) ? 0 : dbReader.GetInt64(1);
+                    dbKind = dbReader.IsDBNull(2) ? dbKind : dbReader.GetString(2);
+                }
+            }
+
+            if (!matched && codeCmd is not null && codePathParam is not null && IsPathAuthorized(hit.Path, policySettings, isCodeOverride: true))
+            {
+                codePathParam.Value = hit.Path;
+                using var codeReader = codeCmd.ExecuteReader();
+                if (codeReader.Read())
+                {
+                    matched = true;
+                    mtime = codeReader.IsDBNull(0) ? 0 : codeReader.GetDouble(0);
+                    size = codeReader.IsDBNull(1) ? 0 : codeReader.GetInt64(1);
+                    dbKind = codeReader.IsDBNull(2) ? "code" : codeReader.GetString(2);
+                }
+            }
+
+            if (!matched) continue;
 
             string version = FormattableString.Invariant($"{mtime:F6}:{size}");
             double normalizedScore = Math.Round(Math.Clamp(hit.Score / divisor, 0.0, 1.0), 4);
             string excerpt = hit.Excerpt ?? string.Empty;
-            if (excerpt.Length > 200) excerpt = excerpt[..200];
+            if (excerpt.Length > 600) excerpt = excerpt[..600];
+
+            string effectiveKind = string.IsNullOrWhiteSpace(hit.Kind) ? dbKind : hit.Kind;
+            HitAnchor anchor = effectiveKind switch
+            {
+                "code" => new HitAnchor("code_lines", StartLine: hit.Page, EndLine: hit.Paragraph),
+                "audio" or "video" => new HitAnchor("media_time", StartSec: hit.Page, EndSec: hit.Paragraph),
+                _ => new HitAnchor(hit.Page is > 0 ? "pdf_page" : "paragraph", Page: hit.Page, EndPage: hit.Paragraph)
+            };
 
             var fileHit = new FileHit(
                 Path: hit.Path,
-                Kind: string.IsNullOrWhiteSpace(hit.Kind) ? dbKind : hit.Kind,
+                Kind: effectiveKind,
                 Score: normalizedScore,
                 MatchType: string.IsNullOrWhiteSpace(hit.MatchType) ? "hybrid" : hit.MatchType,
                 Excerpt: excerpt,
-                Page: hit.Page,
-                Paragraph: hit.Paragraph,
-                Version: version
+                Page: effectiveKind is "code" or "audio" or "video" ? null : hit.Page,
+                Paragraph: effectiveKind is "code" or "audio" or "video" ? null : hit.Paragraph,
+                Version: version,
+                Anchor: anchor
             );
 
             results.Add(fileHit);
@@ -612,15 +766,73 @@ public sealed class ReadOnlyIndexReader : IDisposable
         return results;
     }
 
+    private IReadOnlyList<FileHit> SearchLexicalFederated(
+        AppSettings? policySettings,
+        string query,
+        string? root,
+        int topK,
+        string effectiveScope,
+        CancellationToken ct)
+    {
+        bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        string? fedCodePath = TryGetFederatedCodePath();
+        bool queryPrimary = effectiveScope != "code" || primaryIsCode;
+        bool querySiblingCode = !primaryIsCode && effectiveScope != "docs" && fedCodePath is not null
+            && (policySettings is null || policySettings.CodeFolders.Count > 0);
+
+        if (queryPrimary && !querySiblingCode)
+            return SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, primaryIsCode);
+        if (!queryPrimary && querySiblingCode)
+            return SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true);
+        if (!queryPrimary && !querySiblingCode)
+            return [];
+
+        var docHits = SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, isCodeDb: false);
+        IReadOnlyList<FileHit> codeHits;
+        try
+        {
+            codeHits = SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true);
+        }
+        catch (McpException) { codeHits = []; }
+        catch (SqliteException) { codeHits = []; }
+
+        if (codeHits.Count == 0) return docHits;
+        if (docHits.Count == 0) return codeHits;
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var fused = new Dictionary<string, (FileHit Hit, double Score)>(comparer);
+        foreach (var list in new[] { docHits, codeHits })
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                double contrib = 1.0 / (RankFusionOffset + i + 1);
+                var h = list[i];
+                fused[h.Path] = fused.TryGetValue(h.Path, out var existing)
+                    ? (existing.Hit.Score >= h.Score ? existing.Hit : h, existing.Score + contrib)
+                    : (h, contrib);
+            }
+        }
+        double best = 2.0 / (RankFusionOffset + 1);
+        return fused.Values
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.Hit.Score)
+            .ThenBy(x => x.Hit.Path, StringComparer.Ordinal)
+            .Take(topK)
+            .Select(x => x.Hit with { Score = best > 0 ? Math.Round(Math.Clamp(x.Score / best, 0.0, 1.0), 4) : 0 })
+            .ToArray();
+    }
+
     private IReadOnlyList<FileHit> SearchLexicalInternal(
         AppSettings? policySettings,
         string query,
         string? root,
         int topK,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? targetDbPath = null,
+        bool? isCodeDb = null)
     {
         ct.ThrowIfCancellationRequested();
-        using var scope = OpenReadOnlyConnectionScope(ct);
+        using var scope = OpenReadOnlyConnectionScope(ct, targetDbPath);
         var connection = scope.Connection;
 
             // Build FTS query using shared normalization so full-width/accented/case inputs match the indexed FTS5 terms.
@@ -670,7 +882,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                             LIMIT {cteLimit}
                         )
                         SELECT s.id, s.file, m.score, s.kind AS seg_kind, s.modality,
-                               s.loc, s.loc_end, substr(s.excerpt, 1, 220), f.path, f.kind AS file_kind, f.mtime, f.size
+                               s.loc, s.loc_end, substr(s.excerpt, 1, 620), f.path, f.kind AS file_kind, f.mtime, f.size
                         FROM top_matches m
                         JOIN segments s ON s.id = m.seg_id
                         JOIN files f ON f.id = s.file
@@ -680,7 +892,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 {
                     sql.Append($@"
                         SELECT s.id, s.file, bm25({table}) AS score, s.kind AS seg_kind, s.modality,
-                               s.loc, s.loc_end, substr(s.excerpt, 1, 220), f.path, f.kind AS file_kind, f.mtime, f.size
+                               s.loc, s.loc_end, substr(s.excerpt, 1, 620), f.path, f.kind AS file_kind, f.mtime, f.size
                         FROM {table}
                         JOIN segments s ON s.id = {table}.rowid
                         JOIN files f ON f.id = s.file
@@ -714,7 +926,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                         ct.ThrowIfCancellationRequested();
 
                         string path = reader.GetString(8);
-                        if (!IsPathAuthorized(path, policySettings)) continue;
+                        if (!IsPathAuthorized(path, policySettings, isCodeOverride: isCodeDb)) continue;
                         if (!seenInSource.Add(path)) continue;
 
                         double bm25 = reader.GetDouble(2);
@@ -723,7 +935,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
                         long size = reader.IsDBNull(11) ? 0 : reader.GetInt64(11);
 
                         string excerpt = reader.IsDBNull(7) ? "" : reader.GetString(7);
-                        if (excerpt.Length > 200) excerpt = excerpt[..200];
+                        if (excerpt.Length > 600) excerpt = excerpt[..600];
 
                         int? page = null;
                         if (!reader.IsDBNull(5))
@@ -742,15 +954,22 @@ public sealed class ReadOnlyIndexReader : IDisposable
                         }
 
                         string version = FormattableString.Invariant($"{mtime:F6}:{size}");
+                        HitAnchor lexAnchor = fileKind switch
+                        {
+                            "code" => new HitAnchor("code_lines", StartLine: page, EndLine: paragraph),
+                            "audio" or "video" => new HitAnchor("media_time", StartSec: page, EndSec: paragraph),
+                            _ => new HitAnchor(page is > 0 ? "pdf_page" : "paragraph", Page: page, EndPage: paragraph)
+                        };
                         var hit = new FileHit(
                             Path: path,
                             Kind: fileKind,
                             Score: 0, // replaced by the fused score below
                             MatchType: "keyword",
                             Excerpt: excerpt,
-                            Page: page,
-                            Paragraph: paragraph,
-                            Version: version
+                            Page: fileKind is "code" or "audio" or "video" ? null : page,
+                            Paragraph: fileKind is "code" or "audio" or "video" ? null : paragraph,
+                            Version: version,
+                            Anchor: lexAnchor
                         );
                         // bm25() is negative and only comparable inside one FTS table; keep the magnitude as a tie-breaker.
                         rows.Add(new LexicalRow(path, Math.Abs(bm25), hit, mtime, size));
@@ -815,31 +1034,55 @@ public sealed class ReadOnlyIndexReader : IDisposable
         {
             throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is not in the referenced search set for this session.");
         }
-        if (!IsPathAuthorized(path, policySettings))
-        {
-            throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is excluded or outside authorized WinSight folders.");
-        }
 
-        // 2. Must exist in SQLite index
+        // 2. Must exist in SQLite index (primary or federated sibling code.sqlite)
+        string resolvedDbPath = databasePath;
+        bool resolvedIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
         long dbFileId = 0;
         double dbMtime = 0;
         long dbSize = 0;
         await Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            using var scope = OpenReadOnlyConnectionScope(ct);
-            var connection = scope.Connection;
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT id, mtime, size FROM files WHERE path = $path";
-            cmd.Parameters.AddWithValue("$path", path);
-            using var reader = cmd.ExecuteReader();
-            if (!reader.Read())
+            bool found = false;
+            if (IsPathAuthorized(path, policySettings, isCodeOverride: resolvedIsCode))
             {
+                using var scope = OpenReadOnlyConnectionScope(ct, databasePath);
+                using var cmd = scope.Connection.CreateCommand();
+                cmd.CommandText = "SELECT id, mtime, size FROM files WHERE path = $path";
+                cmd.Parameters.AddWithValue("$path", path);
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    found = true;
+                    dbFileId = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                    dbMtime = reader.IsDBNull(1) ? 0 : reader.GetDouble(1);
+                    dbSize = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+                }
+            }
+            if (!found && TryGetFederatedCodePath() is { } fedCodePath && IsPathAuthorized(path, policySettings, isCodeOverride: true))
+            {
+                using var codeScope = OpenReadOnlyConnectionScope(ct, fedCodePath);
+                using var cmd = codeScope.Connection.CreateCommand();
+                cmd.CommandText = "SELECT id, mtime, size FROM files WHERE path = $path";
+                cmd.Parameters.AddWithValue("$path", path);
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    found = true;
+                    resolvedDbPath = fedCodePath;
+                    resolvedIsCode = true;
+                    dbFileId = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                    dbMtime = reader.IsDBNull(1) ? 0 : reader.GetDouble(1);
+                    dbSize = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+                }
+            }
+            if (!found)
+            {
+                if (!IsPathAuthorized(path, policySettings, isCodeOverride: null) && !IsPathAuthorized(path, policySettings, isCodeOverride: true))
+                    throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is excluded or outside authorized WinSight folders.");
                 throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is not recorded in the index database.");
             }
-            dbFileId = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
-            dbMtime = reader.IsDBNull(1) ? 0 : reader.GetDouble(1);
-            dbSize = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
         }, ct).ConfigureAwait(false);
 
         // 3. Expected version check
@@ -906,9 +1149,11 @@ public sealed class ReadOnlyIndexReader : IDisposable
             {
                 throw new McpException(McpErrors.StaleReference, $"File changed on disk since expected version '{expectedVersion}'.");
             }
-            if (isDocumentContainer && !indexStale && dbFileId > 0)
+            // Fall back to last-indexed segments even when a binary document (PDF/Office) changed on disk,
+            // surfacing indexStale=true instead of throwing "The file is binary".
+            if (isDocumentContainer && dbFileId > 0)
             {
-                return await ReadIndexedDocumentSegmentsAsync(path, dbFileId, start, count, currentVersion, indexStale, maxByteLimit, ct).ConfigureAwait(false);
+                return await ReadIndexedDocumentSegmentsAsync(path, dbFileId, start, count, currentVersion, indexStale, maxByteLimit, ct, resolvedDbPath).ConfigureAwait(false);
             }
             await EnsureReadableTextAsync(stream, ct).ConfigureAwait(false);
             stream.Position = 0;
@@ -1003,10 +1248,10 @@ public sealed class ReadOnlyIndexReader : IDisposable
     }
 
     private Task<FileContextResult> ReadIndexedDocumentSegmentsAsync(string path, long fileId, int start, int count,
-        string currentVersion, bool indexStale, int maxByteLimit, CancellationToken ct) => Task.Run(() =>
+        string currentVersion, bool indexStale, int maxByteLimit, CancellationToken ct, string? targetDbPath = null) => Task.Run(() =>
     {
         ct.ThrowIfCancellationRequested();
-        using var scope = OpenReadOnlyConnectionScope(ct);
+        using var scope = OpenReadOnlyConnectionScope(ct, targetDbPath);
         var connection = scope.Connection;
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT kind, loc, excerpt FROM segments WHERE file = $fileId AND kind != 'name' AND excerpt IS NOT NULL ORDER BY id";
@@ -1093,6 +1338,371 @@ public sealed class ReadOnlyIndexReader : IDisposable
         var utf16 = sample.Length >= 2 && ((sample[0] == 0xFF && sample[1] == 0xFE) || (sample[0] == 0xFE && sample[1] == 0xFF));
         if (!utf16 && Array.IndexOf(sample, (byte)0) >= 0)
             throw new McpException(McpErrors.ExcludedFile, "The file is binary (for example a PDF, Office package or image); only its indexed excerpts are available through search_files.");
+    }
+
+    public async Task<DocumentAnchorResult> ReadDocumentAnchorAsync(
+        string path,
+        string? anchorKind = null,
+        int? page = null,
+        int? endPage = null,
+        string? sheet = null,
+        string? range = null,
+        int? startLine = null,
+        int? endLine = null,
+        double? startSec = null,
+        double? endSec = null,
+        string? expectedVersion = null,
+        int maxBytes = 16384,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new McpException(McpErrors.ValidationError, "path parameter is required.");
+        if (maxBytes is < 1024 or > 65536)
+            throw new McpException(McpErrors.ValidationError, $"maxBytes ({maxBytes}) must be between 1024 and 65536.");
+        if (page is < 1)
+            throw new McpException(McpErrors.ValidationError, "page must be >= 1.");
+        if (endPage.HasValue)
+        {
+            if (!page.HasValue)
+                throw new McpException(McpErrors.ValidationError, "page is required when endPage is specified.");
+            if (endPage.Value < page.Value || endPage.Value - page.Value > 9)
+                throw new McpException(McpErrors.ValidationError, "endPage must satisfy page <= endPage <= page + 9.");
+        }
+        if (startLine is < 1)
+            throw new McpException(McpErrors.ValidationError, "startLine must be >= 1.");
+        if (endLine.HasValue)
+        {
+            if (!startLine.HasValue)
+                throw new McpException(McpErrors.ValidationError, "startLine is required when endLine is specified.");
+            if (endLine.Value < startLine.Value || endLine.Value - startLine.Value >= 200)
+                throw new McpException(McpErrors.ValidationError, "endLine must satisfy startLine <= endLine < startLine + 200.");
+        }
+        if (startSec is < 0 || (endSec.HasValue && startSec.HasValue && endSec.Value < startSec.Value))
+            throw new McpException(McpErrors.ValidationError, "Invalid media timestamp range.");
+
+        var policySettings = EnsureMcpEnabled();
+        if (!registry.IsAllowed(path, out _))
+            throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is not in the referenced search set for this session.");
+
+        // Resolve DB (primary or sibling code.sqlite)
+        string resolvedDbPath = databasePath;
+        bool resolvedIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        long dbFileId = 0;
+        double dbMtime = 0;
+        long dbSize = 0;
+        string? fileInfo = null;
+        await Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            bool found = false;
+            if (IsPathAuthorized(path, policySettings, isCodeOverride: resolvedIsCode))
+            {
+                using var scope = OpenReadOnlyConnectionScope(ct, databasePath);
+                using var cmd = scope.Connection.CreateCommand();
+                cmd.CommandText = "SELECT id, mtime, size, info FROM files WHERE path = $path";
+                cmd.Parameters.AddWithValue("$path", path);
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    found = true;
+                    dbFileId = reader.GetInt64(0);
+                    dbMtime = reader.IsDBNull(1) ? 0 : reader.GetDouble(1);
+                    dbSize = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+                    fileInfo = reader.IsDBNull(3) ? null : reader.GetString(3);
+                }
+            }
+            if (!found && TryGetFederatedCodePath() is { } fedCodePath && IsPathAuthorized(path, policySettings, isCodeOverride: true))
+            {
+                using var codeScope = OpenReadOnlyConnectionScope(ct, fedCodePath);
+                using var cmd = codeScope.Connection.CreateCommand();
+                cmd.CommandText = "SELECT id, mtime, size, info FROM files WHERE path = $path";
+                cmd.Parameters.AddWithValue("$path", path);
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    found = true;
+                    resolvedDbPath = fedCodePath;
+                    resolvedIsCode = true;
+                    dbFileId = reader.GetInt64(0);
+                    dbMtime = reader.IsDBNull(1) ? 0 : reader.GetDouble(1);
+                    dbSize = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+                    fileInfo = reader.IsDBNull(3) ? null : reader.GetString(3);
+                }
+            }
+            if (!found)
+                throw new McpException(McpErrors.ExcludedFile, $"File '{path}' is excluded or not recorded in the index database.");
+        }, ct).ConfigureAwait(false);
+
+        string currentVersion = FormattableString.Invariant($"{dbMtime:F6}:{dbSize}");
+        if (expectedVersion != null && !VersionsMatch(expectedVersion, currentVersion))
+            throw new McpException(McpErrors.StaleReference, $"File reference is stale. Expected version '{expectedVersion}', current '{currentVersion}'.");
+
+        if (!File.Exists(path))
+            throw new McpException(McpErrors.StaleReference, $"File '{path}' no longer exists on disk.");
+
+        // Line-based anchor for code / plain text files delegates to bounded ReadFileContextAsync
+        var ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+        bool isDocContainer = ext is "pdf" or "docx" or "pptx" or "xlsx" or "doc" or "xls" or "ppt" or "odt";
+        if ((startLine.HasValue || anchorKind == "code_lines") && !isDocContainer)
+        {
+            int sl = startLine ?? 1;
+            int lc = endLine.HasValue ? (endLine.Value - sl + 1) : 50;
+            var fc = await ReadFileContextAsync(path, sl, Math.Clamp(lc, 1, 200), expectedVersion, ct).ConfigureAwait(false);
+            string bounded = fc.Content;
+            bool tr = fc.Truncated;
+            if (Encoding.UTF8.GetByteCount(bounded) > maxBytes)
+            {
+                bounded = TruncateUtf8Safe(bounded, maxBytes);
+                tr = true;
+            }
+            return new DocumentAnchorResult(
+                Path: path,
+                AnchorKind: "code_lines",
+                Page: null,
+                EndPage: null,
+                Sheet: null,
+                Range: null,
+                StartLine: sl,
+                EndLine: sl + Math.Max(0, fc.LinesRead - 1),
+                StartSec: null,
+                EndSec: null,
+                Version: fc.Version,
+                Content: bounded,
+                SegmentCount: fc.LinesRead,
+                Truncated: tr,
+                IndexStale: fc.IndexStale);
+        }
+
+        bool indexStale;
+        using (var pin = SafeFile.Open(path))
+        {
+            var stream = pin.Stream!;
+            var diskVersion = FormattableString.Invariant($"{ToUnixSeconds(File.GetLastWriteTimeUtc(stream.SafeFileHandle)):F6}:{stream.Length}");
+            indexStale = !VersionsMatch(diskVersion, currentVersion);
+            if (expectedVersion != null && (indexStale || !VersionsMatch(diskVersion, expectedVersion)))
+                throw new McpException(McpErrors.StaleReference, $"File changed on disk since expected version '{expectedVersion}'.");
+        }
+
+        return await Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            using var scope = OpenReadOnlyConnectionScope(ct, resolvedDbPath);
+            var conn = scope.Connection;
+
+            IReadOnlyDictionary<long, SourceAnchor>? anchors = null;
+            if (!string.IsNullOrWhiteSpace(sheet) || !string.IsNullOrWhiteSpace(range))
+            {
+                string? rawAnchorJson = fileInfo;
+                bool wrappedInEnvelope = true;
+                using (var tblCmd = conn.CreateCommand())
+                {
+                    tblCmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_anchors'";
+                    if (tblCmd.ExecuteScalar() is not null)
+                    {
+                        using var aCmd = conn.CreateCommand();
+                        aCmd.CommandText = "SELECT anchors_json FROM file_anchors WHERE file_id = $fid";
+                        aCmd.Parameters.AddWithValue("$fid", dbFileId);
+                        string? j = StorageTextCodec.Decode(aCmd.ExecuteScalar());
+                        if (!string.IsNullOrWhiteSpace(j))
+                        {
+                            rawAnchorJson = j;
+                            wrappedInEnvelope = false;
+                        }
+                    }
+                }
+                anchors = SqliteIndexRepository.ReadAnchors(rawAnchorJson, wrappedInEnvelope: wrappedInEnvelope);
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, kind, loc, loc_end, excerpt FROM segments WHERE file = $fid AND kind != 'name' AND excerpt IS NOT NULL ORDER BY coalesce(loc, id), id";
+            cmd.Parameters.AddWithValue("$fid", dbFileId);
+            using var rdr = cmd.ExecuteReader();
+
+            var sb = new StringBuilder();
+            int segCount = 0;
+            bool truncated = false;
+            int effEndPage = endPage ?? page ?? 0;
+
+            while (rdr.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                long segId = rdr.GetInt64(0);
+                string segKind = rdr.IsDBNull(1) ? "chunk" : rdr.GetString(1);
+                double? loc = rdr.IsDBNull(2) ? null : rdr.GetDouble(2);
+                double? locEnd = rdr.IsDBNull(3) ? loc : rdr.GetDouble(3);
+                string excerpt = rdr.IsDBNull(4) ? "" : (StorageTextCodec.Decode(rdr.GetValue(4)) ?? "");
+                if (string.IsNullOrWhiteSpace(excerpt)) continue;
+
+                SourceAnchor? sa = null;
+                if (anchors is not null)
+                    anchors.TryGetValue(segId, out sa);
+
+                if (page.HasValue)
+                {
+                    if (!loc.HasValue) continue;
+                    double s = loc.Value;
+                    double e = locEnd ?? s;
+                    if (e < page.Value - 0.001 || s > effEndPage + 0.001) continue;
+                }
+                if (startSec.HasValue)
+                {
+                    if (!loc.HasValue) continue;
+                    double s = loc.Value;
+                    double e = locEnd ?? s;
+                    double qEnd = endSec ?? double.MaxValue;
+                    if (e < startSec.Value || s > qEnd) continue;
+                }
+                if (!string.IsNullOrWhiteSpace(sheet))
+                {
+                    string? segSheet = sa?.Location?.Sheet;
+                    if (string.IsNullOrWhiteSpace(segSheet) || !string.Equals(segSheet, sheet.Trim(), StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                if (!string.IsNullOrWhiteSpace(range))
+                {
+                    string? segRange = sa?.Location?.Range;
+                    if (string.IsNullOrWhiteSpace(segRange) || !segRange.Contains(range.Trim(), StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+
+                string header = segKind switch
+                {
+                    "page" when loc.HasValue => $"--- [Page {(int)Math.Round(loc.Value)}] ---\n",
+                    "slide" when loc.HasValue => $"--- [Slide {(int)Math.Round(loc.Value)}] ---\n",
+                    _ when sa?.Location?.Sheet is { Length: > 0 } sh =>
+                        $"--- [{sh}{(string.IsNullOrEmpty(sa.Location.Range) ? "" : "!" + sa.Location.Range)}] ---\n",
+                    _ when startSec.HasValue && loc.HasValue =>
+                        $"--- [{loc.Value:F0}s-{(locEnd ?? loc.Value):F0}s] ---\n",
+                    _ => string.Empty
+                };
+
+                string block = header + excerpt.Trim() + "\n\n";
+                int existingBytes = Encoding.UTF8.GetByteCount(sb.ToString());
+                int blockBytes = Encoding.UTF8.GetByteCount(block);
+                if (existingBytes + blockBytes > maxBytes)
+                {
+                    int remaining = maxBytes - existingBytes;
+                    if (remaining > 0)
+                        sb.Append(TruncateUtf8Safe(block, remaining));
+                    truncated = true;
+                    segCount++;
+                    break;
+                }
+                sb.Append(block);
+                segCount++;
+            }
+
+            string resolvedKind = anchorKind
+                ?? (!string.IsNullOrWhiteSpace(sheet) ? "sheet_range"
+                    : startSec.HasValue ? "media_time"
+                    : page.HasValue ? "pdf_page"
+                    : "paragraph");
+
+            return new DocumentAnchorResult(
+                Path: path,
+                AnchorKind: resolvedKind,
+                Page: page,
+                EndPage: endPage ?? page,
+                Sheet: sheet,
+                Range: range,
+                StartLine: null,
+                EndLine: null,
+                StartSec: startSec,
+                EndSec: endSec,
+                Version: currentVersion,
+                Content: sb.ToString().TrimEnd(),
+                SegmentCount: segCount,
+                Truncated: truncated,
+                IndexStale: indexStale);
+        }, ct).ConfigureAwait(false);
+    }
+
+    public Task<AuthorizedRootsResult> ListAuthorizedRootsAsync(CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var policySettings = EnsureMcpEnabled();
+            var docRoots = new List<AuthorizedRootInfo>();
+            var codeRoots = new List<AuthorizedRootInfo>();
+            string? fedCodePath = TryGetFederatedCodePath();
+            bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+
+            int CountFilesUnder(string dbPath, string root, bool isCode)
+            {
+                if (!File.Exists(dbPath)) return 0;
+                try
+                {
+                    string canonRoot = PathAuthorization.Canonical(root);
+                    using var scope = OpenReadOnlyConnectionScope(ct, dbPath);
+                    using var cmd = scope.Connection.CreateCommand();
+                    cmd.CommandText = "SELECT path FROM files";
+                    using var rdr = cmd.ExecuteReader();
+                    int c = 0;
+                    while (rdr.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string p = rdr.IsDBNull(0) ? "" : rdr.GetString(0);
+                        if (!IsPathAuthorized(p, policySettings, isCodeOverride: isCode)) continue;
+                        try
+                        {
+                            if (PathAuthorization.Within(PathAuthorization.Canonical(p), canonRoot))
+                                c++;
+                        }
+                        catch { }
+                    }
+                    return c;
+                }
+                catch { return 0; }
+            }
+
+            if (policySettings is not null)
+            {
+                foreach (var r in policySettings.Folders.Distinct(StringComparer.OrdinalIgnoreCase))
+                    docRoots.Add(new AuthorizedRootInfo(r, "docs", primaryIsCode ? 0 : CountFilesUnder(databasePath, r, isCode: false)));
+                string codeDb = primaryIsCode ? databasePath : (fedCodePath ?? string.Empty);
+                foreach (var r in policySettings.CodeFolders.Distinct(StringComparer.OrdinalIgnoreCase))
+                    codeRoots.Add(new AuthorizedRootInfo(r, "code", codeDb.Length > 0 ? CountFilesUnder(codeDb, r, isCode: true) : 0));
+
+                var skipped = policySettings.Skipped.Concat(policySettings.CodeSkipped).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                return new AuthorizedRootsResult(
+                    DocRoots: docRoots,
+                    CodeRoots: codeRoots,
+                    SkippedFolders: skipped,
+                    SkipTypes: policySettings.SkipTypes,
+                    CodeIndexMounted: fedCodePath is not null || primaryIsCode,
+                    PolicyEnforced: true);
+            }
+
+            var derived = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            using (var scope = OpenReadOnlyConnectionScope(ct, databasePath))
+            using (var cmd = scope.Connection.CreateCommand())
+            {
+                cmd.CommandText = "SELECT path FROM files";
+                using var rdr = cmd.ExecuteReader();
+                while (rdr.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string p = rdr.IsDBNull(0) ? "" : rdr.GetString(0);
+                    string? dir = Path.GetDirectoryName(p);
+                    if (!string.IsNullOrEmpty(dir))
+                        derived[dir] = derived.TryGetValue(dir, out var ec) ? ec + 1 : 1;
+                }
+            }
+            foreach (var kv in derived.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (primaryIsCode) codeRoots.Add(new AuthorizedRootInfo(kv.Key, "code", kv.Value));
+                else docRoots.Add(new AuthorizedRootInfo(kv.Key, "docs", kv.Value));
+            }
+
+            return new AuthorizedRootsResult(
+                DocRoots: docRoots,
+                CodeRoots: codeRoots,
+                SkippedFolders: [],
+                SkipTypes: [],
+                CodeIndexMounted: fedCodePath is not null || primaryIsCode,
+                PolicyEnforced: false);
+        }, ct);
     }
 
     public void Dispose()

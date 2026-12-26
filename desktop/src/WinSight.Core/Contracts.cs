@@ -401,7 +401,7 @@ public interface ISearchFrecencyStore
     double GetBoost(string path, string? query = null, DateTimeOffset? nowUtc = null);
 }
 
-public sealed record RerankCandidate(long FileId, string Path, string Kind, string? Excerpt, string? SegmentKind, double BaseScore);
+public sealed record RerankCandidate(long FileId, string Path, string Kind, string? Excerpt, string? SegmentKind, double BaseScore, SourceAnchor? Source = null);
 
 public interface IHostRerankClient
 {

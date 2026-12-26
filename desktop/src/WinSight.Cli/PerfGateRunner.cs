@@ -26,25 +26,25 @@ internal sealed record PerfGateQuerySet(
     string[] LongSentence);
 
 internal sealed record PerfGateThresholds(
-    double SingleTermKeywordP95Ms = 80.0,
-    double SingleTermKeywordNoLexBinP95Ms = 400.0,
-    double MultiTermKeywordP95Ms = 500.0,
-    double MultiTermKeywordNoLexBinP95Ms = 800.0,
-    double LongSentenceKeywordP95Ms = 600.0,
-    double LongSentenceKeywordNoLexBinP95Ms = 2500.0,
-    double SingleTermHybridP2P95Ms = 450.0,
-    double MultiTermHybridP2P95Ms = 650.0,
-    double LongSentenceHybridP2P95Ms = 800.0,
+    double SingleTermKeywordP95Ms = 50.0,
+    double SingleTermKeywordNoLexBinP95Ms = 300.0,
+    double MultiTermKeywordP95Ms = 150.0,
+    double MultiTermKeywordNoLexBinP95Ms = 600.0,
+    double LongSentenceKeywordP95Ms = 250.0,
+    double LongSentenceKeywordNoLexBinP95Ms = 1500.0,
+    double SingleTermHybridP2P95Ms = 250.0,
+    double MultiTermHybridP2P95Ms = 350.0,
+    double LongSentenceHybridP2P95Ms = 450.0,
     double RerankP3P95Ms = 600.0,
-    double ThumbnailColdP95Ms = 1000.0,
-    double ThumbnailWarmP95Ms = 25.0,
-    double PreviewColdFastP95Ms = 1500.0,
+    double ThumbnailColdP95Ms = 500.0,
+    double ThumbnailWarmP95Ms = 15.0,
+    double PreviewColdFastP95Ms = 600.0,
     double PreviewColdOfficeP95Ms = 12000.0,
-    double PreviewWarmP95Ms = 150.0,
-    double PeakWorkingSetMiB = 1800.0,
-    double PeakPrivateMemoryMiB = 1200.0,
-    double InferencePeakWorkingSetMiB = 2800.0,
-    double AvgCpuMsPerQuery = 1000.0);
+    double PreviewWarmP95Ms = 50.0,
+    double PeakWorkingSetMiB = 1400.0,
+    double PeakPrivateMemoryMiB = 1000.0,
+    double InferencePeakWorkingSetMiB = 2600.0,
+    double AvgCpuMsPerQuery = 350.0);
 
 internal sealed record LatencyBucketStats(
     string Bucket,

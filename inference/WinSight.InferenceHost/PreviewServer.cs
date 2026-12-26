@@ -290,11 +290,10 @@ internal static class PreviewServer
                     };
                     var payload = JsonSerializer.Serialize(result, CamelJson);
                     Emit(new { id = hasId ? (object)idClone : null, ok = true, payload });
-                    if ((Interlocked.Increment(ref renderCount) & 7) == 0 || GC.GetTotalMemory(false) > 64L * 1024 * 1024)
+                    // Watermark-gated GC only when managed heap exceeds 192 MiB (eliminates every-8-render EmptyWorkingSet thrash).
+                    if ((Interlocked.Increment(ref renderCount) & 31) == 0 && GC.GetTotalMemory(false) > 192L * 1024 * 1024)
                     {
                         GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
-                        if (OperatingSystem.IsWindows())
-                            JobObjectInterop.TryTrimWorkingSet();
                     }
                 }
                 catch (Exception ex)
@@ -741,7 +740,7 @@ internal static class PreviewServer
             if (copyPath is not null) { try { File.Delete(copyPath); } catch { } }
         }
 
-        internal (int ResolvedPage, int TotalPages) ExportWordSlice(string input, string tempPdf, int pageNumber, int? paragraphNumber)
+        internal (int ResolvedPage, int TotalPages) ExportWordSlice(string input, string tempPdf, int pageNumber, int? paragraphNumber, bool skipTotalPages = false)
         {
             var fi = new FileInfo(input);
             long sz = fi.Exists ? fi.Length : -1;
@@ -823,6 +822,11 @@ internal static class PreviewServer
                         if (reusedWarmWord && warmWordTotalPages > 0)
                         {
                             totalPages = Math.Max(resolvedPage, warmWordTotalPages);
+                        }
+                        else if (skipTotalPages)
+                        {
+                            // Skip expensive synchronous full-document repagination (ComputeStatistics(2)) on cold prefetch.
+                            totalPages = Math.Max(1, resolvedPage);
                         }
                         else
                         {

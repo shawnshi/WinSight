@@ -49,35 +49,7 @@ internal static class BackfillCoalescer
         return sampled > 0 && cjk * 5 >= sampled;
     }
 
-    internal static int ResolveGroupLimit(string kind, int excerptLength, int filePendingCountInBatch, bool isArchive)
-    {
-        if (isArchive && filePendingCountInBatch >= ArchiveFileSegmentThreshold)
-        {
-            return kind switch
-            {
-                "cells" => ArchiveCellsGroupLimit,
-                "chunk" or "lines" => ArchiveChunkGroupLimit,
-                "page" => ArchivePageGroupLimit,
-                _ => 1
-            };
-        }
-
-        if (filePendingCountInBatch >= MegaFileSegmentThreshold)
-        {
-            return kind switch
-            {
-                "cells" => MegaCellsGroupLimit,
-                "chunk" or "lines" => MegaChunkGroupLimit,
-                "page" => MegaPageGroupLimit,
-                _ => 1
-            };
-        }
-
-        if (string.Equals(kind, "cells", StringComparison.Ordinal) && excerptLength <= StandardShortCellMaxChars)
-            return StandardShortCellGroupLimit;
-
-        return 1;
-    }
+    internal static int ResolveGroupLimit(string kind, int excerptLength, int filePendingCountInBatch, bool isArchive) => 1;
 
     internal static string BuildRepresentativeBody(
         IReadOnlyList<PendingEmbeddingSegment> batch,
@@ -87,122 +59,44 @@ internal static class BackfillCoalescer
         int contextTagOverhead = 0)
     {
         bool cjk = IsCjkHeavy(batch[start].Excerpt);
-        if (!cjk && count > 1 && batch[start].Excerpt.Length < 48)
-            cjk = IsCjkHeavy(batch[start + 1].Excerpt);
-
         int baseBudget = isArchive
             ? (cjk ? ArchiveCjkBodyBudget : ArchiveLatinBodyBudget)
             : (cjk ? StandardCjkBodyBudget : StandardLatinBodyBudget);
         int bodyBudget = contextTagOverhead > 0
             ? Math.Max(64, baseBudget - contextTagOverhead)
             : baseBudget;
-
-        if (count <= 1)
-            return TrimToBudget(batch[start].Excerpt.AsSpan().Trim(), bodyBudget);
-
-        var sb = new StringBuilder(Math.Min(bodyBudget, 256));
-        string? prevLine = null;
-        bool allFit = true;
-        for (int k = 0; k < count; k++)
-        {
-            string trimmed = batch[start + k].Excerpt.Trim();
-            if (trimmed.Length == 0 || string.Equals(trimmed, prevLine, StringComparison.Ordinal))
-                continue;
-            int needed = (sb.Length > 0 ? 1 : 0) + trimmed.Length;
-            if (sb.Length + needed > bodyBudget)
-            {
-                allFit = false;
-                break;
-            }
-            if (sb.Length > 0) sb.Append('\n');
-            sb.Append(trimmed);
-            prevLine = trimmed;
-        }
-        if (allFit && sb.Length > 0)
-            return sb.ToString();
-
-        // Stratified 4-anchor digest across head, middle, and tail so large blocks stay represented within 1 inference window.
-        Span<int> rawOffsets = [0, count / 3, (2 * count) / 3, count - 1];
-        var anchorTexts = new List<string>(4);
-        var seenOffsets = new HashSet<int>();
-        var seenTexts = new HashSet<string>(StringComparer.Ordinal);
-        foreach (int rel in rawOffsets)
-        {
-            if (!seenOffsets.Add(rel)) continue;
-            string trimmed = batch[start + rel].Excerpt.Trim();
-            if (trimmed.Length == 0 || !seenTexts.Add(trimmed)) continue;
-            anchorTexts.Add(trimmed);
-        }
-
-        if (anchorTexts.Count == 0)
-            return TrimToBudget(batch[start].Excerpt.AsSpan().Trim(), bodyBudget);
-        if (anchorTexts.Count == 1)
-            return TrimToBudget(anchorTexts[0].AsSpan(), bodyBudget);
-
-        int perAnchor = Math.Max(40, (bodyBudget - (anchorTexts.Count - 1)) / anchorTexts.Count);
-        sb.Clear();
-        for (int a = 0; a < anchorTexts.Count; a++)
-        {
-            string slice = TrimToBudget(anchorTexts[a].AsSpan(), perAnchor);
-            if (slice.Length == 0) continue;
-            int needed = (sb.Length > 0 ? 1 : 0) + slice.Length;
-            if (sb.Length + needed > bodyBudget)
-            {
-                int rem = bodyBudget - sb.Length - (sb.Length > 0 ? 1 : 0);
-                if (rem <= 0) break;
-                slice = TrimToBudget(slice.AsSpan(), rem);
-            }
-            if (sb.Length > 0) sb.Append('\n');
-            sb.Append(slice);
-        }
-        return sb.Length > 0 ? sb.ToString() : TrimToBudget(batch[start].Excerpt.AsSpan().Trim(), bodyBudget);
+        return TrimToBudget(batch[start].Excerpt.AsSpan().Trim(), bodyBudget);
     }
 
     internal static List<(string Prompt, PendingEmbeddingSegment[] Segments)> BuildGroups(IReadOnlyList<PendingEmbeddingSegment> segments)
     {
+        // Anti-smearing design: never collapse distinct segments into a single truncated representative vector.
+        // Only deduplicate segments that yield an identical formatted prompt (exact text/context reuse),
+        // preserving faithful per-segment embeddings and clustering by length for efficient GPU/NPU batching.
         var groups = new List<(string Prompt, PendingEmbeddingSegment[] Segments)>(segments.Count);
         if (segments.Count == 0) return groups;
 
-        var fileCounts = new Dictionary<long, int>();
+        var byPrompt = new Dictionary<string, List<PendingEmbeddingSegment>>(segments.Count, StringComparer.Ordinal);
         for (int i = 0; i < segments.Count; i++)
         {
-            long fid = segments[i].FileId;
-            fileCounts[fid] = fileCounts.TryGetValue(fid, out int existing) ? existing + 1 : 1;
-        }
-
-        int idx = 0;
-        while (idx < segments.Count)
-        {
-            var first = segments[idx];
-            bool isArchive = IsArchivePath(first.Path);
-            int limit = ResolveGroupLimit(first.Kind, first.Excerpt.Length, fileCounts[first.FileId], isArchive);
-            bool standardCellMode = !isArchive
-                && fileCounts[first.FileId] < MegaFileSegmentThreshold
-                && string.Equals(first.Kind, "cells", StringComparison.Ordinal);
-
-            int j = idx + 1;
-            while (j < segments.Count && (j - idx) < limit)
-            {
-                var next = segments[j];
-                if (next.FileId != first.FileId || !string.Equals(next.Kind, first.Kind, StringComparison.Ordinal))
-                    break;
-                if (standardCellMode && next.Excerpt.Length > StandardShortCellMaxChars)
-                    break;
-                j++;
-            }
-
-            int groupCount = j - idx;
-            var batchSlice = new PendingEmbeddingSegment[groupCount];
-            for (int k = 0; k < groupCount; k++)
-                batchSlice[k] = segments[idx + k];
-
-            string contextTag = FilePolicy.BuildStructuralContextTag(first.Title, first.Excerpt, first.Path, null);
+            var seg = segments[i];
+            bool isArchive = IsArchivePath(seg.Path);
+            string contextTag = FilePolicy.BuildStructuralContextTag(seg.Title, seg.Excerpt, seg.Path, null);
             int tagOverhead = contextTag.Length > 0 ? contextTag.Length + 3 : 0;
-            string body = BuildRepresentativeBody(segments, idx, groupCount, isArchive, tagOverhead);
-            string prompt = FilePolicy.FormatContextualEmbeddingPrompt(first.Title, body, first.Kind, first.Path, null, maxNonPageChars: null);
-            groups.Add((prompt, batchSlice));
-            idx = j;
+            bool cjk = IsCjkHeavy(seg.Excerpt);
+            int baseBudget = isArchive
+                ? (cjk ? ArchiveCjkBodyBudget : ArchiveLatinBodyBudget)
+                : (cjk ? StandardCjkBodyBudget : StandardLatinBodyBudget);
+            int bodyBudget = tagOverhead > 0 ? Math.Max(64, baseBudget - tagOverhead) : baseBudget;
+            string body = TrimToBudget(seg.Excerpt.AsSpan().Trim(), bodyBudget);
+            string prompt = FilePolicy.FormatContextualEmbeddingPrompt(seg.Title, body, seg.Kind, seg.Path, null, maxNonPageChars: null);
+            if (!byPrompt.TryGetValue(prompt, out var bucket))
+                byPrompt[prompt] = bucket = [];
+            bucket.Add(seg);
         }
+
+        foreach (var kv in byPrompt)
+            groups.Add((kv.Key, kv.Value.ToArray()));
 
         // Length-sort groups so each IPC batch clusters into 1-2 adjacent DirectML sequence-length buckets while keeping query preemption bounded.
         groups.Sort(static (a, b) => a.Prompt.Length.CompareTo(b.Prompt.Length));

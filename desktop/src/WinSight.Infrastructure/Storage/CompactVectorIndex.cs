@@ -46,7 +46,13 @@ internal sealed unsafe class CompactVectorIndex
     private const int VecBinVersionMrl = 3;
     internal const int VecBinVersionV4 = 4;
     internal const int VecBinVersionV5 = 5;
+    internal const int VecBinVersionV6 = 6;
     private const int VecBinVersionLegacy = 1;
+    internal static int Sq4Group32ByteStride(int dim) => (dim / Sq4GroupSize) * 2 + (dim >> 1);
+    internal static int GetVecByteStride(int version, int storedDim) =>
+        version == VecBinVersionV6 ? Sq4Group32ByteStride(storedDim)
+        : version == VecBinVersionV5 ? (storedDim >> 1)
+        : storedDim;
     private const int PackedMetaStride = 32;
 
     internal sealed class CalibrationSampleCache
@@ -54,6 +60,7 @@ internal sealed unsafe class CompactVectorIndex
         internal int Count { get; }
         internal int StoredDimension { get; }
         internal bool IsSq4 { get; }
+        internal bool IsSq4Group32 { get; }
         internal long[] FileIds { get; }
         internal byte[] ChannelIds { get; }
         internal float[] Scales { get; }
@@ -61,11 +68,12 @@ internal sealed unsafe class CompactVectorIndex
         internal sbyte[] Vectors { get; }
         internal byte[]? Sq4Vectors { get; }
 
-        internal CalibrationSampleCache(int count, int storedDimension, long[] fileIds, byte[] channelIds, float[] scales, int[] globalIndices, sbyte[] vectors, bool isSq4 = false, byte[]? sq4Vectors = null)
+        internal CalibrationSampleCache(int count, int storedDimension, long[] fileIds, byte[] channelIds, float[] scales, int[] globalIndices, sbyte[] vectors, bool isSq4 = false, byte[]? sq4Vectors = null, bool isSq4Group32 = false)
         {
             Count = count;
             StoredDimension = storedDimension;
             IsSq4 = isSq4;
+            IsSq4Group32 = isSq4Group32;
             FileIds = fileIds;
             ChannelIds = channelIds;
             Scales = scales;
@@ -109,7 +117,8 @@ internal sealed unsafe class CompactVectorIndex
         internal int VectorCount { get; }
         internal int StoredDimension { get; }
         internal bool IsSq4 { get; }
-        internal int VectorByteStride => IsSq4 ? (StoredDimension >> 1) : StoredDimension;
+        internal bool IsSq4Group32 { get; }
+        internal int VectorByteStride => IsSq4Group32 ? Sq4Group32ByteStride(StoredDimension) : (IsSq4 ? (StoredDimension >> 1) : StoredDimension);
         internal bool HasBinary => binaryOffset > 0 || (ivfClusterCount > 0 && ivfClusterBinOffset > 0);
         internal bool HasIvf => ivfClusterCount > 0 && ivfOffset > 0;
         internal int IvfClusterCount => ivfClusterCount;
@@ -117,7 +126,7 @@ internal sealed unsafe class CompactVectorIndex
 
         private MmapVectorStore(MemoryMappedFile mmf, MemoryMappedViewAccessor accessor, byte* basePtr, int vectorCount, int storedDimension,
             long metaOffset, long vectorsOffset, long binaryOffset, long ivfOffset, int ivfClusterCount,
-            long fileIndexOffset = 0, int fileIndexCount = 0, bool isSq4 = false)
+            long fileIndexOffset = 0, int fileIndexCount = 0, bool isSq4 = false, bool isSq4Group32 = false)
         {
             this.mmf = mmf;
             this.accessor = accessor;
@@ -126,6 +135,7 @@ internal sealed unsafe class CompactVectorIndex
             VectorCount = vectorCount;
             StoredDimension = storedDimension;
             IsSq4 = isSq4;
+            IsSq4Group32 = isSq4Group32;
             this.metaOffset = metaOffset;
             this.vectorsOffset = vectorsOffset;
             this.binaryOffset = binaryOffset;
@@ -149,7 +159,7 @@ internal sealed unsafe class CompactVectorIndex
 
         internal static MmapVectorStore Open(string path, int vectorCount, int storedDimension, long metaOffset, long vectorsOffset,
             long binaryOffset = 0, long ivfOffset = 0, int ivfClusterCount = 0, long requiredFileBytes = 0,
-            long fileIndexOffset = 0, int fileIndexCount = 0, bool isSq4 = false)
+            long fileIndexOffset = 0, int fileIndexCount = 0, bool isSq4 = false, bool isSq4Group32 = false)
         {
             var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             MemoryMappedFile? mmf = null;
@@ -164,7 +174,7 @@ internal sealed unsafe class CompactVectorIndex
                     throw new InvalidDataException("Mapped .vecbin file is smaller than required header bounds.");
                 accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
                 acquired = true;
-                return new MmapVectorStore(mmf, accessor, ptr, vectorCount, storedDimension, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount, fileIndexOffset, fileIndexCount, isSq4);
+                return new MmapVectorStore(mmf, accessor, ptr, vectorCount, storedDimension, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount, fileIndexOffset, fileIndexCount, isSq4, isSq4Group32);
             }
             catch
             {
@@ -224,6 +234,13 @@ internal sealed unsafe class CompactVectorIndex
             return new(basePtr + vectorsOffset + (long)index * stride, stride);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal ReadOnlySpan<byte> GetSq4Group32VectorSpan(int index)
+        {
+            int stride = Sq4Group32ByteStride(StoredDimension);
+            return new(basePtr + vectorsOffset + (long)index * stride, stride);
+        }
+
         internal CalibrationSampleCache GetOrBuildCalibrationSamples()
         {
             if (calibrationSamples is { } ready) return ready;
@@ -231,7 +248,7 @@ internal sealed unsafe class CompactVectorIndex
             {
                 if (calibrationSamples is { } existing) return existing;
                 if (released || VectorCount <= 0)
-                    return calibrationSamples = new CalibrationSampleCache(0, StoredDimension, [], [], [], [], [], IsSq4, IsSq4 ? [] : null);
+                    return calibrationSamples = new CalibrationSampleCache(0, StoredDimension, [], [], [], [], [], IsSq4, (IsSq4 || IsSq4Group32) ? [] : null, IsSq4Group32);
 
                 const int targetSample = 1024;
                 int step = Math.Max(1, VectorCount / targetSample);
@@ -241,8 +258,9 @@ internal sealed unsafe class CompactVectorIndex
                 var scales = new float[count];
                 var globalIndices = new int[count];
                 int stride = VectorByteStride;
-                sbyte[] vectors = IsSq4 ? [] : new sbyte[count * StoredDimension];
-                byte[]? sq4Vectors = IsSq4 ? new byte[count * stride] : null;
+                bool anySq4 = IsSq4 || IsSq4Group32;
+                sbyte[] vectors = anySq4 ? [] : new sbyte[count * StoredDimension];
+                byte[]? sq4Vectors = anySq4 ? new byte[count * stride] : null;
                 int outIdx = 0;
                 for (int idx = 0; idx < VectorCount && outIdx < count; idx += step)
                 {
@@ -251,13 +269,15 @@ internal sealed unsafe class CompactVectorIndex
                     channelIds[outIdx] = m.ChannelId;
                     scales[outIdx] = m.Scale;
                     globalIndices[outIdx] = idx;
-                    if (sq4Vectors is not null)
+                    if (IsSq4Group32 && sq4Vectors is not null)
+                        GetSq4Group32VectorSpan(idx).CopyTo(sq4Vectors.AsSpan(outIdx * stride, stride));
+                    else if (sq4Vectors is not null)
                         GetSq4VectorSpan(idx).CopyTo(sq4Vectors.AsSpan(outIdx * stride, stride));
                     else
                         GetVectorSpan(idx).CopyTo(vectors.AsSpan(outIdx * StoredDimension, StoredDimension));
                     outIdx++;
                 }
-                return calibrationSamples = new CalibrationSampleCache(outIdx, StoredDimension, fileIds, channelIds, scales, globalIndices, vectors, IsSq4, sq4Vectors);
+                return calibrationSamples = new CalibrationSampleCache(outIdx, StoredDimension, fileIds, channelIds, scales, globalIndices, vectors, IsSq4, sq4Vectors, IsSq4Group32);
             }
         }
 
@@ -778,7 +798,8 @@ internal sealed unsafe class CompactVectorIndex
     }
 
     internal bool IsMmapSq4 => mmapStore is { IsSq4: true };
-    internal bool CanCompactInMemory => mmapStore is null || (mmapStore.StoredDimension == Dimension && !mmapStore.IsSq4);
+    internal bool IsMmapSq4Group32 => mmapStore is { IsSq4Group32: true };
+    internal bool CanCompactInMemory => mmapStore is null || (mmapStore.StoredDimension == Dimension && !mmapStore.IsSq4 && !mmapStore.IsSq4Group32);
     internal bool NeedsCompaction => tombstones > 4096 && tombstones * 4 > count && CanCompactInMemory;
     internal bool NeedsFullRebuild => tombstones > 4096 && tombstones * 4 > count && !CanCompactInMemory;
 
@@ -836,6 +857,7 @@ internal sealed unsafe class CompactVectorIndex
     }
 
     internal ReadOnlySpan<byte> GetSq4VectorSpan(int globalIndex) => mmapStore!.GetSq4VectorSpan(globalIndex);
+    internal ReadOnlySpan<byte> GetSq4Group32VectorSpan(int globalIndex) => mmapStore!.GetSq4Group32VectorSpan(globalIndex);
 
     internal VectorMeta GetMeta(int globalIndex)
     {
@@ -900,9 +922,9 @@ internal sealed unsafe class CompactVectorIndex
             dst256[d] = (sbyte)Math.Clamp((int)Math.Round(fullSpan[d] * invSub), -127, 127);
     }
 
-    internal static bool TrySaveVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId, int storedDim = Dimension, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false)
+    internal static bool TrySaveVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId, int storedDim = Dimension, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false, bool useSq4Group32 = false)
     {
-        if (!TryStageVecBin(path, index, fingerprint, profileId, out var stagedPath, storedDim, forceV4, ivfThreshold, useSq4) || stagedPath is null)
+        if (!TryStageVecBin(path, index, fingerprint, profileId, out var stagedPath, storedDim, forceV4, ivfThreshold, useSq4, useSq4Group32) || stagedPath is null)
             return false;
         try
         {
@@ -984,20 +1006,23 @@ internal sealed unsafe class CompactVectorIndex
         }
     }
 
-    internal static bool TryStageVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId, out string? stagedPath, int storedDim = Dimension, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false)
+    internal static bool TryStageVecBin(string path, CompactVectorIndex index, string fingerprint, string profileId, out string? stagedPath, int storedDim = Dimension, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false, bool useSq4Group32 = false)
     {
         stagedPath = null;
         if (index.HasMmapBacking || index.Tombstones > 0 || index.Count == 0 || (storedDim != Dimension && storedDim != MrlDimension)) return false;
         string tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
         try
         {
+            bool effectiveSq4 = useSq4 || useSq4Group32;
             int ivfClusterCount = ComputeIvfClusterCount(index.Count, ivfThreshold);
-            bool useV4Layout = useSq4 || ivfClusterCount > 0 || forceV4;
+            bool useV4Layout = effectiveSq4 || ivfClusterCount > 0 || forceV4;
             bool omitUnclusteredBinary = useV4Layout && ivfClusterCount > 0;
-            int version = useSq4
-                ? VecBinVersionV5
-                : (useV4Layout ? VecBinVersionV4 : (storedDim == MrlDimension ? VecBinVersionMrl : VecBinVersion));
-            int vecStride = useSq4 ? (storedDim >> 1) : storedDim;
+            int version = useSq4Group32
+                ? VecBinVersionV6
+                : useSq4
+                    ? VecBinVersionV5
+                    : (useV4Layout ? VecBinVersionV4 : (storedDim == MrlDimension ? VecBinVersionMrl : VecBinVersion));
+            int vecStride = GetVecByteStride(version, storedDim);
             byte[] fpBytes = Encoding.UTF8.GetBytes(fingerprint);
             byte[] profBytes = Encoding.UTF8.GetBytes(profileId);
             byte[][] chBytes = index.channels.Select(Encoding.UTF8.GetBytes).ToArray();
@@ -1063,16 +1088,16 @@ internal sealed unsafe class CompactVectorIndex
 
                 if ((long)index.Count * BinaryWords > Array.MaxLength)
                     return false;
-                if (!useSq4 && storedDim == MrlDimension && (long)index.Count * MrlDimension > Array.MaxLength)
+                if (!effectiveSq4 && storedDim == MrlDimension && (long)index.Count * MrlDimension > Array.MaxLength)
                     return false;
-                if (useSq4 && (long)index.Count * vecStride > Array.MaxLength)
+                if (effectiveSq4 && (long)index.Count * vecStride > Array.MaxLength)
                     return false;
 
                 // Build binary matrix once from the full 768d vectors so Stage-1 Hamming keeps full dimensionality.
                 var binaryMatrix = new ulong[(long)index.Count * BinaryWords];
-                byte[]? sq4Packed = useSq4 ? new byte[(long)index.Count * vecStride] : null;
-                sbyte[]? mrlPacked = !useSq4 && storedDim == MrlDimension ? new sbyte[(long)index.Count * MrlDimension] : null;
-                float[]? packedScales = (useSq4 || storedDim == MrlDimension) ? new float[index.Count] : null;
+                byte[]? sq4Packed = effectiveSq4 ? new byte[(long)index.Count * vecStride] : null;
+                sbyte[]? mrlPacked = !effectiveSq4 && storedDim == MrlDimension ? new sbyte[(long)index.Count * MrlDimension] : null;
+                float[]? packedScales = (effectiveSq4 || storedDim == MrlDimension) ? new float[index.Count] : null;
 
                 for (int c = 0; c < index.vectorChunks.Count; c++)
                 {
@@ -1082,7 +1107,13 @@ internal sealed unsafe class CompactVectorIndex
                     {
                         var fullSpan = vecs.AsSpan(i * Dimension, Dimension);
                         PackBinarySbytes(fullSpan, binaryMatrix.AsSpan((baseIdx + i) * BinaryWords, BinaryWords));
-                        if (sq4Packed is not null && packedScales is not null)
+                        if (useSq4Group32 && sq4Packed is not null && packedScales is not null)
+                        {
+                            int gIdx = baseIdx + i;
+                            QuantizeSq4Group32(fullSpan, metas[i].Scale, storedDim, sq4Packed.AsSpan(gIdx * vecStride, vecStride));
+                            packedScales[gIdx] = 1.0f;
+                        }
+                        else if (sq4Packed is not null && packedScales is not null)
                         {
                             int gIdx = baseIdx + i;
                             QuantizeSq4(fullSpan, metas[i].Scale, storedDim, sq4Packed.AsSpan(gIdx * vecStride, vecStride), out packedScales[gIdx]);
@@ -1100,7 +1131,7 @@ internal sealed unsafe class CompactVectorIndex
                 int[]? clusterSlots = null;
                 if (ivfClusterCount > 0)
                 {
-                    BuildCoarseIvf(index, binaryMatrix, ivfClusterCount, storedDim, mrlPacked, sq4Packed, packedScales, out centroids, out clusterOffsets, out clusterSlots);
+                    BuildCoarseIvf(index, binaryMatrix, ivfClusterCount, storedDim, mrlPacked, sq4Packed, packedScales, out centroids, out clusterOffsets, out clusterSlots, useSq4Group32);
                 }
 
                 using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
@@ -1247,7 +1278,8 @@ internal sealed unsafe class CompactVectorIndex
         float[]? packedScales,
         out float[] centroids,
         out int[] clusterOffsets,
-        out int[] clusterSlots)
+        out int[] clusterSlots,
+        bool isSq4Group32 = false)
     {
         int n = index.Count;
         int sampleCount = Math.Min(n, 8192);
@@ -1255,13 +1287,17 @@ internal sealed unsafe class CompactVectorIndex
         static long Gcd(long a, long b) { while (b != 0) { long t = a % b; a = b; b = t; } return a; }
         while (Gcd(stride, n) != 1) stride++;
         var sampleFloats = new float[sampleCount * storedDim];
-        int sq4Stride = storedDim >> 1;
+        int sq4Stride = isSq4Group32 ? Sq4Group32ByteStride(storedDim) : (storedDim >> 1);
         for (int s = 0; s < sampleCount; s++)
         {
             int idx = (int)(((long)s * stride) % n);
             float scale = packedScales is not null ? packedScales[idx] : index.GetMeta(idx).Scale;
             int off = s * storedDim;
-            if (sq4Packed is not null)
+            if (isSq4Group32 && sq4Packed is not null)
+            {
+                DequantizeSq4Group32ToFloats(sq4Packed.AsSpan(idx * sq4Stride, sq4Stride), storedDim, sampleFloats.AsSpan(off, storedDim));
+            }
+            else if (sq4Packed is not null)
             {
                 DequantizeSq4ToFloats(sq4Packed.AsSpan(idx * sq4Stride, sq4Stride), scale, storedDim, sampleFloats.AsSpan(off, storedDim));
             }
@@ -1354,7 +1390,12 @@ internal sealed unsafe class CompactVectorIndex
                 {
                     float vScale = packedScales is not null ? packedScales[i] : index.GetMeta(i).Scale;
                     ulong* vb = pVecBin + (long)i * BinaryWords;
-                    if (sq4Packed is not null)
+                    if (isSq4Group32 && sq4Packed is not null)
+                    {
+                        var sqSpan = sq4Packed.AsSpan(i * sq4Stride, sq4Stride);
+                        assignments[i] = FindNearestClusterSq4Group32(sqSpan, vb, storedDim, k, cInt16, cScales, pCBin, cBinWords, topBuf);
+                    }
+                    else if (sq4Packed is not null)
                     {
                         var sqSpan = sq4Packed.AsSpan(i * sq4Stride, sq4Stride);
                         assignments[i] = FindNearestClusterSq4(sqSpan, vScale, vb, storedDim, k, cInt16, cScales, pCBin, cBinWords, topBuf);
@@ -1434,7 +1475,7 @@ internal sealed unsafe class CompactVectorIndex
             bool validHeader = (version == VecBinVersionLegacy && storedDim == Dimension)
                 || (version == VecBinVersion && storedDim == Dimension)
                 || (version == VecBinVersionMrl && storedDim == MrlDimension)
-                || ((version == VecBinVersionV4 || version == VecBinVersionV5) && (storedDim == Dimension || storedDim == MrlDimension));
+                || ((version == VecBinVersionV4 || version == VecBinVersionV5 || version == VecBinVersionV6) && (storedDim == Dimension || storedDim == MrlDimension));
             if (!validHeader) return false;
             int count = br.ReadInt32();
             int chCount = br.ReadInt32();
@@ -1442,7 +1483,7 @@ internal sealed unsafe class CompactVectorIndex
             long vectorsOffset = br.ReadInt64();
             if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
                 return false;
-            int vecStride = version == VecBinVersionV5 ? (storedDim >> 1) : storedDim;
+            int vecStride = GetVecByteStride(version, storedDim);
             long minVecOff = checked(metaOffset + (long)count * PackedMetaStride);
             long expectedSize = checked(vectorsOffset + (long)count * vecStride);
             if (vectorsOffset < minVecOff || fileLen < expectedSize)
@@ -1706,7 +1747,7 @@ internal sealed unsafe class CompactVectorIndex
                 bool validHeader = (version == VecBinVersionLegacy && storedDim == Dimension)
                     || (version == VecBinVersion && storedDim == Dimension)
                     || (version == VecBinVersionMrl && storedDim == MrlDimension)
-                    || ((version == VecBinVersionV4 || version == VecBinVersionV5) && (storedDim == Dimension || storedDim == MrlDimension));
+                    || ((version == VecBinVersionV4 || version == VecBinVersionV5 || version == VecBinVersionV6) && (storedDim == Dimension || storedDim == MrlDimension));
                 if (!validHeader)
                     return false;
                 count = br.ReadInt32();
@@ -1715,7 +1756,7 @@ internal sealed unsafe class CompactVectorIndex
                 vectorsOffset = br.ReadInt64();
                 if (count <= 0 || chCount is < 0 or > 255 || metaOffset < 40 || (metaOffset & 63) != 0 || (vectorsOffset & 63) != 0)
                     return false;
-                int vecStride = version == VecBinVersionV5 ? (storedDim >> 1) : storedDim;
+                int vecStride = GetVecByteStride(version, storedDim);
                 long minVecOff = checked(metaOffset + (long)count * PackedMetaStride);
                 long expectedSize = checked(vectorsOffset + (long)count * vecStride);
                 if (vectorsOffset < minVecOff || fileLen < expectedSize)
@@ -1740,12 +1781,12 @@ internal sealed unsafe class CompactVectorIndex
                     if (len is < 0 or > 1024) return false;
                     channels.Add(Encoding.UTF8.GetString(br.ReadBytes(len)));
                 }
-                if (version is VecBinVersion or VecBinVersionMrl or VecBinVersionV4 or VecBinVersionV5)
+                if (version is VecBinVersion or VecBinVersionMrl or VecBinVersionV4 or VecBinVersionV5 or VecBinVersionV6)
                 {
                     binaryOffset = br.ReadInt64();
                     ivfOffset = br.ReadInt64();
                     ivfClusterCount = br.ReadInt32();
-                    if (version is VecBinVersionV4 or VecBinVersionV5)
+                    if (version is VecBinVersionV4 or VecBinVersionV5 or VecBinVersionV6)
                     {
                         fileIndexOffset = br.ReadInt64();
                         fileIndexCount = br.ReadInt32();
@@ -1753,7 +1794,7 @@ internal sealed unsafe class CompactVectorIndex
                     long minSectionOff = checked((expectedSize + 63L) & ~63L);
                     if (ivfClusterCount < 0 || ivfClusterCount > count)
                         return false;
-                    if (version is VecBinVersionV4 or VecBinVersionV5 && ivfClusterCount > 0)
+                    if (version is VecBinVersionV4 or VecBinVersionV5 or VecBinVersionV6 && ivfClusterCount > 0)
                     {
                         if (binaryOffset != 0)
                             return false;
@@ -1795,7 +1836,7 @@ internal sealed unsafe class CompactVectorIndex
                 if (fs.Position > metaOffset) return false;
             }
 
-            store = MmapVectorStore.Open(path, count, storedDim, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount, requiredFileBytes, fileIndexOffset, fileIndexCount, isSq4: version == VecBinVersionV5);
+            store = MmapVectorStore.Open(path, count, storedDim, metaOffset, vectorsOffset, binaryOffset, ivfOffset, ivfClusterCount, requiredFileBytes, fileIndexOffset, fileIndexCount, isSq4: version == VecBinVersionV5, isSq4Group32: version == VecBinVersionV6);
             if (!store.ValidateFileIndexBounds(fileLen))
             {
                 store.Release();
@@ -2462,8 +2503,8 @@ internal sealed unsafe class CompactVectorIndex
     private static int ComputeIvfClusterCount(int count, int ivfThreshold) =>
         count >= ivfThreshold
             ? (count >= IvfVectorThreshold
-                ? Math.Clamp((int)(Math.Sqrt(count) * 1.5), 256, 4096)
-                : Math.Clamp((int)Math.Sqrt(count), Math.Min(count, 8), 1024))
+                ? Math.Clamp((int)(Math.Sqrt(count) * 4.0), 256, ushort.MaxValue)
+                : Math.Clamp((int)(Math.Sqrt(count) * 2.0), Math.Min(count, 8), 2048))
             : 0;
 
     private static int FindNearestCluster(
@@ -2559,6 +2600,53 @@ internal sealed unsafe class CompactVectorIndex
         {
             int cl = topBuf[t].Cluster;
             double dot = DotSq4PreQuantizedN(sq4Span, vScale, cInt16.AsSpan(cl * storedDim, storedDim), cScales[cl], (nuint)storedDim);
+            if (dot > bestDot) { bestDot = dot; bestC = cl; }
+        }
+        return bestC;
+    }
+
+    private static int FindNearestClusterSq4Group32(
+        ReadOnlySpan<byte> sq4Block,
+        ulong* vb,
+        int storedDim,
+        int k,
+        short[] cInt16,
+        float[] cScales,
+        ulong* pCBin,
+        int cBinWords,
+        Span<(int Dist, int Cluster)> topBuf)
+    {
+        int topCheck = topBuf.Length;
+        int filled = 0;
+        int worstPos = 0;
+        int worstDist = -1;
+        bool isMrl = storedDim == MrlDimension;
+        for (int c = 0; c < k; c++)
+        {
+            int dist = isMrl
+                ? HammingDistance256(vb, pCBin + (long)c * cBinWords)
+                : HammingDistance(vb, pCBin + (long)c * cBinWords);
+            if (filled < topCheck)
+            {
+                topBuf[filled] = (dist, c);
+                if (dist > worstDist) { worstDist = dist; worstPos = filled; }
+                filled++;
+            }
+            else if (dist < worstDist)
+            {
+                topBuf[worstPos] = (dist, c);
+                worstDist = -1;
+                for (int t = 0; t < topCheck; t++)
+                    if (topBuf[t].Dist > worstDist) { worstDist = topBuf[t].Dist; worstPos = t; }
+            }
+        }
+
+        int bestC = 0;
+        double bestDot = double.NegativeInfinity;
+        for (int t = 0; t < filled; t++)
+        {
+            int cl = topBuf[t].Cluster;
+            double dot = DotSq4Group32PreQuantized(sq4Block, cInt16.AsSpan(cl * storedDim, storedDim), cScales[cl], storedDim);
             if (dot > bestDot) { bestDot = dot; bestC = cl; }
         }
         return bestC;
@@ -2880,13 +2968,8 @@ internal sealed unsafe class CompactVectorIndex
         ReadOnlySpan<byte> v2, float s2Scale,
         ReadOnlySpan<byte> v3, float s3Scale,
         ReadOnlySpan<short> qInt16, float queryScale,
-        out double d0, out double d1, out double d2, out double d3)
-    {
-        d0 = DotSq4PreQuantized(v0, s0Scale, qInt16, queryScale);
-        d1 = DotSq4PreQuantized(v1, s1Scale, qInt16, queryScale);
-        d2 = DotSq4PreQuantized(v2, s2Scale, qInt16, queryScale);
-        d3 = DotSq4PreQuantized(v3, s3Scale, qInt16, queryScale);
-    }
+        out double d0, out double d1, out double d2, out double d3) =>
+        DotSq4PreQuantized4xN(v0, s0Scale, v1, s1Scale, v2, s2Scale, v3, s3Scale, qInt16, queryScale, Dimension, out d0, out d1, out d2, out d3);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void DotSq4PreQuantized256_4x(
@@ -2895,12 +2978,328 @@ internal sealed unsafe class CompactVectorIndex
         ReadOnlySpan<byte> v2, float s2Scale,
         ReadOnlySpan<byte> v3, float s3Scale,
         ReadOnlySpan<short> qInt16, float queryScale,
+        out double d0, out double d1, out double d2, out double d3) =>
+        DotSq4PreQuantized4xN(v0, s0Scale, v1, s1Scale, v2, s2Scale, v3, s3Scale, qInt16, queryScale, MrlDimension, out d0, out d1, out d2, out d3);
+
+    // True 4-way register-reusing SQ4 dot product: loads query qLo/qHi, maskLow, and bias8 once per chunk
+    // and accumulates all 4 candidate vectors in parallel (AVX2; clean scalar fallback).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DotSq4PreQuantized4xN(
+        ReadOnlySpan<byte> v0, float s0Scale,
+        ReadOnlySpan<byte> v1, float s1Scale,
+        ReadOnlySpan<byte> v2, float s2Scale,
+        ReadOnlySpan<byte> v3, float s3Scale,
+        ReadOnlySpan<short> qInt16, float queryScale,
+        nuint dim,
         out double d0, out double d1, out double d2, out double d3)
     {
-        d0 = DotSq4PreQuantized256(v0, s0Scale, qInt16, queryScale);
-        d1 = DotSq4PreQuantized256(v1, s1Scale, qInt16, queryScale);
-        d2 = DotSq4PreQuantized256(v2, s2Scale, qInt16, queryScale);
-        d3 = DotSq4PreQuantized256(v3, s3Scale, qInt16, queryScale);
+        if (queryScale == 0f)
+        {
+            d0 = d1 = d2 = d3 = 0.0;
+            return;
+        }
+        if (Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            ref byte p0 = ref MemoryMarshal.GetReference(v0);
+            ref byte p1 = ref MemoryMarshal.GetReference(v1);
+            ref byte p2 = ref MemoryMarshal.GetReference(v2);
+            ref byte p3 = ref MemoryMarshal.GetReference(v3);
+            ref short qRef = ref MemoryMarshal.GetReference(qInt16);
+            var maskLow = Vector128.Create((byte)0x0F);
+            var bias8 = Vector256.Create((short)8);
+            var a0 = Vector256<int>.Zero;
+            var a1 = Vector256<int>.Zero;
+            var a2 = Vector256<int>.Zero;
+            var a3 = Vector256<int>.Zero;
+            for (nuint b = 0; b < dim; b += 32)
+            {
+                nuint off = b >> 1;
+                var qLo = Vector256.LoadUnsafe(ref qRef, b);
+                var qHi = Vector256.LoadUnsafe(ref qRef, b + 16);
+
+                var r0 = Vector128.LoadUnsafe(ref p0, off);
+                a0 = Avx2.Add(a0, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r0, maskLow)), bias8), qLo));
+                a0 = Avx2.Add(a0, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r0.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+
+                var r1 = Vector128.LoadUnsafe(ref p1, off);
+                a1 = Avx2.Add(a1, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r1, maskLow)), bias8), qLo));
+                a1 = Avx2.Add(a1, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r1.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+
+                var r2 = Vector128.LoadUnsafe(ref p2, off);
+                a2 = Avx2.Add(a2, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r2, maskLow)), bias8), qLo));
+                a2 = Avx2.Add(a2, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r2.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+
+                var r3 = Vector128.LoadUnsafe(ref p3, off);
+                a3 = Avx2.Add(a3, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r3, maskLow)), bias8), qLo));
+                a3 = Avx2.Add(a3, Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r3.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+            }
+            d0 = s0Scale == 0f ? 0.0 : Vector256.Sum(a0) * ((double)s0Scale * queryScale);
+            d1 = s1Scale == 0f ? 0.0 : Vector256.Sum(a1) * ((double)s1Scale * queryScale);
+            d2 = s2Scale == 0f ? 0.0 : Vector256.Sum(a2) * ((double)s2Scale * queryScale);
+            d3 = s3Scale == 0f ? 0.0 : Vector256.Sum(a3) * ((double)s3Scale * queryScale);
+            return;
+        }
+        d0 = DotSq4PreQuantizedN(v0, s0Scale, qInt16, queryScale, dim);
+        d1 = DotSq4PreQuantizedN(v1, s1Scale, qInt16, queryScale, dim);
+        d2 = DotSq4PreQuantizedN(v2, s2Scale, qInt16, queryScale, dim);
+        d3 = DotSq4PreQuantizedN(v3, s3Scale, qInt16, queryScale, dim);
+    }
+
+    // Group-32 per-block SQ4 codec (8 Half scales + 128 B packed nibbles = 144 B per 256d vector)
+    // eliminating single-vector global clipping distortion for .vecbin v6.
+    internal const int Sq4GroupSize = 32;
+    internal const int Sq4Block256ScalesBytes = (MrlDimension / Sq4GroupSize) * 2; // 16 bytes
+    internal const int Sq4Block256TotalBytes = Sq4Block256ScalesBytes + (MrlDimension / 2); // 144 bytes
+
+    internal static void QuantizeSq4Group32(ReadOnlySpan<float> src, Span<byte> dst)
+    {
+        int dim = src.Length;
+        int groups = dim / Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        var scalesSpan = dst[..scalesBytes];
+        var packedSpan = dst[scalesBytes..];
+        for (int g = 0; g < groups; g++)
+        {
+            int baseOff = g * Sq4GroupSize;
+            float maxAbs = 0f;
+            for (int i = 0; i < Sq4GroupSize; i++)
+            {
+                float a = MathF.Abs(src[baseOff + i]);
+                if (a > maxAbs) maxAbs = a;
+            }
+            float scale = maxAbs > 1e-12f ? maxAbs / 7.0f : 0f;
+            Half hScale = (Half)scale;
+            BinaryPrimitives.WriteHalfLittleEndian(scalesSpan.Slice(g * 2, 2), hScale);
+            float effScale = (float)hScale;
+            float invScale = effScale > 1e-12f ? 1.0f / effScale : 0f;
+            int pBase = g * (Sq4GroupSize / 2);
+            for (int j = 0; j < 16; j++)
+            {
+                int qLo = Math.Clamp((int)MathF.Round(src[baseOff + j] * invScale) + 8, 1, 15);
+                int qHi = Math.Clamp((int)MathF.Round(src[baseOff + 16 + j] * invScale) + 8, 1, 15);
+                packedSpan[pBase + j] = (byte)(qLo | (qHi << 4));
+            }
+        }
+    }
+
+    internal static double DotSq4Group32(ReadOnlySpan<byte> sq4Block, ReadOnlySpan<float> query)
+    {
+        int dim = query.Length;
+        int groups = dim / Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        var scalesSpan = sq4Block[..scalesBytes];
+        var packedSpan = sq4Block[scalesBytes..];
+        double total = 0.0;
+        for (int g = 0; g < groups; g++)
+        {
+            float scale = (float)BinaryPrimitives.ReadHalfLittleEndian(scalesSpan.Slice(g * 2, 2));
+            if (scale == 0f) continue;
+            int baseOff = g * Sq4GroupSize;
+            int pBase = g * (Sq4GroupSize / 2);
+            double groupDot = 0.0;
+            for (int j = 0; j < 16; j++)
+            {
+                byte p = packedSpan[pBase + j];
+                groupDot += ((p & 0x0F) - 8) * query[baseOff + j];
+                groupDot += ((p >> 4) - 8) * query[baseOff + 16 + j];
+            }
+            total += groupDot * scale;
+        }
+        return total;
+    }
+
+    internal static void QuantizeSq4Group32(ReadOnlySpan<sbyte> src, float origScale, int dim, Span<byte> dstBlock)
+    {
+        Span<float> floats = dim <= 768 ? stackalloc float[dim] : new float[dim];
+        for (int d = 0; d < dim; d++)
+            floats[d] = src[d] * origScale;
+        if (dim == MrlDimension)
+        {
+            double sq = 0;
+            for (int d = 0; d < dim; d++) sq += (double)floats[d] * floats[d];
+            if (sq > 1e-12)
+            {
+                float invNorm = (float)(1.0 / Math.Sqrt(sq));
+                for (int d = 0; d < dim; d++) floats[d] *= invNorm;
+            }
+        }
+        QuantizeSq4Group32(floats, dstBlock);
+    }
+
+    internal static void DequantizeSq4Group32ToFloats(ReadOnlySpan<byte> sq4Block, int dim, Span<float> dst)
+    {
+        int groups = dim / Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        var scalesSpan = sq4Block[..scalesBytes];
+        var packedSpan = sq4Block[scalesBytes..];
+        for (int g = 0; g < groups; g++)
+        {
+            float scale = (float)BinaryPrimitives.ReadHalfLittleEndian(scalesSpan.Slice(g * 2, 2));
+            int baseOff = g * Sq4GroupSize;
+            int pBase = g * (Sq4GroupSize / 2);
+            if (scale == 0f)
+            {
+                dst.Slice(baseOff, Sq4GroupSize).Clear();
+                continue;
+            }
+            for (int j = 0; j < 16; j++)
+            {
+                byte p = packedSpan[pBase + j];
+                dst[baseOff + j] = ((p & 0x0F) - 8) * scale;
+                dst[baseOff + 16 + j] = ((p >> 4) - 8) * scale;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double DotSq4Group32PreQuantized256(ReadOnlySpan<byte> sq4Block, ReadOnlySpan<short> qInt16, float queryScale) =>
+        DotSq4Group32PreQuantized(sq4Block, qInt16, queryScale, MrlDimension);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double DotSq4Group32PreQuantized768(ReadOnlySpan<byte> sq4Block, ReadOnlySpan<short> qInt16, float queryScale) =>
+        DotSq4Group32PreQuantized(sq4Block, qInt16, queryScale, Dimension);
+
+    internal static double DotSq4Group32PreQuantized(ReadOnlySpan<byte> sq4Block, ReadOnlySpan<short> qInt16, float queryScale, int dim)
+    {
+        if (queryScale == 0f) return 0.0;
+        int groups = dim / Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        double total = 0.0;
+        if (Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            ref byte pRef = ref MemoryMarshal.GetReference(sq4Block);
+            ref short qRef = ref MemoryMarshal.GetReference(qInt16);
+            var maskLow = Vector128.Create((byte)0x0F);
+            var bias8 = Vector256.Create((short)8);
+            for (int g = 0; g < groups; g++)
+            {
+                float scale = (float)BinaryPrimitives.ReadHalfLittleEndian(sq4Block.Slice(g * 2, 2));
+                if (scale == 0f) continue;
+                nuint b = (nuint)(g * Sq4GroupSize);
+                nuint off = (nuint)(scalesBytes + g * (Sq4GroupSize / 2));
+                var raw = Vector128.LoadUnsafe(ref pRef, off);
+                var lo = Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(raw, maskLow)), bias8);
+                var hi = Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte(), maskLow)), bias8);
+                var gAcc = Avx2.Add(
+                    Avx2.MultiplyAddAdjacent(lo, Vector256.LoadUnsafe(ref qRef, b)),
+                    Avx2.MultiplyAddAdjacent(hi, Vector256.LoadUnsafe(ref qRef, b + 16)));
+                total += (double)Vector256.Sum(gAcc) * scale;
+            }
+            return total * queryScale;
+        }
+        var scalesSpan = sq4Block[..scalesBytes];
+        var packedSpan = sq4Block[scalesBytes..];
+        for (int g = 0; g < groups; g++)
+        {
+            float scale = (float)BinaryPrimitives.ReadHalfLittleEndian(scalesSpan.Slice(g * 2, 2));
+            if (scale == 0f) continue;
+            int baseOff = g * Sq4GroupSize;
+            int pBase = g * (Sq4GroupSize / 2);
+            int gDot = 0;
+            for (int j = 0; j < 16; j++)
+            {
+                byte p = packedSpan[pBase + j];
+                gDot += ((p & 0x0F) - 8) * qInt16[baseOff + j];
+                gDot += ((p >> 4) - 8) * qInt16[baseOff + 16 + j];
+            }
+            total += (double)gDot * scale;
+        }
+        return total * queryScale;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void DotSq4Group32PreQuantized4x(
+        ReadOnlySpan<byte> v0, ReadOnlySpan<byte> v1, ReadOnlySpan<byte> v2, ReadOnlySpan<byte> v3,
+        ReadOnlySpan<short> qInt16, float queryScale,
+        out double d0, out double d1, out double d2, out double d3) =>
+        DotSq4Group32PreQuantized4xN(v0, v1, v2, v3, qInt16, queryScale, Dimension, out d0, out d1, out d2, out d3);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void DotSq4Group32PreQuantized256_4x(
+        ReadOnlySpan<byte> v0, ReadOnlySpan<byte> v1, ReadOnlySpan<byte> v2, ReadOnlySpan<byte> v3,
+        ReadOnlySpan<short> qInt16, float queryScale,
+        out double d0, out double d1, out double d2, out double d3) =>
+        DotSq4Group32PreQuantized4xN(v0, v1, v2, v3, qInt16, queryScale, MrlDimension, out d0, out d1, out d2, out d3);
+
+    // True 4-way register-reusing Group-32 SQ4 dot product for .vecbin v6:
+    // loads qLo, qHi, maskLow, and bias8 once per 32-dim group across all 4 candidate vectors.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DotSq4Group32PreQuantized4xN(
+        ReadOnlySpan<byte> v0, ReadOnlySpan<byte> v1, ReadOnlySpan<byte> v2, ReadOnlySpan<byte> v3,
+        ReadOnlySpan<short> qInt16, float queryScale, int dim,
+        out double d0, out double d1, out double d2, out double d3)
+    {
+        if (queryScale == 0f)
+        {
+            d0 = d1 = d2 = d3 = 0.0;
+            return;
+        }
+        int groups = dim / Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        if (Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            ref byte p0 = ref MemoryMarshal.GetReference(v0);
+            ref byte p1 = ref MemoryMarshal.GetReference(v1);
+            ref byte p2 = ref MemoryMarshal.GetReference(v2);
+            ref byte p3 = ref MemoryMarshal.GetReference(v3);
+            ref short qRef = ref MemoryMarshal.GetReference(qInt16);
+            var maskLow = Vector128.Create((byte)0x0F);
+            var bias8 = Vector256.Create((short)8);
+            for (int g = 0; g < groups; g++)
+            {
+                nuint b = (nuint)(g * Sq4GroupSize);
+                nuint off = (nuint)(scalesBytes + g * (Sq4GroupSize / 2));
+                var qLo = Vector256.LoadUnsafe(ref qRef, b);
+                var qHi = Vector256.LoadUnsafe(ref qRef, b + 16);
+
+                float s0 = (float)BinaryPrimitives.ReadHalfLittleEndian(v0.Slice(g * 2, 2));
+                if (s0 != 0f)
+                {
+                    var r0 = Vector128.LoadUnsafe(ref p0, off);
+                    var g0 = Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r0, maskLow)), bias8), qLo),
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r0.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+                    a0 += (double)Vector256.Sum(g0) * s0;
+                }
+                float s1 = (float)BinaryPrimitives.ReadHalfLittleEndian(v1.Slice(g * 2, 2));
+                if (s1 != 0f)
+                {
+                    var r1 = Vector128.LoadUnsafe(ref p1, off);
+                    var g1 = Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r1, maskLow)), bias8), qLo),
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r1.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+                    a1 += (double)Vector256.Sum(g1) * s1;
+                }
+                float s2 = (float)BinaryPrimitives.ReadHalfLittleEndian(v2.Slice(g * 2, 2));
+                if (s2 != 0f)
+                {
+                    var r2 = Vector128.LoadUnsafe(ref p2, off);
+                    var g2 = Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r2, maskLow)), bias8), qLo),
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r2.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+                    a2 += (double)Vector256.Sum(g2) * s2;
+                }
+                float s3 = (float)BinaryPrimitives.ReadHalfLittleEndian(v3.Slice(g * 2, 2));
+                if (s3 != 0f)
+                {
+                    var r3 = Vector128.LoadUnsafe(ref p3, off);
+                    var g3 = Avx2.Add(
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(r3, maskLow)), bias8), qLo),
+                        Avx2.MultiplyAddAdjacent(Avx2.Subtract(Avx2.ConvertToVector256Int16(Sse2.And(Sse2.ShiftRightLogical(r3.AsUInt16(), 4).AsByte(), maskLow)), bias8), qHi));
+                    a3 += (double)Vector256.Sum(g3) * s3;
+                }
+            }
+            d0 = a0 * queryScale;
+            d1 = a1 * queryScale;
+            d2 = a2 * queryScale;
+            d3 = a3 * queryScale;
+            return;
+        }
+        d0 = DotSq4Group32PreQuantized(v0, qInt16, queryScale, dim);
+        d1 = DotSq4Group32PreQuantized(v1, qInt16, queryScale, dim);
+        d2 = DotSq4Group32PreQuantized(v2, qInt16, queryScale, dim);
+        d3 = DotSq4Group32PreQuantized(v3, qInt16, queryScale, dim);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3048,6 +3447,7 @@ internal sealed unsafe class CompactVectorIndex
         private readonly long totalFileSize;
         private readonly bool useV4;
         private readonly bool useSq4;
+        private readonly bool useSq4Group32;
         private readonly int vecStride;
         private readonly string? binScratchPath;
         private FileStream? binScratchFs;
@@ -3074,7 +3474,7 @@ internal sealed unsafe class CompactVectorIndex
             string targetPath, string tempPath, FileStream fs, int expectedCount, int storedDim,
             string fingerprint, string profileId, byte[] profBytes, byte[] fpBytes,
             long metaOffset, long metaBytes, long vectorsOffset, long binaryOffset, long binaryBytes,
-            int ivfClusterCount, long ivfOffset, long totalFileSize, bool useV4, bool useSq4, string? binScratchPath, FileStream? binScratchFs)
+            int ivfClusterCount, long ivfOffset, long totalFileSize, bool useV4, bool useSq4, bool useSq4Group32, string? binScratchPath, FileStream? binScratchFs)
         {
             this.targetPath = targetPath;
             this.tempPath = tempPath;
@@ -3095,12 +3495,14 @@ internal sealed unsafe class CompactVectorIndex
             this.totalFileSize = totalFileSize;
             this.useV4 = useV4;
             this.useSq4 = useSq4;
-            vecStride = useSq4 ? (storedDim >> 1) : storedDim;
+            this.useSq4Group32 = useSq4Group32;
+            bool anySq4 = useSq4 || useSq4Group32;
+            vecStride = useSq4Group32 ? Sq4Group32ByteStride(storedDim) : (useSq4 ? (storedDim >> 1) : storedDim);
             this.binScratchPath = binScratchPath;
             this.binScratchFs = binScratchFs;
             metaSlab = new byte[SlabCapacity * PackedMetaStride];
-            vecSlab = useSq4 ? [] : new sbyte[SlabCapacity * storedDim];
-            sq4VecSlab = useSq4 ? new byte[SlabCapacity * vecStride] : [];
+            vecSlab = anySq4 ? [] : new sbyte[SlabCapacity * storedDim];
+            sq4VecSlab = anySq4 ? new byte[SlabCapacity * vecStride] : [];
             binSlab = new ulong[SlabCapacity * BinaryWords];
             if (ivfClusterCount > 0)
             {
@@ -3116,7 +3518,7 @@ internal sealed unsafe class CompactVectorIndex
 
         internal static bool TryCreate(
             string targetPath, int expectedCount, int storedDim, string fingerprint, string profileId,
-            out StreamingVecBinWriter? writer, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false)
+            out StreamingVecBinWriter? writer, bool forceV4 = false, int ivfThreshold = IvfVectorThreshold, bool useSq4 = false, bool useSq4Group32 = false)
         {
             writer = null;
             if (string.IsNullOrWhiteSpace(targetPath) || expectedCount <= 0
@@ -3131,10 +3533,11 @@ internal sealed unsafe class CompactVectorIndex
             FileStream? binScratchFs = null;
             try
             {
+                bool anySq4 = useSq4 || useSq4Group32;
                 int ivfClusterCount = ComputeIvfClusterCount(expectedCount, ivfThreshold);
-                bool useV4Layout = useSq4 || ivfClusterCount > 0 || forceV4;
+                bool useV4Layout = anySq4 || ivfClusterCount > 0 || forceV4;
                 bool omitUnclusteredBinary = useV4Layout && ivfClusterCount > 0;
-                int vecStride = useSq4 ? (storedDim >> 1) : storedDim;
+                int vecStride = useSq4Group32 ? Sq4Group32ByteStride(storedDim) : (useSq4 ? (storedDim >> 1) : storedDim);
                 byte[] profBytes = Encoding.UTF8.GetBytes(profileId);
                 byte[] fpBytes = Encoding.UTF8.GetBytes(fingerprint);
                 long trailerBytes = useV4Layout ? 32 : 20;
@@ -3176,7 +3579,7 @@ internal sealed unsafe class CompactVectorIndex
                         targetPath, tmp, fs, expectedCount, storedDim,
                         fingerprint, profileId, profBytes, fpBytes,
                         metaOffset, metaBytes, vectorsOffset, binaryOffset, binaryBytes,
-                        ivfClusterCount, ivfOffset, totalFileSize, useV4Layout, useSq4, binScratch, binScratchFs);
+                        ivfClusterCount, ivfOffset, totalFileSize, useV4Layout, useSq4, useSq4Group32, binScratch, binScratchFs);
                     fs = null;
                     binScratchFs = null;
                     return true;
@@ -3218,7 +3621,20 @@ internal sealed unsafe class CompactVectorIndex
             PackBinarySbytes(full768, binDst);
 
             float scaleToWrite;
-            if (useSq4)
+            if (useSq4Group32)
+            {
+                var sq4Dst = sq4VecSlab.AsSpan(s * vecStride, vecStride);
+                QuantizeSq4Group32(full768, origScale, storedDim, sq4Dst);
+                scaleToWrite = 1.0f;
+                if (sampleFloats is not null && sampleIdx < sampleCount && writtenCount == nextSampleSlot)
+                {
+                    DequantizeSq4Group32ToFloats(sq4Dst, storedDim, sampleFloats.AsSpan(sampleIdx * storedDim, storedDim));
+                    sampleIdx++;
+                    if (sampleIdx < sampleCount)
+                        nextSampleSlot = (int)Math.Min(expectedCount - 1L, ((long)sampleIdx * sampleStride) % expectedCount);
+                }
+            }
+            else if (useSq4)
             {
                 var sq4Dst = sq4VecSlab.AsSpan(s * vecStride, vecStride);
                 QuantizeSq4(full768, origScale, storedDim, sq4Dst, out scaleToWrite);
@@ -3275,7 +3691,7 @@ internal sealed unsafe class CompactVectorIndex
             int baseRow = writtenCount - rows;
             var handle = fs.SafeFileHandle;
             RandomAccess.Write(handle, metaSlab.AsSpan(0, rows * PackedMetaStride), metaOffset + (long)baseRow * PackedMetaStride);
-            if (useSq4)
+            if (useSq4 || useSq4Group32)
                 RandomAccess.Write(handle, sq4VecSlab.AsSpan(0, rows * vecStride), vectorsOffset + (long)baseRow * vecStride);
             else
                 RandomAccess.Write(handle, MemoryMarshal.AsBytes(vecSlab.AsSpan(0, rows * storedDim)), vectorsOffset + (long)baseRow * storedDim);
@@ -3400,7 +3816,12 @@ internal sealed unsafe class CompactVectorIndex
                                 int idx = (int)(((long)s * sampleStride) % n);
                                 float scale = Unsafe.ReadUnaligned<float>(basePtr + metaOffset + (long)idx * PackedMetaStride + 24);
                                 int off = s * storedDim;
-                                if (useSq4)
+                                if (useSq4Group32)
+                                {
+                                    var sqSpan = new ReadOnlySpan<byte>(basePtr + vectorsOffset + (long)idx * vecStride, vecStride);
+                                    DequantizeSq4Group32ToFloats(sqSpan, storedDim, sampleFloats.AsSpan(off, storedDim));
+                                }
+                                else if (useSq4)
                                 {
                                     var sqSpan = new ReadOnlySpan<byte>(basePtr + vectorsOffset + (long)idx * vecStride, vecStride);
                                     DequantizeSq4ToFloats(sqSpan, scale, storedDim, sampleFloats.AsSpan(off, storedDim));
@@ -3413,19 +3834,49 @@ internal sealed unsafe class CompactVectorIndex
                                 }
                             }
 
+                            // Use full farthest-point K-means++ seeding when k <= 512; for large k use fast strided spread seeding
+                            // and 8 parallel mini-batch iterations to avoid O(k * actualSamples) build blowup.
                             centroids = new float[k * storedDim];
-                            int cStep = Math.Max(1, actualSamples / k);
-                            for (int c = 0; c < k; c++)
+                            if (k <= 512)
                             {
-                                int src = Math.Min(actualSamples - 1, c * cStep);
-                                Array.Copy(sampleFloats, src * storedDim, centroids, c * storedDim, storedDim);
-                                NormalizeSlice(centroids.AsSpan(c * storedDim, storedDim));
+                                var minDist = new float[actualSamples];
+                                Array.Fill(minDist, float.MaxValue);
+                                Array.Copy(sampleFloats, 0, centroids, 0, storedDim);
+                                NormalizeSlice(centroids.AsSpan(0, storedDim));
+                                for (int c = 1; c < k; c++)
+                                {
+                                    int prevOff = (c - 1) * storedDim;
+                                    int bestSample = 0;
+                                    float farthest = -1f;
+                                    for (int s = 0; s < actualSamples; s++)
+                                    {
+                                        float dot = (float)DotFloatSpan(
+                                            sampleFloats.AsSpan(s * storedDim, storedDim),
+                                            centroids.AsSpan(prevOff, storedDim));
+                                        float dist = 1f - dot;
+                                        if (dist < minDist[s]) minDist[s] = dist;
+                                        if (minDist[s] > farthest) { farthest = minDist[s]; bestSample = s; }
+                                    }
+                                    Array.Copy(sampleFloats, bestSample * storedDim, centroids, c * storedDim, storedDim);
+                                    NormalizeSlice(centroids.AsSpan(c * storedDim, storedDim));
+                                }
+                            }
+                            else
+                            {
+                                int cStep = Math.Max(1, actualSamples / k);
+                                for (int c = 0; c < k; c++)
+                                {
+                                    int src = Math.Min(actualSamples - 1, c * cStep);
+                                    Array.Copy(sampleFloats, src * storedDim, centroids, c * storedDim, storedDim);
+                                    NormalizeSlice(centroids.AsSpan(c * storedDim, storedDim));
+                                }
                             }
 
                             var sampleAssign = new int[actualSamples];
                             var nextCentroids = new float[k * storedDim];
                             var clusterCounts = new int[k];
-                            for (int iter = 0; iter < 4; iter++)
+                            int kmIters = k <= 512 ? 16 : 8;
+                            for (int iter = 0; iter < kmIters; iter++)
                             {
                                 ct.ThrowIfCancellationRequested();
                                 Array.Clear(nextCentroids);
@@ -3490,7 +3941,12 @@ internal sealed unsafe class CompactVectorIndex
                                     {
                                         float vScale = Unsafe.ReadUnaligned<float>(basePtr + metaOffset + (long)i * PackedMetaStride + 24);
                                         ulong* vb = (ulong*)(binBasePtr + (long)i * BinaryByteCount);
-                                        if (useSq4)
+                                        if (useSq4Group32)
+                                        {
+                                            var sqSpan = new ReadOnlySpan<byte>(basePtr + vectorsOffset + (long)i * vecStride, vecStride);
+                                            assignments[i] = (ushort)FindNearestClusterSq4Group32(sqSpan, vb, storedDim, k, cInt16, cScales, pCBin, cBinWords, topBuf);
+                                        }
+                                        else if (useSq4)
                                         {
                                             var sqSpan = new ReadOnlySpan<byte>(basePtr + vectorsOffset + (long)i * vecStride, vecStride);
                                             assignments[i] = (ushort)FindNearestClusterSq4(sqSpan, vScale, vb, storedDim, k, cInt16, cScales, pCBin, cBinWords, topBuf);
@@ -3609,7 +4065,7 @@ internal sealed unsafe class CompactVectorIndex
                 }
 
                 byte[][] chBytes = channels.Select(Encoding.UTF8.GetBytes).ToArray();
-                int version = useSq4 ? VecBinVersionV5 : (useV4 ? VecBinVersionV4 : (storedDim == MrlDimension ? VecBinVersionMrl : VecBinVersion));
+                int version = useSq4Group32 ? VecBinVersionV6 : (useSq4 ? VecBinVersionV5 : (useV4 ? VecBinVersionV4 : (storedDim == MrlDimension ? VecBinVersionMrl : VecBinVersion)));
                 using var headerMs = new MemoryStream((int)metaOffset);
                 using (var bw = new BinaryWriter(headerMs, Encoding.UTF8, leaveOpen: true))
                 {

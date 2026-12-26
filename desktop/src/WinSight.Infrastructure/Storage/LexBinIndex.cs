@@ -15,11 +15,12 @@ namespace WinSight.Infrastructure.Storage;
 /// </summary>
 internal sealed unsafe class LexBinIndex : IDisposable
 {
-    internal const int DefaultMinDf = 3_000;
+    internal const int DefaultMinDf = 500;
     internal const int HighDfTopKThreshold = 30_000;
-    internal const int DefaultTopKCount = 2000;
-    internal const int MidDfTopKCount = 400;
+    internal const int DefaultTopKCount = 2048;
+    internal const int MidDfTopKCount = 2048;
     internal const int BlockSize = 128;
+    internal const int SuperBlockSize = 16;
     internal const long MaxDeltaSegSpan = 10_000;
 
     internal const byte ColGroupNameBody = 1;
@@ -86,6 +87,9 @@ internal sealed unsafe class LexBinIndex : IDisposable
     private readonly byte* basePtr;
     private readonly long fileLength;
     private readonly Dictionary<(byte ColGroup, string Term), TermEntry> directory;
+    private readonly (byte ColGroup, string Term, TermEntry Entry)[] sortedVocab;
+    private readonly Dictionary<(byte ColGroup, string Term), ushort[]> superBlockMaxCache = new();
+    private readonly object superBlockSync = new();
     private int refCount = 1;
     private bool pointerAcquired;
     private bool released;
@@ -123,6 +127,16 @@ internal sealed unsafe class LexBinIndex : IDisposable
         MaxIndexedSegId = maxIndexedSegId;
         TotalSegmentsAtBuild = totalSegmentsAtBuild;
         this.directory = directory;
+        var vocab = new (byte ColGroup, string Term, TermEntry Entry)[directory.Count];
+        int vi = 0;
+        foreach (var kv in directory)
+            vocab[vi++] = (kv.Key.ColGroup, kv.Key.Term, kv.Value);
+        Array.Sort(vocab, static (a, b) =>
+        {
+            int c = a.ColGroup.CompareTo(b.ColGroup);
+            return c != 0 ? c : StringComparer.Ordinal.Compare(a.Term, b.Term);
+        });
+        sortedVocab = vocab;
     }
 
     internal static bool TryOpen(string path, out LexBinIndex? index)
@@ -330,13 +344,28 @@ internal sealed unsafe class LexBinIndex : IDisposable
 
     internal IReadOnlyList<string> ExpandPrefixTerms(byte colGroup, string prefix, int maxExpansions = 8)
     {
-        if (string.IsNullOrEmpty(prefix) || maxExpansions <= 0 || directory.Count == 0)
+        if (string.IsNullOrEmpty(prefix) || maxExpansions <= 0 || sortedVocab.Length == 0)
             return [];
-        var matches = new List<(string Term, int Df)>();
-        foreach (var kv in directory)
+
+        // Binary search lower bound in O(log |V| + k) instead of O(|V|) Dictionary scan.
+        int lo = 0, hi = sortedVocab.Length;
+        while (lo < hi)
         {
-            if (kv.Key.ColGroup == colGroup && kv.Key.Term.StartsWith(prefix, StringComparison.Ordinal))
-                matches.Add((kv.Key.Term, kv.Value.Df));
+            int mid = lo + ((hi - lo) >> 1);
+            var item = sortedVocab[mid];
+            int cmp = item.ColGroup.CompareTo(colGroup);
+            if (cmp == 0) cmp = StringComparer.Ordinal.Compare(item.Term, prefix);
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid;
+        }
+
+        var matches = new List<(string Term, int Df)>(Math.Min(maxExpansions * 2, 32));
+        for (int i = lo; i < sortedVocab.Length; i++)
+        {
+            var item = sortedVocab[i];
+            if (item.ColGroup != colGroup || !item.Term.StartsWith(prefix, StringComparison.Ordinal))
+                break;
+            matches.Add((item.Term, item.Entry.Df));
         }
         if (matches.Count == 0) return [];
         matches.Sort(static (a, b) =>
@@ -349,6 +378,36 @@ internal sealed unsafe class LexBinIndex : IDisposable
         for (int i = 0; i < count; i++)
             result[i] = matches[i].Term;
         return result;
+    }
+
+    private ushort[] GetOrBuildSuperBlockMax(byte colGroup, string term, TermEntry entry, BlockHeader* blocks, bool isV2)
+    {
+        var key = (colGroup, term);
+        lock (superBlockSync)
+        {
+            if (superBlockMaxCache.TryGetValue(key, out var cached))
+                return cached;
+        }
+        int superCount = (entry.BlockCount + SuperBlockSize - 1) / SuperBlockSize;
+        var superMax = new ushort[superCount];
+        for (int sb = 0; sb < superCount; sb++)
+        {
+            int bStart = sb * SuperBlockSize;
+            int bEnd = Math.Min(entry.BlockCount, bStart + SuperBlockSize);
+            ushort maxVal = 0;
+            for (int b = bStart; b < bEnd; b++)
+            {
+                BlockHeader hdr = Unsafe.ReadUnaligned<BlockHeader>(blocks + b);
+                ushort v = isV2 ? hdr.BlockMaxQ16 : (byte)hdr.BlockMaxQ16;
+                if (v > maxVal) maxVal = v;
+            }
+            superMax[sb] = maxVal;
+        }
+        lock (superBlockSync)
+        {
+            superBlockMaxCache[key] = superMax;
+        }
+        return superMax;
     }
 
     /// <summary>
@@ -596,8 +655,21 @@ internal sealed unsafe class LexBinIndex : IDisposable
             double threshold = 0.0;
             bool heapFull = false;
 
+            ushort[]? superMax = entry.BlockCount >= SuperBlockSize * 2
+                ? GetOrBuildSuperBlockMax(colGroup, term, entry, blocks, isV2)
+                : null;
+
             for (int b = 0; b < entry.BlockCount; b++)
             {
+                if (superMax is not null && (b % SuperBlockSize) == 0 && heapFull)
+                {
+                    int sb = b / SuperBlockSize;
+                    if (superMax[sb] * scale < threshold - 1e-12)
+                    {
+                        b += SuperBlockSize - 1;
+                        continue;
+                    }
+                }
                 if ((b & 15) == 0)
                     ct.ThrowIfCancellationRequested();
 

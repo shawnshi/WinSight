@@ -121,7 +121,7 @@
                         </StackPanel>
                         <ToggleSwitch Grid.Column="1"
                                       AutomationProperties.AutomationId="AcOnlyIndexingToggle"
-                                      AutomationProperties.Name="Automatic indexing on AC power only"
+                                      AutomationProperties.Name="仅在使用交流电源时自动索引"
                                       IsOn="{x:Bind ViewModel.ProcessorOnly, Mode=TwoWay}"
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
@@ -143,7 +143,7 @@
                         </StackPanel>
                         <ToggleSwitch Grid.Column="1"
                                       AutomationProperties.AutomationId="BatteryNpuQuietBackfillToggle"
-                                      AutomationProperties.Name="Allow NPU quiet backfill on battery when charge is at least 60%"
+                                      AutomationProperties.Name="离电高电量时允许 NPU 静音补齐"
                                       IsOn="{x:Bind ViewModel.AllowBatteryNpuQuietBackfill, Mode=TwoWay}"
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
@@ -164,10 +164,11 @@
                         <StackPanel Spacing="2">
                             <TextBlock Text="应用主题" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <TextBlock Text="选择跟随系统、浅色纸墨或深色模式。"
+                                       TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
-                        <ComboBox Grid.Column="1" x:Name="ThemeComboBox" SelectionChanged="OnThemeSelectionChanged">
+                        <ComboBox Grid.Column="1" x:Name="ThemeComboBox" AutomationProperties.Name="应用主题" SelectionChanged="OnThemeSelectionChanged">
                             <ComboBoxItem Content="跟随系统" Tag="Default"/>
                             <ComboBoxItem Content="浅色" Tag="Light"/>
                             <ComboBoxItem Content="深色" Tag="Dark"/>
@@ -184,10 +185,11 @@
                         <StackPanel Spacing="2">
                             <TextBlock Text="托盘图标单击行为" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <TextBlock Text="单击系统任务栏右下角图标时打开快捷浮窗或完整主窗口。"
+                                       TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
-                        <ComboBox Grid.Column="1" x:Name="TrayClickComboBox" SelectionChanged="OnTrayClickSelectionChanged">
+                        <ComboBox Grid.Column="1" x:Name="TrayClickComboBox" AutomationProperties.Name="托盘图标单击行为" SelectionChanged="OnTrayClickSelectionChanged">
                             <ComboBoxItem Content="呼出快捷搜索浮窗" Tag="panel"/>
                             <ComboBoxItem Content="打开完整主窗口" Tag="window"/>
                         </ComboBox>
@@ -203,10 +205,11 @@
                         <StackPanel Spacing="2">
                             <TextBlock Text="首选代码编辑器" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <TextBlock Text="打开 code: 命中的源码文件并定位到指定行时使用的编辑器。"
+                                       TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
-                        <ComboBox Grid.Column="1" x:Name="CodeEditorComboBox" SelectionChanged="OnCodeEditorSelectionChanged">
+                        <ComboBox Grid.Column="1" x:Name="CodeEditorComboBox" AutomationProperties.Name="首选代码编辑器" SelectionChanged="OnCodeEditorSelectionChanged">
                             <ComboBoxItem Content="系统默认程序" Tag="default"/>
                             <ComboBoxItem Content="Visual Studio Code (code)" Tag="vscode"/>
                             <ComboBoxItem Content="Cursor (cursor)" Tag="cursor"/>
@@ -226,10 +229,12 @@
                         <StackPanel Spacing="2">
                             <TextBlock Text="开机静默启动" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
                             <TextBlock Text="登录 Windows 时自动在系统托盘就绪。"
+                                       TextWrapping="Wrap"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </StackPanel>
                         <ToggleSwitch Grid.Column="1"
+                                      AutomationProperties.Name="开机静默启动"
                                       IsOn="{x:Bind ViewModel.OpenAtLogin, Mode=TwoWay}"
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
@@ -257,7 +262,7 @@
                         <ComboBox Grid.Column="1"
                                   x:Name="AcceleratorComboBox"
                                   AutomationProperties.AutomationId="AcceleratorComboBox"
-                                  AutomationProperties.Name="Acceleration device"
+                                  AutomationProperties.Name="AI 硬件加速策略"
                                   SelectionChanged="OnAcceleratorSelectionChanged">
                             <ComboBoxItem Content="自动优选 (推荐)" Tag="auto"/>
                             <ComboBoxItem Content="优先独立显卡 (Discrete GPU)" Tag="discrete-gpu"/>
@@ -284,7 +289,7 @@
                         <ToggleSwitch Grid.Column="1"
                                       VerticalAlignment="Center"
                                       AutomationProperties.AutomationId="PageImagesToggle"
-                                      AutomationProperties.Name="Generate page images during indexing"
+                                      AutomationProperties.Name="建库时同时生成文档页面缩略图"
                                       IsOn="{x:Bind ViewModel.GeneratePageImages, Mode=TwoWay}"
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>
@@ -307,7 +312,7 @@
                         <ToggleSwitch Grid.Column="1"
                                       VerticalAlignment="Center"
                                       AutomationProperties.AutomationId="InstallExecutionProvidersToggle"
-                                      AutomationProperties.Name="Allow Windows ML to install and register execution providers"
+                                      AutomationProperties.Name="自动启用本机 AI 硬件加速驱动"
                                       IsOn="{x:Bind ViewModel.InstallExecutionProviders, Mode=TwoWay}"
                                       OnContent="已开启" OffContent="已关闭" MinWidth="0"
                                       Toggled="OnAutoSaveToggled"/>

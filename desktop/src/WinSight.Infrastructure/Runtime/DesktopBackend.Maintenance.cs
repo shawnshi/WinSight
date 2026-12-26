@@ -796,11 +796,11 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         if (!hasPending) return 0;
 
         int effectiveMax = npuQuietBattery
-            ? Math.Min(maxSegments, 32)
+            ? Math.Min(maxSegments, 64)
             : npuQuietAc
-                ? Math.Min(maxSegments, 64)
+                ? Math.Max(maxSegments, 256)
                 : (fastFirstBacklog ? Math.Max(maxSegments, 2048) : maxSegments);
-        return await BackfillMissingEmbeddingsCoreAsync(effectiveMax, null, npuQuiet ? 16 : 256, npuQuiet, cancellationToken).ConfigureAwait(false);
+        return await BackfillMissingEmbeddingsCoreAsync(effectiveMax, null, npuQuiet ? 64 : 256, npuQuiet, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

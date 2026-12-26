@@ -563,10 +563,9 @@ public sealed class QuickSearchViewModel : ObservableObject
                 ? UiText.NoResult
                 : UiText.Completed(full.Hits.Count, FileCount(full.Hits), firstMs, full.Elapsed.TotalMilliseconds, keywordOnly: !full.SemanticAvailable && full.Hits.All(h => h.MatchType == "keyword"));
             ViewState = Hits.Count == 0 ? SearchViewState.NoResults : SearchViewState.Results;
-            if (Interlocked.Read(ref querySequence) == seq)
-                IsLoading = false;
 
             // Phase 3: zero-re-search direct neural rerank refinement on Phase-2 hydrated hits.
+            // Keep IsLoading active until Phase 3 settles so the user never sees a premature "locked" state.
             if (full.SemanticAvailable && full.Hits.Count >= 2)
             {
                 try
@@ -584,7 +583,7 @@ public sealed class QuickSearchViewModel : ObservableObject
                     if (candidateKeys.SequenceEqual(Hits.Select(RowKey), StringComparer.Ordinal))
                         return;
 
-                    if (userNavigatedSinceQuery && SelectedIndex > 0)
+                    if (userNavigatedSinceQuery)
                     {
                         pendingSemanticResult = new PendingSemanticSnapshot(
                             reranked.Hits, reranked.Notice ?? full.Notice, q, kind, firstMs, full.Elapsed.TotalMilliseconds + reranked.Elapsed.TotalMilliseconds, reranked.SemanticAvailable);
@@ -606,6 +605,15 @@ public sealed class QuickSearchViewModel : ObservableObject
                 {
                     // Keep fast Phase-2 Hybrid hits if optional background rerank fails.
                 }
+                finally
+                {
+                    if (Interlocked.Read(ref querySequence) == seq)
+                        IsLoading = false;
+                }
+            }
+            else if (Interlocked.Read(ref querySequence) == seq)
+            {
+                IsLoading = false;
             }
         }
         catch (OperationCanceledException)

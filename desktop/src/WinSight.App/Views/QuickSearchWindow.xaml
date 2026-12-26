@@ -283,6 +283,7 @@
                                                 Tag="{x:Bind DrillKind}"
                                                 Click="OnSectionDrillClick"
                                                 ToolTipService.ToolTip="只看该分类"
+                                                AutomationProperties.Name="只看该分类"
                                                 Background="Transparent" BorderThickness="0"
                                                 Padding="6,2" MinWidth="22" MinHeight="20" CornerRadius="4">
                                             <FontIcon Glyph="&#xE76C;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -683,6 +684,7 @@
                 Padding="16,6">
             <Grid>
                 <TextBlock x:Name="StatusFooterText"
+                           AutomationProperties.LiveSetting="Polite"
                            Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"
                            Style="{ThemeResource CaptionTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"

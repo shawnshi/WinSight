@@ -25,14 +25,31 @@ public static class CrossHostMemoryAdmission
     public const ulong RerankerResidentBytes = 640UL * MiB;
     public const ulong OcrWorkerSlotBytes = 260UL * MiB;
     public const ulong PreviewServerBytes = 120UL * MiB;
-    public const ulong NpuQuietSessionBytes = 320UL * MiB;
+    // Calibrated against actual host measurements:
+    // b4_s128 NPU quiet session ~480 MiB; full s256 co-process adds ~2.17 GiB (2220 MiB).
+    public const ulong NpuQuietSessionBytes = 480UL * MiB;
+    public const ulong NpuS256ResidentBytes = 2220UL * MiB;
+    public const ulong WebView2ReserveBytes = 280UL * MiB;
+
+    public static long ComputeRecommendedSqliteReaderMmapBytes(ulong totalPhysicalBytes, ulong availablePhysicalBytes)
+    {
+        if (totalPhysicalBytes == 0 || availablePhysicalBytes < 2UL * GiB)
+            return 0L;
+        if (availablePhysicalBytes < 4UL * GiB || totalPhysicalBytes < 16UL * GiB)
+            return (long)(256UL * MiB);
+        if (totalPhysicalBytes < 32UL * GiB)
+            return (long)(512UL * MiB);
+        return (long)(1024UL * MiB);
+    }
 
     public static MemoryAdmissionSnapshot Evaluate(
         SystemMemoryInfo memory,
         SystemHardwareProfile hardware,
         ResidentHostState resident,
         ulong requestedExtraBytes = 0,
-        ulong requestedNpuBytes = 0)
+        ulong requestedNpuBytes = 0,
+        ulong mmapBudgetBytes = 0,
+        bool webView2Active = false)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(hardware);
@@ -69,6 +86,18 @@ public static class CrossHostMemoryAdmission
             activeHosts.Add(new ResidentHostEstimate("NpuQuietSession", (long)NpuQuietSessionBytes, 1));
             estimatedResident += NpuQuietSessionBytes;
             currentNpuBytes += NpuQuietSessionBytes;
+        }
+        if (webView2Active)
+        {
+            activeHosts.Add(new ResidentHostEstimate("WebView2Preview", (long)WebView2ReserveBytes, 1));
+            estimatedResident += WebView2ReserveBytes;
+        }
+        if (mmapBudgetBytes > 0)
+        {
+            // Cap accounting for OS-reclaimable reader mmap working set at 25% of budget
+            ulong activeMmapEstimate = mmapBudgetBytes / 4;
+            activeHosts.Add(new ResidentHostEstimate("SqliteReaderMmap", (long)activeMmapEstimate, 1));
+            estimatedResident += activeMmapEstimate;
         }
 
         ulong totalPhysical = hardware.TotalPhysicalBytes;

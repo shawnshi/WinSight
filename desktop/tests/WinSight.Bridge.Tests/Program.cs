@@ -67,7 +67,7 @@ await using (var stdio = new StdioBridge(bridge, database))
     await stdio.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "fixture", version = "1" } });
     var names = (await stdio.Call("tools/list", new { })).GetProperty("result").GetProperty("tools")
         .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToArray();
-    Check("stdio publishes four tools", names.SequenceEqual(new[] { "search_files", "read_file_context", "get_index_status", "index_directory" }), string.Join(",", names));
+    Check("stdio publishes six tools", names.SequenceEqual(new[] { "search_files", "read_file_context", "read_document_anchor", "list_authorized_roots", "get_index_status", "index_directory" }), string.Join(",", names));
     foreach (var entry in corpus)
     {
         var hits = Hits(await stdio.Tool("search_files", new { query = entry.Query, topK = 5 }));
@@ -561,6 +561,140 @@ await using (var postDisposeBridge = new StdioBridge(bridge, hybridDb, hybridDat
     var postReply = await postDisposeBridge.Tool("search_files", new { query = "unrelated_concept_probe", mode = "hybrid", topK = 5 });
     Check("P1 bridge falls back cleanly to lexical after host dispose",
         Hits(postReply).Length == 0 && postReply.GetProperty("result").GetProperty("actualMode").GetString() == "keyword");
+}
+
+// Pillar 2: read_document_anchor, list_authorized_roots, and dual-DB federation (index.sqlite + sibling code.sqlite)
+{
+    var fedData = Path.Combine(root, "fed-data");
+    var fedIndexDir = Path.Combine(fedData, "index");
+    var fedDocs = Path.Combine(root, "fed-docs");
+    var fedCode = Path.Combine(root, "fed-code");
+    Directory.CreateDirectory(fedIndexDir);
+    Directory.CreateDirectory(fedDocs);
+    Directory.CreateDirectory(fedCode);
+
+    var pdfDocPath = Path.Combine(fedDocs, "hospital_plan.pdf");
+    await File.WriteAllBytesAsync(pdfDocPath, Encoding.ASCII.GetBytes("%PDF-1.4\n%synthetic\n"));
+    var xlsxDocPath = Path.Combine(fedDocs, "budget_sheet.xlsx");
+    await File.WriteAllBytesAsync(xlsxDocPath, [0x50, 0x4B, 0x03, 0x04, 0x00, 0x00]);
+    var codeFilePath = Path.Combine(fedCode, "FederationProbe.cs");
+    await File.WriteAllTextAsync(codeFilePath, "// line 1\n// line 2\npublic class FederationProbe { public int Token = 42; }\n// line 4\n", new UTF8Encoding(false));
+
+    var fedDocDb = Path.Combine(fedIndexDir, "index.sqlite");
+    var fedCodeDb = Path.Combine(fedIndexDir, "code.sqlite");
+    await using (var docRepo = new SqliteIndexRepository(fedDocDb))
+    {
+        await docRepo.InitializeAsync();
+        var pdfInfo = new FileInfo(pdfDocPath);
+        await docRepo.UpsertFileAsync(new IndexedFile(0, pdfDocPath, "pdf", pdfInfo.Length, (pdfInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds, "done", null, null,
+        [
+            new IndexSegment("page", "none", 1, 1, "fed_pdf_page1 overview", null),
+            new IndexSegment("page", "none", 2, 2, "fed_pdf_page2 target clinical details", null),
+            new IndexSegment("page", "none", 3, 3, "fed_pdf_page3 conclusion", null)
+        ]));
+        var xlsxInfo = new FileInfo(xlsxDocPath);
+        await docRepo.UpsertFileAsync(new IndexedFile(0, xlsxDocPath, "doc", xlsxInfo.Length, (xlsxInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds, "done", null, null,
+        [
+            new IndexSegment("cells", "none", 1, 1, "fed_xlsx_marker total 128000", null, new SourceAnchor(new SourceLocation("sheet", Sheet: "费用明细", Range: "A1:C10"))),
+            new IndexSegment("cells", "none", 2, 2, "other_sheet_row summary", null, new SourceAnchor(new SourceLocation("sheet", Sheet: "汇总", Range: "A1:B2")))
+        ]));
+    }
+    await using (var codeRepo = new SqliteIndexRepository(fedCodeDb))
+    {
+        await codeRepo.InitializeAsync();
+        var codeInfo = new FileInfo(codeFilePath);
+        await codeRepo.UpsertFileAsync(new IndexedFile(0, codeFilePath, "code", codeInfo.Length, (codeInfo.LastWriteTimeUtc - DateTime.UnixEpoch).TotalSeconds, "done", null, null,
+        [
+            new IndexSegment("lines", "none", 3, 3, "public class FederationProbe fed_code_marker", null)
+        ]));
+    }
+    var fedSettings = new WinSight.Core.AppSettings
+    {
+        Folders = [fedDocs],
+        CodeFolders = [fedCode],
+        IndexDirectory = fedIndexDir,
+        EnableMcpServer = true,
+        SetUp = true
+    };
+    await File.WriteAllTextAsync(Path.Combine(fedData, "settings.json"), JsonSerializer.Serialize(fedSettings, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }), new UTF8Encoding(false));
+
+    await using var fedBridge = new StdioBridge(bridge, fedDocDb, fedData, explicitStdio: true);
+    await fedBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "fed-test", version = "1" } });
+
+    // get_index_status reports federated code.sqlite
+    var fedStatusReply = await fedBridge.Tool("get_index_status", new { });
+    var fedStatus = fedStatusReply.GetProperty("result").GetProperty("status");
+    Check("FED get_index_status reports codeIndexMounted=true and counts",
+        fedStatus.GetProperty("codeIndexMounted").GetBoolean()
+        && fedStatus.GetProperty("codeFileCount").GetInt32() == 1
+        && fedStatus.GetProperty("fileCount").GetInt32() == 3,
+        fedStatus.GetRawText());
+
+    // list_authorized_roots returns doc + code roots with counts and hides internal DB path
+    var rootsReply = await fedBridge.Tool("list_authorized_roots", new { });
+    var rootsObj = rootsReply.GetProperty("result").GetProperty("roots");
+    Check("FED list_authorized_roots reports doc/code roots and hides DB path",
+        Code(rootsReply) is null
+        && rootsObj.GetProperty("codeIndexMounted").GetBoolean()
+        && rootsObj.GetProperty("policyEnforced").GetBoolean()
+        && rootsObj.GetProperty("docRoots")[0].GetProperty("indexedFileCount").GetInt32() == 2
+        && rootsObj.GetProperty("codeRoots")[0].GetProperty("indexedFileCount").GetInt32() == 1
+        && !rootsReply.GetRawText().Contains("index.sqlite", StringComparison.OrdinalIgnoreCase)
+        && !rootsReply.GetRawText().Contains("code.sqlite", StringComparison.OrdinalIgnoreCase),
+        rootsReply.GetRawText());
+
+    // code: prefix & scope='code' route to sibling code.sqlite
+    var codeOnlyHits = Hits(await fedBridge.Tool("search_files", new { query = "code: FederationProbe", topK = 5 }));
+    Check("FED code: prefix searches sibling code.sqlite",
+        codeOnlyHits.Length == 1 && string.Equals(Path.GetFileName(codeOnlyHits[0].GetProperty("path").GetString()!), "FederationProbe.cs", StringComparison.OrdinalIgnoreCase));
+    var scopeCodeHits = Hits(await fedBridge.Tool("search_files", new { query = "fed_code_marker", scope = "code", topK = 5 }));
+    Check("FED scope=code searches sibling code.sqlite", scopeCodeHits.Length == 1);
+    var scopeDocsMiss = Hits(await fedBridge.Tool("search_files", new { query = "fed_code_marker", scope = "docs", topK = 5 }));
+    Check("FED scope=docs excludes sibling code.sqlite", scopeDocsMiss.Length == 0);
+    var fedAllHits = Hits(await fedBridge.Tool("search_files", new { query = "fed_code_marker", scope = "all", topK = 5 }));
+    Check("FED scope=all federates sibling code.sqlite", fedAllHits.Length == 1);
+
+    // read_file_context and read_document_anchor work on federated code hit
+    var fedCodeCtx = await fedBridge.Tool("read_file_context", new { path = codeFilePath, startLine = 3, lineCount = 1 });
+    Check("FED read_file_context reads federated code hit",
+        Code(fedCodeCtx) is null && fedCodeCtx.GetProperty("result").GetProperty("file").GetProperty("content").GetString()!.Contains("FederationProbe", StringComparison.Ordinal));
+    var fedCodeAnchor = await fedBridge.Tool("read_document_anchor", new { path = codeFilePath, anchorKind = "code_lines", startLine = 3, endLine = 3 });
+    Check("FED read_document_anchor reads code lines",
+        Code(fedCodeAnchor) is null && fedCodeAnchor.GetProperty("result").GetProperty("anchor").GetProperty("content").GetString()!.Contains("FederationProbe", StringComparison.Ordinal));
+
+    // read_document_anchor on PDF page & XLSX sheet/range
+    var pdfHits = Hits(await fedBridge.Tool("search_files", new { query = "fed_pdf_page2", topK = 3 }));
+    Check("FED PDF hit found", pdfHits.Length == 1);
+    var pdfAnchor = await fedBridge.Tool("read_document_anchor", new { path = pdfDocPath, page = 2, endPage = 2 });
+    var pdfContent = Code(pdfAnchor) is null && pdfAnchor.GetProperty("result").TryGetProperty("anchor", out var pdfAnchorObj)
+        ? pdfAnchorObj.GetProperty("content").GetString() ?? ""
+        : "";
+    Check("FED read_document_anchor extracts exact PDF page 2",
+        Code(pdfAnchor) is null && pdfContent.Contains("fed_pdf_page2", StringComparison.Ordinal) && !pdfContent.Contains("fed_pdf_page1", StringComparison.Ordinal),
+        pdfAnchor.GetRawText());
+
+    var xlsxHits = Hits(await fedBridge.Tool("search_files", new { query = "fed_xlsx_marker", topK = 3 }));
+    Check("FED XLSX hit found", xlsxHits.Length == 1);
+    var xlsxAnchor = await fedBridge.Tool("read_document_anchor", new { path = xlsxDocPath, sheet = "费用明细", range = "A1:C10" });
+    var xlsxContent = Code(xlsxAnchor) is null && xlsxAnchor.GetProperty("result").TryGetProperty("anchor", out var xlsxAnchorObj)
+        ? xlsxAnchorObj.GetProperty("content").GetString() ?? ""
+        : "";
+    Check("FED read_document_anchor filters XLSX sheet/range",
+        Code(xlsxAnchor) is null && xlsxContent.Contains("fed_xlsx_marker", StringComparison.Ordinal) && !xlsxContent.Contains("other_sheet_row", StringComparison.Ordinal),
+        xlsxAnchor.GetRawText());
+
+    // Unregistered file refused; stale version refused
+    Check("FED read_document_anchor refuses unreferenced file",
+        Code(await fedBridge.Tool("read_document_anchor", new { path = Path.Combine(fedDocs, "missing.pdf"), page = 1 })) == "excluded_file");
+    Check("FED read_document_anchor refuses stale version",
+        Code(await fedBridge.Tool("read_document_anchor", new { path = pdfDocPath, page = 2, expectedVersion = "0.000000:1" })) == "stale_reference");
+
+    // Disabled MCP refuses list_authorized_roots
+    fedSettings.EnableMcpServer = false;
+    await File.WriteAllTextAsync(Path.Combine(fedData, "settings.json"), JsonSerializer.Serialize(fedSettings, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }), new UTF8Encoding(false));
+    await Task.Delay(50);
+    Check("FED list_authorized_roots refuses when EnableMcpServer=false",
+        Code(await fedBridge.Tool("list_authorized_roots", new { })) == "unauthorized");
 }
 
 var failed = checks.Count(c => !c.Pass);

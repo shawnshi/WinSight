@@ -296,8 +296,8 @@ public static class FileActionPlanner
                 Arguments: new string[] { path },
                 UseShellExecute: false,
                 NoticeMessage: line > 1
-                    ? $"Opened in default editor. (Note: line {line} navigation not supported by notepad; line locator displayed for reference.)"
-                    : "Opened in default text editor.");
+                    ? $"已在默认编辑器中打开（记事本不支持自动跳转到第 {line} 行，请在预览栏核对行号）。"
+                    : "已在默认文本编辑器中打开。");
         }
 
         // Document or Media file: Check allowlist
@@ -324,14 +324,14 @@ public static class FileActionPlanner
             if (string.Equals(kind, "pdf", StringComparison.OrdinalIgnoreCase) || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
             {
                 int page = (int)Math.Clamp(location.Value, 1, 1_000_000);
-                notice = $"Opened PDF. (Note: automatic navigation to Page {page} not supported by default Windows viewer; page locator displayed for reference.)";
+                notice = $"已打开 PDF（默认阅读器不支持自动跳转至第 {page} 页，已显示页码供定位）。";
             }
             else if (string.Equals(kind, "video", StringComparison.OrdinalIgnoreCase) || string.Equals(kind, "audio", StringComparison.OrdinalIgnoreCase))
             {
                 double secs = Math.Clamp(location.Value, 0, TimeSpan.FromDays(7).TotalSeconds);
                 var ts = TimeSpan.FromSeconds(secs);
                 string timeStr = ts.Hours > 0 ? $"{ts:hh\\:mm\\:ss}" : $"{ts:mm\\:ss}";
-                notice = $"Opened media. (Note: automatic seek to {timeStr} not supported by default Windows player; time locator displayed for reference.)";
+                notice = $"已打开音视频（默认播放器不支持自动跳转至 {timeStr}，已显示时间戳供定位）。";
             }
         }
 

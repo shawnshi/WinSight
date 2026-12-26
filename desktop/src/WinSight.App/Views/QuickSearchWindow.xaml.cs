@@ -30,8 +30,10 @@ public sealed partial class QuickSearchWindow : Window
     private int lastWindowHeightDip;
     private ParsedSpreadsheetTable? currentQuickTable;
     private readonly SandboxedWebPreviewHost quickWebPreview = new();
-    private const int CapsuleWidthDip = 720;
-    private const int ExpandedWidthDip = 1000;
+    private const int CapsuleWidthDip = 960;
+    private const int ExpandedWidthDip = 960;
+    private readonly ImeCompositionTracker imeTracker = new();
+    private SearchItemViewModel? currentQuickPreviewItem;
     private const int ExpandedHeightDip = 640;
 
     public event Action<string, string?>? OpenInFullWindowRequested;
@@ -44,6 +46,7 @@ public sealed partial class QuickSearchWindow : Window
             dataDir,
             history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDir)));
         InitializeComponent();
+        imeTracker.Attach(SearchBox);
         ViewModel.SetThemeAnchor(RootGrid);
 
         windowHandle = WindowNative.GetWindowHandle(this);
@@ -59,10 +62,21 @@ public sealed partial class QuickSearchWindow : Window
         }
         NativeMethods.ApplyRoundedWindowCorners(windowHandle);
 
-        appWindow.Resize(new SizeInt32(
-            NativeMethods.ScaleDipToPhysical(windowHandle, 980),
-            NativeMethods.ScaleDipToPhysical(windowHandle, 620)));
-        CenterOnActiveMonitor();
+        var initArea = DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary);
+        if (initArea != null)
+        {
+            var wa = initArea.WorkArea;
+            double initScale = NativeMethods.ScaleDipToPhysical(windowHandle, 1000) / 1000.0;
+            var b = WindowDpiBoundsHelper.ComputeClampedWindowBounds(wa.X, wa.Y, wa.Width, wa.Height, ExpandedWidthDip, 620, initScale);
+            appWindow.MoveAndResize(new RectInt32(b.X, b.Y, b.Width, b.Height));
+        }
+        else
+        {
+            appWindow.Resize(new SizeInt32(
+                NativeMethods.ScaleDipToPhysical(windowHandle, ExpandedWidthDip),
+                NativeMethods.ScaleDipToPhysical(windowHandle, 620)));
+            CenterOnActiveMonitor();
+        }
 
         appWindow.Closing += OnAppWindowClosing;
 
@@ -132,6 +146,7 @@ public sealed partial class QuickSearchWindow : Window
             cts.Dispose();
         }
         quickWebPreview.Dispose(QuickWebHost);
+        imeTracker.Detach(SearchBox);
         Close();
     }
 
@@ -199,20 +214,21 @@ public sealed partial class QuickSearchWindow : Window
 
         int targetWDip = capsule ? CapsuleWidthDip : ExpandedWidthDip;
         int targetHDip = capsule ? (ViewModel.History.Items.Count > 0 ? 320 : 185) : ExpandedHeightDip;
-        if (targetWDip == lastWindowWidthDip && targetHDip == lastWindowHeightDip) return;
-        lastWindowWidthDip = targetWDip;
-        lastWindowHeightDip = targetHDip;
-
         DisplayArea? displayArea = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary);
         if (displayArea is null) return;
         var workArea = displayArea.WorkArea;
         int refX = anchorCenterX != 0 ? anchorCenterX : workArea.X + workArea.Width / 2;
         int refY = anchorTopY != 0 ? anchorTopY : workArea.Y + workArea.Height / 4;
-        int w = Math.Min(NativeMethods.ScaleDipToMonitorPoint(refX, refY, targetWDip, windowHandle), Math.Max(360, workArea.Width - 32));
-        int h = Math.Min(NativeMethods.ScaleDipToMonitorPoint(refX, refY, targetHDip, windowHandle), Math.Max(180, workArea.Height - 32));
-        int x = Math.Clamp(refX - w / 2, workArea.X + 8, Math.Max(workArea.X + 8, workArea.X + workArea.Width - w - 8));
-        int y = Math.Clamp(refY, workArea.Y + 8, Math.Max(workArea.Y + 8, workArea.Y + workArea.Height - h - 8));
-        appWindow.MoveAndResize(new RectInt32(x, y, w, h));
+        double dpiScale = NativeMethods.ScaleDipToMonitorPoint(refX, refY, 1000, windowHandle) / 1000.0;
+        var bounds = WindowDpiBoundsHelper.ComputeClampedWindowBounds(
+            workArea.X, workArea.Y, workArea.Width, workArea.Height,
+            targetWDip, targetHDip, dpiScale, refX, refY);
+        if (ListCol != null && !capsule)
+            ListCol.MinWidth = bounds.ListColMinWidthDip;
+        if (targetWDip == lastWindowWidthDip && targetHDip == lastWindowHeightDip) return;
+        lastWindowWidthDip = targetWDip;
+        lastWindowHeightDip = targetHDip;
+        appWindow.MoveAndResize(new RectInt32(bounds.X, bounds.Y, bounds.Width, bounds.Height));
     }
 
     public void ShowAndFocus()
@@ -220,9 +236,11 @@ public sealed partial class QuickSearchWindow : Window
         if (isExiting) return;
         ViewModel.WarmupForInteractiveIntent();
         CenterOnActiveMonitor();
+        RootGrid.Opacity = 0;
         appWindow.Show();
         Activate();
-        CompositionMotionHelper.PlayPanelEntrance(RootGrid);
+        CompositionMotionHelper.PlayPanelEntrance(RootGrid, ExpandedWidthDip);
+        RootGrid.Opacity = 1;
         SearchBox.Focus(FocusState.Programmatic);
         SearchBox.SelectAll();
     }
@@ -266,9 +284,19 @@ public sealed partial class QuickSearchWindow : Window
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        // Guard active Chinese/CJK IME composition so Enter/Esc/Up/Down/Tab never steal input candidates.
+        if (imeTracker.ShouldBypassShortcut(e)) return;
+
         bool ctrl = IsModifierDown(VirtualKey.Control);
         bool shift = IsModifierDown(VirtualKey.Shift);
         bool alt = IsModifierDown(VirtualKey.Menu);
+
+        if (alt && !ctrl && !shift && e.Key == VirtualKey.R && ViewModel.HasPendingSemanticRefinement)
+        {
+            e.Handled = true;
+            ViewModel.ApplyPendingSemanticRefinement();
+            return;
+        }
 
         if (alt && !ctrl && !shift && e.Key == VirtualKey.K && ViewModel.SelectedItem is not null)
         {
@@ -284,14 +312,10 @@ public sealed partial class QuickSearchWindow : Window
             return;
         }
 
-        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt)
+        // Preserve bare Tab for standard WCAG 2.1.2 keyboard focus traversal;
+        // accept suggestions/scope folder with Alt+Tab instead.
+        if (e.Key == VirtualKey.Tab && alt && !ctrl && !shift)
         {
-            if (ViewModel.HasPendingSemanticRefinement)
-            {
-                e.Handled = true;
-                ViewModel.ApplyPendingSemanticRefinement();
-                return;
-            }
             var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
             if (suggestions.Count > 0)
             {
@@ -485,6 +509,11 @@ public sealed partial class QuickSearchWindow : Window
     private async Task UpdateQuickPreviewAsync(SearchItemViewModel? selected)
     {
         if (isExiting) return;
+        // Deduplicate back-to-back PropertyChanged + SelectionChanged triggers for the same item.
+        if (ReferenceEquals(currentQuickPreviewItem, selected) && selected is not null)
+            return;
+        currentQuickPreviewItem = selected;
+
         var nextCts = new CancellationTokenSource();
         var oldCts = Interlocked.Exchange(ref quickPreviewCts, nextCts);
         if (oldCts is not null)
@@ -494,25 +523,36 @@ public sealed partial class QuickSearchWindow : Window
         }
         var ct = nextCts.Token;
 
-        if (QuickDocumentRasterImage != null)
+        // Avoid blanking cached raster frames synchronously before checking if the new item is null/folder.
+        if (selected is null || selected.IsFolder)
         {
-            QuickDocumentRasterImage.Source = null;
-            QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
+            if (QuickDocumentRasterImage != null)
+            {
+                QuickDocumentRasterImage.Source = null;
+                QuickDocumentRasterImage.Visibility = Visibility.Collapsed;
+            }
+            quickWebPreview.Hide(QuickWebHost);
+            currentQuickTable = null;
+            if (QuickSpreadsheetCard != null)
+                QuickSpreadsheetCard.Visibility = Visibility.Collapsed;
+            if (QuickDocumentCanvas != null)
+                QuickDocumentCanvas.Visibility = Visibility.Collapsed;
+            if (QuickMetadataFallback != null)
+                QuickMetadataFallback.Visibility = Visibility.Collapsed;
+            if (QuickHeroImage != null) QuickHeroImage.Source = null;
+            return;
         }
         quickWebPreview.Hide(QuickWebHost);
         currentQuickTable = null;
         if (QuickSpreadsheetCard != null)
             QuickSpreadsheetCard.Visibility = Visibility.Collapsed;
         if (QuickDocumentCanvas != null)
-            QuickDocumentCanvas.Visibility = selected?.HasTextExcerptVisibility ?? Visibility.Collapsed;
+            QuickDocumentCanvas.Visibility = selected.HasTextExcerptVisibility;
         if (QuickMetadataFallback != null)
-            QuickMetadataFallback.Visibility = selected?.MetadataFallbackCardVisibility ?? Visibility.Collapsed;
+            QuickMetadataFallback.Visibility = selected.MetadataFallbackCardVisibility;
         if (QuickTier2Metadata != null)
-            QuickTier2Metadata.Visibility = selected?.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            QuickTier2Metadata.Visibility = selected.MetadataFallbackCardVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
         if (QuickExcerptScroll != null) QuickExcerptScroll.Visibility = Visibility.Visible;
-        if (QuickHeroImage != null) QuickHeroImage.Source = null;
-
-        if (selected is null || selected.IsFolder) return;
 
         long nowTick = Environment.TickCount64;
         bool rapidBurst = (nowTick - lastQuickSelectionTick) < 50;
@@ -563,10 +603,42 @@ public sealed partial class QuickSearchWindow : Window
             {
                 if (rapidBurst && !ViewModel.HasCachedPreview(selected, null))
                     await Task.Delay(25, ct);
-                if (RichDocumentPreviewService.IsRichWebPreviewPath(selected.Path) && File.Exists(selected.Path))
+                if (RichDocumentPreviewService.IsMarkdownPath(selected.Path) && File.Exists(selected.Path))
+                {
+                    string mdPath = selected.Path;
+                    string mdQuery = ViewModel.Query;
+                    string mdText = await Task.Run(() =>
+                    {
+                        const int maxBytes = 512 * 1024;
+                        using var fs = new FileStream(mdPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 32768, FileOptions.SequentialScan);
+                        int toRead = (int)Math.Min(fs.Length, maxBytes);
+                        if (toRead <= 0) return string.Empty;
+                        var buf = new byte[toRead];
+                        int read = 0;
+                        while (read < toRead)
+                        {
+                            int n = fs.Read(buf, read, toRead - read);
+                            if (n == 0) break;
+                            read += n;
+                        }
+                        return read > 0 ? MarkdownHtmlRenderer.DecodeFileBytes(buf.AsSpan(0, read).ToArray()) : string.Empty;
+                    }, ct);
+                    if (!ct.IsCancellationRequested && QuickExcerptScroll != null && !string.IsNullOrEmpty(mdText))
+                    {
+                        var nativeMd = MarkdownNativeRenderer.BuildPreviewElement(mdText, mdQuery, RootGrid, out _);
+                        QuickExcerptScroll.Content = nativeMd;
+                        QuickExcerptScroll.Visibility = Visibility.Visible;
+                        if (QuickDocumentCanvas != null) QuickDocumentCanvas.Visibility = Visibility.Visible;
+                    }
+                }
+                else if (RichDocumentPreviewService.IsHtmlPath(selected.Path) && File.Exists(selected.Path))
                 {
                     string queryText = ViewModel.Query;
                     webHtmlTask = Task.Run(() => RichDocumentPreviewService.BuildPreviewHtmlAsync(selected.Path, webDark, queryText, ct), ct);
+                }
+                else if (QuickExcerptScroll != null && !ReferenceEquals(QuickExcerptScroll.Content, QuickCanvasExcerptBlock))
+                {
+                    QuickExcerptScroll.Content = QuickCanvasExcerptBlock;
                 }
                 var previewTask = ViewModel.PreviewAsync(selected, ct);
                 if (!ViewModel.HasCachedPreview(selected, null) && UiErrorGuard.IsOoxmlPlaceholderCandidate(selected.Path))

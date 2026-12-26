@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -30,14 +31,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private const string Tokenizer = "porter unicode61 remove_diacritics 2 categories 'L* N* Co M*'";
     private const string EmbeddableSegmentPredicate = "kind IN ('chunk', 'page', 'cells', 'lines') AND length(trim(coalesce(excerpt,''))) > 0";
     private readonly SemaphoreSlim gate = new(1, 1);
-    private readonly SemaphoreSlim readGate = new(1, 1);
+    private readonly int readPoolSize;
+    private readonly SemaphoreSlim readGate;
     private readonly SemaphoreSlim auxReadGate = new(1, 1);
+    private readonly ConcurrentQueue<SqliteConnection> readPool = new();
+    private readonly List<SqliteConnection> allReadConnections = new();
+    private readonly object readPoolSync = new();
     private readonly object vectorCacheSync = new();
     private readonly Action<IndexInitializationStage>? initializationCheckpoint;
     private readonly bool readOnlyMode;
     private SqliteConnection? connection;
     private SqliteConnection? readConnection;
     private SqliteConnection? auxReadConnection;
+    private long externalHydrationGen;
     private (long ReadVersion, long ConnVersion, CompactVectorIndex Index)? vectorCache;
     private (long ReadVersion, long ConnVersion, long VectorSeq, IReadOnlyDictionary<long, IndexedFile> Headers, Lazy<PathSearchIndex> PathIndex)? headerCache;
     private const int WordEvidenceLruCapacity = 64;
@@ -101,14 +107,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     private readonly Dictionary<string, long> dirtyVectorSeqs = new(StringComparer.Ordinal);
     private readonly HashSet<string> dirtyHeaderPaths = new(StringComparer.Ordinal);
     private (string Path, LexBinIndex Index)? lexBinCache;
+    private SegmentMetaMmap? metaMmapCache;
+    private bool metaMmapChecked;
     private long vectorWriteSeq;
     private long headerWriteSeq;
     private long lexicalWriteSeq;
     private long vectorCacheSeq;
     private int inflightVectorWrites;
-    private readonly object readInterruptSync = new();
+    private readonly ConcurrentDictionary<long, SqliteConnection> activeReadConns = new();
     private long activeReadOpGen;
-    private SqliteConnection? activeReadConn;
     private sealed record WriterVecFpCache(long DataVersion, string Encoding, long Epoch, long Count, long MaxId, long SumId);
     private sealed record DeltaChainTailCache(string BaseFingerprint, long DeltaLength, string TailFingerprint);
     private long lastObservedConnDataVersion = -1;
@@ -139,6 +146,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         DatabasePath = Path.GetFullPath(databasePath);
         this.initializationCheckpoint = initializationCheckpoint;
         readOnlyMode = readOnly;
+        readPoolSize = readOnly ? 1 : Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+        readGate = new SemaphoreSlim(readPoolSize, readPoolSize);
     }
 
     public Task InitializeAsync(CancellationToken cancellationToken = default) => RunAsync(() => { InitializeCore(cancellationToken); return 0; }, cancellationToken);
@@ -232,17 +241,53 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 readConnection = db;
                 auxReadConnection = null;
+                lock (readPoolSync)
+                {
+                    allReadConnections.Clear();
+                    while (readPool.TryDequeue(out _)) { }
+                    allReadConnections.Add(db);
+                    readPool.Enqueue(db);
+                }
                 Volatile.Write(ref lastObservedConnDataVersion, -1);
                 Volatile.Write(ref connection, db);
             }
             else
             {
-                readDb = Open(DatabasePath, SqliteOpenMode.ReadOnly);
-                auxReadDb = Open(DatabasePath, SqliteOpenMode.ReadOnly, isAuxRead: true);
-                readConnection = readDb;
-                auxReadConnection = auxReadDb;
-                Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(db, null, "PRAGMA data_version")));
-                Volatile.Write(ref connection, db);
+                var openedReaders = new List<SqliteConnection>(readPoolSize);
+                try
+                {
+                    for (int i = 0; i < readPoolSize; i++)
+                    {
+                        var r = Open(DatabasePath, SqliteOpenMode.ReadOnly);
+                        _ = Scalar(r, null, "PRAGMA data_version");
+                        openedReaders.Add(r);
+                    }
+                    readDb = openedReaders[0];
+                    auxReadDb = Open(DatabasePath, SqliteOpenMode.ReadOnly, isAuxRead: true);
+                    readConnection = readDb;
+                    auxReadConnection = auxReadDb;
+                    lock (readPoolSync)
+                    {
+                        allReadConnections.Clear();
+                        while (readPool.TryDequeue(out _)) { }
+                        foreach (var r in openedReaders)
+                        {
+                            allReadConnections.Add(r);
+                            readPool.Enqueue(r);
+                        }
+                    }
+                    Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(db, null, "PRAGMA data_version")));
+                    Volatile.Write(ref connection, db);
+                }
+                catch
+                {
+                    foreach (var r in openedReaders)
+                    {
+                        try { r.Dispose(); } catch { }
+                    }
+                    readDb = null;
+                    throw;
+                }
             }
         }
         catch
@@ -250,8 +295,19 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             Volatile.Write(ref connection, null);
             readConnection = null;
             auxReadConnection = null;
+            lock (readPoolSync)
+            {
+                foreach (var r in allReadConnections)
+                {
+                    if (!ReferenceEquals(r, db))
+                    {
+                        try { r.Dispose(); } catch { }
+                    }
+                }
+                allReadConnections.Clear();
+                while (readPool.TryDequeue(out _)) { }
+            }
             auxReadDb?.Dispose();
-            readDb?.Dispose();
             db.Dispose();
             throw;
         }
@@ -344,10 +400,33 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 }
                 else
                 {
+                    var memInfo = GC.GetGCMemoryInfo();
+                    ulong totalPhys = memInfo.TotalAvailableMemoryBytes > 0 ? (ulong)memInfo.TotalAvailableMemoryBytes : 0UL;
+                    long availPhysSigned = memInfo.TotalAvailableMemoryBytes - memInfo.MemoryLoadBytes;
+                    ulong availPhys = availPhysSigned > 0 ? (ulong)availPhysSigned : totalPhys / 2;
+                    long readerMmapBytes = isAuxRead
+                        ? 0L
+                        : ComputeRecommendedReaderMmapBytes(totalPhys, availPhys);
                     int readCacheKb = isAuxRead
                         ? -4096
-                        : (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 14L * 1024 * 1024 * 1024 ? -131072 : -32768);
-                    Execute(db, null, $"PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size={readCacheKb}; PRAGMA mmap_size=0;");
+                        : (totalPhys >= 14UL * 1024 * 1024 * 1024 ? -131072 : -32768);
+                    Execute(db, null, $"PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size={readCacheKb};");
+                    if (readerMmapBytes > 0)
+                    {
+                        try
+                        {
+                            Execute(db, null, $"PRAGMA mmap_size={readerMmapBytes};");
+                        }
+                        catch (SqliteException ex)
+                        {
+                            OnWarning?.Invoke($"SQLite reader mmap_size={readerMmapBytes} unavailable; falling back to 0.", ex);
+                            try { Execute(db, null, "PRAGMA mmap_size=0;"); } catch (SqliteException) { }
+                        }
+                    }
+                    else
+                    {
+                        Execute(db, null, "PRAGMA mmap_size=0;");
+                    }
                 }
             }
             catch (SqliteException) { }
@@ -533,31 +612,113 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         return result;
     }
 
+    private void AcquireAllReadSlots(CancellationToken ct)
+    {
+        int acquired = 0;
+        try
+        {
+            while (acquired < readPoolSize)
+            {
+                readGate.Wait(ct);
+                acquired++;
+            }
+        }
+        catch
+        {
+            if (acquired > 0) readGate.Release(acquired);
+            throw;
+        }
+    }
+
+    private async Task AcquireAllReadSlotsAsync(CancellationToken ct)
+    {
+        int acquired = 0;
+        try
+        {
+            while (acquired < readPoolSize)
+            {
+                await readGate.WaitAsync(ct).ConfigureAwait(false);
+                acquired++;
+            }
+        }
+        catch
+        {
+            if (acquired > 0) readGate.Release(acquired);
+            throw;
+        }
+    }
+
+    private void ReleaseAllReadSlots() => readGate.Release(readPoolSize);
+
+    private void ShrinkAllReadConnections()
+    {
+        lock (readPoolSync)
+        {
+            foreach (var r in allReadConnections)
+            {
+                try { Execute(r, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+            }
+        }
+        try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+    }
+
+    private void SetAllReadConnectionsMmap(long mmapBytes)
+    {
+        lock (readPoolSync)
+        {
+            foreach (var r in allReadConnections)
+            {
+                try { Execute(r, null, $"PRAGMA mmap_size={mmapBytes};"); } catch (SqliteException) { }
+            }
+        }
+    }
+
+    internal static long ComputeRecommendedReaderMmapBytes(ulong totalPhysicalBytes, ulong availablePhysicalBytes)
+    {
+        const ulong GiB = 1024UL * 1024 * 1024;
+        const ulong MiB = 1024UL * 1024;
+        if (totalPhysicalBytes == 0 || availablePhysicalBytes < 2UL * GiB)
+            return 0L;
+        if (availablePhysicalBytes < 4UL * GiB || totalPhysicalBytes < 16UL * GiB)
+            return (long)(256UL * MiB);
+        if (totalPhysicalBytes < 32UL * GiB)
+            return (long)(512UL * MiB);
+        return (long)(1024UL * MiB);
+    }
+
+    private long ComputeCurrentReaderMmapBytes()
+    {
+        var memInfo = GC.GetGCMemoryInfo();
+        ulong totalPhys = memInfo.TotalAvailableMemoryBytes > 0 ? (ulong)memInfo.TotalAvailableMemoryBytes : 0UL;
+        long availPhysSigned = memInfo.TotalAvailableMemoryBytes - memInfo.MemoryLoadBytes;
+        ulong availPhys = availPhysSigned > 0 ? (ulong)availPhysSigned : totalPhys / 2;
+        return ComputeRecommendedReaderMmapBytes(totalPhys, availPhys);
+    }
+
     private T ReadOnReader<T>(CancellationToken ct, Func<SqliteConnection, SqliteTransaction, T> action)
     {
         ct.ThrowIfCancellationRequested();
-        var db = readConnection ?? connection!;
+        SqliteConnection? leased = null;
+        bool fromPool = false;
+        if (readPool.TryDequeue(out leased))
+        {
+            fromPool = true;
+        }
+        var db = leased ?? readConnection ?? connection!;
         long opGen = 0;
         CancellationTokenRegistration interruptReg = default;
         if (ct.CanBeCanceled)
         {
-            lock (readInterruptSync)
-            {
-                opGen = ++activeReadOpGen;
-                activeReadConn = db;
-            }
+            opGen = Interlocked.Increment(ref activeReadOpGen);
+            activeReadConns[opGen] = db;
             long capturedGen = opGen;
             interruptReg = ct.Register(() =>
             {
-                SqliteConnection? target;
-                lock (readInterruptSync)
-                {
-                    if (activeReadOpGen != capturedGen) return;
-                    target = activeReadConn;
-                }
+                if (!activeReadConns.TryGetValue(capturedGen, out var target))
+                    return;
                 try
                 {
-                    if (target?.Handle is { IsInvalid: false } handle)
+                    if (target.Handle is { IsInvalid: false } handle)
                         SQLitePCL.raw.sqlite3_interrupt(handle);
                 }
                 catch { }
@@ -579,11 +740,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             if (ct.CanBeCanceled)
             {
-                lock (readInterruptSync)
-                {
-                    if (activeReadOpGen == opGen) activeReadConn = null;
-                }
+                activeReadConns.TryRemove(opGen, out _);
                 interruptReg.Dispose();
+            }
+            if (fromPool && leased is not null)
+            {
+                readPool.Enqueue(leased);
             }
         }
     }
@@ -807,6 +969,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 lastKnownVectorProfileId = null;
                 lastKnownHasVectors = false;
                 ClearWordEvidenceCacheLocked();
+                Interlocked.Increment(ref externalHydrationGen);
                 hotCaches.ClearHydration();
                 emptyExcerptVecCache = null;
                 schemaFlagsCache = null;
@@ -855,6 +1018,31 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             {
                 pendingDeltaPayload = collector.BuildCommitPayload(connection, tx);
             }
+            bool fineGrainedHydration = effectiveInvalidatesLexical
+                && effectiveEffect != VectorEffect.All
+                && touchedPaths.Count > 0
+                && touchedPaths.Count <= 64;
+            List<long>? mutatedFileIds = null;
+            if (fineGrainedHydration)
+            {
+                mutatedFileIds = new List<long>(touchedPaths.Count);
+                foreach (var p in touchedPaths)
+                {
+                    if (string.IsNullOrEmpty(p)) continue;
+                    var fidObj = Scalar(connection, tx, "SELECT id FROM files WHERE path=$path", ("$path", p));
+                    if (fidObj is long fid)
+                    {
+                        mutatedFileIds.Add(fid);
+                    }
+                    else
+                    {
+                        // Deleted path or ID no longer resolvable post-action: clear full hydration safely.
+                        fineGrainedHydration = false;
+                        mutatedFileIds = null;
+                        break;
+                    }
+                }
+            }
             if (updatesInMemoryCaches)
             {
                 lock (vectorCacheSync)
@@ -866,7 +1054,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     {
                         lexicalWriteSeq++;
                         ClearWordEvidenceCacheLocked();
-                        hotCaches.ClearHydration();
+                        if (fineGrainedHydration && mutatedFileIds is not null)
+                        {
+                            hotCaches.InvalidateFiles(mutatedFileIds);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref externalHydrationGen);
+                            hotCaches.ClearHydration();
+                        }
                     }
                     Interlocked.Increment(ref previewInvalidationSeq);
                 }
@@ -879,6 +1075,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 committed = true;
                 long postCommitVer = Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version"));
                 Volatile.Write(ref lastObservedConnDataVersion, postCommitVer);
+                if (fineGrainedHydration)
+                    hotCaches.SyncLocalDataVersion(postCommitVer);
                 if (pendingDeltaPayload is { } dp && activeDeltaCollector is { } committedCollector)
                 {
                     if (dp.NewCount == 0)
@@ -931,7 +1129,15 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         {
                             lexicalWriteSeq++;
                             ClearWordEvidenceCacheLocked();
-                            hotCaches.ClearHydration();
+                            if (committed && fineGrainedHydration && mutatedFileIds is not null)
+                            {
+                                hotCaches.InvalidateFiles(mutatedFileIds);
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref externalHydrationGen);
+                                hotCaches.ClearHydration();
+                            }
                         }
                         if (!committed || effectiveEffect == VectorEffect.All)
                         {
@@ -3177,19 +3383,21 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             catch { }
             finally { gate.Release(); }
         }
-        if (!readOnlyMode && readGate.Wait(200))
+        if (!readOnlyMode)
         {
+            int acquired = 0;
             try
             {
-                if (readConnection != null && !ReferenceEquals(readConnection, connection) && !disposed)
-                {
-                    using var cmd = readConnection.CreateCommand();
-                    cmd.CommandText = "PRAGMA shrink_memory;";
-                    cmd.ExecuteNonQuery();
-                }
+                while (acquired < readPoolSize && readGate.Wait(200))
+                    acquired++;
+                if (acquired == readPoolSize && !disposed)
+                    ShrinkAllReadConnections();
             }
             catch { }
-            finally { readGate.Release(); }
+            finally
+            {
+                if (acquired > 0) readGate.Release(acquired);
+            }
         }
         if (auxReadConnection != null && auxReadGate.Wait(200))
         {
@@ -3508,11 +3716,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         int expectedCount,
         out string? stagedPath,
         bool forceV4 = false,
-        bool useSq4 = false)
+        bool useSq4 = false,
+        bool useSq4Group32 = false)
     {
         stagedPath = null;
-        bool effectiveSq4 = useSq4 || (!forceV4 && expectedCount >= CompactVectorIndex.IvfVectorThreshold);
-        if (!CompactVectorIndex.StreamingVecBinWriter.TryCreate(vecBinPath, expectedCount, storedDim, vecFingerprint, profileId, out var writer, forceV4, useSq4: effectiveSq4)
+        bool effectiveSq4 = useSq4 || (!forceV4 && !useSq4Group32 && expectedCount >= CompactVectorIndex.IvfVectorThreshold);
+        bool effectiveSq4G32 = useSq4Group32;
+        if (!CompactVectorIndex.StreamingVecBinWriter.TryCreate(vecBinPath, expectedCount, storedDim, vecFingerprint, profileId, out var writer, forceV4, useSq4: effectiveSq4 && !effectiveSq4G32, useSq4Group32: effectiveSq4G32)
             || writer is null)
         {
             return false;
@@ -4033,6 +4243,20 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
+    private bool IsCacheVersionValid(long cachedReadVer, long cachedConnVer, long currentReadVer, long currentBeforeVer, long currentConnVer, bool seqUnchanged) =>
+        readOnlyMode
+            ? currentBeforeVer == currentReadVer && cachedReadVer == currentReadVer
+            : currentConnVer >= 0 && cachedConnVer >= 0 && currentConnVer == cachedConnVer && seqUnchanged;
+
+    private void SyncHydrationVersion(long readerDataVer, long connDataVer)
+    {
+        long key = readOnlyMode ? readerDataVer : connDataVer;
+        if (key >= 0)
+            hotCaches.EnsureHydrationVersion(key, Volatile.Read(ref externalHydrationGen), Volatile.Read(ref lexicalWriteSeq));
+        else
+            hotCaches.ClearHydration();
+    }
+
     private long TryGetConnDataVersion()
     {
         if (readOnlyMode || Volatile.Read(ref connection) is null) return -1;
@@ -4102,9 +4326,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         long before = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
         var profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
         long version = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
-        hotCaches.EnsureHydrationVersion(version);
         long connVersionAtPin = TryGetConnDataVersion();
         long pinnedConnVersion = connVersionBefore >= 0 && connVersionAtPin == connVersionBefore ? connVersionBefore : -1;
+        SyncHydrationVersion(version, pinnedConnVersion);
 
         var schemaFlags = GetSchemaFlags(db, tx, version, pinnedConnVersion, seqBefore, seqBefore);
         string? pathBinPath = string.IsNullOrEmpty(DatabasePath) ? null : DatabasePath + ".pathbin";
@@ -4294,13 +4518,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
 
         var trace = SearchDiagnosticsContext.Current;
-        long connVersionBefore = (vectors || allHeaders) ? TryGetConnDataVersion() : -1;
+        long connVersionBefore = TryGetConnDataVersion();
         long before = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
         var profile = Scalar(db, tx, "SELECT value FROM meta WHERE key='profile_id'") as string;
         long version = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
-        hotCaches.EnsureHydrationVersion(version);
-        long connVersionAtPin = (vectors || allHeaders) ? TryGetConnDataVersion() : -1;
+        long connVersionAtPin = TryGetConnDataVersion();
         long pinnedConnVersion = connVersionBefore >= 0 && connVersionAtPin == connVersionBefore ? connVersionBefore : -1;
+        SyncHydrationVersion(version, pinnedConnVersion);
         SchemaFlags? snapshotSchemaFlags = null;
         SchemaFlags GetSnapshotFlags() => snapshotSchemaFlags ??= GetSchemaFlags(db, tx, version, pinnedConnVersion, seqBefore, lexSeqBefore);
 
@@ -4308,16 +4532,16 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         Lazy<PathSearchIndex>? warmPathIndex = null;
         if (allHeaders && !includeHeaderInfo && !(matchesSource != null && needsSourceAnchors))
         {
-            if (dirtyCountSnapshot == 0 && cachedSnapshot is { } vPre && ((before == version && vPre.ReadVersion == version)
-                || (!writeInFlightAtStart && vPre.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == vPre.ConnVersion && IsVectorSeqUnchanged(seqBefore))))
+            if (dirtyCountSnapshot == 0 && cachedSnapshot is { } vPre && !writeInFlightAtStart
+                && IsCacheVersionValid(vPre.ReadVersion, vPre.ConnVersion, version, before, pinnedConnVersion, IsVectorSeqUnchanged(seqBefore)))
             {
                 warmHeaderDict = vPre.Index.Files;
                 warmPathIndex = vPre.Index.GetLazyPathIndex();
                 if (trace is not null) trace.HeaderSource = "vectorCache";
             }
-            else if (cachedHeaders is { } hPre && dirtyHeaderSnapshot.Length == 0 && ((before == version && hPre.ReadVersion == version)
-                || (!writeInFlightAtStart && hPre.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == hPre.ConnVersion
-                    && hPre.VectorSeq == headerSeqBefore && IsHeaderSeqUnchanged(headerSeqBefore))))
+            else if (cachedHeaders is { } hPre && dirtyHeaderSnapshot.Length == 0 && !writeInFlightAtStart
+                && IsCacheVersionValid(hPre.ReadVersion, hPre.ConnVersion, version, before, pinnedConnVersion,
+                    hPre.VectorSeq == headerSeqBefore && IsHeaderSeqUnchanged(headerSeqBefore)))
             {
                 warmHeaderDict = hPre.Headers;
                 warmPathIndex = hPre.PathIndex;
@@ -4400,10 +4624,9 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             matches = [];
         }
-        else if (canCacheWords && cachedWord is { } w
-            && ((before == version && w.ReadVersion == version)
-                || (!writeInFlightAtStart && w.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == w.ConnVersion
-                    && w.LexicalSeq == lexSeqBefore && IsLexicalSeqUnchanged(lexSeqBefore))))
+        else if (canCacheWords && cachedWord is { } w && !writeInFlightAtStart
+            && IsCacheVersionValid(w.ReadVersion, w.ConnVersion, version, before, pinnedConnVersion,
+                w.LexicalSeq == lexSeqBefore && IsLexicalSeqUnchanged(lexSeqBefore)))
         {
             matches = w.Matches;
             if (trace is not null) trace.WordCacheHit = true;
@@ -4417,7 +4640,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             var schemaFlags = GetSnapshotFlags();
             using var lexLease = TryPinLexBin(out var lexBin);
-            matches = FindWords(db, tx, query, kind, root, wordLimit, ct, authorize, matchesSource, needsSourceAnchors: needsSourceAnchors, cachedFiles: warmFilesForWords, schemaFlags: schemaFlags, minCoverage: minCoverage, lexBin: lexBin, hotCaches: hotCaches);
+            matches = FindWords(db, tx, query, kind, root, wordLimit, ct, authorize, matchesSource, needsSourceAnchors: needsSourceAnchors, cachedFiles: warmFilesForWords, schemaFlags: schemaFlags, minCoverage: minCoverage, lexBin: lexBin, hotCaches: hotCaches, metaMmap: TryGetMetaMmap());
             if (canCacheWords && before == version && !writeInFlightAtStart)
             {
                 lock (vectorCacheSync)
@@ -4436,7 +4659,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             long tVec = trace is not null ? Stopwatch.GetTimestamp() : 0;
             long connVersion = pinnedConnVersion;
-            if (cachedSnapshot is { } cached && cached.ReadVersion == version && dirtySnapshot.Length == 0)
+            if (cachedSnapshot is { } cached && dirtySnapshot.Length == 0
+                && IsCacheVersionValid(cached.ReadVersion, cached.ConnVersion, version, before, pinnedConnVersion, IsVectorSeqUnchanged(seqBefore)))
             {
                 compactIndex = cached.Index;
                 if (connVersion < 0 && cached.ConnVersion >= 0)
@@ -4591,9 +4815,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
         if (headers is null)
         {
-            if (allHeaders && !includeHeaderInfo && matchesSource == null && cachedSnapshot is { } vCached && dirtyCountSnapshot == 0
-                && ((before == version && vCached.ReadVersion == version)
-                    || (!writeInFlightAtStart && vCached.ConnVersion >= 0 && pinnedConnVersion >= 0 && pinnedConnVersion == vCached.ConnVersion && IsVectorSeqUnchanged(seqBefore))))
+            if (allHeaders && !includeHeaderInfo && matchesSource == null && cachedSnapshot is { } vCached && dirtyCountSnapshot == 0 && !writeInFlightAtStart
+                && IsCacheVersionValid(vCached.ReadVersion, vCached.ConnVersion, version, before, pinnedConnVersion, IsVectorSeqUnchanged(seqBefore)))
             {
                 headers = vCached.Index.Files;
                 pathIndex = vCached.Index.GetLazyPathIndex();
@@ -4759,7 +4982,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         {
             if (inflightVectorWrites == 0 && schemaFlagsCache is { } c
                 && vSeq == c.VectorSeq && lSeq == c.LexicalSeq
-                && (ver == c.ReadVersion || (connVer >= 0 && c.ConnVersion >= 0 && connVer == c.ConnVersion)))
+                && IsCacheVersionValid(c.ReadVersion, c.ConnVersion, ver, ver, connVer, true))
             {
                 return c.Flags;
             }
@@ -4811,7 +5034,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             vSeq = vectorWriteSeq;
             if (inflightVectorWrites == 0 && emptyExcerptVecCache is { } c
                 && vSeq == c.VectorSeq
-                && (ver == c.ReadVersion || (connVer >= 0 && c.ConnVersion >= 0 && connVer == c.ConnVersion)))
+                && IsCacheVersionValid(c.ReadVersion, c.ConnVersion, ver, ver, connVer, true))
             {
                 return c.Rows;
             }
@@ -4895,7 +5118,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 if (hasFa)
                 {
                     long hydDataVer = Convert.ToInt64(Scalar(db, tx, "PRAGMA data_version"));
-                    hotCaches.EnsureHydrationVersion(hydDataVer);
+                    SyncHydrationVersion(hydDataVer, TryGetConnDataVersion());
                     var segRowsData = ResolveSegmentRows(db, tx, segmentIds, hotCaches, ct);
                     if (segRowsData.Count == 0)
                         return new Dictionary<long, (IndexedFile, IndexSegment)>();
@@ -5460,17 +5683,18 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         SchemaFlags? schemaFlags = null,
         double minCoverage = 0.0,
         LexBinIndex? lexBin = null,
-        LexHydrationCache? hotCaches = null)
+        LexHydrationCache? hotCaches = null,
+        SegmentMetaMmap? metaMmap = null)
     {
         var trace = SearchDiagnosticsContext.Current;
         if (trace is null)
-            return FindWordsCore(db, tx, query, kind, root, limit, ct, authorize, matchesSource, fileResults, needsSourceAnchors, cachedFiles, schemaFlags, minCoverage, lexBin, hotCaches, null);
+            return FindWordsCore(db, tx, query, kind, root, limit, ct, authorize, matchesSource, fileResults, needsSourceAnchors, cachedFiles, schemaFlags, minCoverage, lexBin, hotCaches, null, metaMmap);
 
         trace.LexBinPresent = lexBin is not null;
         long tFw = Stopwatch.GetTimestamp();
         try
         {
-            return FindWordsCore(db, tx, query, kind, root, limit, ct, authorize, matchesSource, fileResults, needsSourceAnchors, cachedFiles, schemaFlags, minCoverage, lexBin, hotCaches, trace);
+            return FindWordsCore(db, tx, query, kind, root, limit, ct, authorize, matchesSource, fileResults, needsSourceAnchors, cachedFiles, schemaFlags, minCoverage, lexBin, hotCaches, trace, metaMmap);
         }
         finally
         {
@@ -5485,7 +5709,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         double minCoverage,
         LexBinIndex? lexBin,
         LexHydrationCache? hotCaches,
-        SearchStageTrace? trace)
+        SearchStageTrace? trace,
+        SegmentMetaMmap? metaMmap = null)
     {
         bool code = query.StartsWith("code:", StringComparison.OrdinalIgnoreCase);
         if (code) query = query[5..].Trim();
@@ -5660,11 +5885,18 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         string ftsMaskSql = literals.Length == 0 ? "0" : maskSql;
         void CollectRow(long file, long segment, double rawRank, string path, string? rawInfo, string segKind, double? loc, double? locEnd, long mask, byte litFlag, ulong knownTermMask, bool useMinRankOnMerge)
         {
-            double rowRank = rawRank / (1.0 + Math.Abs(rawRank));
+            // Log compression preserves strong separation between BM25 -10 (-2.40) and -30 (-3.43),
+            // fixing the old x/(1+|x|) saturation that squashed them to -0.909 vs -0.968.
+            double rowRank = rawRank < 0.0
+                ? -Math.Log(1.0 - rawRank)
+                : rawRank / (1.0 + rawRank);
             ref var existingSeg = ref CollectionsMarshal.GetValueRefOrAddDefault(segmentInfo, segment, out bool segExists);
             if (segExists)
             {
-                existingSeg.Rank = useMinRankOnMerge ? Math.Min(existingSeg.Rank, rowRank) : existingSeg.Rank + rowRank;
+                bool sameOrSubsetTerms = knownTermMask != 0 && (existingSeg.TermMask & knownTermMask) == knownTermMask;
+                existingSeg.Rank = (useMinRankOnMerge && sameOrSubsetTerms)
+                    ? Math.Min(existingSeg.Rank, rowRank)
+                    : (useMinRankOnMerge ? Math.Min(existingSeg.Rank, rowRank) + 0.35 * Math.Max(existingSeg.Rank, rowRank) : existingSeg.Rank + rowRank);
                 existingSeg.Mask |= mask;
                 existingSeg.Flags |= litFlag;
                 existingSeg.TermMask |= knownTermMask;
@@ -5885,6 +6117,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         if (hotCaches is not null && hotCaches.SegmentRows.TryGet(sid, out var cachedRow))
                         {
                             segMetaCache[sid] = (cachedRow.FileId, cachedRow.Segment.Kind, cachedRow.Segment.Location, cachedRow.Segment.LocationEnd);
+                        }
+                        else if (metaMmap is not null && metaMmap.TryLookup(sid, out long mf, out string mk, out double? mloc, out double? mlocEnd))
+                        {
+                            segMetaCache[sid] = (mf, mk, mloc, mlocEnd);
                         }
                         else
                         {
@@ -6347,15 +6583,21 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     bool usedSelectiveOr = false;
                     if (termCount >= 6 && literals.Length == 0 && identifier == null)
                     {
-                        const int SelectivePairHeadDfThreshold = 100_000;
-                        var rankedTerms = new (int Ord, int Df, int Len, string Pattern, byte Flag)[termCount];
+                        bool fineGrainedLexBin = lexBin is not null && lexBin.MinDf <= 1_000;
+                        var rankedTerms = new (int Ord, int SortBucket, int Df, int Len, string Pattern, byte Flag)[termCount];
                         for (int i = 0; i < patterns.Length; i++)
                         {
                             int rawDf = lexBin is not null && !patterns[i].EndsWith('*') && !patterns[i].StartsWith('(')
                                 ? lexBin.GetTermDf(LexBinIndex.ColGroupNameBody, ResolveLexTerm(lexBin, LexBinIndex.ColGroupNameBody, latinTerms[i]))
                                 : 0;
-                            int df = rawDf >= SelectivePairHeadDfThreshold ? rawDf : 0;
-                            rankedTerms[i] = (i, df, latinTerms[i].Length, ftsPatterns[i], 1);
+                            int bucket;
+                            if (lexBin is null)
+                                bucket = 1;
+                            else if (fineGrainedLexBin)
+                                bucket = rawDf == 0 ? 0 : 1;
+                            else
+                                bucket = rawDf is > 0 and < 30_000 ? 0 : rawDf == 0 ? 1 : 2;
+                            rankedTerms[i] = (i, bucket, rawDf > 0 ? rawDf : int.MaxValue, latinTerms[i].Length, ftsPatterns[i], 1);
                         }
                         for (int i = 0; i < segPatterns.Length; i++)
                         {
@@ -6364,14 +6606,18 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                             int rawDf = lexBin is not null && !segPatterns[i].StartsWith('(')
                                 ? lexBin.GetTermDf(LexBinIndex.ColGroupSeg, cjkRaw)
                                 : 0;
-                            int df = rawDf >= SelectivePairHeadDfThreshold ? rawDf : 0;
-                            rankedTerms[ord] = (ord, df, cjkRaw.Length, ftsSegPatterns[i], 2);
+                            int bucket;
+                            if (lexBin is null)
+                                bucket = 1;
+                            else if (fineGrainedLexBin)
+                                bucket = rawDf == 0 ? 0 : 1;
+                            else
+                                bucket = rawDf is > 0 and < 30_000 ? 0 : rawDf == 0 ? 1 : 2;
+                            rankedTerms[ord] = (ord, bucket, rawDf > 0 ? rawDf : int.MaxValue, cjkRaw.Length, ftsSegPatterns[i], 2);
                         }
                         Array.Sort(rankedTerms, static (a, b) =>
                         {
-                            int aHigh = a.Df > 0 ? 1 : 0;
-                            int bHigh = b.Df > 0 ? 1 : 0;
-                            int cmp = aHigh.CompareTo(bHigh);
+                            int cmp = a.SortBucket.CompareTo(b.SortBucket);
                             if (cmp != 0) return cmp;
                             cmp = a.Df.CompareTo(b.Df);
                             if (cmp != 0) return cmp;
@@ -7503,7 +7749,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 bool auxAcquired = false;
                 try
                 {
-                    readGate.Wait(cancellationToken);
+                    AcquireAllReadSlots(cancellationToken);
                     readAcquired = true;
                     auxReadGate.Wait(cancellationToken);
                     auxAcquired = true;
@@ -7540,12 +7786,12 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                             || compactedAnchorFiles > 0
                             || brotliCompressedRows > 0);
 
-                    try { if (readConnection != null) Execute(readConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
-                    try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+                    ShrinkAllReadConnections();
 
                     if (needsFullVacuum)
                     {
-                        // Release writer CreateFileMapping view before VACUUM so Windows NTFS allows SetEndOfFile truncation.
+                        // Release writer & reader CreateFileMapping views before VACUUM so Windows NTFS allows SetEndOfFile truncation.
+                        SetAllReadConnectionsMmap(0);
                         try { Execute(connection, null, "PRAGMA mmap_size=0;"); } catch (SqliteException) { }
                         Execute(connection, null, "PRAGMA wal_checkpoint(TRUNCATE);");
                         Execute(connection, null, "VACUUM;");
@@ -7554,7 +7800,8 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     else if (autoVacuum == 2 && freelistMid > 0)
                     {
                         int remainingBudget = Math.Clamp(maxPages, 1, 50_000);
-                        // Release writer CreateFileMapping view before incremental_vacuum so Windows NTFS allows SetEndOfFile truncation.
+                        // Release writer & reader CreateFileMapping views before incremental_vacuum so Windows NTFS allows SetEndOfFile truncation.
+                        SetAllReadConnectionsMmap(0);
                         try { Execute(connection, null, "PRAGMA mmap_size=0;"); } catch (SqliteException) { }
                         if (Volatile.Read(ref lastObservedConnDataVersion) < 0)
                             Volatile.Write(ref lastObservedConnDataVersion, Convert.ToInt64(Scalar(connection, null, "PRAGMA data_version")));
@@ -7595,9 +7842,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     if (!disposed && connection != null)
                     {
                         try { Execute(connection, null, $"PRAGMA mmap_size={ComputeWriterMmapBytes(DatabasePath)};"); } catch (SqliteException) { }
+                        SetAllReadConnectionsMmap(ComputeCurrentReaderMmapBytes());
                     }
                     if (auxAcquired) auxReadGate.Release();
-                    if (readAcquired) readGate.Release();
+                    if (readAcquired) ReleaseAllReadSlots();
                 }
 
                 long pagesAfter = Convert.ToInt64(Scalar(connection, null, "PRAGMA page_count"));
@@ -7864,13 +8112,13 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 bool auxAcquired = false;
                 try
                 {
-                    readGate.Wait(cancellationToken);
+                    AcquireAllReadSlots(cancellationToken);
                     readAcquired = true;
                     auxReadGate.Wait(cancellationToken);
                     auxAcquired = true;
 
-                    try { if (readConnection != null) Execute(readConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
-                    try { if (auxReadConnection != null) Execute(auxReadConnection, null, "PRAGMA shrink_memory;"); } catch (SqliteException) { }
+                    ShrinkAllReadConnections();
+                    SetAllReadConnectionsMmap(0);
                     try { Execute(connection, null, "PRAGMA mmap_size=0;"); } catch (SqliteException) { }
                     Execute(connection, null, "PRAGMA wal_checkpoint(TRUNCATE);");
 
@@ -7923,9 +8171,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                     if (!disposed && connection != null)
                     {
                         try { Execute(connection, null, $"PRAGMA mmap_size={ComputeWriterMmapBytes(DatabasePath)};"); } catch (SqliteException) { }
+                        SetAllReadConnectionsMmap(ComputeCurrentReaderMmapBytes());
                     }
                     if (auxAcquired) auxReadGate.Release();
-                    if (readAcquired) readGate.Release();
+                    if (readAcquired) ReleaseAllReadSlots();
                 }
 
                 long pagesAfter = Convert.ToInt64(Scalar(connection, null, "PRAGMA page_count"));
@@ -7956,9 +8205,11 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
         if (upgradeVecBinSq4)
         {
-            onProgress?.Invoke("[5/5] Rebuilding .vecbin to Stage D v5 SQ4 (streaming)...");
-            _ = await RefreshVecBinAsync(forceStreaming: true, forceV4: false, useSq4: true, cancellationToken).ConfigureAwait(false);
+            onProgress?.Invoke("[5/6] Rebuilding .vecbin to v6 Group-32 SQ4 (streaming)...");
+            _ = await RefreshVecBinAsync(forceStreaming: true, forceV4: false, useSq4: true, useSq4Group32: true, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
+        onProgress?.Invoke($"[6/6] Rebuilding .lexbin (MinDf={LexBinIndex.DefaultMinDf}) + .metabin sidecar...");
+        _ = await RefreshLexBinAsync(minDf: LexBinIndex.DefaultMinDf, cancellationToken: cancellationToken).ConfigureAwait(false);
 
         return await RunAsync(() =>
         {
@@ -8524,7 +8775,10 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     internal Task<bool> RefreshVecBinAsync(bool forceStreaming, bool forceV4, CancellationToken cancellationToken = default)
         => RefreshVecBinAsync(forceStreaming, forceV4, useSq4: false, cancellationToken);
 
-    internal async Task<bool> RefreshVecBinAsync(bool forceStreaming, bool forceV4, bool useSq4, CancellationToken cancellationToken = default)
+    internal Task<bool> RefreshVecBinAsync(bool forceStreaming, bool forceV4, bool useSq4, CancellationToken cancellationToken = default)
+        => RefreshVecBinAsync(forceStreaming, forceV4, useSq4, useSq4Group32: false, cancellationToken);
+
+    internal async Task<bool> RefreshVecBinAsync(bool forceStreaming, bool forceV4, bool useSq4, bool useSq4Group32, CancellationToken cancellationToken = default)
     {
         if (readOnlyMode || string.IsNullOrEmpty(DatabasePath))
             return false;
@@ -8549,6 +8803,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             if (!forceStreaming
                 && !forceV4
                 && !useSq4
+                && !useSq4Group32
                 && CompactVectorIndex.TryInspectVecBinHeader(vecBinPath, out var existingHdr)
                 && existingHdr.StoredDimension == storedDim
                 && string.Equals(existingHdr.ProfileId, profile, StringComparison.Ordinal)
@@ -8561,7 +8816,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
 
             if (forceStreaming || fpParts.Count >= StreamingVecBinThreshold)
             {
-                if (!TryStreamStageVecBin(db, tx, cancellationToken, vecBinPath, vecFingerprint, profile, storedDim, (int)fpParts.Count, out var stagedPath, forceV4, useSq4)
+                if (!TryStreamStageVecBin(db, tx, cancellationToken, vecBinPath, vecFingerprint, profile, storedDim, (int)fpParts.Count, out var stagedPath, forceV4, useSq4, useSq4Group32)
                     || stagedPath is null)
                 {
                     OnWarning?.Invoke($"Streaming .vecbin staging failed (vectors={fpParts.Count}).", null);
@@ -8578,7 +8833,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             if (index.Count <= 0)
                 return default;
 
-            if (!CompactVectorIndex.TryStageVecBin(vecBinPath, index, vecFingerprint, profile, out var smallStagedPath, storedDim, forceV4, useSq4: useSq4)
+            if (!CompactVectorIndex.TryStageVecBin(vecBinPath, index, vecFingerprint, profile, out var smallStagedPath, storedDim, forceV4, useSq4: useSq4, useSq4Group32: useSq4Group32)
                 || smallStagedPath is null)
             {
                 OnWarning?.Invoke($"In-memory .vecbin staging failed (vectors={index.Count}, dim={storedDim}).", null);
@@ -8605,7 +8860,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 bool auxAcquired = false;
                 try
                 {
-                    await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await AcquireAllReadSlotsAsync(cancellationToken).ConfigureAwait(false);
                     readAcquired = true;
                     await auxReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     auxAcquired = true;
@@ -8676,7 +8931,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 finally
                 {
                     if (auxAcquired) auxReadGate.Release();
-                    if (readAcquired) readGate.Release();
+                    if (readAcquired) ReleaseAllReadSlots();
                 }
             }
             finally
@@ -9036,7 +9291,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 bool auxAcquired = false;
                 try
                 {
-                    await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await AcquireAllReadSlotsAsync(cancellationToken).ConfigureAwait(false);
                     readAcquired = true;
                     await auxReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     auxAcquired = true;
@@ -9085,7 +9340,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 finally
                 {
                     if (auxAcquired) auxReadGate.Release();
-                    if (readAcquired) readGate.Release();
+                    if (readAcquired) ReleaseAllReadSlots();
                 }
             }
             finally
@@ -9116,6 +9371,23 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             && File.Exists(overridePath))
             return overridePath;
         return DatabasePath + ".lexbin";
+    }
+
+    internal SegmentMetaMmap? TryGetMetaMmap()
+    {
+        if (string.IsNullOrEmpty(DatabasePath)) return null;
+        lock (vectorCacheSync)
+        {
+            if (metaMmapCache is not null) return metaMmapCache;
+            if (metaMmapChecked) return null;
+            metaMmapChecked = true;
+            if (SegmentMetaMmap.TryOpen(DatabasePath + ".metabin", out var idx) && idx is not null)
+            {
+                metaMmapCache = idx;
+                return idx;
+            }
+            return null;
+        }
     }
 
     internal LexBinIndex.MmapLease? TryPinLexBin(out LexBinIndex? index)
@@ -9248,6 +9520,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 long dbMaxSegId = Convert.ToInt64(Scalar(db, tx, "SELECT COALESCE(MAX(id),0) FROM segments") ?? 0L);
                 bool ok = LexBinIndex.BuildFromSqlite(db, tx, stageTarget, minDf, dbLexEpoch, cancellationToken);
                 if (!ok) return default;
+                SegmentMetaMmap.BuildFromDatabase(db, tx, DatabasePath + ".metabin", cancellationToken);
                 stagedPath = stageTarget;
                 return (true, dbLexEpoch, dbMaxSegId);
             }, cancellationToken).ConfigureAwait(false);
@@ -9265,7 +9538,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 bool auxAcquired = false;
                 try
                 {
-                    await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await AcquireAllReadSlotsAsync(cancellationToken).ConfigureAwait(false);
                     readAcquired = true;
                     await auxReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     auxAcquired = true;
@@ -9274,12 +9547,17 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                         return false;
 
                     LexBinIndex? evictedLex = null;
+                    SegmentMetaMmap? evictedMeta = null;
                     lock (vectorCacheSync)
                     {
                         evictedLex = lexBinCache?.Index;
                         lexBinCache = null;
+                        evictedMeta = metaMmapCache;
+                        metaMmapCache = null;
+                        metaMmapChecked = false;
                     }
                     evictedLex?.ReleaseMmap();
+                    evictedMeta?.Dispose();
 
                     int[] retryDelaysMs = [50, 100, 200, 500];
                     for (int attempt = 0; ; attempt++)
@@ -9303,7 +9581,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 finally
                 {
                     if (auxAcquired) auxReadGate.Release();
-                    if (readAcquired) readGate.Release();
+                    if (readAcquired) ReleaseAllReadSlots();
                 }
             }
             finally
@@ -9333,7 +9611,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
     public async ValueTask DisposeAsync()
     {
         await gate.WaitAsync().ConfigureAwait(false);
-        await readGate.WaitAsync().ConfigureAwait(false);
+        await AcquireAllReadSlotsAsync(CancellationToken.None).ConfigureAwait(false);
         await auxReadGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -9341,6 +9619,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             disposed = true;
             CompactVectorIndex? evicted;
             LexBinIndex? evictedLex;
+            SegmentMetaMmap? evictedMeta;
             lock (vectorCacheSync)
             {
                 evicted = vectorCache?.Index;
@@ -9348,7 +9627,11 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
                 headerCache = null;
                 evictedLex = lexBinCache?.Index;
                 lexBinCache = null;
+                evictedMeta = metaMmapCache;
+                metaMmapCache = null;
+                metaMmapChecked = false;
                 ClearWordEvidenceCacheLocked();
+                Interlocked.Increment(ref externalHydrationGen);
                 hotCaches.ClearHydration();
                 emptyExcerptVecCache = null;
                 schemaFlagsCache = null;
@@ -9358,6 +9641,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             }
             evicted?.ReleaseMmap();
             evictedLex?.ReleaseMmap();
+            evictedMeta?.Dispose();
             cachedUpsertStmts?.Dispose();
             cachedUpsertStmts = null;
             Volatile.Write(ref cachedWriterVecFp, null);
@@ -9365,8 +9649,18 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
             Volatile.Write(ref cachedSegmentVectorCounts, null);
             auxReadConnection?.Dispose();
             auxReadConnection = null;
-            if (!ReferenceEquals(readConnection, connection))
-                readConnection?.Dispose();
+            lock (readPoolSync)
+            {
+                foreach (var r in allReadConnections)
+                {
+                    if (!ReferenceEquals(r, connection))
+                    {
+                        try { r.Dispose(); } catch { }
+                    }
+                }
+                allReadConnections.Clear();
+                while (readPool.TryDequeue(out _)) { }
+            }
             readConnection = null;
             connection?.Dispose();
             Volatile.Write(ref connection, null);
@@ -9374,7 +9668,7 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         finally
         {
             auxReadGate.Release();
-            readGate.Release();
+            ReleaseAllReadSlots();
             gate.Release();
         }
     }

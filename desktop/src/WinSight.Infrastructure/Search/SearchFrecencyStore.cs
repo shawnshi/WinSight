@@ -7,7 +7,7 @@ namespace WinSight.Infrastructure.Search;
 /// Local-only JSON sidecar storing per-file opening/navigation frequency with exponential 14-day half-life decay.
 /// Kept outside index.sqlite so Schema6 allowedTables stays untouched across installed versions.
 /// </summary>
-public sealed class SearchFrecencyStore : ISearchFrecencyStore
+public sealed class SearchFrecencyStore : ISearchFrecencyStore, IDisposable
 {
     internal static Action<string, Exception>? OnWarning { get; set; }
     private const double HalfLifeDays = 14.0;
@@ -16,8 +16,12 @@ public sealed class SearchFrecencyStore : ISearchFrecencyStore
 
     private readonly string? path;
     private readonly int capacity;
+    private readonly bool deferredSave;
     private readonly object gate = new();
     private readonly Dictionary<string, FrecencyEntry> entries = new(StringComparer.OrdinalIgnoreCase);
+    private Timer? flushTimer;
+    private bool dirty;
+    private bool disposed;
 
     public sealed class FrecencyEntry
     {
@@ -27,10 +31,11 @@ public sealed class SearchFrecencyStore : ISearchFrecencyStore
         public Dictionary<string, double>? QueryHints { get; set; }
     }
 
-    public SearchFrecencyStore(string? path = null, int capacity = DefaultCapacity)
+    public SearchFrecencyStore(string? path = null, int capacity = DefaultCapacity, bool deferredSave = false)
     {
         this.path = path;
         this.capacity = Math.Max(16, capacity);
+        this.deferredSave = deferredSave;
         Load();
     }
 
@@ -93,7 +98,42 @@ public sealed class SearchFrecencyStore : ISearchFrecencyStore
             if (entries.Count > capacity)
                 EvictLowestLocked(nowUtc.UtcTicks);
 
+            if (deferredSave)
+            {
+                dirty = true;
+                flushTimer ??= new Timer(_ => Flush(), null, TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
+                flushTimer.Change(TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
+            }
+            else
+            {
+                SaveLocked();
+            }
+        }
+    }
+
+    public void Flush()
+    {
+        lock (gate)
+        {
+            if (!dirty) return;
+            dirty = false;
             SaveLocked();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+            flushTimer?.Dispose();
+            flushTimer = null;
+            if (dirty)
+            {
+                dirty = false;
+                SaveLocked();
+            }
         }
     }
 
@@ -121,16 +161,24 @@ public sealed class SearchFrecencyStore : ISearchFrecencyStore
                 }
                 else
                 {
-                    double bestSub = 0.0;
+                    var queryTokens = new HashSet<string>(SearchText.Words(normQuery), StringComparer.Ordinal);
+                    double bestOverlap = 0.0;
                     foreach (var kv in entry.QueryHints)
                     {
-                        if (kv.Key.Contains(normQuery, StringComparison.Ordinal) || normQuery.Contains(kv.Key, StringComparison.Ordinal))
+                        if (queryTokens.Count == 0) break;
+                        var hintTokens = SearchText.Words(kv.Key);
+                        if (hintTokens.Length == 0) continue;
+                        int intersect = 0;
+                        foreach (var ht in hintTokens)
+                            if (queryTokens.Contains(ht)) intersect++;
+                        int union = queryTokens.Count + hintTokens.Length - intersect;
+                        if (union > 0 && (double)intersect / union >= 0.5)
                         {
                             double sub = DecayScore(kv.Value, entry.LastUtcTicks, nowTicks);
-                            if (sub > bestSub) bestSub = sub;
+                            if (sub > bestOverlap) bestOverlap = sub;
                         }
                     }
-                    hintBonus = 0.35 * bestSub;
+                    hintBonus = 0.35 * bestOverlap;
                 }
             }
 

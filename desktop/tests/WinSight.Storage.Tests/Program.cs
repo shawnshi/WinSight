@@ -3734,8 +3734,8 @@ await Test("X1-LEXBIN-V2-UINT16-AND-CJK-ONLY", async () =>
         Check(lex.ContainsTerm(LexBinIndex.ColGroupNameBody, "clinic"), "Body must contain 'clinic'.");
         Check(!lex.ContainsTerm(LexBinIndex.ColGroupSeg, "clinic"), "v2 ColGroupSeg must skip non-CJK 'clinic'.");
         Check(lex.ContainsTerm(LexBinIndex.ColGroupSeg, "医院"), "v2 ColGroupSeg must include CJK '医院'.");
-        Check(lex.TryGetTerm(LexBinIndex.ColGroupNameBody, "clinic", out var entry) && entry.TopKLen == LexBinIndex.MidDfTopKCount,
-            $"Expected mid-df TopK={LexBinIndex.MidDfTopKCount}, got {entry?.TopKLen}.");
+        Check(lex.TryGetTerm(LexBinIndex.ColGroupNameBody, "clinic", out var entry) && entry.TopKLen == Math.Min(entry.Df, LexBinIndex.MidDfTopKCount),
+            $"Expected mid-df TopK={Math.Min(entry?.Df ?? 0, LexBinIndex.MidDfTopKCount)}, got {entry?.TopKLen}.");
 
         // cap=430 > MidDfTopKCount(400) exercises block-max scan fallback seamlessly.
         var all430 = lex.QuerySingleTerm(LexBinIndex.ColGroupNameBody, "clinic", 430);
@@ -4222,6 +4222,363 @@ if (failed == 0 && Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFA
 {
     SqliteConnection.ClearAllPools();
     CleanupSyntheticRoot(root);
+await Test("WAVE2-RETRIEVAL-INTELLIGENCE-REGRESSIONS", async () =>
+{
+    // 1. QueryIntentClassifier: domain slash pairs and calendar years must NOT disable reranking
+    var drgIntent = QueryIntentClassifier.Classify("DRG/DIP 支付改革", null, ["drg", "dip", "支付", "改革"]);
+    Check(drgIntent.Intent != QueryIntentKind.PathOrFilename, $"DRG/DIP misclassified as {drgIntent.Intent}");
+    var yearIntent = QueryIntentClassifier.Classify("2026 预算", null, ["2026", "预算"]);
+    Check(yearIntent.Intent != QueryIntentKind.IdentifierCode, $"2026 预算 misclassified as {yearIntent.Intent}");
+    var pathIntent = QueryIntentClassifier.Classify(@"C:\docs\report.pdf", null, ["report"]);
+    Check(pathIntent.Intent == QueryIntentKind.PathOrFilename, $"Explicit path misclassified as {pathIntent.Intent}");
+
+    // 2. SearchText: CamelCase identifier splitting and preserved symbol tokens
+    var idToks = SearchText.SplitIdentifierSubwords("getUserName");
+    Check(idToks.Contains("get") && idToks.Contains("user") && idToks.Contains("name"),
+        $"Expected CamelCase subwords for getUserName, got [{string.Join(",", idToks)}]");
+    var exactId = SearchText.Identifier("quantize_row_q8_0_ref");
+    Check(exactId is not null && exactId.SequenceEqual(["quantize", "row", "q8", "0", "ref"]),
+        $"Expected exact FTS5 phrase tokens for quantize_row_q8_0_ref, got [{string.Join(",", exactId ?? [])}]");
+    var syms = SearchText.ExtractPreservedSymbols("C++ v1.5.17 GB/T 39725 DRG/DIP");
+    Check(syms.Contains("C++") && syms.Contains("v1.5.17") && syms.Contains("GB/T 39725") && syms.Contains("DRG/DIP"),
+        $"Expected preserved symbols, got [{string.Join(",", syms)}]");
+
+    // 3. DocumentVersionGrouper: exempt code files, periodic date reports, and heterogeneous same-name files across dirs
+    var date1 = DocumentVersionGrouper.ExtractFamily(@"C:\r\门诊运营日报_20260101.xlsx");
+    var date2 = DocumentVersionGrouper.ExtractFamily(@"C:\r\门诊运营日报_20260102.xlsx");
+    Check(date1.CanonicalStem != date2.CanonicalStem && !date1.HasVersionOrCopySuffix,
+        "Pure periodic date series must NOT fold together.");
+
+    var code1 = DocumentVersionGrouper.ExtractFamily(@"C:\src\handler_v1.cs");
+    var code2 = DocumentVersionGrouper.ExtractFamily(@"C:\src\handler_v2.cs");
+    Check(code1.CanonicalStem != code2.CanonicalStem && !code1.HasVersionOrCopySuffix,
+        "Code files must NOT fold together.");
+
+    var att1 = DocumentVersionGrouper.ExtractFamily(@"C:\r\附件(1).pdf");
+    var att2 = DocumentVersionGrouper.ExtractFamily(@"C:\r\附件(2).pdf");
+    Check(att1.CanonicalStem != att2.CanonicalStem, "Numbered attachments must NOT fold together.");
+
+    var dirA = Path.Combine(root, "w2-dedup-a");
+    var dirB = Path.Combine(root, "w2-dedup-b");
+    Directory.CreateDirectory(dirA);
+    Directory.CreateDirectory(dirB);
+    string readmeA = Path.Combine(dirA, "README.md");
+    string readmeB = Path.Combine(dirB, "README.md");
+    await File.WriteAllTextAsync(readmeA, "# Alpha Service Documentation\nUnique content for Alpha repository.");
+    await File.WriteAllTextAsync(readmeB, "# Beta Pipeline Architecture!\nCompletely different Beta content..");
+    var dedupIn = new[]
+    {
+        (Id: 1L, Path: readmeA, Size: new FileInfo(readmeA).Length, Score: 1.0, Mtime: 10.0),
+        (Id: 2L, Path: readmeB, Size: new FileInfo(readmeB).Length, Score: 0.99, Mtime: 9.0)
+    };
+    var dedupOut = DocumentVersionGrouper.ApplyCrossDirectoryDuplicateFolding(
+        dedupIn, x => x.Id, x => x.Path, x => x.Size, x => x.Score, x => x.Mtime, false);
+    Check(dedupOut[0].Id == 1L && dedupOut[1].Id == 2L, "Cross-dir dedup must preserve distinct files with same name.");
+
+    // 4. InferenceHostReranker: continuous Chinese query locates matching snippet well past offset 0
+    string longDoc = new string('封', 500) + "这里是关于电子病历六级评审的关键核心内容段落" + new string('尾', 300);
+    var cand = new RerankCandidate(1L, @"C:\docs\plan.pdf", "doc", longDoc, "page", 0.85,
+        new SourceAnchor(new SourceLocation("pdf_page", Page: 7)));
+    string formatted = InferenceHostReranker.FormatCandidateText("电子病历六级评审方案", cand);
+    Check(formatted.Contains("[p.7]", StringComparison.Ordinal), $"Expected [p.7] anchor prefix in '{formatted[..Math.Min(80, formatted.Length)]}'");
+    Check(formatted.Contains("关键核心内容", StringComparison.Ordinal), "Expected Chinese match window beyond offset 0 in formatted rerank snippet.");
+
+    await Task.CompletedTask;
+});
+
+await Test("WAVE3-SIMD-SQ4-GROUP32-LEXBIN-METABIN", async () =>
+{
+    // 1. True 4-way register-reusing SQ4 dot product matches scalar reference (< 1e-5)
+    var rng = new Random(42);
+    var v = new byte[4][];
+    var s = new float[4];
+    for (int k = 0; k < 4; k++)
+    {
+        v[k] = new byte[CompactVectorIndex.MrlDimension / 2];
+        rng.NextBytes(v[k]);
+        s[k] = 0.01f * (k + 1);
+    }
+    var qFloat = new float[CompactVectorIndex.MrlDimension];
+    for (int i = 0; i < qFloat.Length; i++) qFloat[i] = (float)(rng.NextDouble() * 2 - 1);
+    var qInt16 = new short[CompactVectorIndex.MrlDimension];
+    CompactVectorIndex.QuantizeQueryPrefix(qFloat, CompactVectorIndex.MrlDimension, qInt16, out float qScale);
+    CompactVectorIndex.DotSq4PreQuantized256_4x(
+        v[0], s[0], v[1], s[1], v[2], s[2], v[3], s[3],
+        qInt16, qScale, out double d0, out double d1, out double d2, out double d3);
+    double[] batch = [d0, d1, d2, d3];
+    for (int k = 0; k < 4; k++)
+    {
+        double single = CompactVectorIndex.DotSq4PreQuantized256(v[k], s[k], qInt16, qScale);
+        Check(Math.Abs(batch[k] - single) < 1e-5, $"SQ4 4x mismatch at {k}: batch={batch[k]} single={single}");
+    }
+
+    // 2. Group-32 per-block SQ4 preserves high cosine accuracy even with outlier spikes
+    var docVec = new float[CompactVectorIndex.MrlDimension];
+    for (int i = 0; i < docVec.Length; i++) docVec[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+    docVec[5] = 4.0f; // strong outlier in group 0 only
+    var g32 = new byte[CompactVectorIndex.Sq4Block256TotalBytes];
+    CompactVectorIndex.QuantizeSq4Group32(docVec, g32);
+    double exactDot = 0;
+    for (int i = 0; i < docVec.Length; i++) exactDot += docVec[i] * qFloat[i];
+    double g32Dot = CompactVectorIndex.DotSq4Group32(g32, qFloat);
+    Check(Math.Abs(exactDot - g32Dot) < 0.35, $"Group-32 SQ4 error too large: exact={exactDot:F4}, g32={g32Dot:F4}");
+
+    // 3. SegmentMetaMmap builds atomically and resolves exact segment metadata in O(log N)
+    string metaDbPath = Path.Combine(root, "w3-meta.sqlite");
+    string metaBinPath = metaDbPath + ".metabin";
+    await using (var repo = new SqliteIndexRepository(metaDbPath))
+    {
+        await repo.InitializeAsync();
+        await repo.UpsertFileAsync(new IndexedFile(0, @"C:\w3\a.pdf", "doc", 100, 10, "done", null, null,
+            [new IndexSegment("page", "none", 3, 4, "hello world page 3", null)]));
+    }
+    using (var db = Open(metaDbPath))
+    {
+        Check(SegmentMetaMmap.BuildFromDatabase(db, null, metaBinPath, CancellationToken.None), "SegmentMetaMmap build failed.");
+        long segId = Convert.ToInt64(Scalar(db, "SELECT id FROM segments WHERE kind='page' LIMIT 1"));
+        Check(SegmentMetaMmap.TryOpen(metaBinPath, out var metaIdx) && metaIdx is not null, "SegmentMetaMmap open failed.");
+        using (var openMeta = metaIdx!)
+        {
+            Check(openMeta.TryLookup(segId, out long fid, out string kind, out double? loc, out double? locEnd)
+                && fid > 0 && kind == "page" && loc == 3.0 && locEnd == 4.0,
+                $"SegmentMetaMmap lookup mismatch: fid={fid}, kind={kind}, loc={loc}, locEnd={locEnd}");
+            Check(!openMeta.TryLookup(99999999, out _, out _, out _, out _), "Missing segId must return false.");
+        }
+    }
+});
+
+await Test("VECBIN-V6-GROUP32-SIMD-4X-AND-IVF-ROUNDTRIP", async () =>
+{
+    var rng = new Random(20261226);
+    float[] MakeUnit(int dim = CompactVectorIndex.Dimension, bool withOutlier = false)
+    {
+        var v = new float[dim];
+        double sq = 0;
+        for (int i = 0; i < v.Length; i++) { float x = (float)(rng.NextDouble() * 2 - 1); v[i] = x; sq += x * x; }
+        if (withOutlier) v[0] = (float)(Math.Sqrt(sq) * 3.5);
+        sq = 0;
+        for (int i = 0; i < v.Length; i++) sq += (double)v[i] * v[i];
+        float inv = (float)(1.0 / Math.Sqrt(sq));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+        return v;
+    }
+    (sbyte[] Q, float Scale) Quant(float[] src)
+    {
+        float maxAbs = src.Max(MathF.Abs);
+        float scale = maxAbs / 127f;
+        var q = new sbyte[src.Length];
+        for (int d = 0; d < q.Length; d++) q[d] = (sbyte)Math.Clamp((int)MathF.Round(src[d] / scale), -127, 127);
+        return (q, scale);
+    }
+    double ScalarGroup32(ReadOnlySpan<byte> block, ReadOnlySpan<short> qInt16, float qScale, int dim)
+    {
+        int groups = dim / CompactVectorIndex.Sq4GroupSize;
+        int scalesBytes = groups * 2;
+        double total = 0;
+        for (int g = 0; g < groups; g++)
+        {
+            float sc = (float)System.Buffers.Binary.BinaryPrimitives.ReadHalfLittleEndian(block.Slice(g * 2, 2));
+            if (sc == 0f) continue;
+            int gDot = 0;
+            int bOff = g * 32;
+            int pOff = scalesBytes + g * 16;
+            for (int j = 0; j < 16; j++)
+            {
+                byte p = block[pOff + j];
+                gDot += ((p & 0x0F) - 8) * qInt16[bOff + j];
+                gDot += ((p >> 4) - 8) * qInt16[bOff + 16 + j];
+            }
+            total += gDot * (double)sc;
+        }
+        return total * qScale;
+    }
+
+    // 1. 256d & 768d Group-32 1x and 4x AVX2 SIMD parity against scalar reference
+    var q768F = MakeUnit(768);
+    var q768 = new short[768];
+    CompactVectorIndex.QuantizeQuery(q768F, q768, out float q768Scale);
+    var q256 = new short[256];
+    CompactVectorIndex.QuantizeQueryPrefix(q768F, 256, q256, out float q256Scale);
+
+    var blk768 = new byte[4][];
+    var blk256 = new byte[4][];
+    for (int k = 0; k < 4; k++)
+    {
+        var vf = MakeUnit(768, withOutlier: k % 2 == 0);
+        var (iq, isc) = Quant(vf);
+        blk768[k] = new byte[CompactVectorIndex.Sq4Group32ByteStride(768)];
+        blk256[k] = new byte[CompactVectorIndex.Sq4Group32ByteStride(256)];
+        CompactVectorIndex.QuantizeSq4Group32(iq, isc, 768, blk768[k]);
+        CompactVectorIndex.QuantizeSq4Group32(iq, isc, 256, blk256[k]);
+        double s768 = CompactVectorIndex.DotSq4Group32PreQuantized768(blk768[k], q768, q768Scale);
+        double r768 = ScalarGroup32(blk768[k], q768, q768Scale, 768);
+        Check(Math.Abs(s768 - r768) < 1e-5, $"Group32 768d 1x SIMD/scalar mismatch: {s768} vs {r768}");
+        double s256 = CompactVectorIndex.DotSq4Group32PreQuantized256(blk256[k], q256, q256Scale);
+        double r256 = ScalarGroup32(blk256[k], q256, q256Scale, 256);
+        Check(Math.Abs(s256 - r256) < 1e-5, $"Group32 256d 1x SIMD/scalar mismatch: {s256} vs {r256}");
+    }
+    CompactVectorIndex.DotSq4Group32PreQuantized4x(blk768[0], blk768[1], blk768[2], blk768[3], q768, q768Scale, out var d0, out var d1, out var d2, out var d3);
+    double[] got768 = [d0, d1, d2, d3];
+    for (int k = 0; k < 4; k++)
+    {
+        double r = ScalarGroup32(blk768[k], q768, q768Scale, 768);
+        Check(Math.Abs(got768[k] - r) < 1e-5, $"Group32 768d 4x SIMD/scalar mismatch k={k}: {got768[k]} vs {r}");
+    }
+    CompactVectorIndex.DotSq4Group32PreQuantized256_4x(blk256[0], blk256[1], blk256[2], blk256[3], q256, q256Scale, out d0, out d1, out d2, out d3);
+    double[] got256 = [d0, d1, d2, d3];
+    for (int k = 0; k < 4; k++)
+    {
+        double r = ScalarGroup32(blk256[k], q256, q256Scale, 256);
+        Check(Math.Abs(got256[k] - r) < 1e-5, $"Group32 256d 4x SIMD/scalar mismatch k={k}: {got256[k]} vs {r}");
+    }
+
+    // 2. Outlier-heavy fidelity: v6 Group-32 MAE must strictly beat v5 global SQ4 (> 2x better)
+    double maeV5 = 0, maeV6 = 0;
+    const int nOut = 64;
+    for (int i = 0; i < nOut; i++)
+    {
+        var vf = MakeUnit(768, withOutlier: true);
+        var (iq, isc) = Quant(vf);
+        double exact = 0;
+        for (int d = 0; d < 768; d++) exact += (double)vf[d] * q768F[d];
+        var v5Buf = new byte[768 >> 1];
+        CompactVectorIndex.QuantizeSq4(iq, isc, 768, v5Buf, out float v5Scale);
+        var v6Buf = new byte[CompactVectorIndex.Sq4Group32ByteStride(768)];
+        CompactVectorIndex.QuantizeSq4Group32(iq, isc, 768, v6Buf);
+        maeV5 += Math.Abs(exact - CompactVectorIndex.DotSq4PreQuantized(v5Buf, v5Scale, q768, q768Scale));
+        maeV6 += Math.Abs(exact - CompactVectorIndex.DotSq4Group32PreQuantized768(v6Buf, q768, q768Scale));
+    }
+    maeV5 /= nOut;
+    maeV6 /= nOut;
+    Check(maeV6 * 2.0 < maeV5, $"Expected v6 Group-32 outlier MAE ({maeV6:F6}) < 0.5 * v5 MAE ({maeV5:F6}).");
+
+    // 3. Streaming .vecbin v6 build (256d MRL + IVF), mmap reload, calibration cache, ANN recall & Int8 delta mix
+    var v6Db = Db("staged_sq4_v6");
+    var v6Path = v6Db + ".vecbin";
+    await using var repoV6 = new SqliteIndexRepository(v6Db);
+    await repoV6.InitializeAsync();
+    await repoV6.SetMetaAsync("profile_id", "synthetic-profile-v1");
+    await repoV6.SetMetaAsync("vector_encoding", "int8");
+    const int docCount = 128;
+    var docVecs = new float[docCount][];
+    for (int i = 0; i < docCount; i++)
+    {
+        docVecs[i] = MakeUnit(768, withOutlier: i % 8 == 0);
+        await repoV6.UpsertFileAsync(new(0, $"C:/v6/doc_{i}.txt", "doc", 10, i + 1, "done", null, null,
+            [new("chunk", "text", 1, 1, $"v6 doc {i}", docVecs[i])]));
+    }
+    Check(await repoV6.RefreshVecBinAsync(forceStreaming: true, forceV4: false, useSq4: true, useSq4Group32: true),
+        "Streaming RefreshVecBinAsync(useSq4Group32: true) must succeed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(v6Path, out var v6Hdr)
+        && v6Hdr.Version == CompactVectorIndex.VecBinVersionV6 && v6Hdr.Count == docCount,
+        $"Expected v6 header Count={docCount}, got ver={v6Hdr.Version}, count={v6Hdr.Count}.");
+
+    await using (var roV6 = new SqliteIndexRepository(v6Db, readOnly: true))
+    {
+        await roV6.InitializeAsync();
+        using var snapV6 = await roV6.ReadCompactSearchSnapshotAsync("", null, null, vectors: true, words: false, limit: 20, CancellationToken.None);
+        Check(snapV6.Vectors is not null && snapV6.Vectors.IsMmapSq4Group32 && !snapV6.Vectors.IsMmapSq4 && snapV6.Vectors.HasMmapFileIndex,
+            "v6 .vecbin must expose IsMmapSq4Group32=true, IsMmapSq4=false, HasMmapFileIndex=true.");
+
+        var topHits = SearchService.SemanticCompact(snapV6.Vectors!, snapV6.Headers, docVecs[0], 10, CancellationToken.None, allowAnn: false);
+        Check(topHits.Count > 0 && topHits[0].Winners.Any(w => snapV6.Headers.TryGetValue(w.FileId, out var f) && f.Path.EndsWith("doc_0.txt", StringComparison.OrdinalIgnoreCase)),
+            "v6 linear mmap search must rank doc_0.txt #1 for its own vector.");
+
+        // CoW clone + live 768d Int8 delta mix
+        var clone = snapV6.Vectors!.CloneForMutation();
+        var liveFiles = new Dictionary<long, IndexedFile>(snapV6.Headers);
+        var deltaFile = new IndexedFile(9001L, "C:/v6/delta.txt", "doc", 10, 999, "done", null, null, []);
+        liveFiles[9001L] = deltaFile;
+        clone.UpsertHeader(deltaFile);
+        var (dq, dsc) = Quant(docVecs[1]);
+        clone.Add(9001L, 9001L, 9001UL, clone.InternChannel("text"), dq, dsc);
+        var mixed = SearchService.SemanticCompact(clone, liveFiles, docVecs[1], 10, CancellationToken.None, allowAnn: false);
+        Check(mixed.Any(g => g.Winners.Any(w => liveFiles.TryGetValue(w.FileId, out var f) && f.Path.EndsWith("delta.txt", StringComparison.OrdinalIgnoreCase))),
+            "v6 mixed mmap + Int8 delta search must surface delta.txt.");
+    }
+
+    // 4. In-memory TrySaveVecBin v6 with forced IVF threshold
+    var memFiles = new Dictionary<long, IndexedFile>();
+    var memIdx = new CompactVectorIndex(memFiles);
+    byte chId = memIdx.InternChannel("text");
+    for (int i = 0; i < 64; i++)
+    {
+        var f = new IndexedFile(i + 1, $"C:/v6mem/f_{i}.txt", "doc", 10, i + 1, "done", null, null, []);
+        memFiles[f.Id] = f;
+        memIdx.UpsertHeader(f);
+        var (q, sc) = Quant(docVecs[i]);
+        memIdx.Add(i + 1, f.Id, (ulong)(i + 1), chId, q, sc);
+    }
+    var memV6Path = Path.Combine(Path.GetDirectoryName(v6Path)!, "mem_v6.vecbin");
+    Check(CompactVectorIndex.TrySaveVecBin(memV6Path, memIdx, "fp-v6-mem", "prof-v6-mem", storedDim: CompactVectorIndex.MrlDimension, forceV4: true, ivfThreshold: 32, useSq4: true, useSq4Group32: true),
+        "In-memory TrySaveVecBin v6 with IVF failed.");
+    Check(CompactVectorIndex.TryInspectVecBinHeader(memV6Path, out var mv6) && mv6.Version == CompactVectorIndex.VecBinVersionV6,
+        $"Expected mem v6 header Version=6, got {mv6.Version}.");
+    Check(CompactVectorIndex.TryLoadVecBin(memV6Path, memFiles, "fp-v6-mem", "prof-v6-mem", out var loadedMemV6) && loadedMemV6 is not null && loadedMemV6.IsMmapSq4Group32 && loadedMemV6.HasIvf,
+        "In-memory v6 mmap load with IVF failed.");
+    try
+    {
+        var ivfHits = SearchService.SemanticCompact(loadedMemV6!, memFiles, docVecs[5], 10, CancellationToken.None, allowAnn: true);
+        Check(ivfHits.Count > 0 && ivfHits.SelectMany(g => g.Winners).Any(w => memFiles.TryGetValue(w.FileId, out var f) && f.Path.EndsWith("f_5.txt", StringComparison.OrdinalIgnoreCase)),
+            "v6 IVF ANN search must recall exact vector f_5.txt.");
+    }
+    finally
+    {
+        loadedMemV6!.ReleaseMmap();
+    }
+});
+
+await Test("RETRIEVAL-CONTRACT-V161-FIXES", () =>
+{
+    // 1. Alpha+digit compound subword preservation
+    var stageSubs = SearchText.SplitIdentifierSubwords("Stage2Rescorer");
+    Check(stageSubs.Contains("stage2rescorer") && stageSubs.Contains("stage") && stageSubs.Contains("stage2") && stageSubs.Contains("rescorer"),
+        $"Expected Stage2Rescorer subwords to include stage2, got [{string.Join(",", stageSubs)}].");
+    var shaSubs = SearchText.SplitIdentifierSubwords("Sha256Hash");
+    Check(shaSubs.Contains("sha256") && shaSubs.Contains("hash"),
+        $"Expected Sha256Hash subwords to include sha256, got [{string.Join(",", shaSubs)}].");
+    var camelSubs = SearchText.SplitIdentifierSubwords("getUserName");
+    Check(camelSubs.Contains("get") && camelSubs.Contains("user") && camelSubs.Contains("name"),
+        $"Expected getUserName unchanged subwords, got [{string.Join(",", camelSubs)}].");
+
+    // 2. Preserved medical/engineering standards & symbols
+    var syms = SearchText.ExtractPreservedSymbols("对比 GB/T 39725 与 WS/T 445、YY/T 0664、ICD-10、ICD-11、ISO/IEC 27001 及 C++20 和 C#");
+    foreach (var expected in new[] { "GB/T 39725", "WS/T 445", "YY/T 0664", "ICD-10", "ICD-11", "ISO/IEC 27001", "C++20", "C#" })
+        Check(syms.Contains(expected, StringComparer.OrdinalIgnoreCase),
+            $"Missing preserved symbol '{expected}' in [{string.Join(", ", syms)}].");
+
+    // 3. Explicit version-folding disable cues
+    foreach (var q in new[] { "历史版本 医院预算表", "所有版本 招标文件", "查看旧版 门诊流程", "查看全部版本 临床路径", "历次修订 质量手册", "前后版本 对比分析", "revision history architecture doc", "all versions project plan", "old version interface spec" })
+        Check(DocumentVersionGrouper.ShouldDisableFolding(q, null),
+            $"Expected ShouldDisableFolding=true for '{q}'.");
+
+    // 4. QueryIntentClassifier extensions, identifiers, camelCase & CJK multi-term entity guards
+    QueryIntentKind Classify(string q)
+    {
+        var (lat, cjk) = SearchText.LexicalTerms(q);
+        return QueryIntentClassifier.Classify(q, null, lat.Concat(cjk).ToArray()).Intent;
+    }
+
+    Check(Classify("qrels-v2.jsonl") == QueryIntentKind.PathOrFilename, $"Expected PathOrFilename for qrels-v2.jsonl, got {Classify("qrels-v2.jsonl")}.");
+    Check(Classify("WS445-2014") == QueryIntentKind.IdentifierCode, $"Expected IdentifierCode for WS445-2014, got {Classify("WS445-2014")}.");
+    Check(Classify("ICD10-I10") == QueryIntentKind.IdentifierCode, $"Expected IdentifierCode for ICD10-I10, got {Classify("ICD10-I10")}.");
+    Check(Classify("Zero-Copy mmap benchmark") != QueryIntentKind.IdentifierCode, "Zero-Copy compound must not classify as IdentifierCode.");
+    Check(Classify("PostgreSQL 临床数据仓库 partitioning") is not (QueryIntentKind.PathOrFilename or QueryIntentKind.IdentifierCode),
+        "Bilingual PostgreSQL query must remain rerank-eligible.");
+    Check(Classify("GraphQL 门急诊统一查询 gateway") is not (QueryIntentKind.PathOrFilename or QueryIntentKind.IdentifierCode),
+        "Bilingual GraphQL query must remain rerank-eligible.");
+    Check(Classify("OAuth 2.0 医疗单点登录 SSO 集成") is not (QueryIntentKind.PathOrFilename or QueryIntentKind.IdentifierCode),
+        "Bilingual OAuth 2.0 query must remain rerank-eligible.");
+    Check(Classify("DRG/DIP 支付改革 运营成本") == QueryIntentKind.MultiTermEntity,
+        $"Expected MultiTermEntity for 'DRG/DIP 支付改革 运营成本', got {Classify("DRG/DIP 支付改革 运营成本")}.");
+    Check(Classify("2025 医院信创替代路线图") == QueryIntentKind.MultiTermEntity,
+        $"Expected MultiTermEntity for '2025 医院信创替代路线图', got {Classify("2025 医院信创替代路线图")}.");
+    Check(Classify("SQL/NoSQL 病历存储 选型对比") == QueryIntentKind.NaturalLanguageQuestion,
+        $"Expected NaturalLanguageQuestion for 'SQL/NoSQL 病历存储 选型对比', got {Classify("SQL/NoSQL 病历存储 选型对比")}.");
+
+    return Task.CompletedTask;
+});
+
 }
 return failed == 0 ? 0 : 1;
 

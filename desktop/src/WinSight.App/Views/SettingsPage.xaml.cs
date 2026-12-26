@@ -148,8 +148,22 @@ public sealed partial class SettingsPage : Page
         if (shift) parts.Add("Shift");
         if (parts.Count == 0) return;
 
-        parts.Add(key.ToString());
+        // Normalize VirtualKey digit names (Number0..Number9 / NumberPad0..NumberPad9 / D0..D9)
+        // so combos like Ctrl+1 parse cleanly through HotkeyService.
+        string keyName = key switch
+        {
+            >= VirtualKey.Number0 and <= VirtualKey.Number9 => ((int)(key - VirtualKey.Number0)).ToString(),
+            >= VirtualKey.NumberPad0 and <= VirtualKey.NumberPad9 => ((int)(key - VirtualKey.NumberPad0)).ToString(),
+            _ => key.ToString()
+        };
+        parts.Add(keyName);
         var combo = string.Join("+", parts);
+        try { _ = HotkeyService.ParseHotkey(combo); }
+        catch (ArgumentException)
+        {
+            HotkeyBox.Text = $"不支持的快捷键：{combo}";
+            return;
+        }
         ViewModel.Hotkey = combo;
         HotkeyBox.Text = combo;
         RecordHotkeyButton.IsChecked = false;

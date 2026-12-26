@@ -19,7 +19,7 @@ internal static class CompositionMotionHelper
         }
     }
 
-    public static void PlayPanelEntrance(UIElement? element)
+    public static void PlayPanelEntrance(UIElement? element, float targetWidth = 760f)
     {
         if (element is null || !AnimationsEnabled) return;
         try
@@ -29,7 +29,7 @@ internal static class CompositionMotionHelper
             var compositor = visual.Compositor;
 
             float width = (float)element.ActualSize.X;
-            visual.CenterPoint = new Vector3(width > 0 ? width * 0.5f : 360f, 0f, 0f);
+            visual.CenterPoint = new Vector3((width > 0 ? width : targetWidth) * 0.5f, 0f, 0f);
 
             var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.16f, 1f), new Vector2(0.3f, 1f));
 

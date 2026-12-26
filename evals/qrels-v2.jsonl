@@ -1,0 +1,420 @@
+{"id": "q01", "category": "domain_slash", "query": "DRG/DIP 支付改革 运营成本", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Slash pair must NOT trigger PathOrFilename intent or disable reranking"}
+{"id": "q02", "category": "domain_slash", "query": "HIS/EMR 信创替代 解耦演进", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Medical IT slash pair stays rerank-eligible"}
+{"id": "q03", "category": "calendar_year", "query": "2026 医院 预算", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Standalone 4-digit calendar year must NOT trigger IdentifierCode"}
+{"id": "q04", "category": "code_identifier", "query": "code: getUserName", "expectedSubwords": ["get", "user", "name"], "notes": "CamelCase subwords extracted for recall alongside exact phrase", "expectedDocs": [{"docId": "code_fixture_0.cs", "rel": 3}]}
+{"id": "q05", "category": "code_identifier", "query": "code: quantize_row_q8_0_ref", "expectedExactPhraseTokens": ["quantize", "row", "q8", "0", "ref"], "notes": "Exact FTS5 unicode61 token sequence preserved", "expectedDocs": [{"docId": "code_fixture_1.cs", "rel": 3}]}
+{"id": "q06", "category": "preserved_symbol", "query": "C++ v1.5.17 GB/T 39725", "expectedPreservedSymbols": ["C++", "v1.5.17", "GB/T 39725"], "notes": "Symbol-bearing tokens survive punctuation stripping"}
+{"id": "q07", "category": "chinese_long_sentence", "query": "公立医院高质量发展与电子病历应用水平分级评价实施方案", "minTopK": 10, "notes": "Continuous Chinese query locates match past offset 0 in reranker window"}
+{"id": "q08", "category": "archive_query", "query": "已废止的旧版医保报销制度", "suppressArchivePenalty": true, "notes": "Explicit archive/废止 intent must not suffer -0.22 path penalty"}
+{"id": "q09", "category": "media_false_positive", "query": "产品设计意图分析报告", "expectMediaQuery": false, "notes": "'意图' must NOT trigger single-character '图' media cue"}
+{"id": "q10", "category": "media_true_positive", "query": "医院信息架构图", "expectMediaQuery": true, "notes": "Explicit '架构图' phrase triggers media query"}
+{"id": "q11", "category": "explicit_path", "query": "C:\\docs\\report.pdf", "expectedIntent": "PathOrFilename", "notes": "Genuine Windows drive path classifies as PathOrFilename"}
+{"id": "q12", "category": "negative_nohit", "query": "zzzz_nonexistent_quantum_banana_998877", "expectZeroHits": true, "notes": "Abstention check for nonexistent concept"}
+{"id": "q013", "category": "domain_slash", "query": "LIS/PACS 检验影像 接口集成", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible", "expectedDocs": [{"docId": "doc_slash_lis_pacs.md", "rel": 3}, {"docId": "doc_his_integration.md", "rel": 2}]}
+{"id": "q014", "category": "domain_slash", "query": "HL7/FHIR 数据交换 标准规范", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible", "expectedDocs": [{"docId": "doc_slash_hl7_fhir.md", "rel": 3}, {"docId": "doc_interop_spec.md", "rel": 2}]}
+{"id": "q015", "category": "domain_slash", "query": "CI/CD 自动化部署 流水线", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q016", "category": "domain_slash", "query": "CPU/NPU 异构推理 调度策略", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q017", "category": "domain_slash", "query": "TCP/IP 医疗内网 隔离方案", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q018", "category": "domain_slash", "query": "REST/gRPC 微服务 通信协议", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q019", "category": "domain_slash", "query": "B/S 架构 临床工作站 迁移", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q020", "category": "domain_slash", "query": "C/S 客户端 性能调优 实践", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q021", "category": "domain_slash", "query": "O2O/B2B 互联网医院 运营模式", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q022", "category": "domain_slash", "query": "SQL/NoSQL 病历存储 选型对比", "expectedIntent": "NaturalLanguageQuestion", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible [explicit question cue: 对比]"}
+{"id": "q023", "category": "domain_slash", "query": "TLS/SSL 传输加密 合规审计", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q024", "category": "domain_slash", "query": "SSO/LDAP 统一身份 认证网关", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q025", "category": "domain_slash", "query": "VPN/DMZ 远程医疗 网络边界", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q026", "category": "domain_slash", "query": "GPU/NPU 向量计算 能耗评估", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q027", "category": "domain_slash", "query": "ETL/ELT 临床数据仓库 构建", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q028", "category": "domain_slash", "query": "RTO/RPO 双活容灾 演练标准", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q029", "category": "domain_slash", "query": "SLA/SLO 运维保障 考核指标", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q030", "category": "domain_slash", "query": "OPEX/CAPEX 医院信息化 预算", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q031", "category": "domain_slash", "query": "ROI/TCO 智能体项目 投资测算", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible", "expectedDocs": [{"docId": "doc_slash_roi_tco.md", "rel": 3}, {"docId": "doc_budget_2026.md", "rel": 1}]}
+{"id": "q032", "category": "domain_slash", "query": "CT/MRI 医学影像 质控规范", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q033", "category": "domain_slash", "query": "ICU/NICU 重症监护 预警系统", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q034", "category": "domain_slash", "query": "CDSS/CPOE 临床决策 闭环管理", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible", "expectedDocs": [{"docId": "doc_slash_cdss_cpoe.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 2}]}
+{"id": "q035", "category": "domain_slash", "query": "RIS/PACS 放射科 协同流程", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q036", "category": "domain_slash", "query": "CDR/ODR 科研数据 中心建设", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q037", "category": "domain_slash", "query": "KPI/OKR 科室绩效 考核体系", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q038", "category": "domain_slash", "query": "BI/DW 医院运营 决策分析", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q039", "category": "domain_slash", "query": "API/SDK 开放平台 接入文档", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q040", "category": "domain_slash", "query": "UTF8/GBK 历史文档 编码兼容", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "Domain slash pair remains rerank-eligible"}
+{"id": "q041", "category": "calendar_year", "query": "2019 公立医院绩效考核指标", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode", "expectedDocs": [{"docId": "doc_year_2019_0.md", "rel": 3}, {"docId": "doc_budget_2026.md", "rel": 1}]}
+{"id": "q042", "category": "calendar_year", "query": "2020 互联网诊疗监管细则", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode", "expectedDocs": [{"docId": "doc_year_2020_1.md", "rel": 3}, {"docId": "doc_budget_2026.md", "rel": 1}]}
+{"id": "q043", "category": "calendar_year", "query": "2021 高质量发展试点方案", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode", "expectedDocs": [{"docId": "doc_year_2021_2.md", "rel": 3}, {"docId": "doc_budget_2026.md", "rel": 1}]}
+{"id": "q044", "category": "calendar_year", "query": "2022 电子病历分级评价报告", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode", "expectedDocs": [{"docId": "doc_year_2022_3.md", "rel": 3}, {"docId": "doc_budget_2026.md", "rel": 1}]}
+{"id": "q045", "category": "calendar_year", "query": "2023 临床数据中心招标文件", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q046", "category": "calendar_year", "query": "2024 医保飞检自查整改台账", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q047", "category": "calendar_year", "query": "2025 医院信创替代路线图", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q048", "category": "calendar_year", "query": "2026 智慧医院建设资金计划", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q049", "category": "calendar_year", "query": "2027 区域医疗中心规划草案", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q050", "category": "calendar_year", "query": "2019 财务决算审计意见", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q051", "category": "calendar_year", "query": "2020 抗疫物资应急调拨清单", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q052", "category": "calendar_year", "query": "2021 DRG付费改革试点总结", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q053", "category": "calendar_year", "query": "2022 互联互通五乙迎检纪要", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q054", "category": "calendar_year", "query": "2023 信息科年度运维合同", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q055", "category": "calendar_year", "query": "2024 门诊运营成本分析报告", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q056", "category": "calendar_year", "query": "2025 医疗人工智能合规指引", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q057", "category": "calendar_year", "query": "2026 医院设备采购论证材料", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q058", "category": "calendar_year", "query": "2027 临床科研平台扩容目标", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q059", "category": "calendar_year", "query": "2019 病案首页质控培训材料", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q060", "category": "calendar_year", "query": "2020 远程会诊平台验收报告", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q061", "category": "calendar_year", "query": "2021 科室绩效分配调整方案", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q062", "category": "calendar_year", "query": "2022 医院网络安全等保测评", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q063", "category": "calendar_year", "query": "2023 药事管理委员会会议纪要", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q064", "category": "calendar_year", "query": "2024 检验结果互认实施方案", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q065", "category": "calendar_year", "query": "2025 护理排班系统上线总结", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q066", "category": "calendar_year", "query": "2026 医疗质控指标通报简报", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q067", "category": "calendar_year", "query": "2027 医院信息化五年展望", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q068", "category": "calendar_year", "query": "2024 DIP病种分值库维护说明", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q069", "category": "calendar_year", "query": "2025 病历归档存储扩容评审", "expectedIntent": "MultiTermEntity", "requireRerankEligible": true, "notes": "4-digit calendar year must not trigger IdentifierCode"}
+{"id": "q070", "category": "code_identifier", "query": "code: SearchService", "expectedSubwords": ["search", "service"], "expectedExactPhraseTokens": ["searchservice"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_2.cs", "rel": 3}]}
+{"id": "q071", "category": "code_identifier", "query": "code: CompactVectorIndex", "expectedSubwords": ["compact", "vector", "index"], "expectedExactPhraseTokens": ["compactvectorindex"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_3.cs", "rel": 3}]}
+{"id": "q072", "category": "code_identifier", "query": "code: SqliteIndexRepository", "expectedSubwords": ["sqlite", "index", "repository"], "expectedExactPhraseTokens": ["sqliteindexrepository"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_4.cs", "rel": 3}]}
+{"id": "q073", "category": "code_identifier", "query": "code: ReadOnlyIndexReader", "expectedSubwords": ["read", "only", "index", "reader"], "expectedExactPhraseTokens": ["readonlyindexreader"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_5.cs", "rel": 3}]}
+{"id": "q074", "category": "code_identifier", "query": "code: DocumentVersionGrouper", "expectedSubwords": ["document", "version", "grouper"], "expectedExactPhraseTokens": ["documentversiongrouper"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_6.cs", "rel": 3}]}
+{"id": "q075", "category": "code_identifier", "query": "code: QueryIntentClassifier", "expectedSubwords": ["query", "intent", "classifier"], "expectedExactPhraseTokens": ["queryintentclassifier"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_7.cs", "rel": 3}]}
+{"id": "q076", "category": "code_identifier", "query": "code: Stage2Rescorer", "expectedSubwords": ["stage2rescorer", "stage", "stage2", "rescorer"], "expectedExactPhraseTokens": ["stage2rescorer"], "notes": "Code identifier subword + exact phrase parity, actual=[stage2rescorer, stage, rescorer]]", "expectedDocs": [{"docId": "code_fixture_8.cs", "rel": 3}]}
+{"id": "q077", "category": "code_identifier", "query": "code: McpToolsHandler", "expectedSubwords": ["mcp", "tools", "handler"], "expectedExactPhraseTokens": ["mcptoolshandler"], "notes": "Code identifier subword + exact phrase parity", "expectedDocs": [{"docId": "code_fixture_9.cs", "rel": 3}]}
+{"id": "q078", "category": "code_identifier", "query": "code: InferenceHostClient", "expectedSubwords": ["inference", "host", "client"], "expectedExactPhraseTokens": ["inferencehostclient"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q079", "category": "code_identifier", "query": "code: LexBinIndex", "expectedSubwords": ["lex", "bin", "index"], "expectedExactPhraseTokens": ["lexbinindex"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q080", "category": "code_identifier", "query": "code: SegmentMetaMmap", "expectedSubwords": ["segment", "meta", "mmap"], "expectedExactPhraseTokens": ["segmentmetammap"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q081", "category": "code_identifier", "query": "code: ThumbnailDiskCache", "expectedSubwords": ["thumbnail", "disk", "cache"], "expectedExactPhraseTokens": ["thumbnaildiskcache"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q082", "category": "code_identifier", "query": "code: ImeCompositionTracker", "expectedSubwords": ["ime", "composition", "tracker"], "expectedExactPhraseTokens": ["imecompositiontracker"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q083", "category": "code_identifier", "query": "code: MarkdownNativeRenderer", "expectedSubwords": ["markdown", "native", "renderer"], "expectedExactPhraseTokens": ["markdownnativerenderer"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q084", "category": "code_identifier", "query": "code: compute_ndcg_score", "expectedSubwords": ["compute", "ndcg", "score"], "expectedExactPhraseTokens": ["compute", "ndcg", "score"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q085", "category": "code_identifier", "query": "code: parse_anchor_range", "expectedSubwords": ["parse", "anchor", "range"], "expectedExactPhraseTokens": ["parse", "anchor", "range"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q086", "category": "code_identifier", "query": "code: build_ivf_clusters", "expectedSubwords": ["build", "ivf", "clusters"], "expectedExactPhraseTokens": ["build", "ivf", "clusters"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q087", "category": "code_identifier", "query": "code: quantize_sq4_group32", "expectedSubwords": ["quantize", "sq4", "group32"], "expectedExactPhraseTokens": ["quantize", "sq4", "group32"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q088", "category": "code_identifier", "query": "code: resolve_authorized_root", "expectedSubwords": ["resolve", "authorized", "root"], "expectedExactPhraseTokens": ["resolve", "authorized", "root"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q089", "category": "code_identifier", "query": "code: apply_version_folding", "expectedSubwords": ["apply", "version", "folding"], "expectedExactPhraseTokens": ["apply", "version", "folding"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q090", "category": "code_identifier", "query": "code: hydrate_lex_hits_range", "expectedSubwords": ["hydrate", "lex", "hits", "range"], "expectedExactPhraseTokens": ["hydrate", "lex", "hits", "range"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q091", "category": "code_identifier", "query": "code: validate_schema_version", "expectedSubwords": ["validate", "schema", "version"], "expectedExactPhraseTokens": ["validate", "schema", "version"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q092", "category": "code_identifier", "query": "code: load_settings_snapshot", "expectedSubwords": ["load", "settings", "snapshot"], "expectedExactPhraseTokens": ["load", "settings", "snapshot"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q093", "category": "code_identifier", "query": "code: open_readonly_connection", "expectedSubwords": ["open", "readonly", "connection"], "expectedExactPhraseTokens": ["open", "readonly", "connection"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q094", "category": "code_identifier", "query": "code: refresh_vec_bin_async", "expectedSubwords": ["refresh", "vec", "bin", "async"], "expectedExactPhraseTokens": ["refresh", "vec", "bin", "async"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q095", "category": "code_identifier", "query": "code: filter_authorized_paths", "expectedSubwords": ["filter", "authorized", "paths"], "expectedExactPhraseTokens": ["filter", "authorized", "paths"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q096", "category": "code_identifier", "query": "code: extract_preserved_symbols", "expectedSubwords": ["extract", "preserved", "symbols"], "expectedExactPhraseTokens": ["extract", "preserved", "symbols"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q097", "category": "code_identifier", "query": "code: split_identifier_subwords", "expectedSubwords": ["split", "identifier", "subwords"], "expectedExactPhraseTokens": ["split", "identifier", "subwords"], "notes": "Code identifier subword + exact phrase parity"}
+{"id": "q098", "category": "preserved_symbol", "query": "C# async/await 并发模式", "expectedPreservedSymbols": ["C#"], "notes": "Symbol-bearing token survives stripping", "expectedDocs": [{"docId": "doc_sym_0.md", "rel": 3}]}
+{"id": "q099", "category": "preserved_symbol", "query": "C++ 内存模型与原子操作", "expectedPreservedSymbols": ["C++"], "notes": "Symbol-bearing token survives stripping", "expectedDocs": [{"docId": "doc_sym_1.md", "rel": 3}]}
+{"id": "q100", "category": "preserved_symbol", "query": "使用 v2.4.1 发布包升级", "expectedPreservedSymbols": ["v2.4.1"], "notes": "Symbol-bearing token survives stripping", "expectedDocs": [{"docId": "doc_sym_2.md", "rel": 3}]}
+{"id": "q101", "category": "preserved_symbol", "query": "遵循 GB/T 39725 数据安全规范", "expectedPreservedSymbols": ["GB/T 39725"], "notes": "Symbol-bearing token survives stripping", "expectedDocs": [{"docId": "doc_sym_3.md", "rel": 3}]}
+{"id": "q102", "category": "preserved_symbol", "query": "依据 WS/T 445 基本数据集标准", "expectedPreservedSymbols": ["WS/T 445"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q103", "category": "preserved_symbol", "query": "符合 WS/T 364 卫生信息数据元", "expectedPreservedSymbols": ["WS/T 364"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q104", "category": "preserved_symbol", "query": "编码映射 ICD-10 高血压诊断", "expectedPreservedSymbols": ["ICD-10"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q105", "category": "preserved_symbol", "query": "检验标准 LOINC 与 GB/T 20518", "expectedPreservedSymbols": ["GB/T 20518"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q106", "category": "preserved_symbol", "query": "对接 HL7 v2.5 医嘱消息", "expectedPreservedSymbols": ["v2.5"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q107", "category": "preserved_symbol", "query": "兼容 .NET 11.0 运行时", "expectedPreservedSymbols": ["11.0"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q108", "category": "preserved_symbol", "query": "升级 v1.5.17 到 v1.6.0", "expectedPreservedSymbols": ["v1.5.17", "v1.6.0"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q109", "category": "preserved_symbol", "query": "核查 GB/T 22239 等保三级", "expectedPreservedSymbols": ["GB/T 22239"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q110", "category": "preserved_symbol", "query": "参照 YY/T 0664 软件生存周期", "expectedPreservedSymbols": ["YY/T 0664"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q111", "category": "preserved_symbol", "query": "支持 C++20 与 C# 模式匹配", "expectedPreservedSymbols": ["C++20", "C#"], "notes": "Symbol-bearing token survives stripping, actual=[C++, C#]]"}
+{"id": "q112", "category": "preserved_symbol", "query": "对照 ISO/IEC 27001 审计清单", "expectedPreservedSymbols": ["ISO/IEC 27001"], "notes": "Symbol-bearing token survives stripping, actual=[ISO/IEC]]"}
+{"id": "q113", "category": "preserved_symbol", "query": "遵循 GB/T 35273 个人信息规范", "expectedPreservedSymbols": ["GB/T 35273"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q114", "category": "preserved_symbol", "query": "查询 v3.1.2 接口变更记录", "expectedPreservedSymbols": ["v3.1.2"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q115", "category": "preserved_symbol", "query": "解析 C++ 运行库依赖关系", "expectedPreservedSymbols": ["C++"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q116", "category": "preserved_symbol", "query": "应用 WS/T 500 电子病历共享", "expectedPreservedSymbols": ["WS/T 500"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q117", "category": "preserved_symbol", "query": "参照 WS/T 482 卫生信息目录", "expectedPreservedSymbols": ["WS/T 482"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q118", "category": "preserved_symbol", "query": "对账 ICD-11 疾病编码转换", "expectedPreservedSymbols": ["ICD-11"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q119", "category": "preserved_symbol", "query": "检查 v0.9.8 历史归档补丁", "expectedPreservedSymbols": ["v0.9.8"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q120", "category": "preserved_symbol", "query": "符合 GB/T 18391 元数据框架", "expectedPreservedSymbols": ["GB/T 18391"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q121", "category": "preserved_symbol", "query": "配置 C# 编译器 AOT 选项", "expectedPreservedSymbols": ["C#"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q122", "category": "preserved_symbol", "query": "对比 GB/T 39725 与 WS/T 445", "expectedPreservedSymbols": ["GB/T 39725", "WS/T 445"], "notes": "Symbol-bearing token survives stripping, actual=[GB/T 39725]]"}
+{"id": "q123", "category": "preserved_symbol", "query": "确认 v4.0.0 迁移脚本签名", "expectedPreservedSymbols": ["v4.0.0"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q124", "category": "preserved_symbol", "query": "采用 C++ 编写原生分词组件", "expectedPreservedSymbols": ["C++"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q125", "category": "preserved_symbol", "query": "评估 GB/T 25000 软件质量模型", "expectedPreservedSymbols": ["GB/T 25000"], "notes": "Symbol-bearing token survives stripping"}
+{"id": "q126", "category": "preserved_symbol", "query": "校验 WS/T 303 病历书写规范", "expectedPreservedSymbols": ["WS/T 303"], "notes": "Symbol-bearing token survives stripping, actual=[]]"}
+{"id": "q127", "category": "chinese_long_sentence", "query": "基于大语言模型的三级甲等医院病历内涵质控系统建设实施路径分析", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window", "expectedDocs": [{"docId": "doc_long_cn_0.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q128", "category": "chinese_long_sentence", "query": "公立医院核心业务系统信创替代过程中集成平台解耦与双轨运行方案", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window", "expectedDocs": [{"docId": "doc_long_cn_1.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q129", "category": "chinese_long_sentence", "query": "面向DRG和DIP医保支付改革的医院全成本核算与临床路径优化研究", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window", "expectedDocs": [{"docId": "doc_long_cn_2.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q130", "category": "chinese_long_sentence", "query": "医院信息互联互通标准化成熟度五级乙等测评数据治理与共享文档改造", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window", "expectedDocs": [{"docId": "doc_long_cn_3.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q131", "category": "chinese_long_sentence", "query": "基于本地化推理加速芯片的医疗文档多模态检索与语义重排架构设计", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q132", "category": "chinese_long_sentence", "query": "医疗机构数据安全分类分级保护指南在电子病历归档场景中的落地策略", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q133", "category": "chinese_long_sentence", "query": "区域卫生信息平台居民电子健康档案跨机构调阅权限审计与脱敏机制", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q134", "category": "chinese_long_sentence", "query": "门诊急诊住院全流程电子病历闭环管理与关键医疗质量指标实时监测", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q135", "category": "chinese_long_sentence", "query": "医院科研数据仓库临床特征提取标准词汇映射与患者隐私合规审核流程", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q136", "category": "chinese_long_sentence", "query": "三甲医院双活数据中心数据库容灾切换演练方案及业务连续性验收标准", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q137", "category": "chinese_long_sentence", "query": "互联网医院线上复诊处方流转药品配送与医保脱卡结算接口安全规范", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q138", "category": "chinese_long_sentence", "query": "重症监护病房多参数监护设备高频时序数据采集清洗与异常预警算法", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q139", "category": "chinese_long_sentence", "query": "临床辅助决策支持系统知识库版本维护审核发布与医生反馈闭环机制", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q140", "category": "chinese_long_sentence", "query": "放射检验超声影像检查结果跨院互认标准协议与存储冷热分层策略", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q141", "category": "chinese_long_sentence", "query": "医院后勤物资供应链精细化管理高值耗材追溯与财务核算一体化改造", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q142", "category": "chinese_long_sentence", "query": "公立医院运营管理信息系统与HRP人财物协同平台主数据治理实施方案", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q143", "category": "chinese_long_sentence", "query": "面向县域医共体的远程心电影像会诊中心建设规划与绩效分配设计", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q144", "category": "chinese_long_sentence", "query": "医院网络安全等级保护三级测评整改项跟踪主机加固与日志留存要求", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q145", "category": "chinese_long_sentence", "query": "老年慢性病随访管理平台与家庭医生签约服务终端数据双向同步方案", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q146", "category": "chinese_long_sentence", "query": "妇幼保健机构新生儿疾病筛查登记报告质控与省级监管平台对接规范", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q147", "category": "chinese_long_sentence", "query": "肿瘤多学科联合诊疗会诊病例资料自动汇总与随访结局统计分析工具", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q148", "category": "chinese_long_sentence", "query": "手术室麻醉信息管理系统围术期用药记录核对与无纸化病历归档验收", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q149", "category": "chinese_long_sentence", "query": "医院药房智能发药机与静配中心处方审核前置系统协同作业改造指南", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q150", "category": "chinese_long_sentence", "query": "检验科危急值闭环上报时限考核提醒追踪与临床处置记录完整性审计", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q151", "category": "chinese_long_sentence", "query": "病案首页主要诊断与手术操作编码质量自动核查对医保结算影响评估", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q152", "category": "chinese_long_sentence", "query": "医院信息科ITIL运维服务台工单流转SLA指标达成分析与故障复盘模板", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q153", "category": "chinese_long_sentence", "query": "医疗设备全生命周期管理效益评估预防性维护计划与报废处置审批流", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q154", "category": "chinese_long_sentence", "query": "临床试验受试者招募筛选电子数据采集系统合规稽查与源数据核验方案", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q155", "category": "chinese_long_sentence", "query": "面向多院区集团化医院的统一患者主索引建设与跨院号源调度机制", "minTopK": 10, "notes": "Continuous Chinese long sentence recall & rerank window"}
+{"id": "q156", "category": "archive_query", "query": "归档 2022年医院采购合同", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty", "expectedDocs": [{"docId": "doc_archive_0.md", "rel": 3}]}
+{"id": "q157", "category": "archive_query", "query": "历史 版本 集成平台接口规范", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty", "expectedDocs": [{"docId": "doc_archive_1.md", "rel": 3}]}
+{"id": "q158", "category": "archive_query", "query": "已废止 临床诊疗操作手册", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty", "expectedDocs": [{"docId": "doc_archive_2.md", "rel": 3}]}
+{"id": "q159", "category": "archive_query", "query": "作废 旧版财务报销审批单", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty", "expectedDocs": [{"docId": "doc_archive_3.md", "rel": 3}]}
+{"id": "q160", "category": "archive_query", "query": "回收站 误删会议纪要恢复", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q161", "category": "archive_query", "query": "archive clinical specification 2021", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q162", "category": "archive_query", "query": "archived hospital budget sheet", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q163", "category": "archive_query", "query": "deprecated API documentation v1", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q164", "category": "archive_query", "query": "backup SQLite index snapshot", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q165", "category": "archive_query", "query": "初稿 草稿 医院信创方案", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q166", "category": "archive_query", "query": "draft architecture review notes", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q167", "category": "archive_query", "query": "备份 历史数据迁移日志", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q168", "category": "archive_query", "query": "查看已归档的患者随访模板", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q169", "category": "archive_query", "query": "检索历史版本电子病历评比材料", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q170", "category": "archive_query", "query": "查找废止的消毒隔离管理制度", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q171", "category": "archive_query", "query": "对比作废版与现行版招标条款", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q172", "category": "archive_query", "query": "从回收站找回测试报告", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q173", "category": "archive_query", "query": "search old backup config files", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q174", "category": "archive_query", "query": "recover bak database settings", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q175", "category": "archive_query", "query": "医院规划方案 草稿 讨论版", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q176", "category": "archive_query", "query": "archive emr evaluation checklist", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q177", "category": "archive_query", "query": "deprecated legacy SOAP interface", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q178", "category": "archive_query", "query": "历史 医保结算目录对照表", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q179", "category": "archive_query", "query": "归档 科室年度总结汇编", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q180", "category": "archive_query", "query": "废止 2018年护理交班制度", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q181", "category": "archive_query", "query": "作废 临时演示稿件", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q182", "category": "archive_query", "query": "backup policy audit trail", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q183", "category": "archive_query", "query": "draft clinical trial protocol", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q184", "category": "archive_query", "query": "回收站 扫描件清单", "suppressArchivePenalty": true, "notes": "Explicit archive/history/deprecated query suppresses path penalty"}
+{"id": "q185", "category": "media_false_positive", "query": "用户行为意图识别模型", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue", "expectedDocs": [{"docId": "doc_medfp_0.md", "rel": 3}]}
+{"id": "q186", "category": "media_false_positive", "query": "试图绕过校验的异常日志", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue", "expectedDocs": [{"docId": "doc_medfp_1.md", "rel": 3}]}
+{"id": "q187", "category": "media_false_positive", "query": "企图篡改数据的审计记录", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue", "expectedDocs": [{"docId": "doc_medfp_2.md", "rel": 3}]}
+{"id": "q188", "category": "media_false_positive", "query": "医院业务版图扩张战略", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q189", "category": "media_false_positive", "query": "科室发展宏图规划报告", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q190", "category": "media_false_positive", "query": "数字医疗蓝图顶层设计", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q191", "category": "media_false_positive", "query": "避免贪图短期收益的原则", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q192", "category": "media_false_positive", "query": "长期失联人员音讯核查", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q193", "category": "media_false_positive", "query": "语音标准音律测评指标", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q194", "category": "media_false_positive", "query": "汉字笔画检索索引算法", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q195", "category": "media_false_positive", "query": "年度市场活动策划方案", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q196", "category": "media_false_positive", "query": "信息科五年发展规划", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q197", "category": "media_false_positive", "query": "门诊大楼改造工程计划", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q198", "category": "media_false_positive", "query": "项目启动阶段筹划会议", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q199", "category": "media_false_positive", "query": "需求文档用户画像刻画", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q200", "category": "media_false_positive", "query": "奋发图强团队建设总结", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q201", "category": "media_false_positive", "query": "医学知识图谱构建方法", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q202", "category": "media_false_positive", "query": "系统演进路径图景分析", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q203", "category": "media_false_positive", "query": "临床决策意图解析引擎", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q204", "category": "media_false_positive", "query": "多部门协同筹划清单", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q205", "category": "media_false_positive", "query": "试图优化查询延迟方案", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q206", "category": "media_false_positive", "query": "区域健康业务版图调研", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q207", "category": "media_false_positive", "query": "战略蓝图分解执行台账", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q208", "category": "media_false_positive", "query": "数据治理知识图谱规范", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q209", "category": "media_false_positive", "query": "医保飞检风险意图评估", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q210", "category": "media_false_positive", "query": "精准刻画患者画像流程", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q211", "category": "media_false_positive", "query": "学科建设长远宏图论证", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q212", "category": "media_false_positive", "query": "音讯同步消息队列设计", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q213", "category": "media_false_positive", "query": "核心技术自主图强规划", "expectMediaQuery": false, "notes": "Must not falsely match single-char media cue"}
+{"id": "q214", "category": "media_true_positive", "query": "集成平台部署架构图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query", "expectedDocs": [{"docId": "doc_medtp_0.md", "rel": 3}]}
+{"id": "q215", "category": "media_true_positive", "query": "门诊就诊业务流程图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query", "expectedDocs": [{"docId": "doc_medtp_1.md", "rel": 3}]}
+{"id": "q216", "category": "media_true_positive", "query": "数据流转原理示意图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query", "expectedDocs": [{"docId": "doc_medtp_2.md", "rel": 3}]}
+{"id": "q217", "category": "media_true_positive", "query": "系统报错弹窗截图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q218", "category": "media_true_positive", "query": "会议宣传主视觉海报", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q219", "category": "media_true_positive", "query": "院区导视牌现场照片", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q220", "category": "media_true_positive", "query": "科室合影高清图片", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q221", "category": "media_true_positive", "query": "插图素材版权清单", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q222", "category": "media_true_positive", "query": "封面图设计稿定稿", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q223", "category": "media_true_positive", "query": "产品交互原型图评审", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q224", "category": "media_true_positive", "query": "设备电路图维修手册", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q225", "category": "media_true_positive", "query": "院区应急疏散地图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q226", "category": "media_true_positive", "query": "季度收入对比图表", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q227", "category": "media_true_positive", "query": "专家访谈现场录音", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q228", "category": "media_true_positive", "query": "宣教讲座课程音频", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q229", "category": "media_true_positive", "query": "手术示教培训视频", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q230", "category": "media_true_positive", "query": "配图风格指南说明", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q231", "category": "media_true_positive", "query": "system deployment diagram", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q232", "category": "media_true_positive", "query": "quarterly revenue chart", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q233", "category": "media_true_positive", "query": "checkout error screenshot", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q234", "category": "media_true_positive", "query": "conference banner photo", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q235", "category": "media_true_positive", "query": "clinical workflow image", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q236", "category": "media_true_positive", "query": "recorded meeting audio", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q237", "category": "media_true_positive", "query": "training demo video", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q238", "category": "media_true_positive", "query": "医院网络拓扑架构图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q239", "category": "media_true_positive", "query": "急诊绿色通道流程图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q240", "category": "media_true_positive", "query": "患者端APP原型图", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q241", "category": "media_true_positive", "query": "医保政策解读音频", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q242", "category": "media_true_positive", "query": "设备操作演示视频", "expectMediaQuery": true, "notes": "Explicit media cue triggers media query"}
+{"id": "q243", "category": "explicit_path", "query": "D:\\Docs\\医院规划方案.docx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q244", "category": "explicit_path", "query": "C:\\Projects\\WinSight\\README.md", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q245", "category": "explicit_path", "query": "E:\\Archive\\2025_预算表.xlsx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q246", "category": "explicit_path", "query": "D:\\Presentations\\汇报材料.pptx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q247", "category": "explicit_path", "query": "C:\\Windows\\System32\\drivers\\etc\\hosts", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q248", "category": "explicit_path", "query": "\\\\server\\share\\contracts\\2026.pdf", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q249", "category": "explicit_path", "query": "D:\\Index\\export\\summary.csv", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q250", "category": "explicit_path", "query": "C:\\Users\\demo\\Documents\\notes.txt", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q251", "category": "explicit_path", "query": "D:\\Code\\src\\SearchService.cs", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q252", "category": "explicit_path", "query": "D:\\Office\\公文模板.wps", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q253", "category": "explicit_path", "query": "D:\\Office\\财务核算.et", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q254", "category": "explicit_path", "query": "D:\\Office\\路演材料.dps", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q255", "category": "explicit_path", "query": "D:\\Invoices\\电子发票.ofd", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q256", "category": "explicit_path", "query": "D:\\Mail\\archive.eml", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q257", "category": "explicit_path", "query": "D:\\Books\\medical_informatics.epub", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q258", "category": "explicit_path", "query": "D:\\Code\\WinSight.Cli.csproj", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q259", "category": "explicit_path", "query": "D:\\Code\\Directory.Build.props", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q260", "category": "explicit_path", "query": "D:\\Code\\custom.targets", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q261", "category": "explicit_path", "query": "C:\\Reports\\audit_final.pdf", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q262", "category": "explicit_path", "query": "E:\\Backup\\config.json", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q263", "category": "explicit_path", "query": "医院信息化方案.docx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q264", "category": "explicit_path", "query": "年度预算明细表.xlsx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q265", "category": "explicit_path", "query": "电子病历评审汇报.pptx", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q266", "category": "explicit_path", "query": "接口规范文档.pdf", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q267", "category": "explicit_path", "query": "SearchService.cs", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q268", "category": "explicit_path", "query": "DocumentVersionGrouper.cs", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q269", "category": "explicit_path", "query": "WinSight.Infrastructure.csproj", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q270", "category": "explicit_path", "query": "qrels-v2.jsonl", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q271", "category": "explicit_path", "query": "meeting_notes_2026.md", "expectedIntent": "PathOrFilename", "notes": "Genuine path or filename classifies as PathOrFilename"}
+{"id": "q272", "category": "identifier_code", "query": "ERR-404", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code", "expectedDocs": [{"docId": "doc_id_0.md", "rel": 3}]}
+{"id": "q273", "category": "identifier_code", "query": "ERR-503", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code", "expectedDocs": [{"docId": "doc_id_1.md", "rel": 3}]}
+{"id": "q274", "category": "identifier_code", "query": "WS445-2014", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code", "expectedDocs": [{"docId": "doc_id_2.md", "rel": 3}]}
+{"id": "q275", "category": "identifier_code", "query": "ICD10-I10", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code", "expectedDocs": [{"docId": "doc_id_3.md", "rel": 3}]}
+{"id": "q276", "category": "identifier_code", "query": "PRJ-2026-001", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q277", "category": "identifier_code", "query": "CVE-2025-1234", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q278", "category": "identifier_code", "query": "HT-2026-0088", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q279", "category": "identifier_code", "query": "REQ-2026-0142", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q280", "category": "identifier_code", "query": "BUG-90210", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q281", "category": "identifier_code", "query": "INC-20260401", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q282", "category": "identifier_code", "query": "PO-2026-3391", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q283", "category": "identifier_code", "query": "INV-884210", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q284", "category": "identifier_code", "query": "ORD-771209", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q285", "category": "identifier_code", "query": "CASE-2026-09", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q286", "category": "identifier_code", "query": "TASK-4451", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q287", "category": "identifier_code", "query": "CHG-2026-071", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q288", "category": "identifier_code", "query": "SEC-2025-003", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q289", "category": "identifier_code", "query": "AUD-2026-112", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q290", "category": "identifier_code", "query": "DRG-FJ19", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q291", "category": "identifier_code", "query": "DIP-00421", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q292", "category": "identifier_code", "query": "HL7-ORU-R01", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q293", "category": "identifier_code", "query": "DICOM-CT01", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q294", "category": "identifier_code", "query": "SNOMED-73211009", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q295", "category": "identifier_code", "query": "PAT-20260081", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q296", "category": "identifier_code", "query": "DOC-REF-991", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q297", "category": "identifier_code", "query": "CFG-NODE-04", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q298", "category": "identifier_code", "query": "SVC-AUTH-02", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q299", "category": "identifier_code", "query": "DB-MIG-006", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q300", "category": "identifier_code", "query": "API-V2-104", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q301", "category": "identifier_code", "query": "LOG-ID-8823", "expectedIntent": "IdentifierCode", "notes": "Structured alphanumeric identifier code"}
+{"id": "q302", "category": "version_folding", "query": "对比 电子病历方案 v1 v2 差异", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q303", "category": "version_folding", "query": "历史版本 医院预算表", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q304", "category": "version_folding", "query": "所有版本 招标文件", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q305", "category": "version_folding", "query": "查看旧版 门诊流程", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q306", "category": "version_folding", "query": "revision history architecture doc", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q307", "category": "version_folding", "query": "compare v1 and v2 contract", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q308", "category": "version_folding", "query": "all versions project plan", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q309", "category": "version_folding", "query": "previous version policy draft", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q310", "category": "version_folding", "query": "v1.0 与 v2.0 区别", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q311", "category": "version_folding", "query": "version:2.0 需求说明书", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q312", "category": "version_folding", "query": "date:2026-01-01 报表存档", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding [fixed date: syntax to yyyy-MM-dd]"}
+{"id": "q313", "category": "version_folding", "query": "查看全部版本 临床路径", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q314", "category": "version_folding", "query": "历次修订 质量手册", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q315", "category": "version_folding", "query": "前后版本 对比分析", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q316", "category": "version_folding", "query": "old version interface spec", "expectDisableFolding": true, "notes": "Explicit version/comparison/history disables folding"}
+{"id": "q317", "category": "version_folding", "query": "公立医院高质量发展实施方案", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q318", "category": "version_folding", "query": "电子病历六级评审标准", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q319", "category": "version_folding", "query": "医保支付改革成本测算", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q320", "category": "version_folding", "query": "集成平台性能压测报告", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q321", "category": "version_folding", "query": "门诊挂号系统操作手册", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q322", "category": "version_folding", "query": "科研数据仓库建设规划", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q323", "category": "version_folding", "query": "护理质控指标统计分析", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q324", "category": "version_folding", "query": "医院信息安全等保指南", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q325", "category": "version_folding", "query": "临床辅助决策知识库", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q326", "category": "version_folding", "query": "双活容灾架构设计文档", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q327", "category": "version_folding", "query": "药事管理委员会纪要", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q328", "category": "version_folding", "query": "互联网医院接口说明", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q329", "category": "version_folding", "query": "检验结果互认工作方案", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q330", "category": "version_folding", "query": "财务决算分析报告", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q331", "category": "version_folding", "query": "医疗设备采购论证表", "expectDisableFolding": false, "notes": "Normal query enables version folding"}
+{"id": "q332", "category": "bilingual_mixed", "query": "医院 HIS 系统信创 migration 策略", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible", "expectedDocs": [{"docId": "doc_bi_0.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q333", "category": "bilingual_mixed", "query": "EMR 电子病历六级 checklist 核查", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible", "expectedDocs": [{"docId": "doc_bi_1.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q334", "category": "bilingual_mixed", "query": "基于 ONNX Runtime 的向量检索 optimization", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible", "expectedDocs": [{"docId": "doc_bi_2.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q335", "category": "bilingual_mixed", "query": "SQLite FTS5 中文分词 tokenizer 调优", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible", "expectedDocs": [{"docId": "doc_bi_3.md", "rel": 3}, {"docId": "doc_emr_grade6.md", "rel": 1}]}
+{"id": "q336", "category": "bilingual_mixed", "query": "WinUI 3 高DPI scaling 适配指南", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q337", "category": "bilingual_mixed", "query": "MCP bridge 安全授权 policy 配置", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q338", "category": "bilingual_mixed", "query": "DirectML GPU reranker latency 优化", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q339", "category": "bilingual_mixed", "query": "DRG 分组器 rule engine 验证", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q340", "category": "bilingual_mixed", "query": "HL7 FHIR REST API 接口映射", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q341", "category": "bilingual_mixed", "query": "Vector Lake hybrid search 融合评分", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q342", "category": "bilingual_mixed", "query": "临床 CDSS agent workflow 编排设计", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q343", "category": "bilingual_mixed", "query": "Kubernetes 医院私有云 deployment 蓝图", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q344", "category": "bilingual_mixed", "query": "Zero-Copy mmap 向量索引 benchmark", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q345", "category": "bilingual_mixed", "query": "Avx2 SIMD SQ4 quantization 精度对比", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q346", "category": "bilingual_mixed", "query": "Windows UI Automation screen reader 验收", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q347", "category": "bilingual_mixed", "query": "OAuth 2.0 医疗单点登录 SSO 集成", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q348", "category": "bilingual_mixed", "query": "RAG 知识库 chunking 与 embedding 选型", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q349", "category": "bilingual_mixed", "query": "PostgreSQL 临床数据仓库 partitioning", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q350", "category": "bilingual_mixed", "query": "PACS 影像冷热存储 tiering 方案", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q351", "category": "bilingual_mixed", "query": "HIPAA 与等保三级 compliance 映射", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q352", "category": "bilingual_mixed", "query": "CI pipeline 自动化 regression 测试门禁", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q353", "category": "bilingual_mixed", "query": "医院主数据 MDM 治理 governance 框架", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q354", "category": "bilingual_mixed", "query": "GraphQL 门急诊统一查询 gateway", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q355", "category": "bilingual_mixed", "query": "gRPC 跨院区微服务 timeout 控制", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q356", "category": "bilingual_mixed", "query": "OpenTelemetry 医疗接口 tracing 采集", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q357", "category": "bilingual_mixed", "query": "NVMe 磁盘 IOPS 吞吐 bottleneck 分析", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q358", "category": "bilingual_mixed", "query": "Brotli 文本压缩 ratio 实测报告", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q359", "category": "bilingual_mixed", "query": "BM25 与 cosine 融合 weight 调参", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q360", "category": "bilingual_mixed", "query": "ICU 监护仪 telemetry 异常检测", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q361", "category": "bilingual_mixed", "query": "医疗大模型 hallucination 评测基准", "requireRerankEligible": true, "notes": "Bilingual CN+EN query remains rerank-eligible"}
+{"id": "q362", "category": "filter_dsl", "query": "name:方案 电子病历", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q363", "category": "filter_dsl", "query": "folder:评审 互联互通", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q364", "category": "filter_dsl", "query": "folder1:医院 预算", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q365", "category": "filter_dsl", "query": "folder2:2026 合同", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q366", "category": "filter_dsl", "query": "folder3:归档 报告", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q367", "category": "filter_dsl", "query": "sheet:费用明细 采购", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q368", "category": "filter_dsl", "query": "cell:B2 金额", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q369", "category": "filter_dsl", "query": "project:PRJ-2026-001 验收", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q370", "category": "filter_dsl", "query": "amount:50000 合同", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q371", "category": "filter_dsl", "query": "date:2026-01-15 纪要", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q372", "category": "filter_dsl", "query": "version:v2.0 规范", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q373", "category": "filter_dsl", "query": "model:NPU-X1 测试", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q374", "category": "filter_dsl", "query": "文件名:总结 年度", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q375", "category": "filter_dsl", "query": "目录:临床 指南", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q376", "category": "filter_dsl", "query": "工作表:汇总 财务", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q377", "category": "filter_dsl", "query": "单元格:A1:D10 指标", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q378", "category": "filter_dsl", "query": "项目:HIS2026 里程碑", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q379", "category": "filter_dsl", "query": "金额:120000 付款", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q380", "category": "filter_dsl", "query": "日期:2026-06-01 招标", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q381", "category": "filter_dsl", "query": "版本:v1.5 发布", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q382", "category": "filter_dsl", "query": "型号:R880M 功耗", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q383", "category": "filter_dsl", "query": "sheet:\"费用 明细\" 合计", "expectedFilterCount": 1, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q384", "category": "filter_dsl", "query": "name:规划 folder:战略", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q385", "category": "filter_dsl", "query": "folder1:医疗 amount:30000", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q386", "category": "filter_dsl", "query": "project:EMR6 date:2026-03-01", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q387", "category": "filter_dsl", "query": "sheet:清单 cell:C5", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q388", "category": "filter_dsl", "query": "version:v3.0 model:M200", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q389", "category": "filter_dsl", "query": "folder2:招标 name:协议", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q390", "category": "filter_dsl", "query": "name:架构 folder1:技术 folder2:文档", "expectedFilterCount": 3, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q391", "category": "filter_dsl", "query": "项目编号:HT2026 金额:88000", "expectedFilterCount": 2, "notes": "DocumentSearchQuery parses structured DSL filter(s)"}
+{"id": "q392", "category": "negative_nohit", "query": "qxzk_absent_token_01_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q393", "category": "negative_nohit", "query": "qxzk_absent_token_02_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q394", "category": "negative_nohit", "query": "qxzk_absent_token_03_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q395", "category": "negative_nohit", "query": "qxzk_absent_token_04_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q396", "category": "negative_nohit", "query": "qxzk_absent_token_05_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q397", "category": "negative_nohit", "query": "qxzk_absent_token_06_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q398", "category": "negative_nohit", "query": "qxzk_absent_token_07_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q399", "category": "negative_nohit", "query": "qxzk_absent_token_08_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q400", "category": "negative_nohit", "query": "qxzk_absent_token_09_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q401", "category": "negative_nohit", "query": "qxzk_absent_token_10_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q402", "category": "negative_nohit", "query": "qxzk_absent_token_11_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q403", "category": "negative_nohit", "query": "qxzk_absent_token_12_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q404", "category": "negative_nohit", "query": "qxzk_absent_token_13_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q405", "category": "negative_nohit", "query": "qxzk_absent_token_14_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q406", "category": "negative_nohit", "query": "qxzk_absent_token_15_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q407", "category": "negative_nohit", "query": "qxzk_absent_token_16_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q408", "category": "negative_nohit", "query": "qxzk_absent_token_17_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q409", "category": "negative_nohit", "query": "qxzk_absent_token_18_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q410", "category": "negative_nohit", "query": "qxzk_absent_token_19_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q411", "category": "negative_nohit", "query": "qxzk_absent_token_20_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q412", "category": "negative_nohit", "query": "qxzk_absent_token_21_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q413", "category": "negative_nohit", "query": "qxzk_absent_token_22_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q414", "category": "negative_nohit", "query": "qxzk_absent_token_23_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q415", "category": "negative_nohit", "query": "qxzk_absent_token_24_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q416", "category": "negative_nohit", "query": "qxzk_absent_token_25_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q417", "category": "negative_nohit", "query": "qxzk_absent_token_26_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q418", "category": "negative_nohit", "query": "qxzk_absent_token_27_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q419", "category": "negative_nohit", "query": "qxzk_absent_token_28_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}
+{"id": "q420", "category": "negative_nohit", "query": "qxzk_absent_token_29_99173", "expectZeroHits": true, "notes": "Abstention check for nonexistent token"}

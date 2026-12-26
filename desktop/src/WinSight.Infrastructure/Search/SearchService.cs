@@ -1317,20 +1317,35 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
 
     private static readonly IndexSegment PlaceholderSemanticSegment = new("chunk", "text", null, null, null);
     private sealed record Candidate(IndexedFile File, IndexSegment Segment, long PendingSegmentId = 0, ulong UnitHash = 0, double ChannelQuality = 1.0);
-    private static readonly string[] MediaQueryCues =
+    private static readonly string[] MediaQueryPhrases =
     [
-        "图", "照片", "截图", "海报", "架构图", "流程图", "示意图", "图片", "录音", "音频", "视频",
+        "照片", "截图", "海报", "架构图", "流程图", "示意图", "图片", "配图", "插图", "封面图", "原型图", "电路图", "地图", "图表", "录音", "音频", "视频",
         "image", "photo", "screenshot", "diagram", "chart", "audio", "video", "png", "jpg", "jpeg", "webp"
     ];
-    private static bool IsMediaQuery(string text, string? kind)
+    private static readonly HashSet<string> MediaExactWords = new(
+    [
+        "图", "音", "画", "image", "images", "photo", "photos", "pic", "pics", "screenshot", "screenshots",
+        "diagram", "diagrams", "chart", "charts", "audio", "video", "videos", "png", "jpg", "jpeg", "webp"
+    ], StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsMediaQuery(string text, string? kind)
     {
         if (kind is "image" or "screenshot" or "audio" or "video")
             return true;
         if (string.IsNullOrWhiteSpace(text))
             return false;
-        foreach (var cue in MediaQueryCues)
+        var trimmed = text.Trim();
+        if (MediaExactWords.Contains(trimmed))
+            return true;
+        foreach (var phrase in MediaQueryPhrases)
         {
-            if (text.Contains(cue, StringComparison.OrdinalIgnoreCase))
+            if (trimmed.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        // Check standalone tokens so "意图"/"试图" never falsely trigger the single-char "图" cue.
+        foreach (var tok in SearchText.Words(trimmed))
+        {
+            if (MediaExactWords.Contains(tok))
                 return true;
         }
         return false;
@@ -1698,6 +1713,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
     {
         bool useMrlMmap = index.MmapVectorDimension == CompactVectorIndex.MrlDimension && qMrlSpan.Length == CompactVectorIndex.MrlDimension;
         bool useSq4Mmap = index.IsMmapSq4;
+        bool useSq4G32Mmap = index.IsMmapSq4Group32;
         long lastFileId = long.MinValue;
         bool lastFileInScope = false;
 
@@ -1773,7 +1789,26 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     bCount++;
                     if (bCount == 4)
                     {
-                        if (useSq4Mmap)
+                        if (useSq4G32Mmap)
+                        {
+                            if (useMrlMmap)
+                                CompactVectorIndex.DotSq4Group32PreQuantized256_4x(
+                                    index.GetSq4Group32VectorSpan(bIdx[0]),
+                                    index.GetSq4Group32VectorSpan(bIdx[1]),
+                                    index.GetSq4Group32VectorSpan(bIdx[2]),
+                                    index.GetSq4Group32VectorSpan(bIdx[3]),
+                                    qMrlSpan, queryScaleMrl,
+                                    out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                            else
+                                CompactVectorIndex.DotSq4Group32PreQuantized4x(
+                                    index.GetSq4Group32VectorSpan(bIdx[0]),
+                                    index.GetSq4Group32VectorSpan(bIdx[1]),
+                                    index.GetSq4Group32VectorSpan(bIdx[2]),
+                                    index.GetSq4Group32VectorSpan(bIdx[3]),
+                                    qSpan, queryScale,
+                                    out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                        }
+                        else if (useSq4Mmap)
                         {
                             if (useMrlMmap)
                                 CompactVectorIndex.DotSq4PreQuantized256_4x(
@@ -1815,13 +1850,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 }
                 for (int k = 0; k < bCount; k++)
                 {
-                    double cosine = useSq4Mmap
+                    double cosine = useSq4G32Mmap
                         ? (useMrlMmap
-                            ? CompactVectorIndex.DotSq4PreQuantized256(index.GetSq4VectorSpan(bIdx[k]), bScale[k], qMrlSpan, queryScaleMrl)
-                            : CompactVectorIndex.DotSq4PreQuantized(index.GetSq4VectorSpan(bIdx[k]), bScale[k], qSpan, queryScale))
-                        : (useMrlMmap
-                            ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(bIdx[k]), bScale[k], qMrlSpan, queryScaleMrl)
-                            : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(bIdx[k]), bScale[k], qSpan, queryScale));
+                            ? CompactVectorIndex.DotSq4Group32PreQuantized256(index.GetSq4Group32VectorSpan(bIdx[k]), qMrlSpan, queryScaleMrl)
+                            : CompactVectorIndex.DotSq4Group32PreQuantized768(index.GetSq4Group32VectorSpan(bIdx[k]), qSpan, queryScale))
+                        : useSq4Mmap
+                            ? (useMrlMmap
+                                ? CompactVectorIndex.DotSq4PreQuantized256(index.GetSq4VectorSpan(bIdx[k]), bScale[k], qMrlSpan, queryScaleMrl)
+                                : CompactVectorIndex.DotSq4PreQuantized(index.GetSq4VectorSpan(bIdx[k]), bScale[k], qSpan, queryScale))
+                            : (useMrlMmap
+                                ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(bIdx[k]), bScale[k], qMrlSpan, queryScaleMrl)
+                                : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(bIdx[k]), bScale[k], qSpan, queryScale));
                     Record(bFileId[k], bUnitHash[k], bChannelId[k], bSegId[k], cosine);
                 }
             }
@@ -1876,6 +1915,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             index.EnsureSlotIndex();
         bool useMrlMmap = index.MmapVectorDimension == CompactVectorIndex.MrlDimension && qMrlSpan.Length == CompactVectorIndex.MrlDimension;
         bool useSq4Mmap = index.IsMmapSq4;
+        bool useSq4G32Mmap = index.IsMmapSq4Group32;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         static void Record(Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> dst,
@@ -1906,7 +1946,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         Span<double> bCos = stackalloc double[4];
 
         static void EnqueueMmapSlot(
-            CompactVectorIndex idx, int gIdx, HashSet<long>? allowedSegs, bool mrlMmap, bool sq4Mmap,
+            CompactVectorIndex idx, int gIdx, HashSet<long>? allowedSegs, bool mrlMmap, bool sq4Mmap, bool sq4G32Mmap,
             ReadOnlySpan<short> qFull, float qScaleFull, ReadOnlySpan<short> qMrl, float qScaleMrl,
             Dictionary<(long FileId, ulong UnitHash, byte ChannelId), (long SegmentId, double Cosine)> dst,
             Span<int> mIdx, Span<float> mScale, Span<long> mFileId, Span<ulong> mUnitHash, Span<byte> mChannelId, Span<long> mSegId,
@@ -1924,7 +1964,26 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             mCount++;
             if (mCount == 4)
             {
-                if (sq4Mmap)
+                if (sq4G32Mmap)
+                {
+                    if (mrlMmap)
+                        CompactVectorIndex.DotSq4Group32PreQuantized256_4x(
+                            idx.GetSq4Group32VectorSpan(mIdx[0]),
+                            idx.GetSq4Group32VectorSpan(mIdx[1]),
+                            idx.GetSq4Group32VectorSpan(mIdx[2]),
+                            idx.GetSq4Group32VectorSpan(mIdx[3]),
+                            qMrl, qScaleMrl,
+                            out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                    else
+                        CompactVectorIndex.DotSq4Group32PreQuantized4x(
+                            idx.GetSq4Group32VectorSpan(mIdx[0]),
+                            idx.GetSq4Group32VectorSpan(mIdx[1]),
+                            idx.GetSq4Group32VectorSpan(mIdx[2]),
+                            idx.GetSq4Group32VectorSpan(mIdx[3]),
+                            qFull, qScaleFull,
+                            out bCos[0], out bCos[1], out bCos[2], out bCos[3]);
+                }
+                else if (sq4Mmap)
                 {
                     if (mrlMmap)
                         CompactVectorIndex.DotSq4PreQuantized256_4x(
@@ -2004,7 +2063,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             {
                 var mmapSlots = index.GetMmapFileSlots(fileId);
                 for (int i = 0; i < mmapSlots.Length; i++)
-                    EnqueueMmapSlot(index, mmapSlots[i], allowedSegmentIds, useMrlMmap, useSq4Mmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
+                    EnqueueMmapSlot(index, mmapSlots[i], allowedSegmentIds, useMrlMmap, useSq4Mmap, useSq4G32Mmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
                         target, mIdx, mScale, mFileId, mUnitHash, mChannelId, mSegId, ref mCount, bCos);
                 if (hasDelta)
                 {
@@ -2025,7 +2084,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 {
                     int nextIdx = index.GetNextSlot(gIdx);
                     if (gIdx < mmapCount)
-                        EnqueueMmapSlot(index, gIdx, allowedSegmentIds, useMrlMmap, useSq4Mmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
+                        EnqueueMmapSlot(index, gIdx, allowedSegmentIds, useMrlMmap, useSq4Mmap, useSq4G32Mmap, qSpan, queryScale, qMrlSpan, queryScaleMrl,
                             target, mIdx, mScale, mFileId, mUnitHash, mChannelId, mSegId, ref mCount, bCos);
                     else
                         EnqueueDeltaSlot(index, gIdx, allowedSegmentIds, qSpan, queryScale,
@@ -2037,13 +2096,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
 
         for (int k = 0; k < mCount; k++)
         {
-            double cosine = useSq4Mmap
+            double cosine = useSq4G32Mmap
                 ? (useMrlMmap
-                    ? CompactVectorIndex.DotSq4PreQuantized256(index.GetSq4VectorSpan(mIdx[k]), mScale[k], qMrlSpan, queryScaleMrl)
-                    : CompactVectorIndex.DotSq4PreQuantized(index.GetSq4VectorSpan(mIdx[k]), mScale[k], qSpan, queryScale))
-                : (useMrlMmap
-                    ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlSpan, queryScaleMrl)
-                    : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(mIdx[k]), mScale[k], qSpan, queryScale));
+                    ? CompactVectorIndex.DotSq4Group32PreQuantized256(index.GetSq4Group32VectorSpan(mIdx[k]), qMrlSpan, queryScaleMrl)
+                    : CompactVectorIndex.DotSq4Group32PreQuantized768(index.GetSq4Group32VectorSpan(mIdx[k]), qSpan, queryScale))
+                : useSq4Mmap
+                    ? (useMrlMmap
+                        ? CompactVectorIndex.DotSq4PreQuantized256(index.GetSq4VectorSpan(mIdx[k]), mScale[k], qMrlSpan, queryScaleMrl)
+                        : CompactVectorIndex.DotSq4PreQuantized(index.GetSq4VectorSpan(mIdx[k]), mScale[k], qSpan, queryScale))
+                    : (useMrlMmap
+                        ? CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlSpan, queryScaleMrl)
+                        : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(mIdx[k]), mScale[k], qSpan, queryScale));
             Record(target, mFileId[k], mUnitHash[k], mChannelId[k], mSegId[k], cosine);
         }
         for (int k = 0; k < dCount; k++)
@@ -2207,6 +2270,7 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         int mmapCount = index.MmapCount;
         bool useMrlMmap = store.StoredDimension == CompactVectorIndex.MrlDimension;
         bool useSq4Mmap = store.IsSq4;
+        bool useSq4G32Mmap = store.IsSq4Group32;
         var qInt16 = new short[CompactVectorIndex.Dimension];
         CompactVectorIndex.QuantizeQuery(query, qInt16, out float queryScale);
         short[]? qMrlInt16 = null;
@@ -2246,10 +2310,24 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 int nProbe = k <= 256
                     ? Math.Clamp(k / 3, 24, 64)
                     : Math.Clamp((int)Math.Ceiling(Math.Sqrt(k)), 28, 64);
-                var centroidScores = new (double Score, int Cluster)[k];
+                // Partial top-nProbe selection via min-heap avoids O(k log k) full sort as k scales up to 65,536.
+                nProbe = Math.Min(nProbe, k);
+                var topHeap = new PriorityQueue<(double Score, int Cluster), double>(nProbe + 1);
                 for (int c = 0; c < k; c++)
-                    centroidScores[c] = (VectorMath.Dot(store.GetIvfCentroidSpan(c), centroidQuery), c);
-                Array.Sort(centroidScores, static (a, b) => b.Score.CompareTo(a.Score));
+                {
+                    double sc = VectorMath.Dot(store.GetIvfCentroidSpan(c), centroidQuery);
+                    if (topHeap.Count < nProbe)
+                    {
+                        topHeap.Enqueue((sc, c), sc);
+                    }
+                    else if (sc > topHeap.Peek().Score)
+                    {
+                        topHeap.DequeueEnqueue((sc, c), sc);
+                    }
+                }
+                var centroidScores = new (double Score, int Cluster)[topHeap.Count];
+                for (int i = centroidScores.Length - 1; i >= 0; i--)
+                    centroidScores[i] = topHeap.Dequeue();
 
                 var probedMeta = new (int Cluster, int Size)[nProbe];
                 var prefetchIvf = new (nint Address, nuint Bytes)[nProbe];
@@ -2422,7 +2500,26 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 rCount++;
                 if (rCount == 4)
                 {
-                    if (useSq4Mmap)
+                    if (useSq4G32Mmap)
+                    {
+                        if (useMrlMmap)
+                            CompactVectorIndex.DotSq4Group32PreQuantized256_4x(
+                                store.GetSq4Group32VectorSpan(rIdx[0]),
+                                store.GetSq4Group32VectorSpan(rIdx[1]),
+                                store.GetSq4Group32VectorSpan(rIdx[2]),
+                                store.GetSq4Group32VectorSpan(rIdx[3]),
+                                qMrlInt16, queryScaleMrl,
+                                out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
+                        else
+                            CompactVectorIndex.DotSq4Group32PreQuantized4x(
+                                store.GetSq4Group32VectorSpan(rIdx[0]),
+                                store.GetSq4Group32VectorSpan(rIdx[1]),
+                                store.GetSq4Group32VectorSpan(rIdx[2]),
+                                store.GetSq4Group32VectorSpan(rIdx[3]),
+                                qInt16, queryScale,
+                                out rCos[0], out rCos[1], out rCos[2], out rCos[3]);
+                    }
+                    else if (useSq4Mmap)
                     {
                         if (useMrlMmap)
                             CompactVectorIndex.DotSq4PreQuantized256_4x(
@@ -2464,13 +2561,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             }
             for (int k = 0; k < rCount; k++)
             {
-                double cosine = useSq4Mmap
+                double cosine = useSq4G32Mmap
                     ? (useMrlMmap
-                        ? CompactVectorIndex.DotSq4PreQuantized256(store.GetSq4VectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
-                        : CompactVectorIndex.DotSq4PreQuantized(store.GetSq4VectorSpan(rIdx[k]), rScale[k], qInt16, queryScale))
-                    : (useMrlMmap
-                        ? CompactVectorIndex.DotInt8PreQuantized256(store.GetVectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
-                        : CompactVectorIndex.DotInt8PreQuantized(store.GetVectorSpan(rIdx[k]), rScale[k], qInt16, queryScale));
+                        ? CompactVectorIndex.DotSq4Group32PreQuantized256(store.GetSq4Group32VectorSpan(rIdx[k]), qMrlInt16, queryScaleMrl)
+                        : CompactVectorIndex.DotSq4Group32PreQuantized768(store.GetSq4Group32VectorSpan(rIdx[k]), qInt16, queryScale))
+                    : useSq4Mmap
+                        ? (useMrlMmap
+                            ? CompactVectorIndex.DotSq4PreQuantized256(store.GetSq4VectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
+                            : CompactVectorIndex.DotSq4PreQuantized(store.GetSq4VectorSpan(rIdx[k]), rScale[k], qInt16, queryScale))
+                        : (useMrlMmap
+                            ? CompactVectorIndex.DotInt8PreQuantized256(store.GetVectorSpan(rIdx[k]), rScale[k], qMrlInt16, queryScaleMrl)
+                            : CompactVectorIndex.DotInt8PreQuantized(store.GetVectorSpan(rIdx[k]), rScale[k], qInt16, queryScale));
                 RecordAnn(rFileId[k], rUnitHash[k], rChannelId[k], rSegId[k], cosine);
             }
         }
@@ -2483,10 +2584,12 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 ArrayPool<(int Dist, int GlobalIdx)>.Shared.Return(globalHeap);
         }
 
-        // Always include live delta chunks so freshly updated files are never skipped
+        // Always include live delta chunks in the exact same projection space (MRL-256 vs 768d) as mmap chunks.
         if (index.ChunkCount > index.MmapChunkCount)
         {
-            ScanCompactChunks(index, index.MmapChunkCount, index.ChunkCount, files, qInt16, queryScale, null, best, ct, skipScopeCheck);
+            ScanCompactChunks(index, index.MmapChunkCount, index.ChunkCount, files, qInt16, queryScale, null, best, ct, skipScopeCheck,
+                useMrlMmap ? qMrlInt16 : default,
+                useMrlMmap ? queryScaleMrl : 0f);
         }
 
         // Stage 1B: Contiguous L2-resident background calibration sample (zero random-stride OS page faults)
@@ -2524,8 +2627,9 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
         var calVecs = calCache.Vectors.AsSpan();
         var calSq4Vecs = (calCache.Sq4Vectors ?? Array.Empty<byte>()).AsSpan();
         int calDim = calCache.StoredDimension;
-        int calSq4Stride = calDim >> 1;
         bool calIsSq4 = calCache.IsSq4;
+        bool calIsSq4G32 = calCache.IsSq4Group32;
+        int calSq4Stride = calIsSq4G32 ? CompactVectorIndex.Sq4Group32ByteStride(calDim) : (calDim >> 1);
         int matchedSamples = 0;
         for (int i = 0; i < calCache.Count; i++)
         {
@@ -2545,7 +2649,15 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 mCount++;
                 if (mCount == 4)
                 {
-                    if (calIsSq4)
+                    if (calIsSq4G32)
+                        CompactVectorIndex.DotSq4Group32PreQuantized256_4x(
+                            calSq4Vecs.Slice(mIdx[0] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(mIdx[1] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(mIdx[2] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(mIdx[3] * calSq4Stride, calSq4Stride),
+                            qMrlInt16, queryScaleMrl,
+                            out mCos[0], out mCos[1], out mCos[2], out mCos[3]);
+                    else if (calIsSq4)
                         CompactVectorIndex.DotSq4PreQuantized256_4x(
                             calSq4Vecs.Slice(mIdx[0] * calSq4Stride, calSq4Stride), mScale[0],
                             calSq4Vecs.Slice(mIdx[1] * calSq4Stride, calSq4Stride), mScale[1],
@@ -2575,7 +2687,15 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 fCount++;
                 if (fCount == 4)
                 {
-                    if (calIsSq4)
+                    if (calIsSq4G32)
+                        CompactVectorIndex.DotSq4Group32PreQuantized4x(
+                            calSq4Vecs.Slice(fIdx[0] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(fIdx[1] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(fIdx[2] * calSq4Stride, calSq4Stride),
+                            calSq4Vecs.Slice(fIdx[3] * calSq4Stride, calSq4Stride),
+                            qInt16, queryScale,
+                            out fCos[0], out fCos[1], out fCos[2], out fCos[3]);
+                    else if (calIsSq4)
                         CompactVectorIndex.DotSq4PreQuantized4x(
                             calSq4Vecs.Slice(fIdx[0] * calSq4Stride, calSq4Stride), fScale[0],
                             calSq4Vecs.Slice(fIdx[1] * calSq4Stride, calSq4Stride), fScale[1],
@@ -2598,13 +2718,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
             }
         }
         for (int k = 0; k < mCount; k++)
-            RecordSample(mFileId[k], mChannelId[k], calIsSq4
-                ? CompactVectorIndex.DotSq4PreQuantized256(calSq4Vecs.Slice(mIdx[k] * calSq4Stride, calSq4Stride), mScale[k], qMrlInt16, queryScaleMrl)
-                : CompactVectorIndex.DotInt8PreQuantized256(calVecs.Slice(mIdx[k] * calDim, calDim), mScale[k], qMrlInt16, queryScaleMrl));
+            RecordSample(mFileId[k], mChannelId[k], calIsSq4G32
+                ? CompactVectorIndex.DotSq4Group32PreQuantized256(calSq4Vecs.Slice(mIdx[k] * calSq4Stride, calSq4Stride), qMrlInt16, queryScaleMrl)
+                : calIsSq4
+                    ? CompactVectorIndex.DotSq4PreQuantized256(calSq4Vecs.Slice(mIdx[k] * calSq4Stride, calSq4Stride), mScale[k], qMrlInt16, queryScaleMrl)
+                    : CompactVectorIndex.DotInt8PreQuantized256(calVecs.Slice(mIdx[k] * calDim, calDim), mScale[k], qMrlInt16, queryScaleMrl));
         for (int k = 0; k < fCount; k++)
-            RecordSample(fFileId[k], fChannelId[k], calIsSq4
-                ? CompactVectorIndex.DotSq4PreQuantized(calSq4Vecs.Slice(fIdx[k] * calSq4Stride, calSq4Stride), fScale[k], qInt16, queryScale)
-                : CompactVectorIndex.DotInt8PreQuantized(calVecs.Slice(fIdx[k] * calDim, calDim), fScale[k], qInt16, queryScale));
+            RecordSample(fFileId[k], fChannelId[k], calIsSq4G32
+                ? CompactVectorIndex.DotSq4Group32PreQuantized768(calSq4Vecs.Slice(fIdx[k] * calSq4Stride, calSq4Stride), qInt16, queryScale)
+                : calIsSq4
+                    ? CompactVectorIndex.DotSq4PreQuantized(calSq4Vecs.Slice(fIdx[k] * calSq4Stride, calSq4Stride), fScale[k], qInt16, queryScale)
+                    : CompactVectorIndex.DotInt8PreQuantized(calVecs.Slice(fIdx[k] * calDim, calDim), fScale[k], qInt16, queryScale));
         mCount = 0;
         fCount = 0;
 
@@ -2639,7 +2763,15 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     mCount++;
                     if (mCount == 4)
                     {
-                        if (useSq4Mmap)
+                        if (useSq4G32Mmap)
+                            CompactVectorIndex.DotSq4Group32PreQuantized256_4x(
+                                store.GetSq4Group32VectorSpan(mIdx[0]),
+                                store.GetSq4Group32VectorSpan(mIdx[1]),
+                                store.GetSq4Group32VectorSpan(mIdx[2]),
+                                store.GetSq4Group32VectorSpan(mIdx[3]),
+                                qMrlInt16, queryScaleMrl,
+                                out mCos[0], out mCos[1], out mCos[2], out mCos[3]);
+                        else if (useSq4Mmap)
                             CompactVectorIndex.DotSq4PreQuantized256_4x(
                                 store.GetSq4VectorSpan(mIdx[0]), mScale[0],
                                 store.GetSq4VectorSpan(mIdx[1]), mScale[1],
@@ -2669,7 +2801,22 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                     fCount++;
                     if (fCount == 4)
                     {
-                        if (useSq4Mmap && fIdx[0] < mmapCount && fIdx[1] < mmapCount && fIdx[2] < mmapCount && fIdx[3] < mmapCount)
+                        if (useSq4G32Mmap && fIdx[0] < mmapCount && fIdx[1] < mmapCount && fIdx[2] < mmapCount && fIdx[3] < mmapCount)
+                            CompactVectorIndex.DotSq4Group32PreQuantized4x(
+                                store.GetSq4Group32VectorSpan(fIdx[0]),
+                                store.GetSq4Group32VectorSpan(fIdx[1]),
+                                store.GetSq4Group32VectorSpan(fIdx[2]),
+                                store.GetSq4Group32VectorSpan(fIdx[3]),
+                                qInt16, queryScale,
+                                out fCos[0], out fCos[1], out fCos[2], out fCos[3]);
+                        else if (useSq4G32Mmap)
+                        {
+                            for (int k = 0; k < 4; k++)
+                                fCos[k] = fIdx[k] < mmapCount
+                                    ? CompactVectorIndex.DotSq4Group32PreQuantized768(store.GetSq4Group32VectorSpan(fIdx[k]), qInt16, queryScale)
+                                    : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(fIdx[k]), fScale[k], qInt16, queryScale);
+                        }
+                        else if (useSq4Mmap && fIdx[0] < mmapCount && fIdx[1] < mmapCount && fIdx[2] < mmapCount && fIdx[3] < mmapCount)
                             CompactVectorIndex.DotSq4PreQuantized4x(
                                 store.GetSq4VectorSpan(fIdx[0]), fScale[0],
                                 store.GetSq4VectorSpan(fIdx[1]), fScale[1],
@@ -2699,13 +2846,17 @@ public sealed class SearchService(IIndexRepository repository, IEmbeddingService
                 }
             }
             for (int k = 0; k < mCount; k++)
-                RecordSample(mFileId[k], mChannelId[k], useSq4Mmap
-                    ? CompactVectorIndex.DotSq4PreQuantized256(store.GetSq4VectorSpan(mIdx[k]), mScale[k], qMrlInt16, queryScaleMrl)
-                    : CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlInt16, queryScaleMrl));
+                RecordSample(mFileId[k], mChannelId[k], useSq4G32Mmap
+                    ? CompactVectorIndex.DotSq4Group32PreQuantized256(store.GetSq4Group32VectorSpan(mIdx[k]), qMrlInt16, queryScaleMrl)
+                    : useSq4Mmap
+                        ? CompactVectorIndex.DotSq4PreQuantized256(store.GetSq4VectorSpan(mIdx[k]), mScale[k], qMrlInt16, queryScaleMrl)
+                        : CompactVectorIndex.DotInt8PreQuantized256(index.GetVectorSpan(mIdx[k]), mScale[k], qMrlInt16, queryScaleMrl));
             for (int k = 0; k < fCount; k++)
-                RecordSample(fFileId[k], fChannelId[k], (useSq4Mmap && fIdx[k] < mmapCount)
-                    ? CompactVectorIndex.DotSq4PreQuantized(store.GetSq4VectorSpan(fIdx[k]), fScale[k], qInt16, queryScale)
-                    : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(fIdx[k]), fScale[k], qInt16, queryScale));
+                RecordSample(fFileId[k], fChannelId[k], (useSq4G32Mmap && fIdx[k] < mmapCount)
+                    ? CompactVectorIndex.DotSq4Group32PreQuantized768(store.GetSq4Group32VectorSpan(fIdx[k]), qInt16, queryScale)
+                    : (useSq4Mmap && fIdx[k] < mmapCount)
+                        ? CompactVectorIndex.DotSq4PreQuantized(store.GetSq4VectorSpan(fIdx[k]), fScale[k], qInt16, queryScale)
+                        : CompactVectorIndex.DotInt8PreQuantized(index.GetVectorSpan(fIdx[k]), fScale[k], qInt16, queryScale));
         }
 
         var byChannel = new Dictionary<byte, List<(long SegmentId, long FileId, ulong UnitHash, double Cosine)>>();

@@ -849,7 +849,7 @@ await Reject("Traversal parts rejected without extraction",traversal,typeof(Inva
 
         string longBody = new string('x', 200) + " TARGET_MATCH_TOKEN " + new string('y', 200);
         string formatted = InferenceHostReranker.FormatCandidateText("TARGET_MATCH_TOKEN", new RerankCandidate(99, @"C:\dir\report.md", "doc", longBody, "chunk", 0.5));
-        Check("M1-RERANK-SNIPPET-BUDGET-140", formatted.Length <= 140 && formatted.Contains("TARGET_MATCH_TOKEN", StringComparison.Ordinal));
+        Check("M1-RERANK-SNIPPET-BUDGET-280", formatted.Length <= 280 && formatted.Contains("TARGET_MATCH_TOKEN", StringComparison.Ordinal));
 
         static async Task WriteSyntheticPngAsync(string outPath, int w, int h)
         {

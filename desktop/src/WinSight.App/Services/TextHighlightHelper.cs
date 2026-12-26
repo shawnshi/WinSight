@@ -141,7 +141,10 @@ internal static partial class TextHighlightHelper
             return;
         }
 
-        var accentBrush = ResolveThemeBrush(block, "AccentTextFillColorPrimaryBrush", Color.FromArgb(255, 0, 94, 184));
+        var accentBrush = Accessibility.HighContrast
+            && TryGetResourceBrush(block, "SystemColorHighlightColorBrush", out var hcAccent)
+                ? hcAccent
+                : ResolveThemeBrush(block, "AccentTextFillColorPrimaryBrush", Color.FromArgb(255, 0, 94, 184));
         int cursor = 0;
         foreach (var (start, length) in ranges)
         {

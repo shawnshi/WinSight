@@ -19,6 +19,7 @@
     <Compile Include="../../src/WinSight.App/Services/QueryTokenHelper.cs" Link="Services/QueryTokenHelper.cs" />
     <Compile Include="../../src/WinSight.App/Services/CitationFormatter.cs" Link="Services/CitationFormatter.cs" />
     <Compile Include="../../src/WinSight.App/Services/FailedFileDiagnosticsHelper.cs" Link="Services/FailedFileDiagnosticsHelper.cs" />
+    <Compile Include="../../src/WinSight.App/Services/WindowDpiBoundsHelper.cs" Link="Services/WindowDpiBoundsHelper.cs" />
     <Compile Include="../../src/WinSight.App/ViewModels/SettingsViewModel.cs" Link="ViewModels/SettingsViewModel.cs" />
   </ItemGroup>
 </Project>

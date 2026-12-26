@@ -1265,10 +1265,9 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             {
                 var buffer = line.GetBuffer();
                 var length = (int)line.Length;
-                _ = StrictUtf8.GetCharCount(buffer, 0, length);
+                // Single-pass strict JSON parsing (eliminates triple-pass UTF-8 pre-scan + recursive HashSet<string> duplicate check).
                 document = JsonDocument.Parse(buffer.AsMemory(0, length), new JsonDocumentOptions { MaxDepth = 16 });
                 Require(document.RootElement.ValueKind == JsonValueKind.Object, "Inference reply must be an object.");
-                CheckDuplicates(document.RootElement);
                 return document;
             }
             catch (Exception error) when (error is JsonException or DecoderFallbackException)

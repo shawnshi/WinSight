@@ -858,91 +858,37 @@ try
         Check(!BackfillCoalescer.IsArchivePath(@"C:\data\archive_notes.txt"), "Filename containing 'archive' must NOT trigger archive folder tier.");
         Check(!BackfillCoalescer.IsArchivePath(@"C:\docs\dirA\shared.txt"), "Normal directory must NOT trigger archive folder tier.");
 
-        // 1. Standard tier (<16 non-archive): chunks remain 1:1; short cells coalesce up to 24
+        // Anti-smearing contract: distinct segments must NEVER be collapsed into a single truncated representative vector;
+        // only identical formatted prompts deduplicate losslessly.
         var stdChunks = Enumerable.Range(1, 3)
             .Select(i => new PendingEmbeddingSegment(i, 1, @"C:\docs\small.txt", "small", $"distinct chunk content #{i}", "chunk"))
             .ToArray();
-        Check(BackfillCoalescer.BuildGroups(stdChunks).Count == 3, "Standard <16 non-archive chunks must stay 1:1.");
+        Check(BackfillCoalescer.BuildGroups(stdChunks).Count == 3, "Distinct chunks must stay 1:1.");
 
-        var stdCells = Enumerable.Range(1, 20)
-            .Select(i => new PendingEmbeddingSegment(100 + i, 2, @"C:\docs\mini.xlsx", "mini", $"R{i}:10", "cells"))
+        var dupCells = Enumerable.Range(1, 20)
+            .Select(i => new PendingEmbeddingSegment(100 + i, 2, @"C:\docs\mini.xlsx", "mini", "identical cell payload", "cells"))
             .ToArray();
-        var stdCellGroups = BackfillCoalescer.BuildGroups(stdCells);
-        Check(stdCellGroups.Count == 1 && stdCellGroups[0].Segments.Length == 20,
-            $"20 short cells must coalesce into 1 group, got {stdCellGroups.Count}.");
+        var dupCellGroups = BackfillCoalescer.BuildGroups(dupCells);
+        Check(dupCellGroups.Count == 1 && dupCellGroups[0].Segments.Length == 20,
+            $"20 identical cells must deduplicate losslessly into 1 group, got {dupCellGroups.Count}.");
 
-        // 2. Mega-fragment tier (>=16 non-archive): cells=64, chunk=24, page=8, single-window body caps & stratified head/tail
-        static string BodyOf(string prompt)
-        {
-            int idx = prompt.IndexOf(" | text: ", StringComparison.Ordinal);
-            return idx >= 0 ? prompt[(idx + 9)..] : prompt;
-        }
         var megaCells = Enumerable.Range(0, 128)
             .Select(i => new PendingEmbeddingSegment(1000 + i, 10, @"C:\docs\mega.xlsx", "mega",
                 new string('x', 40) + $"_CELL_{i:D3}", "cells"))
             .ToArray();
         var megaCellGroups = BackfillCoalescer.BuildGroups(megaCells);
-        Check(megaCellGroups.Count == 2 && megaCellGroups.All(g => g.Segments.Length == 64),
-            $"128 mega cells must coalesce into 2x64 groups, got {megaCellGroups.Count}.");
-        foreach (var g in megaCellGroups)
-        {
-            string b = BodyOf(g.Prompt);
-            Check(b.Length <= BackfillCoalescer.StandardLatinBodyBudget, $"Latin mega cell body exceeded budget: {b.Length}");
-            Check(b.Contains("_CELL_000") || b.Contains("_CELL_064"), "Mega cell digest must include block head.");
-            Check(b.Contains("_CELL_063") || b.Contains("_CELL_127"), "Mega cell digest must include block tail.");
-        }
-
-        var megaCjkChunks = Enumerable.Range(0, 48)
-            .Select(i => new PendingEmbeddingSegment(2000 + i, 11, @"C:\docs\big.docx", "big",
-                $"第{i}段医疗信息化系统架构说明" + new string('文', 80), "chunk"))
-            .ToArray();
-        var megaChunkGroups = BackfillCoalescer.BuildGroups(megaCjkChunks);
-        Check(megaChunkGroups.Count == 2 && megaChunkGroups.All(g => g.Segments.Length == 24),
-            $"48 mega chunks must coalesce into 2x24 groups, got {megaChunkGroups.Count}.");
-        foreach (var g in megaChunkGroups)
-        {
-            string b = BodyOf(g.Prompt);
-            Check(b.Length <= BackfillCoalescer.StandardCjkBodyBudget, $"CJK mega chunk body exceeded budget: {b.Length}");
-        }
-
-        var megaPages = Enumerable.Range(0, 16)
-            .Select(i => new PendingEmbeddingSegment(3000 + i, 12, @"C:\docs\spec.pdf", "spec",
-                $"Page {i} specification body " + new string('a', 300), "page"))
-            .ToArray();
-        var megaPageGroups = BackfillCoalescer.BuildGroups(megaPages);
-        Check(megaPageGroups.Count == 2 && megaPageGroups.All(g => g.Segments.Length == 8),
-            $"16 mega pages must coalesce into 2x8 groups, got {megaPageGroups.Count}.");
-
-        // 3. Archive tier (>=4 in archive folder): cells=128, chunk=64, page=32 with tighter single-window budgets
-        var archCells = Enumerable.Range(0, 128)
-            .Select(i => new PendingEmbeddingSegment(4000 + i, 20, @"D:\OneDrive\90-99 归档\old.xlsx", "old",
-                $"归档表格第{i}行数据内容记录", "cells"))
-            .ToArray();
-        var archCellGroups = BackfillCoalescer.BuildGroups(archCells);
-        Check(archCellGroups.Count == 1 && archCellGroups[0].Segments.Length == 128,
-            $"128 archive cells must coalesce into 1 group, got {archCellGroups.Count}.");
-        Check(BodyOf(archCellGroups[0].Prompt).Length <= BackfillCoalescer.ArchiveCjkBodyBudget,
-            "Archive CJK body must respect ArchiveCjkBodyBudget.");
+        Check(megaCellGroups.Count == 128 && megaCellGroups.All(g => g.Segments.Length == 1),
+            $"128 distinct mega cells must stay 1:1 (no smearing), got {megaCellGroups.Count}.");
 
         var archChunks = Enumerable.Range(0, 64)
             .Select(i => new PendingEmbeddingSegment(5000 + i, 21, @"D:\OneDrive\90-99 归档\old.docx", "olddoc",
                 $"Archive clause {i} " + new string('b', 100), "chunk"))
             .ToArray();
         var archChunkGroups = BackfillCoalescer.BuildGroups(archChunks);
-        Check(archChunkGroups.Count == 1 && archChunkGroups[0].Segments.Length == 64,
-            $"64 archive chunks must coalesce into 1 group, got {archChunkGroups.Count}.");
-        Check(BodyOf(archChunkGroups[0].Prompt).Length <= BackfillCoalescer.ArchiveLatinBodyBudget,
-            "Archive Latin body must respect ArchiveLatinBodyBudget.");
+        Check(archChunkGroups.Count == 64 && archChunkGroups.All(g => g.Segments.Length == 1),
+            $"64 distinct archive chunks must stay 1:1 (no smearing), got {archChunkGroups.Count}.");
 
-        var archPages = Enumerable.Range(0, 32)
-            .Select(i => new PendingEmbeddingSegment(6000 + i, 22, @"D:\OneDrive\90-99 归档\old.pdf", "oldpdf",
-                $"归档文档第{i}页正文" + new string('字', 120), "page"))
-            .ToArray();
-        var archPageGroups = BackfillCoalescer.BuildGroups(archPages);
-        Check(archPageGroups.Count == 1 && archPageGroups[0].Segments.Length == 32,
-            $"32 archive pages must coalesce into 1 group, got {archPageGroups.Count}.");
-
-        // 4. End-to-end BackfillMissingEmbeddingsAsync on 128 mega cells + 64 archive chunks (192 segments -> <= 3 model calls)
+        // End-to-end BackfillMissingEmbeddingsAsync preserves faithful per-segment embeddings for all 192 distinct segments
         var caseDir = Path.Combine(root, "path-ab-e2e");
         var docsDir = Path.Combine(caseDir, "docs");
         var archDir = Path.Combine(docsDir, "90-99 归档");
@@ -974,7 +920,7 @@ try
 
         int processed = await backend.BackfillMissingEmbeddingsAsync(maxSegments: 0);
         Check(processed == 192, $"Expected all 192 segments backfilled, got {processed}.");
-        Check(countingEmb.EmbedItems <= 3, $"Expected <= 3 model calls across 192 segments (>=64x reduction), got {countingEmb.EmbedItems}.");
+        Check(countingEmb.EmbedItems == 192, $"Expected 192 faithful per-segment embeddings (zero smearing), got {countingEmb.EmbedItems}.");
 
         await using (var verifyRepo = new SqliteIndexRepository(dbPath, readOnly: true))
         {

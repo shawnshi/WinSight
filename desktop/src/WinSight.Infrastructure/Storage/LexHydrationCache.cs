@@ -83,6 +83,28 @@ internal sealed class LexHydrationCache
             }
         }
 
+        internal int RemoveWhere(Func<TKey, TValue, bool> predicate)
+        {
+            int removed = 0;
+            lock (gate)
+            {
+                var node = lru.First;
+                while (node is not null)
+                {
+                    var next = node.Next;
+                    if (predicate(node.Value.Key, node.Value.Value))
+                    {
+                        totalBytes -= node.Value.Bytes;
+                        map.Remove(node.Value.Key);
+                        lru.Remove(node);
+                        removed++;
+                    }
+                    node = next;
+                }
+            }
+            return removed;
+        }
+
         internal void Clear()
         {
             lock (gate)
@@ -101,24 +123,68 @@ internal sealed class LexHydrationCache
 
     private readonly object hydrationVerSync = new();
     private long hydrationDataVersion = -1;
+    private long externalInvalidationGen;
+    private long lastLocalWriteGen;
 
     internal ByteBoundedLru<SubqueryKey, SubqueryPostings> Subqueries { get; } = new(MaxSubqueryBytes);
     internal ByteBoundedLru<(long FileId, long SegId), SegmentAnchorEntry> SegmentAnchors { get; } = new(MaxSegmentAnchorBytes);
     internal ByteBoundedLru<long, string> RawAnchorJson { get; } = new(MaxRawAnchorJsonBytes);
     internal ByteBoundedLru<long, CachedSegmentRow> SegmentRows { get; } = new(MaxSegmentBytes);
 
-    internal void EnsureHydrationVersion(long dataVersion)
+    internal void EnsureHydrationVersion(long dataVersion, long externalGen = 0, long localWriteGen = 0)
     {
-        if (Volatile.Read(ref hydrationDataVersion) == dataVersion)
+        if (Volatile.Read(ref hydrationDataVersion) == dataVersion
+            && Volatile.Read(ref externalInvalidationGen) == externalGen
+            && Volatile.Read(ref lastLocalWriteGen) == localWriteGen)
             return;
         lock (hydrationVerSync)
         {
-            if (hydrationDataVersion == dataVersion)
+            if (hydrationDataVersion == dataVersion
+                && externalInvalidationGen == externalGen
+                && lastLocalWriteGen == localWriteGen)
                 return;
-            SegmentAnchors.Clear();
-            RawAnchorJson.Clear();
-            SegmentRows.Clear();
+            // Clear all hydration caches when:
+            // - an external invalidation gen bump occurred, OR
+            // - cache is uninitialized, OR
+            // - SQLite data_version changed WITHOUT any local fine-grained write (external process write).
+            bool dataVersionChangedWithoutLocalWrite = dataVersion != hydrationDataVersion && localWriteGen == lastLocalWriteGen;
+            if (externalInvalidationGen != externalGen || hydrationDataVersion < 0 || dataVersionChangedWithoutLocalWrite)
+            {
+                SegmentAnchors.Clear();
+                RawAnchorJson.Clear();
+                SegmentRows.Clear();
+                Volatile.Write(ref externalInvalidationGen, externalGen);
+            }
+            Volatile.Write(ref lastLocalWriteGen, localWriteGen);
             Volatile.Write(ref hydrationDataVersion, dataVersion);
+        }
+    }
+
+    internal void SyncLocalDataVersion(long dataVersion)
+    {
+        lock (hydrationVerSync)
+        {
+            Volatile.Write(ref hydrationDataVersion, dataVersion);
+        }
+    }
+
+    internal void SyncLocalWriteGen(long localWriteGen)
+    {
+        lock (hydrationVerSync)
+        {
+            Volatile.Write(ref lastLocalWriteGen, localWriteGen);
+        }
+    }
+
+    internal void InvalidateFiles(IReadOnlyCollection<long> fileIds)
+    {
+        if (fileIds.Count == 0) return;
+        var set = fileIds as HashSet<long> ?? new HashSet<long>(fileIds);
+        lock (hydrationVerSync)
+        {
+            SegmentAnchors.RemoveWhere((k, _) => set.Contains(k.FileId));
+            RawAnchorJson.RemoveWhere((fileId, _) => set.Contains(fileId));
+            SegmentRows.RemoveWhere((_, row) => set.Contains(row.FileId));
         }
     }
 

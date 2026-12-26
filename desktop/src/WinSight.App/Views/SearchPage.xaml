@@ -202,6 +202,7 @@
                                Style="{ThemeResource CaptionTextBlockStyle}"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                MaxWidth="260" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                               AutomationProperties.LiveSetting="Polite"
                                VerticalAlignment="Center"/>
                 </StackPanel>
 
@@ -239,20 +240,24 @@
                         <TextBlock Text="用自然语言描述内容，或输入精确单号、代码特征。输入时可用 ↑/↓ 直接选择，无需切换焦点。"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextAlignment="Center" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"/>
                         <TextBlock Text="示例检索" Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,4,0,0" HorizontalAlignment="Center"/>
-                        <StackPanel x:Name="ExampleChips" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                            <Button Content="医院数字化转型规划" Tag="医院数字化转型规划" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
-                            <Button Content="PRJ-2026-001" Tag="PRJ-2026-001" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
-                            <Button Content="code: RefreshToken" Tag="code: RefreshToken" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
-                        </StackPanel>
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" HorizontalAlignment="Center">
+                            <StackPanel x:Name="ExampleChips" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                                <Button Content="医院数字化转型规划" Tag="医院数字化转型规划" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
+                                <Button Content="PRJ-2026-001" Tag="PRJ-2026-001" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
+                                <Button Content="code: RefreshToken" Tag="code: RefreshToken" Click="OnExampleChipClick" CornerRadius="14" Padding="14,5"/>
+                            </StackPanel>
+                        </ScrollViewer>
                         <StackPanel Spacing="6" Margin="0,4,0,0" HorizontalAlignment="Center">
                             <TextBlock Text="快捷过滤语法（点击插入）" Style="{StaticResource WsSectionLabelStyle}" HorizontalAlignment="Center"/>
-                            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                                <Button Content="folder1:" Tag="folder1:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
-                                <Button Content="type:pdf" Tag="type:pdf " Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
-                                <Button Content="sheet:" Tag="sheet:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
-                                <Button Content="amount:" Tag="amount:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
-                                <Button Content="date:" Tag="date:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
-                            </StackPanel>
+                            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" HorizontalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                    <Button Content="folder1:" Tag="folder1:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
+                                    <Button Content="type:pdf" Tag="type:pdf " Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
+                                    <Button Content="sheet:" Tag="sheet:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
+                                    <Button Content="amount:" Tag="amount:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
+                                    <Button Content="date:" Tag="date:" Click="OnSyntaxChipClick" CornerRadius="12" Padding="10,3" FontSize="12"/>
+                                </StackPanel>
+                            </ScrollViewer>
                         </StackPanel>
                         <Border Style="{StaticResource WsSubCardStyle}" Margin="0,8,0,0"
                                 Visibility="{x:Bind VisibleIfAny(ViewModel.History.Items.Count), Mode=OneWay}">
@@ -381,6 +386,7 @@
                                                         Tag="{x:Bind DrillKind}"
                                                         Click="OnSectionDrillClick"
                                                         ToolTipService.ToolTip="只看该分类"
+                                                        AutomationProperties.Name="只看该分类"
                                                         Background="Transparent" BorderThickness="0"
                                                         Padding="6,2" MinWidth="22" MinHeight="20" CornerRadius="4">
                                                     <FontIcon Glyph="&#xE76C;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -474,7 +480,7 @@
                                                 <Button Grid.Column="2"
                                                         Visibility="{x:Bind PreviewActionVisibility}"
                                                         ToolTipService.ToolTip="交互大图与 OCR 详情 (Space)"
-                                                        AutomationProperties.Name="Preview source"
+                                                        AutomationProperties.Name="预览来源"
                                                         Click="OnPreviewItemClick"
                                                         Background="Transparent" BorderThickness="0"
                                                         MinWidth="26" Height="26" Padding="3" CornerRadius="6"
@@ -550,7 +556,7 @@
                                             <Button Grid.Column="2"
                                                     Visibility="{x:Bind PreviewActionVisibility}"
                                                     ToolTipService.ToolTip="交互大图与 OCR 详情 (Space)"
-                                                    AutomationProperties.Name="Preview source"
+                                                    AutomationProperties.Name="预览来源"
                                                     Click="OnPreviewItemClick"
                                                     Background="Transparent" BorderThickness="0"
                                                     MinWidth="24" Height="24" Padding="3" CornerRadius="6"
@@ -582,7 +588,7 @@
                                             </Border>
                                             <Button Grid.Column="2"
                                                     ToolTipService.ToolTip="交互大图与 OCR 详情 (Space)"
-                                                    AutomationProperties.Name="Preview source"
+                                                    AutomationProperties.Name="预览来源"
                                                     Click="OnPreviewItemClick"
                                                     Background="Transparent" BorderThickness="0"
                                                     MinWidth="24" Height="24" Padding="3" CornerRadius="6"
@@ -672,6 +678,7 @@
                                                 Command="{StaticResource CopyPathCommand}"
                                                 CommandParameter="{x:Bind ViewModel.SelectedItem, Mode=OneWay}"
                                                 ToolTipService.ToolTip="复制完整路径 (Ctrl+C)"
+                                                AutomationProperties.Name="复制完整路径"
                                                 Background="Transparent" BorderThickness="0"
                                                 Padding="6,3" CornerRadius="6" VerticalAlignment="Center">
                                             <FontIcon Glyph="&#xE8C8;" FontSize="12"/>
@@ -766,23 +773,23 @@
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel x:Name="HeroPageStepper" Grid.Column="0" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" VerticalAlignment="Center">
-                                                    <Button x:Name="HeroPrevPageBtn" Click="OnHeroPrevPageClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="上一页">
+                                                    <Button x:Name="HeroPrevPageBtn" Click="OnHeroPrevPageClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="上一页" AutomationProperties.Name="上一页">
                                                         <FontIcon Glyph="&#xE76B;" FontSize="11"/>
                                                     </Button>
                                                     <TextBlock x:Name="HeroPageText" Text="1 / 1" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
                                                                VerticalAlignment="Center" Typography.NumeralAlignment="Tabular" Margin="4,0"/>
-                                                    <Button x:Name="HeroNextPageBtn" Click="OnHeroNextPageClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="下一页">
+                                                    <Button x:Name="HeroNextPageBtn" Click="OnHeroNextPageClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="下一页" AutomationProperties.Name="下一页">
                                                         <FontIcon Glyph="&#xE76C;" FontSize="11"/>
                                                     </Button>
                                                 </StackPanel>
                                                 <StackPanel x:Name="HeroHitStepper" Grid.Column="1" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" VerticalAlignment="Center">
-                                                    <Button x:Name="HeroPrevHitBtn" Click="OnHeroPrevHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件上一处命中">
+                                                    <Button x:Name="HeroPrevHitBtn" Click="OnHeroPrevHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件上一处命中" AutomationProperties.Name="同文件上一处命中">
                                                         <FontIcon Glyph="&#xE70E;" FontSize="10"/>
                                                     </Button>
                                                     <TextBlock x:Name="HeroHitText" Text="命中 1 / 1" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
                                                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                                VerticalAlignment="Center" Typography.NumeralAlignment="Tabular" Margin="4,0"/>
-                                                    <Button x:Name="HeroNextHitBtn" Click="OnHeroNextHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件下一处命中">
+                                                    <Button x:Name="HeroNextHitBtn" Click="OnHeroNextHitClick" Padding="6,2" MinWidth="26" MinHeight="24" CornerRadius="6" ToolTipService.ToolTip="同文件下一处命中" AutomationProperties.Name="同文件下一处命中">
                                                         <FontIcon Glyph="&#xE70D;" FontSize="10"/>
                                                     </Button>
                                                 </StackPanel>

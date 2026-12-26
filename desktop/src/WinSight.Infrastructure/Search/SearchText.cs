@@ -511,12 +511,101 @@ internal static partial class SearchText
     internal static bool Inflects(string word) => word.EnumerateRunes().Any(r => r.Value is >= 0x0900 and <= 0x0DFF or >= 0x0600 and <= 0x06FF);
     internal static string Quote(string word) => "\"" + word.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
 
+    /// <summary>
+    /// Splits CamelCase, PascalCase, ACRONYMWord, snake_case, and alpha-digit identifier boundaries
+    /// while keeping the full normalized token for exact matching.
+    /// </summary>
+    internal static string[] SplitIdentifierSubwords(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return [];
+        var list = new List<string>(6);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        void AddToken(string raw)
+        {
+            if (raw.Length == 0) return;
+            var lower = raw.ToLowerInvariant();
+            if (seen.Add(lower)) list.Add(lower);
+        }
+
+        var parts = token.Split(['_', '-', '.', ':', '/', '\\', '$', '#'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            if (part.Length >= 2) AddToken(part);
+            int start = 0;
+            int letterRunStart = -1;
+            bool inLetterDigitCompound = false;
+            for (int i = 1; i < part.Length; i++)
+            {
+                char prev = part[i - 1];
+                char cur = part[i];
+                bool nextIsLower = i + 1 < part.Length && char.IsLower(part[i + 1]);
+                bool split = (char.IsLower(prev) && char.IsUpper(cur))
+                    || (char.IsUpper(prev) && char.IsUpper(cur) && nextIsLower)
+                    || (char.IsLetter(prev) && char.IsDigit(cur))
+                    || (char.IsDigit(prev) && char.IsLetter(cur));
+                if (split)
+                {
+                    var sub = part[start..i];
+                    if (sub.Length >= 2) AddToken(sub);
+                    if (char.IsLetter(prev) && char.IsDigit(cur))
+                    {
+                        letterRunStart = start;
+                        inLetterDigitCompound = true;
+                    }
+                    else if (char.IsDigit(prev) && char.IsLetter(cur) && inLetterDigitCompound)
+                    {
+                        if (letterRunStart >= 0 && i - letterRunStart >= 2)
+                            AddToken(part[letterRunStart..i]);
+                        inLetterDigitCompound = false;
+                        letterRunStart = -1;
+                    }
+                    else
+                    {
+                        inLetterDigitCompound = false;
+                        letterRunStart = -1;
+                    }
+                    start = i;
+                }
+            }
+            if (start < part.Length)
+            {
+                var tail = part[start..];
+                if (tail.Length >= 2) AddToken(tail);
+                if (inLetterDigitCompound && letterRunStart >= 0 && part.Length - letterRunStart >= 2)
+                    AddToken(part[letterRunStart..]);
+            }
+        }
+        return list.ToArray();
+    }
+
+    /// <summary>
+    /// Extracts technical symbol-bearing tokens that punctuation stripping in <see cref="Words"/> would otherwise erase.
+    /// </summary>
+    [GeneratedRegex(@"(?:\b[CFcf]\+\+(?:\d{2}\b)?|\b[CFcf]#|\.NET\b|\b(?:ISO/IEC|ISO|IEC)\s*\d+(?:[-:]\d+)*\b|\b[A-Z]{2,4}\d{0,2}/[TZ]\s*\d+(?:[-.]\d+)*\b|\bICD-(?:9|10|11)(?:-[A-Z0-9]+)?\b|\bv?\d+(?:\.\d+){1,3}\b|\b[A-Z]{2,8}/[A-Z]{2,8}\b)", RegexOptions.CultureInvariant, 300)]
+    private static partial Regex PreservedSymbolsRegex();
+
+    internal static string[] ExtractPreservedSymbols(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return [];
+        var list = new List<string>(4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in PreservedSymbolsRegex().Matches(query))
+        {
+            var val = m.Value.Trim();
+            if (val.Length > 0 && seen.Add(val))
+                list.Add(val);
+        }
+        return list.ToArray();
+    }
+
     internal static string[]? Identifier(string query)
     {
         var name = query.Trim();
         if (name.EndsWith("()", StringComparison.Ordinal)) name = name[..^2];
         if (!Regex.IsMatch(name, @"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::|->|#)[A-Za-z_$][A-Za-z0-9_$]*)*$", RegexOptions.CultureInvariant)) return null;
         if (!(name.Skip(1).Any(char.IsUpper) && name.Any(char.IsLower)) && !name.Any(c => "_.:#$".Contains(c) || char.IsDigit(c))) return null;
+        // Exact FTS5 unicode61 token sequence is required for phrase match in SqliteIndexRepository.
+        // Use SplitIdentifierSubwords() separately for CamelCase/PascalCase subword expansion.
         return Words(name);
     }
 
@@ -549,8 +638,9 @@ internal static partial class SearchText
     private static readonly HashSet<string> CjkFunctionWords = new((
         "的 了 是 在 和 与 及 或 我 你 他 她 它 们 这 那 有 为 以 就 都 也 要 从 到 对 把 被 让 给 吗 呢 吧 啊 哦 之 其 而 且 等 并 但 若 则 么").Split(' '), StringComparer.Ordinal);
 
+    // Keep temporal anchors (上周/本周/今年/去年/最近) out of silent dropping so date-intent queries retain recall signals.
     private static readonly HashSet<string> CjkQueryStopwords = new((
-        "帮我 帮忙 请问 查找 找一下 搜索 搜一下 查询 关于 相关 如何 怎么 怎样 为什么 哪些 哪个 什么 多少 一下 一些 一个 这个 那个 这些 那些 可以 能够 需要 应该 上周 本周 这周 上月 本月 今年 去年 最近 之前 之后 里面 其中").Split(' '), StringComparer.Ordinal);
+        "帮我 帮忙 请问 查找 找一下 搜索 搜一下 查询 关于 相关 如何 怎么 怎样 为什么 哪些 哪个 什么 多少 一下 一些 一个 这个 那个 这些 那些 可以 能够 需要 应该 之前 之后 里面 其中").Split(' '), StringComparer.Ordinal);
 
     internal static bool IsCjkFunctionWord(string token) => CjkFunctionWords.Contains(token) || CjkQueryStopwords.Contains(token);
 

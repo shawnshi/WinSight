@@ -28,7 +28,7 @@
         <!-- Integrated Fluent 2 TitleBar drag region -->
         <Grid x:Name="AppTitleBar" Grid.Row="0" Background="Transparent" Padding="16,0,0,0">
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Image Source="ms-appx:///Assets/WinSight.png" Width="18" Height="18" AutomationProperties.Name="WinSight logo"/>
+                <Image Source="ms-appx:///Assets/WinSight.png" Width="18" Height="18" AutomationProperties.Name="WinSight 智寻徽标"/>
                 <TextBlock Text="WinSight 智寻" Style="{ThemeResource BodyStrongTextBlockStyle}" FontSize="13" VerticalAlignment="Center"/>
                 <TextBlock Text="· 本地多模态智能检索" Style="{ThemeResource CaptionTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center"/>

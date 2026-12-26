@@ -86,13 +86,14 @@ internal static class Program
 
     private static SessionOptions CreateStageSessionOptions(int intraThreads)
     {
-        // CPU-only small PP-OCRv6 CNNs: disable MemoryPattern/CpuArena so dynamic crop/page widths never retain 1.5-2.5 GB buffers.
+        // Enable bounded CPU memory arena to eliminate per-crop malloc/free churn across 96 text boxes per page;
+        // RSS is bounded by CrossHostMemoryAdmission + worker recycle watermark.
         var options = RapidOcr.GetDefaultSessionOptions(Math.Clamp(intraThreads, 1, 8));
         options.InterOpNumThreads = 1;
         options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
         options.AppendExecutionProvider_CPU(0);
         options.EnableMemoryPattern = false;
-        options.EnableCpuMemArena = false;
+        options.EnableCpuMemArena = true;
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
         return options;
     }
@@ -474,7 +475,9 @@ internal static class Program
                 }
             }
         }
-        if (result.TextBlocks.Length == 0 || emptyText || (scoreCount > 0 && (meanScore / scoreCount) < 0.72f))
+        // Only trigger full-page angle retry when detection actually found text at very low confidence (< 0.45f)
+        // — avoids doubling latency on genuinely blank or clean upright pages.
+        if (result.TextBlocks.Length > 0 && !emptyText && scoreCount > 0 && (meanScore / scoreCount) < 0.45f)
             result = engine.Detect(bitmap, baseOpts with { DoAngle = true });
         return result;
     }

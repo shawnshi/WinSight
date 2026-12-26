@@ -941,8 +941,8 @@ internal sealed class EmbeddingEngine : IDisposable
     private void YieldIfInteractiveWaiting()
     {
         if (Volatile.Read(ref interactivePending) <= 0) return;
-        for (int spin = 0; spin < 25 && Volatile.Read(ref interactivePending) > 0; spin++)
-            Thread.Sleep(2);
+        for (int spin = 0; spin < 20 && Volatile.Read(ref interactivePending) > 0; spin++)
+            Thread.Yield();
     }
 
     private void RunDynamicWindowBatch(
@@ -959,9 +959,10 @@ internal sealed class EmbeddingEngine : IDisposable
         {
             YieldIfInteractiveWaiting();
             long lastIq = Volatile.Read(ref lastInteractiveQueryTick);
-            bool recentInteractive = lastIq != long.MinValue && (Environment.TickCount64 - lastIq) <= 10_000;
+            // Short 1.5s preemptive yield window instead of rigid 10s 4x throughput penalty.
+            bool recentInteractive = lastIq != long.MinValue && (Environment.TickCount64 - lastIq) <= 1_500;
             int adaptiveCap = recentInteractive
-                ? (forcedSeqLen is <= 64 ? 16 : forcedSeqLen is <= 128 ? 8 : 4)
+                ? (forcedSeqLen is <= 64 ? 32 : forcedSeqLen is <= 128 ? 16 : 8)
                 : maxBatchSize;
             int take = EpPlacementPolicy.SnapDynamicBatchSize(items.Count - cursor, adaptiveCap);
             var batch = new (int ItemIndex, TextWindowing.WindowSlice Window)[take];

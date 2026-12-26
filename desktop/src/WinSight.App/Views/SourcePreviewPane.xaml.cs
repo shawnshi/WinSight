@@ -358,6 +358,9 @@ public sealed partial class SourcePreviewPane : UserControl
                 ocrTexts.Add(region.Text);
 
             var box = PreviewGeometry.Project(region, value.PixelWidth, value.PixelHeight);
+            double fitScale = (RasterImage?.Width > 0 && value.PixelWidth > 0) ? RasterImage.Width / value.PixelWidth : 1.0;
+            double zoom = RasterZoomScroll?.ZoomFactor > 0 ? RasterZoomScroll.ZoomFactor : 1.0;
+            double effScale = Math.Max(0.1, fitScale * zoom);
             var rect = new Rectangle
             {
                 Width = box.Width,
@@ -365,11 +368,15 @@ public sealed partial class SourcePreviewPane : UserControl
                 RadiusX = 3,
                 RadiusY = 3,
                 Stroke = isMatch ? matchStroke : baseStroke,
-                StrokeThickness = isMatch ? 5 : 2.5,
-                Fill = isMatch ? matchFill : baseFill
+                StrokeThickness = Math.Clamp((isMatch ? 2.5 : 1.25) / effScale, 0.75, 12.0),
+                Fill = isMatch ? matchFill : baseFill,
+                IsTabStop = true
             };
             if (!string.IsNullOrWhiteSpace(region.Text))
+            {
                 ToolTipService.SetToolTip(rect, $"点击复制：{region.Text}");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(rect, $"第 {region.Line + 1} 行 OCR 文本：{region.Text}");
+            }
             rect.PointerEntered += (_, _) =>
             {
                 if (OcrLines.SelectedIndex != lineIndex)
@@ -511,7 +518,7 @@ public sealed partial class SourcePreviewPane : UserControl
         if (PreviewScroll is null) return;
         if (PreviewScroll.ActualHeight > 0)
         {
-            double height = Math.Clamp(PreviewScroll.ActualHeight * 0.72, 320, 760);
+            double height = Math.Clamp(PreviewScroll.ActualHeight * 0.56, 220, 560);
             if (RasterArea is not null && Math.Abs(RasterArea.Height - height) > .5) RasterArea.Height = height;
             if (WebPreviewHost is not null && Math.Abs(WebPreviewHost.Height - height) > .5) WebPreviewHost.Height = height;
         }

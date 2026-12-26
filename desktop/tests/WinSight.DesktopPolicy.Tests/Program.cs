@@ -295,20 +295,26 @@ await Test("P1-THUMBNAIL-DISK-CACHE round-trips, enforces maxBytes, skips empty/
         cache.TryPut("k1", sample);
         Check(cache.TryGet("k1", out var loaded) && loaded.AsSpan().SequenceEqual(sample), "Disk cache round-trip mismatch.");
 
-        // Add more entries with distinct timestamps to exercise deterministic LRU/oldest-first pruning
-        var oldTime = DateTime.UtcNow.AddMinutes(-10);
-        File.SetLastWriteTimeUtc(Path.Combine(cacheDir, ThumbnailDiskCache.ComputeFileName("k1")), oldTime);
+        // Add more entries with small tick gaps to exercise deterministic slab LRU/oldest-first compaction
         for (int i = 2; i <= 5; i++)
         {
-            string key = "k" + i;
-            cache.TryPut(key, sample);
-            File.SetLastWriteTimeUtc(Path.Combine(cacheDir, ThumbnailDiskCache.ComputeFileName(key)), oldTime.AddMinutes(i));
+            Thread.Sleep(15);
+            cache.TryPut("k" + i, sample);
         }
         cache.PruneIfNeeded();
-        int remaining = Directory.GetFiles(cacheDir, "*.bin").Length;
-        Check(remaining == 2, $"Expected pruning down to 2 entries, got {remaining}.");
-        Check(!cache.TryGet("k1", out _) && !cache.TryGet("k2", out _), "Oldest entries should have been pruned.");
-        Check(cache.TryGet("k4", out _) && cache.TryGet("k5", out _), "Newest entries should survive pruning.");
+        Check(File.Exists(Path.Combine(cacheDir, "thumbs.slab")) && File.Exists(Path.Combine(cacheDir, "thumbs.idx")),
+            "Slab thumbnail cache files must exist.");
+        Check(Directory.GetFiles(cacheDir, "*.bin").Length == 0,
+            "Slab cache must not create flat per-thumbnail .bin files.");
+        Check(!cache.TryGet("k1", out _) && !cache.TryGet("k2", out _), "Oldest slab entries should have been pruned.");
+        Check(cache.TryGet("k4", out _) && cache.TryGet("k5", out _), "Newest slab entries should survive pruning.");
+        // Verify reload from persisted thumbs.idx + thumbs.slab works across instances
+        var reloaded = new ThumbnailDiskCache(cacheDir, maxBytes: 1024, maxEntries: 4, pruneTargetEntries: 2, pruneInterval: 5);
+        Check(reloaded.TryGet("k5", out var r5) && r5.AsSpan().SequenceEqual(sample), "Reloaded slab entry mismatch.");
+        // Verify transparent legacy flat .bin fallback
+        byte[] legacyBytes = [1, 3, 3, 7];
+        File.WriteAllBytes(Path.Combine(cacheDir, ThumbnailDiskCache.ComputeFileName("legacy-k")), legacyBytes);
+        Check(reloaded.TryGet("legacy-k", out var lVal) && lVal.AsSpan().SequenceEqual(legacyBytes), "Legacy .bin fallback failed.");
         return Task.CompletedTask;
     }
     finally
@@ -475,6 +481,63 @@ await Test("QUICKSEARCH-01-LONG-SENTENCE-PHASE1-BYPASS", () =>
         "Structured queries with ':' should retain progressive Phase 1.");
     Check(!SearchPhasePolicy.ShouldSkipBlockingKeywordPhase("\"公立医院高质量发展\" AND 评估方案说明", SearchMode.Hybrid),
         "Quoted queries should retain progressive Phase 1.");
+    return Task.CompletedTask;
+});
+await Test("DPI200-CLAMP-AND-A11Y-XAML-CONTRACT", () =>
+{
+    var cases = new (int W, int H, double Scale, int ExpectedMaxMinCol)[]
+    {
+        (1920, 1080, 2.0, 300),
+        (1366, 768, 2.0, 220),
+        (2560, 1440, 2.0, 300),
+        (3840, 2160, 2.0, 300),
+        (1920, 1080, 1.5, 300),
+    };
+    foreach (var (w, h, scale, expMinCol) in cases)
+    {
+        var b = WindowDpiBoundsHelper.ComputeClampedWindowBounds(0, 0, w, h - 48, 960, 640, scale);
+        Check(b.Width <= w - 32 && b.Height <= (h - 48) - 32, $"Bounds overflow at {w}x{h}@{scale}x: {b}");
+        Check(b.X >= 8 && b.Y >= 8 && b.X + b.Width <= w - 8 && b.Y + b.Height <= (h - 48) - 8,
+            $"Window clipped off-screen at {w}x{h}@{scale}x: {b}");
+        Check(b.ListColMinWidthDip == expMinCol,
+            $"ListColMinWidthDip mismatch at {w}x{h}@{scale}x: got {b.ListColMinWidthDip}, expected {expMinCol}");
+    }
+
+    string? repoRoot = null;
+    for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+    {
+        if (File.Exists(Path.Combine(dir.FullName, "desktop", "src", "WinSight.App", "app.manifest")))
+        {
+            repoRoot = dir.FullName;
+            break;
+        }
+    }
+    Check(repoRoot is not null, "Could not locate repository root for XAML/manifest audit.");
+    string appDir = Path.Combine(repoRoot!, "desktop", "src", "WinSight.App");
+    string manifest = File.ReadAllText(Path.Combine(appDir, "app.manifest"));
+    Check(manifest.Contains("PerMonitorV2", StringComparison.Ordinal), "app.manifest must declare PerMonitorV2 DPI awareness.");
+
+    string viewsDir = Path.Combine(appDir, "Views");
+    var asciiNameRegex = new System.Text.RegularExpressions.Regex(@"AutomationProperties\.Name=""([A-Za-z][A-Za-z0-9\s\-_/:.]*)""");
+    var iconButtonRegex = new System.Text.RegularExpressions.Regex(@"<(?:Button|ToggleButton)\b([^>]*)>\s*<FontIcon\b[^>]*/>\s*</(?:Button|ToggleButton)>", System.Text.RegularExpressions.RegexOptions.Singleline);
+    foreach (var xamlPath in Directory.GetFiles(viewsDir, "*.xaml"))
+    {
+        string name = Path.GetFileName(xamlPath);
+        string text = File.ReadAllText(xamlPath);
+        var englishMatches = asciiNameRegex.Matches(text);
+        Check(englishMatches.Count == 0, $"{name} has English AutomationProperties.Name: {(englishMatches.Count > 0 ? englishMatches[0].Value : "")}");
+        foreach (System.Text.RegularExpressions.Match m in iconButtonRegex.Matches(text))
+        {
+            Check(m.Groups[1].Value.Contains("AutomationProperties.Name=", StringComparison.Ordinal),
+                $"{name} has icon-only button without AutomationProperties.Name: {m.Value[..Math.Min(120, m.Value.Length)]}");
+        }
+    }
+    string searchPage = File.ReadAllText(Path.Combine(viewsDir, "SearchPage.xaml"));
+    Check(searchPage.Contains("x:Name=\"StatusLine\"", StringComparison.Ordinal) && searchPage.Contains("AutomationProperties.LiveSetting=\"Polite\"", StringComparison.Ordinal),
+        "SearchPage.xaml StatusLine must announce updates with LiveSetting=\"Polite\".");
+    string quickPage = File.ReadAllText(Path.Combine(viewsDir, "QuickSearchWindow.xaml"));
+    Check(quickPage.Contains("AutomationProperties.LiveSetting=\"Polite\"", StringComparison.Ordinal),
+        "QuickSearchWindow.xaml must declare LiveSetting=\"Polite\".");
     return Task.CompletedTask;
 });
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");

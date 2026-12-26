@@ -86,7 +86,8 @@
                                                 <TextBlock Text="已授权本地索引根目录" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                             </StackPanel>
                                             <Button Grid.Column="2" CornerRadius="6" Click="OnOpenFolderClick" Tag="{x:Bind}"
-                                                    ToolTipService.ToolTip="在资源管理器中打开">
+                                                    ToolTipService.ToolTip="在资源管理器中打开"
+                                                    AutomationProperties.Name="在资源管理器中打开">
                                                 <FontIcon Glyph="&#xE838;" FontSize="13"/>
                                             </Button>
                                             <Button Grid.Column="3" Content="移除" CornerRadius="6" Click="OnRemoveFolderClick" Tag="{x:Bind}"/>
