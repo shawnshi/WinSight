@@ -69,6 +69,85 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         }
     }
 
+    public async Task<MultiHopSearchResponse> SearchMultiHopAsync(MultiHopSearchRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Query);
+        if (request.Limit is < 1 or > 2000) throw new ArgumentOutOfRangeException(nameof(request), "Limit must be in 1..2000.");
+        ObjectDisposedException.ThrowIf(stopping != 0, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetimeStop.Token);
+        cancellationToken = linked.Token;
+
+        SearchService primaryService;
+        IIndexRepository primaryRepo;
+        SearchService? codeService = null;
+        IIndexRepository? codeRepo = null;
+        ISearchReranker? reranker = null;
+        Stopwatch clock;
+        ReaderLease? readerLease = null;
+
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var codeQuery = request.Kind == "code" || request.Query.TrimStart().StartsWith("code:", StringComparison.OrdinalIgnoreCase);
+            var roots = (codeQuery ? settings.CodeFolders : settings.Folders).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (request.Root is not null && !IsAuthorizedResult(request.Root, codeQuery))
+                throw new UnauthorizedAccessException("Search root is outside the authorized selection or is an application data directory.");
+            if (roots.Length == 0)
+                return new MultiHopSearchResponse([], TimeSpan.Zero, false, Hop2Triggered: false, BridgeQueries: [], EarlyStopReason: "no_authorized_roots", Notice: "Choose an authorized folder before searching.");
+
+            readerLease = EnterReader();
+            clock = Stopwatch.StartNew();
+            SearchService.DiagnosticLog ??= AppLog.Info;
+            primaryRepo = await GetRepositoryAsync(codeQuery, cancellationToken).ConfigureAwait(false);
+            var embeddingService = request.Mode == SearchMode.Keyword ? null : GetEmbeddings();
+            reranker = embeddingService is InferenceHostClient hostClient
+                ? new InferenceHostReranker(hostClient)
+                : null;
+            primaryService = new SearchService(primaryRepo, embeddingService, CreateAuthorizer(codeQuery), frecencyStore, reranker);
+
+            if (!codeQuery && request.IncludeCodeFederation && settings.CodeFolders.Count > 0)
+            {
+                string codeDbPath = Path.Combine(IndexDirectory, "code.sqlite");
+                if (File.Exists(codeDbPath))
+                {
+                    try
+                    {
+                        codeRepo = await GetRepositoryAsync(code: true, cancellationToken).ConfigureAwait(false);
+                        codeService = new SearchService(codeRepo, embeddings: null, CreateAuthorizer(code: true), frecencyStore, reranker: null);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        AppLog.Warn("MultiHop code federation unavailable; continuing with primary index only.", ex);
+                        codeRepo = null;
+                        codeService = null;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            readerLease?.Dispose();
+            throw;
+        }
+        finally { lifecycle.Release(); }
+
+        using (readerLease)
+        {
+            if (request.Mode != SearchMode.Keyword)
+                background?.PreemptForInteractiveQuery();
+            var coordinator = new WinSight.Infrastructure.Search.MultiHop.MultiHopSearchCoordinator(
+                primaryService,
+                primaryRepo,
+                codeService,
+                codeRepo,
+                reranker);
+            var response = await coordinator.SearchAsync(request, cancellationToken).ConfigureAwait(false);
+            return response with { Elapsed = clock.Elapsed };
+        }
+    }
+
     public async Task<SearchResponse?> RefineHitsWithRerankerAsync(
         string query,
         IReadOnlyList<SearchHit> hits,

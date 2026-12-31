@@ -413,6 +413,75 @@ public sealed class QuickSearchViewModel : ObservableObject
         _ = ExecuteSearchAsync(query, selectedKind, currentSeq, ct);
     }
 
+    public async Task RunDeepMultiHopAsync()
+    {
+        var (q, operatorKind) = SearchOperators.Parse(query);
+        if (string.IsNullOrWhiteSpace(q))
+        {
+            StatusText = "请先输入检索内容再触发跨文档深度追查";
+            return;
+        }
+
+        activeCts?.Cancel();
+        activeCts?.Dispose();
+        activeCts = new CancellationTokenSource();
+        var ct = activeCts.Token;
+
+        userNavigatedSinceQuery = false;
+        ClearPendingSemanticRefinement();
+        long seq = Interlocked.Increment(ref querySequence);
+        var kind = operatorKind ?? selectedKind;
+
+        ActivityOccurred?.Invoke();
+        IsLoading = true;
+        StatusText = "正在执行跨文档两跳深度检索…";
+        try
+        {
+            var resp = await backend.SearchMultiHopAsync(
+                new MultiHopSearchRequest(
+                    Query: q,
+                    Limit: 60,
+                    Mode: selectedMode,
+                    Kind: kind,
+                    MinScore: 0.0,
+                    MaxBridgeQueries: 4,
+                    IncludeCodeFederation: true),
+                ct);
+            if (IsStale(seq, ct)) return;
+
+            ApplyHits(resp.Hits, preserveSelection: false, q, kind);
+            SetNotice(resp.Notice);
+            double ms = resp.Elapsed.TotalMilliseconds;
+            if (resp.Hits.Count == 0)
+            {
+                StatusText = UiText.NoResult;
+                ViewState = SearchViewState.NoResults;
+            }
+            else
+            {
+                StatusText = resp.Hop2Triggered && resp.BridgeQueries.Count > 0
+                    ? $"深度两跳完成：{resp.Hits.Count} 条 · 桥接词 {string.Join(" / ", resp.BridgeQueries)}（{ms:F0} ms）"
+                    : $"首跳已充分：{resp.Hits.Count} 条（{ms:F0} ms）";
+                ViewState = SearchViewState.Results;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by a newer search.
+        }
+        catch (Exception ex)
+        {
+            if (IsStale(seq, ct)) return;
+            SetNotice($"深度检索失败：{ex.Message}");
+            StatusText = "深度检索异常";
+        }
+        finally
+        {
+            if (Interlocked.Read(ref querySequence) == seq)
+                IsLoading = false;
+        }
+    }
+
     /// <summary>Remembers the current query once the user commits to it (Enter, or acting on a result).</summary>
     public void RecordCurrentQuery() => History.Add(query);
 

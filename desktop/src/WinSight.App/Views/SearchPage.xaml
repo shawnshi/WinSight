@@ -157,6 +157,7 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <Button x:Name="BackNavButton"
                         Grid.Column="0"
@@ -215,6 +216,12 @@
                     <ComboBoxItem Content="仅语义" Tag="semantic"/>
                     <ComboBoxItem Content="仅关键词" Tag="keyword"/>
                 </ComboBox>
+
+                <Button x:Name="DeepMultiHopButton" Grid.Column="5" VerticalAlignment="Center"
+                        Content="深度追查" CornerRadius="14" Padding="10,5" FontSize="12"
+                        Click="OnDeepMultiHopClick"
+                        ToolTipService.ToolTip="显式触发跨文档两跳深度检索（提取单号、引用文件名与低频实体关联查证，不影响常规搜索延迟）"
+                        AutomationProperties.Name="跨文档深度检索"/>
             </Grid>
         </StackPanel>
 

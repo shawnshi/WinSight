@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using WinSight.Core;
 
 namespace WinSight.Bridge;
 
@@ -51,7 +52,8 @@ public sealed record McpCallToolResult(
     [property: JsonPropertyName("degradedReason")] string? DegradedReason = null,
     [property: JsonPropertyName("structuredContent")] object? StructuredContent = null,
     [property: JsonPropertyName("anchor")] object? Anchor = null,
-    [property: JsonPropertyName("roots")] object? Roots = null);
+    [property: JsonPropertyName("roots")] object? Roots = null,
+    [property: JsonPropertyName("bridgeHints")] object? BridgeHints = null);
 
 public sealed record McpToolDefinition(
     [property: JsonPropertyName("name")] string Name,
@@ -61,7 +63,8 @@ public sealed record McpToolDefinition(
 public sealed record McpInitializeResult(
     [property: JsonPropertyName("protocolVersion")] string ProtocolVersion,
     [property: JsonPropertyName("capabilities")] object Capabilities,
-    [property: JsonPropertyName("serverInfo")] McpServerInfo ServerInfo);
+    [property: JsonPropertyName("serverInfo")] McpServerInfo ServerInfo,
+    [property: JsonPropertyName("instructions")] string? Instructions = null);
 
 public sealed record McpServerInfo(
     [property: JsonPropertyName("name")] string Name,
@@ -82,6 +85,22 @@ public sealed record HitAnchor(
     double? EndSec = null,
     string? Channel = null);
 
+public sealed record SecondaryHitAnchor(
+    HitAnchor Anchor,
+    string? Snippet = null);
+
+public sealed record BridgeHint(
+    string Term,
+    string Kind,
+    string ViaPath,
+    string? ViaLocation = null);
+
+public sealed record HitProvenance(
+    int Hop,
+    string BridgeTerm,
+    string ViaPath,
+    string? ViaLocation = null);
+
 public sealed record FileHit(
     string Path,
     string Kind,
@@ -91,7 +110,10 @@ public sealed record FileHit(
     int? Page,
     int? Paragraph,
     string Version,
-    HitAnchor? Anchor = null);
+    HitAnchor? Anchor = null,
+    IReadOnlyList<SecondaryHitAnchor>? SecondaryAnchors = null,
+    IReadOnlyList<string>? MatchedQueries = null,
+    HitProvenance? Provenance = null);
 
 public sealed record FileContextResult(
     string Path,
@@ -110,7 +132,12 @@ public sealed record SearchFilesOutcome(
     string RequestedMode,
     string ActualMode,
     bool SemanticAvailable,
-    string? DegradedReason = null);
+    string? DegradedReason = null,
+    IReadOnlyList<BridgeHint>? BridgeHints = null,
+    bool? Hop2Triggered = null,
+    IReadOnlyList<string>? BridgeQueries = null,
+    string? EarlyStopReason = null,
+    MultiHopStageTimings? Timings = null);
 
 public sealed record DocumentAnchorResult(
     string Path,

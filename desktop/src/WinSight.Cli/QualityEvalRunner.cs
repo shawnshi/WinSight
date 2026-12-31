@@ -27,6 +27,11 @@ internal sealed record QrelExpectedDoc(
     [property: JsonPropertyName("docId")] string DocId,
     [property: JsonPropertyName("rel")] int Rel = 1);
 
+internal sealed record QrelSyntheticDoc(
+    [property: JsonPropertyName("docId")] string DocId,
+    [property: JsonPropertyName("content")] string Content,
+    [property: JsonPropertyName("isCode")] bool IsCode = false);
+
 internal sealed record QrelEntry(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("category")] string Category,
@@ -43,6 +48,8 @@ internal sealed record QrelEntry(
     [property: JsonPropertyName("expectedFilterCount")] int? ExpectedFilterCount = null,
     [property: JsonPropertyName("expectZeroHits")] bool? ExpectZeroHits = null,
     [property: JsonPropertyName("expectedDocs")] QrelExpectedDoc[]? ExpectedDocs = null,
+    [property: JsonPropertyName("syntheticDocs")] QrelSyntheticDoc[]? SyntheticDocs = null,
+    [property: JsonPropertyName("expectHop2Triggered")] bool? ExpectHop2Triggered = null,
     [property: JsonPropertyName("notes")] string? Notes = null);
 
 internal sealed record QualityContractFailure(
@@ -71,7 +78,9 @@ internal sealed record QualityRetrievalSummary(
     double MacroRecallAt10,
     double MacroPrecisionAt5,
     int AbstentionQueries,
-    double? AbstentionAccuracy);
+    double? AbstentionAccuracy,
+    int EarlyStopChecks = 0,
+    double? EarlyStopAccuracy = null);
 
 internal sealed record QualityEvalReport(
     DateTimeOffset GeneratedAtUtc,
@@ -378,10 +387,24 @@ internal static class QualityEvalRunner
 
         try
         {
-            // Materialize unique synthetic documents covering every expectedDocs reference plus realistic distractors.
+            // Materialize unique synthetic documents covering every expectedDocs reference plus verbatim multi-hop fixtures.
             var docBodies = new Dictionary<string, StringBuilder>(StringComparer.OrdinalIgnoreCase);
+            var verbatimDocs = new Dictionary<string, (string Content, bool IsCode)>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in entries)
             {
+                if (entry.SyntheticDocs is { Length: > 0 })
+                {
+                    foreach (var sd in entry.SyntheticDocs)
+                    {
+                        bool isCodeSd = sd.IsCode
+                            || sd.DocId.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                            || sd.DocId.EndsWith(".py", StringComparison.OrdinalIgnoreCase)
+                            || sd.DocId.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+                            || sd.DocId.EndsWith(".rs", StringComparison.OrdinalIgnoreCase);
+                        verbatimDocs[sd.DocId] = (sd.Content, isCodeSd);
+                    }
+                    continue;
+                }
                 if (entry.ExpectedDocs is not { Length: > 0 }) continue;
                 bool isCode = entry.Query.TrimStart().StartsWith("code:", StringComparison.OrdinalIgnoreCase);
                 string cleanQ = isCode ? entry.Query.TrimStart()[5..].Trim() : entry.Query.Trim();
@@ -396,8 +419,18 @@ internal static class QualityEvalRunner
                 }
             }
 
+            foreach (var (docId, (content, isCodeFile)) in verbatimDocs)
+            {
+                string safeRel = docId.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+                string fullPath = Path.Combine(isCodeFile ? codeDir : docsDir, safeRel);
+                var parent = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                await File.WriteAllTextAsync(fullPath, content, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            }
+
             foreach (var (docId, sb) in docBodies)
             {
+                if (verbatimDocs.ContainsKey(docId)) continue;
                 string safeRel = docId.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
                 bool isCodeFile = safeRel.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
                     || safeRel.EndsWith(".py", StringComparison.OrdinalIgnoreCase)
@@ -457,6 +490,9 @@ internal static class QualityEvalRunner
         Dictionary<string, List<double>> catPrec5,
         CancellationToken ct)
     {
+        bool isMultiHopMode = string.Equals(modeStr, "deep-multihop", StringComparison.OrdinalIgnoreCase);
+        bool useLiveHybrid = !sourceLabel.StartsWith("synthetic", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(modeStr, "hybrid", StringComparison.OrdinalIgnoreCase);
         var mode = string.Equals(modeStr, "hybrid", StringComparison.OrdinalIgnoreCase) ? SearchMode.Hybrid : SearchMode.Keyword;
         var allNdcg = new List<double>();
         var allMrr = new List<double>();
@@ -464,27 +500,53 @@ internal static class QualityEvalRunner
         var allPrec5 = new List<double>();
         int abstentionTotal = 0;
         int abstentionCorrect = 0;
+        int earlyStopTotal = 0;
+        int earlyStopCorrect = 0;
 
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
             bool hasGraded = entry.ExpectedDocs is { Length: > 0 };
             bool checkZero = entry.ExpectZeroHits == true;
-            if (!hasGraded && !checkZero) continue;
+            bool checkHop2 = isMultiHopMode && entry.ExpectHop2Triggered.HasValue;
+            if (!hasGraded && !checkZero && !checkHop2) continue;
 
-            var resp = await backend.SearchAsync(new SearchRequest(entry.Query, Limit: limit, Mode: mode, SkipReranker: true), ct).ConfigureAwait(false);
+            IReadOnlyList<SearchHit> hits;
+            bool? hop2Triggered = null;
+            if (isMultiHopMode)
+            {
+                var mhMode = sourceLabel.StartsWith("synthetic", StringComparison.OrdinalIgnoreCase) ? SearchMode.Keyword : SearchMode.Hybrid;
+                var mhResp = await backend.SearchMultiHopAsync(
+                    new MultiHopSearchRequest(entry.Query, Limit: limit, Mode: mhMode, IncludeCodeFederation: true),
+                    ct).ConfigureAwait(false);
+                hits = mhResp.Hits;
+                hop2Triggered = mhResp.Hop2Triggered;
+            }
+            else
+            {
+                var resp = await backend.SearchAsync(new SearchRequest(entry.Query, Limit: limit, Mode: useLiveHybrid ? SearchMode.Hybrid : mode, SkipReranker: true), ct).ConfigureAwait(false);
+                hits = resp.Hits;
+            }
+
+            if (checkHop2 && entry.ExpectHop2Triggered is { } expectedHop2)
+            {
+                earlyStopTotal++;
+                if (hop2Triggered == expectedHop2) earlyStopCorrect++;
+            }
+
             if (checkZero)
             {
                 abstentionTotal++;
-                if (resp.Hits.Count == 0) abstentionCorrect++;
+                if (hits.Count == 0) abstentionCorrect++;
                 continue;
             }
+            if (!hasGraded) continue;
 
             var relMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var ed in entry.ExpectedDocs!)
                 relMap[Path.GetFileName(ed.DocId)] = Math.Max(relMap.GetValueOrDefault(Path.GetFileName(ed.DocId)), Math.Clamp(ed.Rel, 1, 3));
 
-            var retrievedNames = resp.Hits
+            var retrievedNames = hits
                 .Select(h => Path.GetFileName(h.Path))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
@@ -514,7 +576,9 @@ internal static class QualityEvalRunner
             MacroRecallAt10: allRecall.Count > 0 ? Math.Round(allRecall.Average(), 4) : 0,
             MacroPrecisionAt5: allPrec5.Count > 0 ? Math.Round(allPrec5.Average(), 4) : 0,
             AbstentionQueries: abstentionTotal,
-            AbstentionAccuracy: abstentionTotal > 0 ? Math.Round((double)abstentionCorrect / abstentionTotal, 4) : null);
+            AbstentionAccuracy: abstentionTotal > 0 ? Math.Round((double)abstentionCorrect / abstentionTotal, 4) : null,
+            EarlyStopChecks: earlyStopTotal,
+            EarlyStopAccuracy: earlyStopTotal > 0 ? Math.Round((double)earlyStopCorrect / earlyStopTotal, 4) : null);
     }
 
     private static List<double> GetOrCreate(Dictionary<string, List<double>> map, string key)

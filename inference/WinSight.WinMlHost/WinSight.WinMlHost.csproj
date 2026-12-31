@@ -20,6 +20,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(HostSource)/EmbeddingEngine.cs" Link="Shared/EmbeddingEngine.cs" />
+    <Compile Include="$(HostSource)/RerankerEngine.cs" Link="Shared/RerankerEngine.cs" />
     <Compile Include="$(HostSource)/TextWindowing.cs" Link="Shared/TextWindowing.cs" />
     <Compile Include="$(HostSource)/ExecutionProviderManager.cs" Link="Shared/ExecutionProviderManager.cs" />
     <Compile Include="$(HostSource)/EpPlacementPolicy.cs" Link="Shared/EpPlacementPolicy.cs" />

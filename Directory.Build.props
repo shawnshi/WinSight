@@ -8,7 +8,8 @@
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-    <!-- The exact SDK pin selects the RC runtime; allow rolling forward across patch/RC releases. -->
+    <!-- Pin runtimeconfig to the installed 11.0.x patch so shared-runtime bundling matches Microsoft.NETCore.App 11.0.1+. -->
+    <TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>
     <RollForward>LatestPatch</RollForward>
   </PropertyGroup>
 </Project>

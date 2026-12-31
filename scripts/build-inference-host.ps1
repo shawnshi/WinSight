@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([string]$OutputDirectory, [ValidateSet("win-x64", "win-arm64")][string]$RuntimeIdentifier,
     [Parameter(Mandatory)][string]$OcrModelRoot)
 $ErrorActionPreference = 'Stop'
@@ -54,7 +54,7 @@ Copy-Item -LiteralPath (Join-Path $native 'licenses') -Destination (Join-Path $t
 Copy-Item -LiteralPath (Join-Path $native 'source-provenance.json') -Destination $tokenizerNotices
 @'
 STAGED WINDOWS ML HOST — BUILD OUTPUT IS NOT RUNTIME ACCEPTANCE
-This framework-dependent host requires exactly .NET 11.0.0-rc.2.26504.105. Windows ML native libraries are app-local;
+This framework-dependent host requires .NET 11.0.1. Windows ML native libraries are app-local;
 WindowsAppSDKSelfContained does not mean the .NET runtime is bundled.
 Four verified OCR model/dictionary assets are included in the isolated ocr directory.
 Embedding model weights are not included. No staged host/model/EP was launched by this script.

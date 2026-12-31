@@ -6,20 +6,31 @@ public sealed class IndexingPausedException() : InvalidOperationException("Index
 public sealed record SearchRequest(string Query, int Limit = 200, SearchMode Mode = SearchMode.Hybrid,
     string? Kind = null, string? Root = null, IReadOnlyList<SearchField>? Filters = null,
     double MinScore = 0.0, bool SkipReranker = false);
+public sealed record MultiHopProvenance(int Hop, string BridgeTerm, string ViaPath, string? ViaLocation = null);
+public sealed record MultiHopStageTimings(double Hop1Ms, double BridgeExtractMs, double Hop2Ms, double RerankMs);
+public sealed record MultiHopSearchRequest(string Query, int Limit = 60, SearchMode Mode = SearchMode.Hybrid,
+    string? Kind = null, string? Root = null, IReadOnlyList<SearchField>? Filters = null,
+    double MinScore = 0.0, int MaxBridgeQueries = 4, bool IncludeCodeFederation = true);
+public sealed record MultiHopSearchResponse(IReadOnlyList<SearchHit> Hits, TimeSpan Elapsed,
+    bool SemanticAvailable, bool Hop2Triggered, IReadOnlyList<string> BridgeQueries,
+    string? EarlyStopReason = null, string? Notice = null, bool LexicalDegraded = false,
+    MultiHopStageTimings? Timings = null);
 public sealed record SearchHit(long FileId, string Path, string Kind, double Score, string MatchType,
     string? Excerpt = null, double? Location = null, double? LocationEnd = null, string? SegmentKind = null,
-    SourceAnchor? Source = null, IReadOnlyList<string>? Channels = null, long? FileSize = null, double? ModifiedTime = null)
+    SourceAnchor? Source = null, IReadOnlyList<string>? Channels = null, long? FileSize = null, double? ModifiedTime = null,
+    MultiHopProvenance? Provenance = null)
 {
     // Two searches over unchanged data must give equal hits; the default record equality would compare the channel list by reference.
     public bool Equals(SearchHit? other) => other is not null && FileId == other.FileId && Path == other.Path && Kind == other.Kind
         && Score.Equals(other.Score) && MatchType == other.MatchType && Excerpt == other.Excerpt && Location == other.Location
         && LocationEnd == other.LocationEnd && SegmentKind == other.SegmentKind && Equals(Source, other.Source)
         && FileSize == other.FileSize && Nullable.Equals(ModifiedTime, other.ModifiedTime)
+        && Equals(Provenance, other.Provenance)
         && (Channels is null ? other.Channels is null : other.Channels is not null && Channels.SequenceEqual(other.Channels));
 
     public override int GetHashCode() => HashCode.Combine(
         HashCode.Combine(FileId, Path, Kind, Score, MatchType, Location, SegmentKind, Channels?.Count ?? -1),
-        FileSize, ModifiedTime);
+        FileSize, ModifiedTime, Provenance);
 }
 public sealed record SearchResponse(IReadOnlyList<SearchHit> Hits, TimeSpan Elapsed,
     bool SemanticAvailable, string? Notice = null, bool LexicalDegraded = false);
@@ -423,6 +434,11 @@ public interface ISearchReranker
 public interface ISearchBackend
 {
     Task<SearchResponse> SearchAsync(SearchRequest request, CancellationToken cancellationToken = default);
+    async Task<MultiHopSearchResponse> SearchMultiHopAsync(MultiHopSearchRequest request, CancellationToken cancellationToken = default)
+    {
+        var r = await SearchAsync(new SearchRequest(request.Query, request.Limit, request.Mode, request.Kind, request.Root, request.Filters, request.MinScore), cancellationToken).ConfigureAwait(false);
+        return new MultiHopSearchResponse(r.Hits, r.Elapsed, r.SemanticAvailable, Hop2Triggered: false, BridgeQueries: [], EarlyStopReason: "unsupported", Notice: r.Notice, LexicalDegraded: r.LexicalDegraded);
+    }
     Task<SearchResponse?> RefineHitsWithRerankerAsync(string query, IReadOnlyList<SearchHit> hits, IReadOnlyList<SearchField>? filters = null, bool code = false, CancellationToken cancellationToken = default) =>
         Task.FromResult<SearchResponse?>(null);
     Task<EmbeddingInfo> GetEmbeddingInfoAsync(CancellationToken cancellationToken = default);

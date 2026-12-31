@@ -8,6 +8,7 @@ using WinSight.Infrastructure.Configuration;
 using WinSight.Infrastructure.Extraction;
 using WinSight.Infrastructure.Runtime;
 using WinSight.Infrastructure.Search;
+using WinSight.Infrastructure.Search.MultiHop;
 using WinSight.Infrastructure.Storage;
 
 namespace WinSight.Bridge;
@@ -286,19 +287,28 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
     }
 
-    private static string[] SegmentedTokens(string text)
+    private static readonly char[] SegmentTrimChars =
+        ['"', '\'', '“', '”', '‘', '’', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》', ',', '，', '.', '。', ';', '；', ':', '：', '!', '！', '?', '？', '、'];
+
+    private static string[] RawSegmentedTerms(string text)
     {
         if (!NativeSegmenter.IsAvailable) return [];
         var raw = NativeSegmenter.SegmentQuery(text)
-            .Where(t => !string.IsNullOrWhiteSpace(t) && t != "AND" && t != "OR" && t != "NOT")
+            .Select(t => t.Trim(SegmentTrimChars))
+            .Where(t => !string.IsNullOrWhiteSpace(t)
+                && t != "AND" && t != "OR" && t != "NOT"
+                && t.Any(char.IsLetterOrDigit))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         var content = raw.Where(t => !SearchText.IsCjkFunctionWord(t)).ToArray();
-        var selected = content.Length != 0 ? content : raw;
-        return selected
-            .Select(t => "\"" + t.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"")
-            .ToArray();
+        return content.Length != 0 ? content : raw;
     }
+
+    private static string QuoteFtsTerm(string term) =>
+        "\"" + term.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+
+    private static string[] SegmentedTokens(string text) =>
+        RawSegmentedTerms(text).Select(QuoteFtsTerm).ToArray();
 
     /// <summary>Segmented FTS expression for the query; empty when the segmenter is unavailable.</summary>
     private static string SegmentedPattern(string text) => string.Join(" OR ", SegmentedTokens(text));
@@ -561,7 +571,14 @@ public sealed class ReadOnlyIndexReader : IDisposable
     /// <summary>A single line is cut here so a minified or binary-looking file cannot allocate an unbounded string.</summary>
     private const int MaxLineCharacters = 16 * 1024;
 
-    private sealed record LexicalRow(string Path, double Rank, FileHit Hit, double Mtime, long Size);
+    private sealed record LexicalRow(
+        string Path,
+        double Rank,
+        FileHit Hit,
+        double Mtime,
+        long Size,
+        long SegId = 0,
+        List<SecondaryHitAnchor>? Secondary = null);
 
     /// <summary>Escapes a directory for a LIKE pattern: '%' and '_' are legal in Windows paths, '\' is the separator, so '^' escapes.</summary>
     private static string EscapeLike(string value) =>
@@ -601,9 +618,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
         {
             throw new McpException(McpErrors.ValidationError, $"topK ({topK}) must be between 1 and 20.");
         }
-        if (mode != null && mode != "keyword" && mode != "hybrid")
+        if (mode != null && mode is not ("auto" or "keyword" or "hybrid"))
         {
-            throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'keyword' or 'hybrid'.");
+            throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'auto', 'keyword', or 'hybrid'.");
         }
         if (scope != null && scope is not ("all" or "docs" or "code"))
         {
@@ -621,23 +638,566 @@ public sealed class ReadOnlyIndexReader : IDisposable
         }
 
         var policySettings = EnsureMcpEnabled();
-        string requestedMode = mode ?? "keyword";
+        string requestedMode = mode ?? "auto";
         string? degradedReason = null;
 
-        if (requestedMode == "hybrid" && effectiveScope != "code")
+        bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        string? fedCodePath = TryGetFederatedCodePath();
+        bool wantHost = requestedMode == "hybrid"
+            || (requestedMode == "auto" && (HostSearchClient.IsEndpointAvailable(dataDirectory, databasePath)
+                || (fedCodePath is not null && HostSearchClient.IsEndpointAvailable(dataDirectory, fedCodePath))));
+
+        if (wantHost)
         {
-            var attempt = await HostSearchClient.TrySearchHybridAsync(dataDirectory, databasePath, effectiveQuery, root, topK, ct).ConfigureAwait(false);
-            if (attempt.Response is { Ok: true, SemanticAvailable: true, Hits: { } hostHits })
+            bool queryPrimary = effectiveScope != "code" || primaryIsCode;
+            bool querySiblingCode = !primaryIsCode && effectiveScope != "docs" && fedCodePath is not null
+                && (policySettings is null || policySettings.CodeFolders.Count > 0);
+
+            Task<HostHybridAttempt>? docTask = queryPrimary
+                ? HostSearchClient.TrySearchHybridAsync(dataDirectory, databasePath, effectiveQuery, root, topK, ct)
+                : null;
+            Task<HostHybridAttempt>? codeTask = querySiblingCode
+                ? HostSearchClient.TrySearchHybridAsync(dataDirectory, fedCodePath!, effectiveQuery, root, topK, ct)
+                : null;
+
+            HostHybridAttempt? docAttempt = docTask is not null ? await docTask.ConfigureAwait(false) : null;
+            HostHybridAttempt? codeAttempt = codeTask is not null ? await codeTask.ConfigureAwait(false) : null;
+
+            bool docOk = docAttempt?.Response is { Ok: true, SemanticAvailable: true, Hits: not null };
+            bool codeOk = codeAttempt?.Response is { Ok: true, SemanticAvailable: true, Hits: not null };
+
+            if (docOk || codeOk)
             {
-                var verifiedHits = await Task.Run(() => VerifyAndRegisterHostHits(hostHits, policySettings, root, topK, ct), ct).ConfigureAwait(false);
-                return new SearchFilesOutcome(verifiedHits, requestedMode, ActualMode: "hybrid", SemanticAvailable: true, DegradedReason: null);
+                var docHits = docOk
+                    ? await Task.Run(() => VerifyAndRegisterHostHits(docAttempt!.Response!.Hits!, policySettings, root, topK, ct), ct).ConfigureAwait(false)
+                    : [];
+                var codeHits = codeOk
+                    ? await Task.Run(() => VerifyAndRegisterHostHits(codeAttempt!.Response!.Hits!, policySettings, root, topK, ct), ct).ConfigureAwait(false)
+                    : [];
+
+                IReadOnlyList<FileHit> merged = (docHits.Count > 0 && codeHits.Count > 0)
+                    ? FuseFileHitLists([docHits, codeHits], topK)
+                    : (docHits.Count > 0 ? docHits : codeHits);
+
+                var hints = ExtractBridgeHintsFromHits(effectiveQuery, merged);
+                return new SearchFilesOutcome(merged, requestedMode, ActualMode: "hybrid", SemanticAvailable: true, DegradedReason: null, BridgeHints: hints);
             }
-            degradedReason = attempt.DegradedReason ?? "desktop_host_offline";
+
+            if (requestedMode == "hybrid")
+                degradedReason = docAttempt?.DegradedReason ?? codeAttempt?.DegradedReason ?? "desktop_host_offline";
         }
 
         var lexicalHits = await Task.Run(() => SearchLexicalFederated(policySettings, effectiveQuery, root, topK, effectiveScope, ct), ct).ConfigureAwait(false);
-        return new SearchFilesOutcome(lexicalHits, requestedMode, ActualMode: "keyword", SemanticAvailable: false, DegradedReason: degradedReason);
+        var lexHints = ExtractBridgeHintsFromHits(effectiveQuery, lexicalHits);
+        return new SearchFilesOutcome(lexicalHits, requestedMode, ActualMode: "keyword", SemanticAvailable: false, DegradedReason: degradedReason, BridgeHints: lexHints);
     }
+
+    public async Task<SearchFilesOutcome> SearchFilesBatchWithMetadataAsync(
+        IReadOnlyList<string> queries,
+        string? mode = null,
+        string? root = null,
+        int topK = 8,
+        CancellationToken ct = default,
+        string? scope = null)
+    {
+        if (queries is null || queries.Count == 0)
+            throw new McpException(McpErrors.ValidationError, "At least one query is required.");
+
+        var cleaned = new List<string>(Math.Min(4, queries.Count));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in queries)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string t = raw.Trim();
+            if (t.Length > 4096)
+                throw new McpException(McpErrors.ValidationError, $"Query length ({t.Length}) exceeds maximum 4096 characters.");
+            if (seen.Add(t))
+                cleaned.Add(t);
+        }
+        if (cleaned.Count == 0)
+            throw new McpException(McpErrors.ValidationError, "At least one non-empty query is required.");
+        if (cleaned.Count > 4)
+            throw new McpException(McpErrors.ValidationError, "At most 4 queries are allowed per batch search_files call.");
+
+        if (cleaned.Count == 1)
+            return await SearchFilesWithMetadataAsync(cleaned[0], mode, root, topK, ct, scope).ConfigureAwait(false);
+
+        int perQueryTopK = Math.Clamp(topK, 1, 20);
+        var tasks = cleaned.Select(q => SearchFilesWithMetadataAsync(q, mode, root, perQueryTopK, ct, scope)).ToArray();
+        var outcomes = await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var fused = new Dictionary<string, (FileHit Hit, double Score, List<string> Matched, List<SecondaryHitAnchor> Secondary)>(comparer);
+        bool anySemantic = false;
+        string? degradedReason = null;
+
+        for (int qi = 0; qi < outcomes.Length; qi++)
+        {
+            var outcome = outcomes[qi];
+            string qText = cleaned[qi];
+            if (outcome.SemanticAvailable) anySemantic = true;
+            degradedReason ??= outcome.DegradedReason;
+
+            for (int ri = 0; ri < outcome.Hits.Count; ri++)
+            {
+                var h = outcome.Hits[ri];
+                double contrib = 1.0 / (RankFusionOffset + ri + 1);
+                if (!fused.TryGetValue(h.Path, out var existing))
+                {
+                    var sec = h.SecondaryAnchors is { Count: > 0 } ? new List<SecondaryHitAnchor>(h.SecondaryAnchors) : new List<SecondaryHitAnchor>();
+                    fused[h.Path] = (h, contrib, [qText], sec);
+                }
+                else
+                {
+                    if (!existing.Matched.Contains(qText, StringComparer.OrdinalIgnoreCase))
+                        existing.Matched.Add(qText);
+                    if (h.SecondaryAnchors is { Count: > 0 })
+                    {
+                        foreach (var s in h.SecondaryAnchors)
+                        {
+                            if (existing.Secondary.Count >= 3) break;
+                            if (!existing.Secondary.Any(e => Equals(e.Anchor, s.Anchor)))
+                                existing.Secondary.Add(s);
+                        }
+                    }
+                    var bestHit = existing.Hit.Score >= h.Score ? existing.Hit : h;
+                    fused[h.Path] = (bestHit, existing.Score + contrib, existing.Matched, existing.Secondary);
+                }
+            }
+        }
+
+        double maxPossible = outcomes.Length / (RankFusionOffset + 1);
+        var merged = fused.Values
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.Hit.Score)
+            .ThenBy(x => x.Hit.Path, StringComparer.Ordinal)
+            .Take(topK)
+            .Select(x => x.Hit with
+            {
+                Score = maxPossible > 0 ? Math.Round(Math.Clamp(x.Score / maxPossible, 0.0, 1.0), 4) : 0,
+                MatchedQueries = x.Matched,
+                SecondaryAnchors = x.Secondary.Count > 0 ? x.Secondary : x.Hit.SecondaryAnchors
+            })
+            .ToArray();
+
+        string combinedQuery = string.Join(" ", cleaned);
+        var hints = ExtractBridgeHintsFromHits(combinedQuery, merged);
+        string requestedMode = mode ?? "auto";
+        return new SearchFilesOutcome(
+            Hits: merged,
+            RequestedMode: requestedMode,
+            ActualMode: anySemantic ? "hybrid" : "keyword",
+            SemanticAvailable: anySemantic,
+            DegradedReason: anySemantic ? null : degradedReason,
+            BridgeHints: hints);
+    }
+
+    public async Task<SearchFilesOutcome> SearchMultiHopWithMetadataAsync(
+        string query,
+        string? mode = null,
+        string? root = null,
+        int topK = 8,
+        int maxBridgeQueries = 4,
+        CancellationToken ct = default,
+        string? scope = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(query))
+            throw new McpException(McpErrors.ValidationError, "Query cannot be empty or whitespace.");
+        if (query.Length > 4096)
+            throw new McpException(McpErrors.ValidationError, $"Query length ({query.Length}) exceeds maximum 4096 characters.");
+        if (topK is < 1 or > 20)
+            throw new McpException(McpErrors.ValidationError, $"topK ({topK}) must be between 1 and 20.");
+        if (maxBridgeQueries is < 1 or > 4)
+            throw new McpException(McpErrors.ValidationError, $"maxBridgeQueries ({maxBridgeQueries}) must be between 1 and 4.");
+        if (mode != null && mode is not ("auto" or "keyword" or "hybrid"))
+            throw new McpException(McpErrors.ValidationError, $"mode '{mode}' is invalid; must be 'auto', 'keyword', or 'hybrid'.");
+        if (scope != null && scope is not ("all" or "docs" or "code"))
+            throw new McpException(McpErrors.ValidationError, $"scope '{scope}' is invalid; must be 'all', 'docs', or 'code'.");
+
+        string effectiveQuery = query.Trim();
+        string effectiveScope = scope ?? "all";
+        if (effectiveQuery.StartsWith("code:", StringComparison.OrdinalIgnoreCase))
+        {
+            effectiveScope = "code";
+            effectiveQuery = effectiveQuery[5..].Trim();
+            if (effectiveQuery.Length == 0)
+                throw new McpException(McpErrors.ValidationError, "Query after 'code:' prefix cannot be empty.");
+        }
+
+        var policySettings = EnsureMcpEnabled();
+        string requestedMode = mode ?? "auto";
+        string? degradedReason = null;
+
+        bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        bool includeCodeFed = effectiveScope == "all" && !primaryIsCode && TryGetFederatedCodePath() is not null;
+        string targetDbForHost = effectiveScope == "code" && !primaryIsCode && TryGetFederatedCodePath() is { } fedCode
+            ? fedCode
+            : databasePath;
+
+        bool wantHost = requestedMode == "hybrid"
+            || (requestedMode == "auto" && HostSearchClient.IsEndpointAvailable(dataDirectory, targetDbForHost));
+
+        if (wantHost)
+        {
+            var attempt = await HostSearchClient.TrySearchMultiHopAsync(
+                dataDirectory, targetDbForHost, effectiveQuery, root, topK, maxBridgeQueries, includeCodeFed, ct).ConfigureAwait(false);
+            if (attempt.Response is { Ok: true, SemanticAvailable: true, Hits: { } hostHits })
+            {
+                var verified = await Task.Run(() => VerifyAndRegisterHostHits(hostHits, policySettings, root, topK, ct), ct).ConfigureAwait(false);
+                var hostHints = ExtractBridgeHintsFromHits(effectiveQuery, verified);
+                return new SearchFilesOutcome(
+                    verified,
+                    requestedMode,
+                    ActualMode: "hybrid",
+                    SemanticAvailable: true,
+                    DegradedReason: null,
+                    BridgeHints: hostHints,
+                    Hop2Triggered: attempt.Response.Hop2Triggered,
+                    BridgeQueries: attempt.Response.BridgeQueries,
+                    EarlyStopReason: attempt.Response.EarlyStopReason,
+                    Timings: attempt.Response.Timings);
+            }
+            if (requestedMode == "hybrid")
+                degradedReason = attempt.DegradedReason ?? "desktop_host_offline";
+        }
+
+        // Offline / keyword read-only 2-hop execution inside the MCP bridge.
+        var offlineOutcome = await Task.Run(() =>
+            ExecuteOfflineMultiHop(policySettings, effectiveQuery, root, topK, maxBridgeQueries, effectiveScope, ct), ct).ConfigureAwait(false);
+        return offlineOutcome with { RequestedMode = requestedMode, DegradedReason = degradedReason };
+    }
+
+    private SearchFilesOutcome ExecuteOfflineMultiHop(
+        AppSettings? policySettings,
+        string query,
+        string? root,
+        int topK,
+        int maxBridgeQueries,
+        string effectiveScope,
+        CancellationToken ct)
+    {
+        long tHop1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var hop1Hits = SearchLexicalFederated(policySettings, query, root, Math.Max(topK, 12), effectiveScope, ct);
+        var (latin, cjk) = SearchText.LexicalTerms(query);
+        var intent = QueryIntentClassifier.Classify(query, null, latin.Concat(cjk).ToArray());
+
+        var hop1AsSearchHits = hop1Hits.Select(h => new SearchHit(
+            FileId: 0,
+            Path: h.Path,
+            Kind: h.Kind,
+            Score: h.Score,
+            MatchType: h.MatchType,
+            Excerpt: h.Excerpt,
+            Location: h.Page ?? h.Anchor?.StartLine ?? h.Anchor?.StartSec)).ToArray();
+
+        var decision = HopSufficiencyGate.Evaluate(query, hop1AsSearchHits, intent);
+        double hop1Ms = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(tHop1).TotalMilliseconds, 2);
+        if (decision.ShouldEarlyStop)
+        {
+            var boundedEarly = hop1Hits.Take(topK).ToArray();
+            return new SearchFilesOutcome(
+                boundedEarly, "keyword", "keyword", false, null,
+                BridgeHints: ExtractBridgeHintsFromHits(query, boundedEarly),
+                Hop2Triggered: false,
+                BridgeQueries: [],
+                EarlyStopReason: decision.Reason,
+                Timings: new MultiHopStageTimings(hop1Ms, 0, 0, 0));
+        }
+
+        long tBridge = System.Diagnostics.Stopwatch.GetTimestamp();
+        var evidence = hop1Hits
+            .Take(5)
+            .Where(h => !string.IsNullOrWhiteSpace(h.Excerpt))
+            .Select(h => (h.Path, FormatHitLocation(h.Anchor, h.Page), h.Excerpt))
+            .ToArray();
+
+        var selectedSignals = new List<BridgeSignal>(maxBridgeQueries);
+        var seenTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var sig in BridgeSignalExtractor.ExtractDeterministicSignals(query, evidence, maxBridgeQueries))
+        {
+            if (seenTerms.Add(sig.Term)) selectedSignals.Add(sig);
+            if (selectedSignals.Count >= maxBridgeQueries) break;
+        }
+
+        int entityAllowance = selectedSignals.Count switch
+        {
+            0 => maxBridgeQueries,
+            1 => Math.Min(1, maxBridgeQueries - 1),
+            _ => 0
+        };
+        if (entityAllowance > 0)
+        {
+            var entities = BridgeSignalExtractor.ExtractSalientEntitySignals(
+                query,
+                evidence,
+                terms => EstimateBridgeTermDfsReadOnly(terms, effectiveScope, ct),
+                seenTerms,
+                maxSignals: entityAllowance);
+            foreach (var sig in entities)
+            {
+                if (seenTerms.Add(sig.Term)) selectedSignals.Add(sig);
+                if (selectedSignals.Count >= maxBridgeQueries) break;
+            }
+        }
+        double bridgeMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(tBridge).TotalMilliseconds, 2);
+
+        if (selectedSignals.Count == 0)
+        {
+            var boundedFallback = hop1Hits.Take(topK).ToArray();
+            return new SearchFilesOutcome(
+                boundedFallback, "keyword", "keyword", false, null,
+                BridgeHints: ExtractBridgeHintsFromHits(query, boundedFallback),
+                Hop2Triggered: false,
+                BridgeQueries: [],
+                EarlyStopReason: "no_bridge_signals",
+                Timings: new MultiHopStageTimings(hop1Ms, bridgeMs, 0, 0));
+        }
+
+        long tHop2 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var hop1TopPaths = hop1Hits.Take(5).Select(h => h.Path).ToHashSet(comparer);
+        var fused = new Dictionary<string, (FileHit Hit, double Score, int Hop2Count, double BestPriority, HitProvenance? Prov)>(comparer);
+
+        for (int i = 0; i < hop1Hits.Count; i++)
+        {
+            var h = hop1Hits[i];
+            double scale = 0.55 + 0.45 * Math.Clamp(h.Score, 0.0, 1.0);
+            fused[h.Path] = (h, scale / (40.0 + i + 1), 0, 0.0, null);
+        }
+
+        using var hop2Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        hop2Cts.CancelAfter(1200);
+
+        var probeResults = new (BridgeSignal Signal, IReadOnlyList<FileHit> Hits)[selectedSignals.Count];
+        Parallel.For(0, selectedSignals.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, selectedSignals.Count) }, i =>
+        {
+            var sig = selectedSignals[i];
+            if (hop2Cts.IsCancellationRequested)
+            {
+                probeResults[i] = (sig, []);
+                return;
+            }
+            string probeScope = sig.Kind is "citation" or "clause" && effectiveScope == "all"
+                ? "docs"
+                : effectiveScope;
+            try
+            {
+                var hits = SearchLexicalFederated(policySettings, sig.Term, root, 10, probeScope, hop2Cts.Token, fastProbe: true);
+                probeResults[i] = (sig, hits);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                probeResults[i] = (sig, []);
+            }
+            catch (McpException) { probeResults[i] = (sig, []); }
+            catch (SqliteException) { probeResults[i] = (sig, []); }
+        });
+        ct.ThrowIfCancellationRequested();
+
+        foreach (var (sig, hop2Hits) in probeResults)
+        {
+            if (hop2Hits.Count == 0) continue;
+            int rank = 0;
+            foreach (var h in hop2Hits)
+            {
+                if (string.Equals(h.Path, sig.ViaPath, StringComparison.OrdinalIgnoreCase)) continue;
+                var prov = new HitProvenance(2, sig.Term, sig.ViaPath, sig.ViaLocation);
+                double contrib = (1.35 * sig.Priority) / (30.0 + rank + 1);
+                bool isNovel = !hop1TopPaths.Contains(h.Path);
+
+                if (fused.TryGetValue(h.Path, out var existing))
+                {
+                    double nextScore = existing.Score + contrib;
+                    var bestProv = sig.Priority > existing.BestPriority ? prov : existing.Prov;
+                    double bestPri = Math.Max(existing.BestPriority, sig.Priority);
+                    var nextHit = isNovel && (existing.Hit.Provenance is null || sig.Priority >= existing.BestPriority)
+                        ? h with { Provenance = prov }
+                        : existing.Hit;
+                    fused[h.Path] = (nextHit, nextScore, existing.Hop2Count + 1, bestPri, bestProv);
+                }
+                else
+                {
+                    double boost = isNovel && sig.Priority >= 0.85 ? 1.15 : 1.0;
+                    fused[h.Path] = (h with { Provenance = prov }, contrib * boost, 1, sig.Priority, prov);
+                }
+                rank++;
+            }
+        }
+
+        var rankedList = fused.Values
+            .Select(x =>
+            {
+                double s = x.Hop2Count >= 2 && !hop1TopPaths.Contains(x.Hit.Path) ? x.Score * 1.15 : x.Score;
+                var h = x.Prov is not null && x.Hit.Provenance is null && !hop1TopPaths.Contains(x.Hit.Path)
+                    ? x.Hit with { Provenance = x.Prov }
+                    : x.Hit;
+                return (Hit: h, Score: s);
+            })
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Hit.Path, StringComparer.Ordinal)
+            .Take(topK)
+            .ToArray();
+
+        double maxScore = rankedList.Length > 0 && rankedList[0].Score > 0 ? rankedList[0].Score : 1.0;
+        var finalHits = rankedList
+            .Select(x => x.Hit with { Score = Math.Round(Math.Clamp(x.Score / maxScore, 0.0, 1.0), 4) })
+            .ToArray();
+
+        double hop2Ms = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(tHop2).TotalMilliseconds, 2);
+        return new SearchFilesOutcome(
+            finalHits,
+            "keyword",
+            "keyword",
+            false,
+            null,
+            BridgeHints: ExtractBridgeHintsFromHits(query, finalHits),
+            Hop2Triggered: true,
+            BridgeQueries: selectedSignals.Select(s => s.Term).ToArray(),
+            EarlyStopReason: null,
+            Timings: new MultiHopStageTimings(hop1Ms, bridgeMs, hop2Ms, 0));
+    }
+
+    private IReadOnlyDictionary<string, int> EstimateBridgeTermDfsReadOnly(
+        IReadOnlyList<string> terms,
+        string effectiveScope,
+        CancellationToken ct)
+    {
+        var counts = new Dictionary<string, int>(terms.Count, StringComparer.OrdinalIgnoreCase);
+        if (terms.Count == 0) return counts;
+
+        bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
+        string? fedCodePath = TryGetFederatedCodePath();
+        var dbs = new List<string>(2);
+        if (effectiveScope != "code" || primaryIsCode) dbs.Add(databasePath);
+        if (!primaryIsCode && effectiveScope != "docs" && fedCodePath is not null) dbs.Add(fedCodePath);
+
+        const int cap = BridgeSignalExtractor.MaxRareEntityDf + 1;
+        foreach (var dbPath in dbs)
+        {
+            try
+            {
+                using var scope = OpenReadOnlyConnectionScope(ct, dbPath);
+                var conn = scope.Connection;
+                bool hasFtsSeg;
+                using (var sc = conn.CreateCommand())
+                {
+                    sc.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fts_seg'";
+                    hasFtsSeg = Convert.ToInt64(sc.ExecuteScalar()) > 0;
+                }
+                using var ftsCmd = conn.CreateCommand();
+                ftsCmd.CommandText = "SELECT COUNT(*) FROM (SELECT rowid FROM fts WHERE fts MATCH $tok LIMIT $cap)";
+                var tokParam = ftsCmd.CreateParameter();
+                tokParam.ParameterName = "$tok";
+                ftsCmd.Parameters.Add(tokParam);
+                ftsCmd.Parameters.AddWithValue("$cap", cap);
+
+                SqliteCommand? segCmd = null;
+                SqliteParameter? segParam = null;
+                if (hasFtsSeg)
+                {
+                    segCmd = conn.CreateCommand();
+                    segCmd.CommandText = "SELECT COUNT(*) FROM (SELECT rowid FROM fts_seg WHERE fts_seg MATCH $tok LIMIT $cap)";
+                    segParam = segCmd.CreateParameter();
+                    segParam.ParameterName = "$tok";
+                    segCmd.Parameters.Add(segParam);
+                    segCmd.Parameters.AddWithValue("$cap", cap);
+                }
+                try
+                {
+                    foreach (var term in terms)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string escaped = "\"" + term.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+                        int c = 0;
+                        try
+                        {
+                            tokParam.Value = escaped;
+                            c = Convert.ToInt32(ftsCmd.ExecuteScalar() ?? 0);
+                        }
+                        catch (SqliteException) { }
+                        if (segCmd is not null && segParam is not null && c < cap && SearchText.ContainsCjk(term))
+                        {
+                            try
+                            {
+                                segParam.Value = escaped;
+                                int sc2 = Convert.ToInt32(segCmd.ExecuteScalar() ?? 0);
+                                if (sc2 > c) c = sc2;
+                            }
+                            catch (SqliteException) { }
+                        }
+                        counts[term] = counts.TryGetValue(term, out int prev) ? Math.Min(cap, prev + c) : c;
+                    }
+                }
+                finally
+                {
+                    segCmd?.Dispose();
+                }
+            }
+            catch (McpException) { }
+            catch (SqliteException) { }
+        }
+        return counts;
+    }
+
+    private static IReadOnlyList<FileHit> FuseFileHitLists(IReadOnlyList<IReadOnlyList<FileHit>> lists, int topK)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var fused = new Dictionary<string, (FileHit Hit, double Score)>(comparer);
+        foreach (var list in lists)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                double contrib = 1.0 / (RankFusionOffset + i + 1);
+                var h = list[i];
+                fused[h.Path] = fused.TryGetValue(h.Path, out var existing)
+                    ? (existing.Hit.Score >= h.Score ? existing.Hit : h, existing.Score + contrib)
+                    : (h, contrib);
+            }
+        }
+        double best = lists.Count / (RankFusionOffset + 1);
+        return fused.Values
+            .OrderByDescending(x => x.Score)
+            .ThenByDescending(x => x.Hit.Score)
+            .ThenBy(x => x.Hit.Path, StringComparer.Ordinal)
+            .Take(topK)
+            .Select(x => x.Hit with { Score = best > 0 ? Math.Round(Math.Clamp(x.Score / best, 0.0, 1.0), 4) : 0 })
+            .ToArray();
+    }
+
+    private static IReadOnlyList<BridgeHint>? ExtractBridgeHintsFromHits(string query, IReadOnlyList<FileHit> hits)
+    {
+        if (hits.Count == 0) return null;
+        var evidence = new List<(string Path, string? Location, string Excerpt)>(hits.Count * 2);
+        foreach (var h in hits.Take(5))
+        {
+            if (!string.IsNullOrWhiteSpace(h.Excerpt))
+                evidence.Add((h.Path, FormatHitLocation(h.Anchor, h.Page), h.Excerpt));
+            if (h.SecondaryAnchors is { Count: > 0 })
+            {
+                foreach (var sa in h.SecondaryAnchors)
+                {
+                    if (!string.IsNullOrWhiteSpace(sa.Snippet))
+                        evidence.Add((h.Path, FormatHitLocation(sa.Anchor, sa.Anchor.Page), sa.Snippet));
+                }
+            }
+        }
+        if (evidence.Count == 0) return null;
+        var signals = BridgeSignalExtractor.ExtractDeterministicSignals(query, evidence, maxSignals: 6);
+        if (signals.Count == 0) return null;
+        return signals.Select(s => new BridgeHint(s.Term, s.Kind, s.ViaPath, s.ViaLocation)).ToArray();
+    }
+
+    private static string? FormatHitLocation(HitAnchor? anchor, int? page) => anchor switch
+    {
+        { Kind: "code_lines", StartLine: > 0 } a => a.EndLine is > 0 && a.EndLine != a.StartLine ? $"L{a.StartLine}-{a.EndLine}" : $"L{a.StartLine}",
+        { Kind: "media_time", StartSec: not null } a => $"{a.StartSec:F0}s" + (a.EndSec is not null ? $"-{a.EndSec:F0}s" : ""),
+        { Kind: "sheet_range", Sheet: { Length: > 0 } sh } a => string.IsNullOrEmpty(a.Range) ? sh : $"{sh}!{a.Range}",
+        { Page: > 0 } a => $"p.{a.Page}",
+        _ => page is > 0 ? $"p.{page}" : null
+    };
 
     private IReadOnlyList<FileHit> VerifyAndRegisterHostHits(
         IReadOnlyList<McpHostSearchHit> hostHits,
@@ -743,8 +1303,28 @@ public sealed class ReadOnlyIndexReader : IDisposable
             {
                 "code" => new HitAnchor("code_lines", StartLine: hit.Page, EndLine: hit.Paragraph),
                 "audio" or "video" => new HitAnchor("media_time", StartSec: hit.Page, EndSec: hit.Paragraph),
+                _ when !string.IsNullOrWhiteSpace(hit.Sheet) => new HitAnchor("sheet_range", Sheet: hit.Sheet, Range: hit.Range),
+                _ when hit.AnchorKind == "slide" => new HitAnchor("slide", Page: hit.Page, EndPage: hit.Paragraph),
                 _ => new HitAnchor(hit.Page is > 0 ? "pdf_page" : "paragraph", Page: hit.Page, EndPage: hit.Paragraph)
             };
+
+            IReadOnlyList<SecondaryHitAnchor>? secondary = hit.SecondaryAnchors is { Count: > 0 }
+                ? hit.SecondaryAnchors.Take(3).Select(sa => new SecondaryHitAnchor(
+                    new HitAnchor(sa.Kind, sa.Page, sa.EndPage, sa.Sheet, sa.Range, sa.StartLine, sa.EndLine, sa.StartSec, sa.EndSec),
+                    sa.Snippet)).ToArray()
+                : null;
+
+            HitProvenance? provenance = null;
+            if (hit.Hop is > 1 && !string.IsNullOrWhiteSpace(hit.BridgeTerm) && !string.IsNullOrWhiteSpace(hit.ViaPath))
+            {
+                bool viaAuthorized = IsPathAuthorized(hit.ViaPath, policySettings, isCodeOverride: null)
+                    || (fedCodePath is not null && IsPathAuthorized(hit.ViaPath, policySettings, isCodeOverride: true));
+                provenance = new HitProvenance(
+                    Hop: hit.Hop.Value,
+                    BridgeTerm: hit.BridgeTerm,
+                    ViaPath: viaAuthorized ? hit.ViaPath : "[redacted]",
+                    ViaLocation: viaAuthorized ? hit.ViaLocation : null);
+            }
 
             var fileHit = new FileHit(
                 Path: hit.Path,
@@ -755,7 +1335,9 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 Page: effectiveKind is "code" or "audio" or "video" ? null : hit.Page,
                 Paragraph: effectiveKind is "code" or "audio" or "video" ? null : hit.Paragraph,
                 Version: version,
-                Anchor: anchor
+                Anchor: anchor,
+                SecondaryAnchors: secondary,
+                Provenance: provenance
             );
 
             results.Add(fileHit);
@@ -772,7 +1354,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
         string? root,
         int topK,
         string effectiveScope,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool fastProbe = false)
     {
         bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
         string? fedCodePath = TryGetFederatedCodePath();
@@ -781,17 +1364,17 @@ public sealed class ReadOnlyIndexReader : IDisposable
             && (policySettings is null || policySettings.CodeFolders.Count > 0);
 
         if (queryPrimary && !querySiblingCode)
-            return SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, primaryIsCode);
+            return SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, primaryIsCode, fastProbe);
         if (!queryPrimary && querySiblingCode)
-            return SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true);
+            return SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true, fastProbe);
         if (!queryPrimary && !querySiblingCode)
             return [];
 
-        var docHits = SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, isCodeDb: false);
+        var docHits = SearchLexicalInternal(policySettings, query, root, topK, ct, databasePath, isCodeDb: false, fastProbe);
         IReadOnlyList<FileHit> codeHits;
         try
         {
-            codeHits = SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true);
+            codeHits = SearchLexicalInternal(policySettings, query, root, topK, ct, fedCodePath!, isCodeDb: true, fastProbe);
         }
         catch (McpException) { codeHits = []; }
         catch (SqliteException) { codeHits = []; }
@@ -829,7 +1412,8 @@ public sealed class ReadOnlyIndexReader : IDisposable
         int topK,
         CancellationToken ct,
         string? targetDbPath = null,
-        bool? isCodeDb = null)
+        bool? isCodeDb = null,
+        bool fastProbe = false)
     {
         ct.ThrowIfCancellationRequested();
         using var scope = OpenReadOnlyConnectionScope(ct, targetDbPath);
@@ -839,7 +1423,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
             string trimmed = query.Trim();
             var normalizedQuery = SearchText.Normalize(trimmed);
             var parts = (normalizedQuery.Length != 0 ? normalizedQuery : trimmed).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            string ftsPattern = string.Join(" ", parts.Select(p => $"\"{p.Replace("\"", "\"\"")}\""));
+            string ftsPattern = string.Join(" ", parts.Select(QuoteFtsTerm));
 
             // Two lexical channels, supporting both Schema6 unified fts(name,body,seg) and legacy Schema5 fts+fts_seg.
             bool hasFtsSeg;
@@ -849,145 +1433,218 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 hasFtsSeg = Convert.ToInt64(schemaCmd.ExecuteScalar()) > 0;
             }
 
-            var segmented = SegmentedPattern(trimmed);
-            var segmentedAnd = SegmentedAndPattern(trimmed);
-            var sourceList = new List<(string table, string pattern)>();
+            var rawTerms = RawSegmentedTerms(trimmed);
+            var quotedTerms = rawTerms.Select(QuoteFtsTerm).ToArray();
+            var tier1Sources = new List<(string table, string pattern)>(2);
+            var tier2Sources = new List<(string table, string pattern)>(1);
+            var tier3Sources = new List<(string table, string pattern)>(1);
+
+            string segTable = hasFtsSeg ? "fts_seg" : "fts";
+            string segPrefix = hasFtsSeg ? string.Empty : "seg : ";
             if (hasFtsSeg)
             {
-                sourceList.Add(("fts", ftsPattern));
-                if (segmentedAnd.Length != 0) sourceList.Add(("fts_seg", segmentedAnd));
-                if (segmented.Length != 0) sourceList.Add(("fts_seg", segmented));
+                if (ftsPattern.Length != 0) tier1Sources.Add(("fts", ftsPattern));
             }
             else
             {
-                if (ftsPattern.Length != 0) sourceList.Add(("fts", $"{{name body}} : ({ftsPattern})"));
-                if (segmentedAnd.Length != 0) sourceList.Add(("fts", $"seg : ({segmentedAnd})"));
-                if (segmented.Length != 0) sourceList.Add(("fts", $"seg : ({segmented})"));
+                if (ftsPattern.Length != 0) tier1Sources.Add(("fts", $"{{name body}} : ({ftsPattern})"));
             }
-            var sources = sourceList.ToArray();
-            var ranked = new List<List<LexicalRow>>();
-            int sqlScanLimit = policySettings is not null ? Math.Max(500, topK * 50) : Math.Max(50, topK * 10);
-            foreach (var (table, pattern) in sources)
+
+            if (quotedTerms.Length > 1)
+                tier1Sources.Add((segTable, $"{segPrefix}({string.Join(" AND ", quotedTerms)})"));
+            else if (quotedTerms.Length == 1)
+                tier1Sources.Add((segTable, $"{segPrefix}({quotedTerms[0]})"));
+
+            if (rawTerms.Length > 2)
             {
-                var sql = new StringBuilder();
-                if (string.IsNullOrWhiteSpace(root))
-                {
-                    int cteLimit = policySettings is not null ? Math.Max(500, topK * 50) : Math.Max(150, topK * 25);
-                    sql.Append($@"
-                        WITH top_matches AS (
-                            SELECT rowid AS seg_id, bm25({table}) AS score
-                            FROM {table}
-                            WHERE {table} MATCH $ftsPattern
-                            ORDER BY bm25({table})
-                            LIMIT {cteLimit}
-                        )
-                        SELECT s.id, s.file, m.score, s.kind AS seg_kind, s.modality,
-                               s.loc, s.loc_end, substr(s.excerpt, 1, 620), f.path, f.kind AS file_kind, f.mtime, f.size
-                        FROM top_matches m
-                        JOIN segments s ON s.id = m.seg_id
-                        JOIN files f ON f.id = s.file
-                        ORDER BY m.score LIMIT $scanLimit");
-                }
-                else
-                {
-                    sql.Append($@"
-                        SELECT s.id, s.file, bm25({table}) AS score, s.kind AS seg_kind, s.modality,
-                               s.loc, s.loc_end, substr(s.excerpt, 1, 620), f.path, f.kind AS file_kind, f.mtime, f.size
-                        FROM {table}
-                        JOIN segments s ON s.id = {table}.rowid
-                        JOIN files f ON f.id = s.file
-                        WHERE {table} MATCH $ftsPattern
-                          AND (f.path LIKE $rootPattern ESCAPE '^' OR f.path LIKE $rootPatternAlt ESCAPE '^')
-                        ORDER BY bm25({table}) LIMIT $scanLimit");
-                }
-
-                var rows = new List<LexicalRow>();
-                var seenInSource = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-                try
-                {
-                    using var cmd = connection.CreateCommand();
-                    cmd.CommandText = sql.ToString();
-                    // Bind the pattern of the current source: the segmented iteration must not receive the
-                    // literal phrase, or the segmented index is queried with the wrong expression.
-                    cmd.Parameters.AddWithValue("$ftsPattern", pattern);
-                    // Scan extra segments to allow file-level deduplication and policy authorization filtering
-                    cmd.Parameters.AddWithValue("$scanLimit", sqlScanLimit);
-
-                    if (!string.IsNullOrWhiteSpace(root))
-                    {
-                        string norm = root.TrimEnd('\\', '/');
-                        cmd.Parameters.AddWithValue("$rootPattern", EscapeLike(norm.Replace('/', '\\')) + "\\%");
-                        cmd.Parameters.AddWithValue("$rootPatternAlt", EscapeLike(norm.Replace('\\', '/')) + "/%");
-                    }
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        ct.ThrowIfCancellationRequested();
-
-                        string path = reader.GetString(8);
-                        if (!IsPathAuthorized(path, policySettings, isCodeOverride: isCodeDb)) continue;
-                        if (!seenInSource.Add(path)) continue;
-
-                        double bm25 = reader.GetDouble(2);
-                        string fileKind = reader.IsDBNull(9) ? "file" : reader.GetString(9);
-                        double mtime = reader.IsDBNull(10) ? 0 : reader.GetDouble(10);
-                        long size = reader.IsDBNull(11) ? 0 : reader.GetInt64(11);
-
-                        string excerpt = reader.IsDBNull(7) ? "" : reader.GetString(7);
-                        if (excerpt.Length > 600) excerpt = excerpt[..600];
-
-                        int? page = null;
-                        if (!reader.IsDBNull(5))
-                        {
-                            page = (int)Math.Round(reader.GetDouble(5));
-                        }
-
-                        int? paragraph = null;
-                        if (!reader.IsDBNull(6))
-                        {
-                            double pEnd = reader.GetDouble(6);
-                            if (reader.IsDBNull(5) || Math.Abs(pEnd - reader.GetDouble(5)) > 0.001)
-                            {
-                                paragraph = (int)Math.Round(pEnd);
-                            }
-                        }
-
-                        string version = FormattableString.Invariant($"{mtime:F6}:{size}");
-                        HitAnchor lexAnchor = fileKind switch
-                        {
-                            "code" => new HitAnchor("code_lines", StartLine: page, EndLine: paragraph),
-                            "audio" or "video" => new HitAnchor("media_time", StartSec: page, EndSec: paragraph),
-                            _ => new HitAnchor(page is > 0 ? "pdf_page" : "paragraph", Page: page, EndPage: paragraph)
-                        };
-                        var hit = new FileHit(
-                            Path: path,
-                            Kind: fileKind,
-                            Score: 0, // replaced by the fused score below
-                            MatchType: "keyword",
-                            Excerpt: excerpt,
-                            Page: fileKind is "code" or "audio" or "video" ? null : page,
-                            Paragraph: fileKind is "code" or "audio" or "video" ? null : paragraph,
-                            Version: version,
-                            Anchor: lexAnchor
-                        );
-                        // bm25() is negative and only comparable inside one FTS table; keep the magnitude as a tie-breaker.
-                        rows.Add(new LexicalRow(path, Math.Abs(bm25), hit, mtime, size));
-                    }
-                }
-                catch (SqliteException ex)
-                {
-                    if (ex.SqliteErrorCode == 5 || ex.SqliteErrorCode == 6)
-                    {
-                        throw new McpException(McpErrors.Busy, $"Index database busy: {ex.Message}", ex);
-                    }
-                    // An expression one source cannot parse must not discard what the other source found.
-                    if (ex.Message.Contains("syntax error", StringComparison.OrdinalIgnoreCase)
-                        || ex.Message.Contains("fts5:", StringComparison.OrdinalIgnoreCase)) continue;
-                    throw new McpException(McpErrors.IndexIncompatible, $"Index search error: {ex.Message}", ex);
-                }
-                ranked.Add(rows);
+                var contentTerms = rawTerms
+                    .Where(t => !BridgeSignalExtractor.IsBoilerplateStopword(t))
+                    .OrderByDescending(t => t.Length)
+                    .Take(4)
+                    .Select(QuoteFtsTerm)
+                    .ToArray();
+                if (contentTerms.Length >= 2 && contentTerms.Length < rawTerms.Length)
+                    tier2Sources.Add((segTable, $"{segPrefix}({string.Join(" AND ", contentTerms)})"));
             }
+
+            // Tier 3 selective OR (at most 3 highest-signal tokens, never unconstrained 10-term OR scans).
+            var selectiveOrTerms = rawTerms
+                .Where(t => t.Length >= 2 && !BridgeSignalExtractor.IsBoilerplateStopword(t))
+                .OrderByDescending(t => t.Length)
+                .Take(3)
+                .Select(QuoteFtsTerm)
+                .ToArray();
+            if (selectiveOrTerms.Length == 0 && quotedTerms.Length > 0)
+                selectiveOrTerms = quotedTerms.Take(3).ToArray();
+            if (selectiveOrTerms.Length > 1)
+                tier3Sources.Add((segTable, $"{segPrefix}({string.Join(" OR ", selectiveOrTerms)})"));
+
+            var ranked = new List<List<LexicalRow>>(3);
+            var overallUniqueFiles = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            int sqlScanLimit = fastProbe
+                ? Math.Max(80, topK * 10)
+                : (policySettings is not null ? Math.Max(200, topK * 25) : Math.Max(50, topK * 10));
+            int earlyStopUniqueFiles = fastProbe ? Math.Max(topK * 2, 16) : Math.Max(topK * 3, 24);
+            int sufficientFiles = fastProbe ? Math.Min(topK, 6) : topK;
+
+            void RunSourceBatch(List<(string table, string pattern)> batch, bool isOrFallback)
+            {
+                foreach (var (table, pattern) in batch)
+                {
+                    var sql = new StringBuilder();
+                    if (string.IsNullOrWhiteSpace(root))
+                    {
+                        int cteLimit = isOrFallback
+                            ? Math.Max(60, topK * 8)
+                            : (fastProbe ? Math.Max(80, topK * 10) : (policySettings is not null ? Math.Max(200, topK * 25) : Math.Max(150, topK * 25)));
+                        sql.Append($@"
+                            WITH top_matches AS (
+                                SELECT rowid AS seg_id, bm25({table}) AS score
+                                FROM {table}
+                                WHERE {table} MATCH $ftsPattern
+                                ORDER BY bm25({table})
+                                LIMIT {cteLimit}
+                            )
+                            SELECT s.id, s.file, m.score, s.kind AS seg_kind, s.modality,
+                                   s.loc, s.loc_end, s.excerpt, f.path, f.kind AS file_kind, f.mtime, f.size
+                            FROM top_matches m
+                            JOIN segments s ON s.id = m.seg_id
+                            JOIN files f ON f.id = s.file
+                            ORDER BY m.score LIMIT $scanLimit");
+                    }
+                    else
+                    {
+                        sql.Append($@"
+                            SELECT s.id, s.file, bm25({table}) AS score, s.kind AS seg_kind, s.modality,
+                                   s.loc, s.loc_end, s.excerpt, f.path, f.kind AS file_kind, f.mtime, f.size
+                            FROM {table}
+                            JOIN segments s ON s.id = {table}.rowid
+                            JOIN files f ON f.id = s.file
+                            WHERE {table} MATCH $ftsPattern
+                              AND (f.path LIKE $rootPattern ESCAPE '^' OR f.path LIKE $rootPatternAlt ESCAPE '^')
+                            ORDER BY bm25({table}) LIMIT $scanLimit");
+                    }
+
+                    var rows = new List<LexicalRow>();
+                    var primaryRowIndexByPath = new Dictionary<string, int>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                    var secondaryKeysByPath = new Dictionary<string, HashSet<string>>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                    try
+                    {
+                        using var cmd = connection.CreateCommand();
+                        cmd.CommandText = sql.ToString();
+                        cmd.Parameters.AddWithValue("$ftsPattern", pattern);
+                        cmd.Parameters.AddWithValue("$scanLimit", sqlScanLimit);
+
+                        if (!string.IsNullOrWhiteSpace(root))
+                        {
+                            string norm = root.TrimEnd('\\', '/');
+                            cmd.Parameters.AddWithValue("$rootPattern", EscapeLike(norm.Replace('/', '\\')) + "\\%");
+                            cmd.Parameters.AddWithValue("$rootPatternAlt", EscapeLike(norm.Replace('\\', '/')) + "/%");
+                        }
+
+                        using var reader = cmd.ExecuteReader();
+                        while (reader.Read())
+                        {
+                            ct.ThrowIfCancellationRequested();
+
+                            string path = reader.GetString(8);
+                            if (!IsPathAuthorized(path, policySettings, isCodeOverride: isCodeDb)) continue;
+
+                            long segId = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                            string segKind = reader.IsDBNull(3) ? "chunk" : reader.GetString(3);
+                            string fileKind = reader.IsDBNull(9) ? "file" : reader.GetString(9);
+
+                            int? page = null;
+                            if (!reader.IsDBNull(5))
+                                page = (int)Math.Round(reader.GetDouble(5));
+
+                            int? paragraph = null;
+                            if (!reader.IsDBNull(6))
+                            {
+                                double pEnd = reader.GetDouble(6);
+                                if (reader.IsDBNull(5) || Math.Abs(pEnd - reader.GetDouble(5)) > 0.001)
+                                    paragraph = (int)Math.Round(pEnd);
+                            }
+
+                            HitAnchor lexAnchor = fileKind switch
+                            {
+                                "code" => new HitAnchor("code_lines", StartLine: page, EndLine: paragraph),
+                                "audio" or "video" => new HitAnchor("media_time", StartSec: page, EndSec: paragraph),
+                                _ when segKind == "slide" => new HitAnchor("slide", Page: page, EndPage: paragraph),
+                                _ => new HitAnchor(page is > 0 ? "pdf_page" : "paragraph", Page: page, EndPage: paragraph)
+                            };
+                            string anchorKey = $"{lexAnchor.Kind}|{page}|{paragraph}";
+
+                            // Lazy Brotli decode: skip decompressing duplicate/saturated secondary rows completely.
+                            if (primaryRowIndexByPath.TryGetValue(path, out int existingIdx))
+                            {
+                                var existingRow = rows[existingIdx];
+                                var secList = existingRow.Secondary;
+                                if (secList is null || secList.Count >= 3
+                                    || !secondaryKeysByPath.TryGetValue(path, out var keySet)
+                                    || !keySet.Add(anchorKey))
+                                {
+                                    continue;
+                                }
+                                string secRaw = reader.IsDBNull(7) ? "" : (StorageTextCodec.ReadString(reader, 7) ?? "");
+                                string mini = BridgeSignalExtractor.ExtractCenteredSnippet(secRaw, trimmed, 80)
+                                    .Replace('\n', ' ').Replace('\r', ' ');
+                                secList.Add(new SecondaryHitAnchor(lexAnchor, mini.Length > 0 ? mini : null));
+                                continue;
+                            }
+
+                            double bm25 = reader.GetDouble(2);
+                            double mtime = reader.IsDBNull(10) ? 0 : reader.GetDouble(10);
+                            long size = reader.IsDBNull(11) ? 0 : reader.GetInt64(11);
+                            string rawExcerpt = reader.IsDBNull(7) ? "" : (StorageTextCodec.ReadString(reader, 7) ?? "");
+                            string excerpt = BridgeSignalExtractor.ExtractCenteredSnippet(rawExcerpt, trimmed, 600);
+                            string version = FormattableString.Invariant($"{mtime:F6}:{size}");
+                            var hit = new FileHit(
+                                Path: path,
+                                Kind: fileKind,
+                                Score: 0, // replaced by the fused score below
+                                MatchType: "keyword",
+                                Excerpt: excerpt,
+                                Page: fileKind is "code" or "audio" or "video" ? null : page,
+                                Paragraph: fileKind is "code" or "audio" or "video" ? null : paragraph,
+                                Version: version,
+                                Anchor: lexAnchor
+                            );
+                            primaryRowIndexByPath[path] = rows.Count;
+                            overallUniqueFiles.Add(path);
+                            secondaryKeysByPath[path] = new HashSet<string>(StringComparer.Ordinal) { anchorKey };
+                            rows.Add(new LexicalRow(path, Math.Abs(bm25), hit, mtime, size, segId, new List<SecondaryHitAnchor>(3)));
+
+                            if (primaryRowIndexByPath.Count >= earlyStopUniqueFiles)
+                                break;
+                        }
+                    }
+                    catch (SqliteException ex)
+                    {
+                        if (ex.SqliteErrorCode == 5 || ex.SqliteErrorCode == 6)
+                        {
+                            throw new McpException(McpErrors.Busy, $"Index database busy: {ex.Message}", ex);
+                        }
+                        if (ex.Message.Contains("syntax error", StringComparison.OrdinalIgnoreCase)
+                            || ex.Message.Contains("fts5:", StringComparison.OrdinalIgnoreCase)) continue;
+                        throw new McpException(McpErrors.IndexIncompatible, $"Index search error: {ex.Message}", ex);
+                    }
+                    if (rows.Count > 0)
+                        ranked.Add(rows);
+                }
+            }
+
+            // Tier 1: Exact phrase + full conjunctive AND
+            RunSourceBatch(tier1Sources, isOrFallback: false);
+
+            // Tier 2: Content-only conjunctive AND (drops generic policy/modifier words) if Tier 1 is under-filled
+            if (overallUniqueFiles.Count < sufficientFiles && tier2Sources.Count > 0)
+                RunSourceBatch(tier2Sources, isOrFallback: false);
+
+            // Tier 3: Bounded selective OR (last resort; for Hop-2 fastProbe only when Tier 1+2 returned 0 hits)
+            bool needTier3 = fastProbe ? overallUniqueFiles.Count == 0 : overallUniqueFiles.Count < sufficientFiles;
+            if (needTier3 && tier3Sources.Count > 0)
+                RunSourceBatch(tier3Sources, isOrFallback: true);
 
             // Reciprocal-rank fusion across the sources: bm25 values from different FTS tables are not comparable.
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -1004,13 +1661,70 @@ public sealed class ReadOnlyIndexReader : IDisposable
             }
             double best = ranked.Count / (RankFusionOffset + 1);
             var results = new List<FileHit>(topK);
+            bool hasFileAnchors = false;
+            try
+            {
+                using var faCheck = connection.CreateCommand();
+                faCheck.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_anchors'";
+                hasFileAnchors = faCheck.ExecuteScalar() is not null;
+            }
+            catch (SqliteException) { }
+
             foreach (var (row, score) in fused.Values
                 .OrderByDescending(item => item.Score)
                 .ThenByDescending(item => item.Row.Rank)
                 .ThenBy(item => item.Row.Path, StringComparer.Ordinal)
                 .Take(topK))
             {
-                results.Add(row.Hit with { Score = best > 0 ? Math.Round(score / best, 4) : 0 });
+                var finalAnchor = row.Hit.Anchor;
+                if (row.SegId > 0 && row.Hit.Kind == "doc" && finalAnchor?.Sheet is null)
+                {
+                    string ext = Path.GetExtension(row.Path).ToLowerInvariant();
+                    if (ext is ".xlsx" or ".xls" or ".pptx" or ".ppt")
+                    {
+                        try
+                        {
+                            string? rawAnchorJson = null;
+                            bool wrapped = true;
+                            if (hasFileAnchors)
+                            {
+                                using var aCmd = connection.CreateCommand();
+                                aCmd.CommandText = "SELECT fa.anchors_json FROM file_anchors fa JOIN files f ON f.id = fa.file_id WHERE f.path = $p";
+                                aCmd.Parameters.AddWithValue("$p", row.Path);
+                                rawAnchorJson = StorageTextCodec.Decode(aCmd.ExecuteScalar());
+                                wrapped = false;
+                            }
+                            if (string.IsNullOrWhiteSpace(rawAnchorJson))
+                            {
+                                using var iCmd = connection.CreateCommand();
+                                iCmd.CommandText = "SELECT info FROM files WHERE path = $p";
+                                iCmd.Parameters.AddWithValue("$p", row.Path);
+                                rawAnchorJson = iCmd.ExecuteScalar() as string;
+                                wrapped = true;
+                            }
+                            if (!string.IsNullOrWhiteSpace(rawAnchorJson))
+                            {
+                                var anchors = SqliteIndexRepository.ReadAnchors(rawAnchorJson, wrappedInEnvelope: wrapped);
+                                if (anchors.TryGetValue(row.SegId, out var sa) && sa.Location is { } loc)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(loc.Sheet))
+                                        finalAnchor = new HitAnchor("sheet_range", Sheet: loc.Sheet, Range: loc.Range);
+                                    else if (loc.Type == "slide" && loc.Page is > 0)
+                                        finalAnchor = new HitAnchor("slide", Page: loc.Page);
+                                }
+                            }
+                        }
+                        catch (SqliteException) { }
+                    }
+                }
+
+                var secondary = row.Secondary is { Count: > 0 } ? row.Secondary.ToArray() : null;
+                results.Add(row.Hit with
+                {
+                    Score = best > 0 ? Math.Round(score / best, 4) : 0,
+                    Anchor = finalAnchor,
+                    SecondaryAnchors = secondary
+                });
                 registry.Register(row.Path, row.Hit.Version, row.Mtime, row.Size);
             }
             return results;
@@ -1263,7 +1977,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
             ct.ThrowIfCancellationRequested();
             var segKind = reader.IsDBNull(0) ? "chunk" : reader.GetString(0);
             double? loc = reader.IsDBNull(1) ? null : reader.GetDouble(1);
-            var excerpt = reader.IsDBNull(2) ? "" : reader.GetString(2);
+            var excerpt = reader.IsDBNull(2) ? "" : (StorageTextCodec.ReadString(reader, 2) ?? "");
             if (string.IsNullOrWhiteSpace(excerpt)) continue;
             if (loc.HasValue && segKind == "page") allLines.Add($"--- [Page {(int)loc.Value}] ---");
             foreach (var rawLine in excerpt.Replace("\r\n", "\n").Split('\n'))

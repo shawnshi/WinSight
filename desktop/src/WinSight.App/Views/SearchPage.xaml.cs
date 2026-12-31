@@ -972,6 +972,12 @@ public sealed partial class SearchPage : Page
         };
     }
 
+    private void OnDeepMultiHopClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel is null) return;
+        _ = UiErrorGuard.RunSafeAsync(() => ViewModel.RunDeepMultiHopAsync(), "SearchPage.OnDeepMultiHopClick", ShowPreviewError);
+    }
+
     private void OnSyntaxChipClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string token }) return;

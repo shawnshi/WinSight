@@ -20,11 +20,11 @@ try
         Console.WriteLine("WinSight native migration preview (not a drop-in legacy CLI replacement).\n"
             + "Commands: configure, status, search, index, model-info, backfill, retry-failed, maintain, perf-gate, eval-ranking, eval-quality, diagnostics, migrate-schema6\n"
             + "All require --data-dir ABSOLUTE_PATH (except migrate-schema6: --source PATH --target PATH; eval-quality allows --synthetic or contract-only without --data-dir). configure: --root PATH [--root PATH] [--code-root PATH]\n"
-            + "[--host EXE --models DIR --manifest JSON --battery-npu-quiet true|false]. search: --query TEXT [--mode keyword|hybrid|semantic]\n"
+            + "[--host EXE --models DIR --manifest JSON --battery-npu-quiet true|false]. search: --query TEXT [--mode keyword|hybrid|semantic|deep-multihop]\n"
             + "[--root PATH --kind KIND --limit N]. index: --root PATH [--code] [--force].\n"
             + "perf-gate: [--app-dir DIR] [--mode hybrid|keyword] [--iterations N] [--preview-samples N] [--out FILE.json] [--queries-file FILE.json] [--thresholds-file FILE.json] [--strict] [--extended].\n"
             + "eval-ranking: [--app-dir DIR] [--models DIR] [--mode hybrid|keyword] [--out FILE.json] [--compare BASELINE.json] [--max-drop 0.01] [--queries-file FILE.json].\n"
-            + "eval-quality: --qrels FILE.jsonl [--data-dir DIR | --synthetic] [--app-dir DIR] [--models DIR] [--mode keyword|hybrid] [--limit N] [--out FILE.json] [--compare BASELINE.json] [--max-drop 0.01] [--min-contract-pass 1.0] [--min-ndcg 0.75] [--min-mrr 0.75].\n"
+            + "eval-quality: --qrels FILE.jsonl [--data-dir DIR | --synthetic] [--app-dir DIR] [--models DIR] [--mode keyword|hybrid|deep-multihop] [--limit N] [--out FILE.json] [--compare BASELINE.json] [--max-drop 0.01] [--min-contract-pass 1.0] [--min-ndcg 0.75] [--min-mrr 0.75].\n"
             + "backfill: [--limit N] generates missing embeddings for indexed segments.\n"
             + "diagnostics: [--out FILE.zip] writes a redacted support bundle (logs, settings, file listing; no documents).\n"
             + "Only explicit index/model-info/backfill/semantic/hybrid requests start the inference host; no personal roots are inferred.");
@@ -81,8 +81,8 @@ try
         if (eqDataDir is not null && !Path.IsPathFullyQualified(eqDataDir))
             throw new ArgumentException("--data-dir must be absolute.");
         var eqMode = (One("--mode") ?? "keyword").ToLowerInvariant();
-        if (eqMode is not ("keyword" or "hybrid"))
-            throw new ArgumentException("--mode for eval-quality must be keyword or hybrid.");
+        if (eqMode is not ("keyword" or "hybrid" or "deep-multihop"))
+            throw new ArgumentException("--mode for eval-quality must be keyword, hybrid or deep-multihop.");
         int eqLimit = 20;
         if (One("--limit") is { } eqLimitRaw && (!int.TryParse(eqLimitRaw, out eqLimit) || eqLimit is < 1 or > 100))
             throw new ArgumentException("--limit must be an integer in 1..100.");
@@ -186,15 +186,20 @@ try
         case "search":
             var query = One("--query") ?? throw new ArgumentException("--query is required.");
             var modeValue = One("--mode") ?? "keyword";
-            var mode = modeValue switch
-            {
-                "keyword" => SearchMode.Keyword, "hybrid" => SearchMode.Hybrid, "semantic" => SearchMode.Semantic,
-                _ => throw new ArgumentException("--mode must be keyword, hybrid or semantic.")
-            };
             var limit = 200;
             if (One("--limit") is { } text && !int.TryParse(text, out limit))
                 throw new ArgumentException("--limit must be an integer.");
             if (limit is < 1 or > 2000) throw new ArgumentException("--limit must be in 1..2000.");
+            if (string.Equals(modeValue, "deep-multihop", StringComparison.OrdinalIgnoreCase))
+            {
+                response = await backend.SearchMultiHopAsync(new MultiHopSearchRequest(query, limit, SearchMode.Hybrid, One("--kind"), One("--root")), stop.Token);
+                break;
+            }
+            var mode = modeValue switch
+            {
+                "keyword" => SearchMode.Keyword, "hybrid" => SearchMode.Hybrid, "semantic" => SearchMode.Semantic,
+                _ => throw new ArgumentException("--mode must be keyword, hybrid, semantic or deep-multihop.")
+            };
             response = await backend.SearchAsync(new SearchRequest(query, limit, mode, One("--kind"), One("--root")), stop.Token);
             break;
         case "index":

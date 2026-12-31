@@ -7,6 +7,7 @@ using System.Text.Json;
 using WinSight.Core;
 using WinSight.Core.Diagnostics;
 using WinSight.Infrastructure.Indexing;
+using WinSight.Infrastructure.Search.MultiHop;
 
 namespace WinSight.Infrastructure.Runtime;
 
@@ -24,6 +25,7 @@ internal sealed class McpSearchHost : IAsyncDisposable
     private readonly Func<string> getIndexDirectory;
     private readonly Func<bool> isMcpEnabled;
     private readonly Func<SearchRequest, CancellationToken, Task<SearchResponse>> searchAsync;
+    private readonly Func<MultiHopSearchRequest, CancellationToken, Task<MultiHopSearchResponse>>? searchMultiHopAsync;
     private readonly SemaphoreSlim connectionGate = new(MaxConcurrentClients, MaxConcurrentClients);
     private readonly ConcurrentDictionary<long, Task> activeClients = new();
     private readonly CancellationTokenSource stopCts = new();
@@ -39,13 +41,15 @@ internal sealed class McpSearchHost : IAsyncDisposable
         string dataDirectory,
         Func<string> getIndexDirectory,
         Func<bool> isMcpEnabled,
-        Func<SearchRequest, CancellationToken, Task<SearchResponse>> searchAsync)
+        Func<SearchRequest, CancellationToken, Task<SearchResponse>> searchAsync,
+        Func<MultiHopSearchRequest, CancellationToken, Task<MultiHopSearchResponse>>? searchMultiHopAsync = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         this.dataDirectory = Path.GetFullPath(dataDirectory);
         this.getIndexDirectory = getIndexDirectory ?? throw new ArgumentNullException(nameof(getIndexDirectory));
         this.isMcpEnabled = isMcpEnabled ?? throw new ArgumentNullException(nameof(isMcpEnabled));
         this.searchAsync = searchAsync ?? throw new ArgumentNullException(nameof(searchAsync));
+        this.searchMultiHopAsync = searchMultiHopAsync;
     }
 
     internal string EndpointPath => Path.Combine(dataDirectory, McpSearchIpc.EndpointFileName);
@@ -216,48 +220,58 @@ internal sealed class McpSearchHost : IAsyncDisposable
                 {
                     using var searchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     searchCts.CancelAfter(SearchTimeout);
-                    var searchRequest = new SearchRequest(
-                        Query: req.Query,
-                        Limit: Math.Min(60, req.TopK * 3),
-                        Mode: SearchMode.Hybrid,
-                        Kind: isCode ? "code" : null,
-                        Root: req.Root);
+                    bool isMultiHop = string.Equals(req.Operation, "multihop", StringComparison.OrdinalIgnoreCase);
 
-                    var searchResult = await searchAsync(searchRequest, searchCts.Token).ConfigureAwait(false);
-                    var hits = new List<McpHostSearchHit>(req.TopK);
-                    foreach (var hit in searchResult.Hits)
+                    IReadOnlyList<SearchHit> rawHits;
+                    bool semanticAvailable;
+                    string? notice;
+                    bool? hop2Triggered = null;
+                    IReadOnlyList<string>? bridgeQueries = null;
+                    string? earlyStopReason = null;
+                    MultiHopStageTimings? timings = null;
+
+                    if (isMultiHop && searchMultiHopAsync is not null)
                     {
-                        if (string.Equals(hit.Kind, "folder", StringComparison.OrdinalIgnoreCase)) continue;
-                        string excerpt = hit.Excerpt ?? string.Empty;
-                        if (excerpt.Length > 200) excerpt = excerpt[..200];
-
-                        int? page = hit.Source?.Location?.Page
-                            ?? (hit.Location.HasValue ? (int)Math.Round(hit.Location.Value) : null);
-
-                        int? paragraph = hit.Source?.Location?.Paragraph
-                            ?? (hit.LocationEnd.HasValue && (!hit.Location.HasValue || Math.Abs(hit.LocationEnd.Value - hit.Location.Value) > 0.001)
-                                ? (int)Math.Round(hit.LocationEnd.Value)
-                                : null);
-
-                        hits.Add(new McpHostSearchHit(
-                            Path: hit.Path,
-                            Kind: hit.Kind,
-                            Score: hit.Score,
-                            MatchType: hit.MatchType,
-                            Excerpt: excerpt,
-                            Page: page,
-                            Paragraph: paragraph,
-                            ModifiedTime: hit.ModifiedTime,
-                            FileSize: hit.FileSize));
-
-                        if (hits.Count >= req.TopK) break;
+                        var mhResult = await searchMultiHopAsync(new MultiHopSearchRequest(
+                            Query: req.Query,
+                            Limit: Math.Min(60, req.TopK * 3),
+                            Mode: SearchMode.Hybrid,
+                            Kind: isCode ? "code" : null,
+                            Root: req.Root,
+                            MaxBridgeQueries: Math.Clamp(req.MaxBridgeQueries ?? 4, 1, 4),
+                            IncludeCodeFederation: req.IncludeCodeFederation ?? !isCode), searchCts.Token).ConfigureAwait(false);
+                        rawHits = mhResult.Hits;
+                        semanticAvailable = mhResult.SemanticAvailable;
+                        notice = mhResult.Notice;
+                        hop2Triggered = mhResult.Hop2Triggered;
+                        bridgeQueries = mhResult.BridgeQueries;
+                        earlyStopReason = mhResult.EarlyStopReason;
+                        timings = mhResult.Timings;
+                    }
+                    else
+                    {
+                        var searchRequest = new SearchRequest(
+                            Query: req.Query,
+                            Limit: Math.Min(60, req.TopK * 4),
+                            Mode: SearchMode.Hybrid,
+                            Kind: isCode ? "code" : null,
+                            Root: req.Root);
+                        var searchResult = await searchAsync(searchRequest, searchCts.Token).ConfigureAwait(false);
+                        rawHits = searchResult.Hits;
+                        semanticAvailable = searchResult.SemanticAvailable;
+                        notice = searchResult.Notice;
                     }
 
+                    var hits = MapHostHits(rawHits, req.Query, req.TopK);
                     responsePayload = new McpHostSearchResponse(
                         Ok: true,
-                        SemanticAvailable: searchResult.SemanticAvailable,
+                        SemanticAvailable: semanticAvailable,
                         Hits: hits,
-                        Notice: searchResult.Notice);
+                        Notice: notice,
+                        Hop2Triggered: hop2Triggered,
+                        BridgeQueries: bridgeQueries,
+                        EarlyStopReason: earlyStopReason,
+                        Timings: timings);
                 }
                 catch (UnauthorizedAccessException ex)
                 {
@@ -284,6 +298,120 @@ internal sealed class McpSearchHost : IAsyncDisposable
         {
             connectionGate.Release();
         }
+    }
+
+    private static List<McpHostSearchHit> MapHostHits(IReadOnlyList<SearchHit> rawHits, string query, int topK)
+    {
+        var primaryByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var secondaryByPath = new Dictionary<string, List<McpHostSecondaryAnchor>>(StringComparer.OrdinalIgnoreCase);
+        var secondaryKeysByPath = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var hits = new List<McpHostSearchHit>(topK);
+
+        static (int? Page, int? Paragraph, string AnchorKind, string? Sheet, string? Range) ExtractLocation(SearchHit h)
+        {
+            var loc = h.Source?.Location;
+            int? page = loc?.Page ?? (h.Location.HasValue ? (int)Math.Round(h.Location.Value) : null);
+            int? paragraph = loc?.Paragraph
+                ?? (h.LocationEnd.HasValue && (!h.Location.HasValue || Math.Abs(h.LocationEnd.Value - h.Location.Value) > 0.001)
+                    ? (int)Math.Round(h.LocationEnd.Value)
+                    : null);
+            string? sheet = string.IsNullOrWhiteSpace(loc?.Sheet) ? null : loc.Sheet;
+            string? range = string.IsNullOrWhiteSpace(loc?.Range) ? null : loc.Range;
+            string anchorKind = h.Kind switch
+            {
+                "code" => "code_lines",
+                "audio" or "video" => "media_time",
+                _ when sheet is not null => "sheet_range",
+                _ when loc?.Type is "slide" => "slide",
+                _ when page is > 0 => "pdf_page",
+                _ => "paragraph"
+            };
+            return (page, paragraph, anchorKind, sheet, range);
+        }
+
+        static string AnchorDedupKey(string kind, int? page, string? sheet, string? range, int? startLine, double? startSec) =>
+            $"{kind}|{page}|{sheet}|{range}|{startLine}|{startSec}";
+
+        foreach (var hit in rawHits)
+        {
+            if (string.Equals(hit.Kind, "folder", StringComparison.OrdinalIgnoreCase)) continue;
+            var (page, paragraph, anchorKind, sheet, range) = ExtractLocation(hit);
+            int? startLine = anchorKind == "code_lines" ? page : null;
+            int? endLine = anchorKind == "code_lines" ? paragraph : null;
+            double? startSec = anchorKind == "media_time" ? page : null;
+            double? endSec = anchorKind == "media_time" ? paragraph : null;
+
+            if (primaryByPath.ContainsKey(hit.Path))
+            {
+                if (!secondaryByPath.TryGetValue(hit.Path, out var secList))
+                {
+                    secList = new List<McpHostSecondaryAnchor>(3);
+                    secondaryByPath[hit.Path] = secList;
+                }
+                if (secList.Count < 3)
+                {
+                    if (!secondaryKeysByPath.TryGetValue(hit.Path, out var keys))
+                    {
+                        keys = new HashSet<string>(StringComparer.Ordinal);
+                        secondaryKeysByPath[hit.Path] = keys;
+                    }
+                    string k = AnchorDedupKey(anchorKind, page, sheet, range, startLine, startSec);
+                    if (keys.Add(k))
+                    {
+                        string mini = BridgeSignalExtractor.ExtractCenteredSnippet(hit.Excerpt ?? string.Empty, query, 80)
+                            .Replace('\n', ' ').Replace('\r', ' ');
+                        secList.Add(new McpHostSecondaryAnchor(
+                            Kind: anchorKind,
+                            Page: anchorKind is "pdf_page" or "slide" ? page : null,
+                            EndPage: anchorKind is "pdf_page" or "slide" ? paragraph : null,
+                            Sheet: sheet,
+                            Range: range,
+                            StartLine: startLine,
+                            EndLine: endLine,
+                            StartSec: startSec,
+                            EndSec: endSec,
+                            Snippet: mini.Length > 0 ? mini : null));
+                    }
+                }
+                continue;
+            }
+
+            if (hits.Count >= topK) continue;
+
+            string excerpt = BridgeSignalExtractor.ExtractCenteredSnippet(hit.Excerpt ?? string.Empty, query, 600);
+            primaryByPath[hit.Path] = hits.Count;
+            if (!secondaryKeysByPath.TryGetValue(hit.Path, out var pKeys))
+            {
+                pKeys = new HashSet<string>(StringComparer.Ordinal);
+                secondaryKeysByPath[hit.Path] = pKeys;
+            }
+            pKeys.Add(AnchorDedupKey(anchorKind, page, sheet, range, startLine, startSec));
+
+            hits.Add(new McpHostSearchHit(
+                Path: hit.Path,
+                Kind: hit.Kind,
+                Score: hit.Score,
+                MatchType: hit.MatchType,
+                Excerpt: excerpt,
+                Page: page,
+                Paragraph: paragraph,
+                ModifiedTime: hit.ModifiedTime,
+                FileSize: hit.FileSize,
+                AnchorKind: anchorKind,
+                Sheet: sheet,
+                Range: range,
+                Hop: hit.Provenance?.Hop,
+                BridgeTerm: hit.Provenance?.BridgeTerm,
+                ViaPath: hit.Provenance?.ViaPath,
+                ViaLocation: hit.Provenance?.ViaLocation));
+        }
+
+        foreach (var (path, idx) in primaryByPath)
+        {
+            if (secondaryByPath.TryGetValue(path, out var secList) && secList.Count > 0)
+                hits[idx] = hits[idx] with { SecondaryAnchors = secList };
+        }
+        return hits;
     }
 
     private static async Task SendResponseSafeAsync(NamedPipeServerStream server, McpHostSearchResponse response, CancellationToken ct)

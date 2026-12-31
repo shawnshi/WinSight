@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using WinSight.Core;
 using WinSight.Infrastructure.Configuration;
 using WinSight.Infrastructure.Extraction;
@@ -67,7 +68,7 @@ await using (var stdio = new StdioBridge(bridge, database))
     await stdio.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "fixture", version = "1" } });
     var names = (await stdio.Call("tools/list", new { })).GetProperty("result").GetProperty("tools")
         .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToArray();
-    Check("stdio publishes six tools", names.SequenceEqual(new[] { "search_files", "read_file_context", "read_document_anchor", "list_authorized_roots", "get_index_status", "index_directory" }), string.Join(",", names));
+    Check("stdio publishes seven tools", names.SequenceEqual(new[] { "search_files", "search_multihop", "read_file_context", "read_document_anchor", "list_authorized_roots", "get_index_status", "index_directory" }), string.Join(",", names));
     foreach (var entry in corpus)
     {
         var hits = Hits(await stdio.Tool("search_files", new { query = entry.Query, topK = 5 }));
@@ -695,6 +696,154 @@ await using (var postDisposeBridge = new StdioBridge(bridge, hybridDb, hybridDat
     await Task.Delay(50);
     Check("FED list_authorized_roots refuses when EnableMcpServer=false",
         Code(await fedBridge.Tool("list_authorized_roots", new { })) == "unauthorized");
+}
+
+// --- D1 (P0+P1) & D2 (P2) Multi-Hop MCP Bridge Regression Suite ---
+{
+    var mhRoot = Path.Combine(root, "multihop-mcp");
+    var mhData = Path.Combine(mhRoot, "data");
+    var mhIndexDir = Path.Combine(mhData, "index");
+    var mhDocs = Path.Combine(mhRoot, "docs");
+    var mhOutside = Path.Combine(mhRoot, "outside");
+    Directory.CreateDirectory(mhIndexDir);
+    Directory.CreateDirectory(mhDocs);
+    Directory.CreateDirectory(mhOutside);
+
+    var mhDb = Path.Combine(mhIndexDir, "index.sqlite");
+    var wsbrDocPath = Path.Combine(mhDocs, "long_brotli_doc.txt");
+    var hop1Path = Path.Combine(mhDocs, "meeting_notes.txt");
+    var hop2Path = Path.Combine(mhDocs, "stress_detail.txt");
+    var secretPath = Path.Combine(mhOutside, "secret_ticket.txt");
+    var multiSegPath = Path.Combine(mhDocs, "multi_seg_report.txt");
+
+    string longBody = "BROTLICHECKMARKER " + string.Concat(Enumerable.Repeat("压测稳定性复核记录和常规说明文本。", 40)) + " TAIL_TICKET_BUG-2026-8841";
+    await File.WriteAllTextAsync(wsbrDocPath, longBody, new UTF8Encoding(false));
+    await File.WriteAllTextAsync(hop1Path, "上周压测延期，核心结论见故障单 BUG-2026-8841 跟踪。", new UTF8Encoding(false));
+    await File.WriteAllTextAsync(hop2Path, "BUG-2026-8841 连接池死锁引发尾延迟上升，建议扩容至 64。", new UTF8Encoding(false));
+    await File.WriteAllTextAsync(secretPath, "BUG-2026-8841 OUTSIDE_SECRET_SHOULD_NEVER_APPEAR", new UTF8Encoding(false));
+    await File.WriteAllTextAsync(multiSegPath, "MULTISEGMARKER 第一页摘要。\n\n第二页正文包含 BUG-2026-7701。\n", new UTF8Encoding(false));
+
+    await using (var repo = new SqliteIndexRepository(mhDb))
+    {
+        await repo.InitializeAsync();
+        await repo.SetMetaAsync("profile_id", "bridge-mh-profile");
+        await repo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+        await repo.UpsertFileAsync(new IndexedFile(0, wsbrDocPath, "doc", longBody.Length, 100, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, longBody)]));
+        await repo.UpsertFileAsync(new IndexedFile(0, hop1Path, "doc", 64, 100, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "上周压测延期，核心结论见故障单 BUG-2026-8841 跟踪。")]));
+        await repo.UpsertFileAsync(new IndexedFile(0, hop2Path, "doc", 64, 100, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "BUG-2026-8841 连接池死锁引发尾延迟上升，建议扩容至 64。")]));
+        await repo.UpsertFileAsync(new IndexedFile(0, secretPath, "doc", 64, 100, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "BUG-2026-8841 OUTSIDE_SECRET_SHOULD_NEVER_APPEAR")]));
+        await repo.UpsertFileAsync(new IndexedFile(0, multiSegPath, "doc", 64, 100, "done", null, null,
+        [
+            new IndexSegment("page", "none", 1, null, "MULTISEGMARKER 第一页摘要内容"),
+            new IndexSegment("page", "none", 2, null, "MULTISEGMARKER 第二页正文包含 BUG-2026-7701")
+        ]));
+    }
+    SqliteConnection.ClearAllPools();
+
+    // Confirm long_brotli_doc really stored a WSBR BLOB in SQLite.
+    bool storedAsBlob = false;
+    await using (var rawConn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = mhDb, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+    {
+        await rawConn.OpenAsync();
+        using var checkCmd = rawConn.CreateCommand();
+        checkCmd.CommandText = "SELECT typeof(s.excerpt) FROM segments s JOIN files f ON f.id = s.file WHERE f.path = $p AND s.kind != 'name' LIMIT 1";
+        checkCmd.Parameters.AddWithValue("$p", wsbrDocPath);
+        storedAsBlob = string.Equals(checkCmd.ExecuteScalar()?.ToString(), "blob", StringComparison.OrdinalIgnoreCase);
+    }
+    Check("MH WSBR fixture stored segment excerpt as Brotli BLOB", storedAsBlob);
+
+    var mhSettings = new AppSettings
+    {
+        Folders = [mhDocs],
+        CodeFolders = [],
+        Skipped = [],
+        CodeSkipped = [],
+        IndexDirectory = mhIndexDir,
+        EnableMcpServer = true,
+        SetUp = true
+    };
+    await File.WriteAllTextAsync(Path.Combine(mhData, "settings.json"),
+        JsonSerializer.Serialize(mhSettings, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }), new UTF8Encoding(false));
+
+    await using var mhBridge = new StdioBridge(bridge, mhDb, mhData);
+    var initReply = await mhBridge.Call("initialize", new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "mh-fixture", version = "1" } });
+    string initInstructions = initReply.GetProperty("result").TryGetProperty("instructions", out var instProp) ? instProp.GetString() ?? "" : "";
+    Check("D1 initialize returns multi-hop instructions",
+        initInstructions.Contains("queries", StringComparison.OrdinalIgnoreCase) && initInstructions.Contains("search_multihop", StringComparison.OrdinalIgnoreCase),
+        initInstructions);
+
+    // P0 WSBR decoding in search_files
+    var wsbrSearch = await mhBridge.Tool("search_files", new { query = "BROTLICHECKMARKER", mode = "keyword", topK = 5 });
+    var wsbrHits = Hits(wsbrSearch);
+    string wsbrExcerpt = wsbrHits.Length > 0 ? wsbrHits[0].GetProperty("excerpt").GetString() ?? "" : "";
+    Check("P0 WSBR Brotli excerpt decodes cleanly without mojibake",
+        wsbrHits.Length == 1 && wsbrExcerpt.Contains("压测稳定性复核记录", StringComparison.Ordinal) && !wsbrExcerpt.StartsWith("WSBR", StringComparison.Ordinal),
+        wsbrExcerpt);
+
+    // P1 batch queries[] + matchedQueries
+    var batchRes = await mhBridge.Tool("search_files", new { queries = new[] { "BROTLICHECKMARKER", "MULTISEGMARKER" }, mode = "keyword", topK = 5 });
+    var batchHits = Hits(batchRes);
+    Check("P1 batch queries returns hits from both sub-queries with matchedQueries",
+        batchHits.Any(h => h.GetProperty("path").GetString() == wsbrDocPath && h.TryGetProperty("matchedQueries", out var mq) && mq.GetArrayLength() >= 1)
+        && batchHits.Any(h => h.GetProperty("path").GetString() == multiSegPath && h.TryGetProperty("matchedQueries", out var mq2) && mq2.GetArrayLength() >= 1),
+        batchRes.GetRawText());
+
+    // P1 secondaryAnchors & bridgeHints
+    var multiRes = await mhBridge.Tool("search_files", new { query = "MULTISEGMARKER", mode = "keyword", topK = 3 });
+    var multiHits = Hits(multiRes);
+    bool hasSec = multiHits.Length > 0 && multiHits[0].TryGetProperty("secondaryAnchors", out var secProp) && secProp.GetArrayLength() >= 1;
+    bool hasHint = multiRes.GetProperty("result").TryGetProperty("bridgeHints", out var bhProp)
+        && bhProp.EnumerateArray().Any(b => b.GetProperty("term").GetString() == "BUG-2026-7701");
+    Check("P1 search_files surfaces secondaryAnchors and bridgeHints", hasSec && hasHint, multiRes.GetRawText());
+
+    // P0 mode=auto silently falls back offline without degraded error message
+    var autoRes = await mhBridge.Tool("search_files", new { query = "上周压测延期", topK = 5 });
+    var autoText = autoRes.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString() ?? "";
+    Check("P0 default mode=auto silently uses lexical when host offline",
+        !autoText.Contains("desktop_host_offline", StringComparison.OrdinalIgnoreCase)
+        && autoRes.GetProperty("result").GetProperty("actualMode").GetString() == "keyword",
+        autoText);
+
+    // P2 single-hop misses stress_detail.txt while search_multihop recalls it with provenance and excludes unauthorized secret file
+    var singleHopHits = Hits(await mhBridge.Tool("search_files", new { query = "上周压测延期", mode = "keyword", topK = 5 }));
+    Check("P2 baseline single-hop misses zero-overlap stress_detail.txt",
+        !singleHopHits.Any(h => string.Equals(h.GetProperty("path").GetString(), hop2Path, StringComparison.OrdinalIgnoreCase)));
+
+    var mhRes = await mhBridge.Tool("search_multihop", new { query = "上周压测延期", mode = "keyword", topK = 5 });
+    var mhHits = Hits(mhRes);
+    var hop2Hit = mhHits.FirstOrDefault(h => string.Equals(h.GetProperty("path").GetString(), hop2Path, StringComparison.OrdinalIgnoreCase));
+    bool hop2HasProv = hop2Hit.ValueKind == JsonValueKind.Object
+        && hop2Hit.TryGetProperty("provenance", out var provEl)
+        && provEl.GetProperty("hop").GetInt32() == 2
+        && provEl.GetProperty("bridgeTerm").GetString() == "BUG-2026-8841"
+        && string.Equals(provEl.GetProperty("viaPath").GetString(), hop1Path, StringComparison.OrdinalIgnoreCase);
+    bool leakedSecret = mhHits.Any(h => string.Equals(h.GetProperty("path").GetString(), secretPath, StringComparison.OrdinalIgnoreCase));
+    bool hasTimings = mhRes.GetProperty("result").TryGetProperty("structuredContent", out var scEl)
+        && scEl.TryGetProperty("timings", out var tmEl)
+        && tmEl.TryGetProperty("hop1Ms", out _)
+        && tmEl.TryGetProperty("hop2Ms", out _);
+    Check("P2 search_multihop recalls zero-overlap Hop-2 doc with provenance and blocks unauthorized secret",
+        hop2HasProv && !leakedSecret && hasTimings,
+        mhRes.GetRawText());
+
+    // Quoted/parenthesized CJK citation punctuation must not poison FTS5 AND matching.
+    var citePath = Path.Combine(mhDocs, "policy_quote.txt");
+    await File.WriteAllTextAsync(citePath, "依据“十四五”规划（2026年版）全面推进落实。", new UTF8Encoding(false));
+    await using (var repo2 = new SqliteIndexRepository(mhDb))
+    {
+        await repo2.InitializeAsync();
+        await repo2.UpsertFileAsync(new IndexedFile(0, citePath, "doc", 64, 100, "done", null, null,
+            [new IndexSegment("chunk", "none", 1, null, "依据“十四五”规划（2026年版）全面推进落实。")]));
+    }
+    SqliteConnection.ClearAllPools();
+    var citeHits = Hits(await mhBridge.Tool("search_files", new { query = "“十四五”规划（2026年版）", mode = "keyword", topK = 5 }));
+    Check("Offline MCP handles quoted/parenthesized CJK citations cleanly",
+        citeHits.Any(h => string.Equals(h.GetProperty("path").GetString(), citePath, StringComparison.OrdinalIgnoreCase)),
+        string.Join(",", citeHits.Select(h => h.GetProperty("path").GetString())));
 }
 
 var failed = checks.Count(c => !c.Pass);

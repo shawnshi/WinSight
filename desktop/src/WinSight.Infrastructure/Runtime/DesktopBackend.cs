@@ -1135,7 +1135,8 @@ public async ValueTask DisposeAsync()
                     dataDirectory,
                     () => IndexDirectory,
                     () => Volatile.Read(ref stopping) == 0 && !Volatile.Read(ref disposed) && settings.EnableMcpServer,
-                    SearchAsync);
+                    SearchAsync,
+                    SearchMultiHopAsync);
                 await host.StartAsync(cancellationToken).ConfigureAwait(false);
                 mcpSearchHost = host;
                 mcpSearchHostIndexDir = currentIdxDir;

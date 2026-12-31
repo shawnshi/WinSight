@@ -296,7 +296,8 @@ public sealed class McpStdioServer
                                 listChanged = false
                             }
                         },
-                        ServerInfo: new McpServerInfo("winsight-mcp", "2.0.0")
+                        ServerInfo: new McpServerInfo("winsight-mcp", "2.0.0"),
+                        Instructions: "WinSight search_files is a sub-100ms single-hop local search primitive covering both documents (index.sqlite) and code (code.sqlite). For multi-hop questions spanning multiple files (e.g. meeting notes -> ticket/contract/clause ID -> test report, attachment, or code symbol): (1) run search_files to locate Hop-1 clues and read surrounding context with read_document_anchor or read_file_context; (2) extract concrete IDs, cited document names, code symbols, or rare entities (check returned secondaryAnchors and bridgeHints); (3) issue a single batched follow-up search_files(queries=[...], topK=...) with up to 4 second-hop sub-queries. Use search_multihop when you prefer a single automated 2-hop cross-document lookup with explicit Hop-1 -> BridgeTerm -> Hop-2 provenance."
                     );
                     SendSuccessResponse(id, initResult, emit);
                     break;

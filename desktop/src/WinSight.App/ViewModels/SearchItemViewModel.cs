@@ -703,16 +703,34 @@ public sealed class SearchItemViewModel : ObservableObject
         }
     }
 
+    public string ProvenanceBadgeText
+    {
+        get
+        {
+            if (Hit.Provenance is not { Hop: >= 2 } p) return string.Empty;
+            string viaName = System.IO.Path.GetFileName(p.ViaPath);
+            return string.IsNullOrEmpty(viaName)
+                ? $"经由 {p.BridgeTerm}"
+                : $"经由 {viaName} · {p.BridgeTerm}";
+        }
+    }
+
     public string SubtitleText
     {
         get
         {
+            string baseText;
             if (!string.IsNullOrWhiteSpace(Excerpt))
             {
                 var single = Excerpt.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim();
-                return single.Length > 90 ? "..." + single[..87] + "..." : single;
+                baseText = single.Length > 90 ? "..." + single[..87] + "..." : single;
             }
-            return FriendlyDirectoryPath;
+            else
+            {
+                baseText = FriendlyDirectoryPath;
+            }
+            var prov = ProvenanceBadgeText;
+            return prov.Length > 0 ? $"[{prov}] {baseText}" : baseText;
         }
     }
 

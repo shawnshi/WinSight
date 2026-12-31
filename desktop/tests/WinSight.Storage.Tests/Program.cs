@@ -4579,6 +4579,130 @@ await Test("RETRIEVAL-CONTRACT-V161-FIXES", () =>
     return Task.CompletedTask;
 });
 
+await Test("MULTIHOP-BRIDGE-EXTRACTOR-AND-COORDINATOR", async () =>
+{
+    // 1. Deterministic extraction covers identifiers, citations, filenames, code symbols, and clauses, while excluding query terms & years.
+    var det = WinSight.Infrastructure.Search.MultiHop.BridgeSignalExtractor.ExtractDeterministicSignals(
+        "上周压测延期 2026",
+        [("D:\\docs\\meeting.md", "p.2", "详见 BUG-2026-8841、HT-2025-0892、WS/T 445-2014、《存储扩容评估v4》、dr_metrics_2026.csv、Stage2BlendHelper、第14条 及 2026 年计划")],
+        maxSignals: 10);
+    var detTerms = det.Select(s => s.Term).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    Check(detTerms.Contains("BUG-2026-8841"), "Expected BUG-2026-8841");
+    Check(detTerms.Contains("HT-2025-0892"), "Expected HT-2025-0892");
+    Check(detTerms.Contains("存储扩容评估v4"), "Expected book-title citation");
+    Check(detTerms.Contains("dr_metrics_2026.csv"), "Expected filename ref");
+    Check(detTerms.Contains("Stage2BlendHelper"), "Expected CamelCase code symbol");
+    Check(detTerms.Contains("第14条"), "Expected clause ref");
+    Check(!detTerms.Contains("2026"), "Calendar year must be excluded");
+
+    // 2. Rare-entity extraction keeps 2 <= df <= 300 and drops df == 1 or df >= 500.
+    var entities = WinSight.Infrastructure.Search.MultiHop.BridgeSignalExtractor.ExtractSalientEntitySignals(
+        "三季度试点预算",
+        [("D:\\docs\\a.md", "p.1", "瑞金北院 瑞金北院 孤立词 泛化词")],
+        terms =>
+        {
+            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in terms)
+            {
+                if (t.Contains("瑞金", StringComparison.Ordinal) || t.Contains("北院", StringComparison.Ordinal))
+                    map[t] = 2;
+                else if (t.Contains("孤立", StringComparison.Ordinal))
+                    map[t] = 1;
+                else if (t.Contains("泛化", StringComparison.Ordinal))
+                    map[t] = 600;
+            }
+            return map;
+        },
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+        maxSignals: 4);
+    Check(entities.Any(e => e.Term.Contains("瑞金", StringComparison.Ordinal) || e.Term.Contains("北院", StringComparison.Ordinal)),
+        "Expected rare entity token with df=2, got: " + string.Join(",", entities.Select(e => e.Term)));
+    Check(!entities.Any(e => e.Term.Contains("孤立", StringComparison.Ordinal)), "df=1 must be filtered out");
+    Check(!entities.Any(e => e.Term.Contains("泛化", StringComparison.Ordinal)), "df>=500 must be filtered out");
+
+    // 2b. Policy boilerplate stopwords & edition-duplicate citations are filtered/deduplicated.
+    var policyEntities = WinSight.Infrastructure.Search.MultiHop.BridgeSignalExtractor.ExtractSalientEntitySignals(
+        "电子病历评审",
+        [("D:\\docs\\policy.md", "p.1", "不予考虑 功能扩充 原则上 进一步 瑞金北院")],
+        terms => terms.ToDictionary(t => t, _ => 10, StringComparer.OrdinalIgnoreCase),
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+        maxSignals: 4);
+    Check(!policyEntities.Any(e => e.Term is "不予考虑" or "功能扩充" or "原则上" or "进一步" or "功能" or "扩充" or "考虑"),
+        "Policy boilerplate stopwords must be filtered out, got: " + string.Join(",", policyEntities.Select(e => e.Term)));
+
+    var dupCites = WinSight.Infrastructure.Search.MultiHop.BridgeSignalExtractor.ExtractDeterministicSignals(
+        "互联互通评审",
+        [("D:\\docs\\cites.md", "p.1", "参考《医院信息互联互通测评方案（2017年版）》与《医院信息互联互通测评方案（2020年版）》执行")],
+        maxSignals: 4);
+    Check(dupCites.Count(c => c.Kind == "citation") == 1,
+        $"Edition-duplicate citations must deduplicate to 1, got {dupCites.Count}: {string.Join(",", dupCites.Select(c => c.Term))}");
+
+    // 3. HopSufficiencyGate early-stops on path/filename and direct identifier hits, opens Hop-2 on multi-hop cues or ambiguous NL queries.
+    var pathIntent = QueryIntentClassifier.Classify("C:\\docs\\report.pdf", null, ["report", "pdf"]);
+    Check(WinSight.Infrastructure.Search.MultiHop.HopSufficiencyGate.Evaluate(
+        "C:\\docs\\report.pdf",
+        [new SearchHit(1, "C:\\docs\\report.pdf", "pdf", 1.0, "keyword", "report")],
+        pathIntent).ShouldEarlyStop, "Path query must early-stop");
+
+    var idIntent = QueryIntentClassifier.Classify("ERR-9001", null, ["err", "9001"]);
+    Check(WinSight.Infrastructure.Search.MultiHop.HopSufficiencyGate.Evaluate(
+        "ERR-9001",
+        [new SearchHit(1, "D:\\docs\\errors.md", "doc", 0.95, "keyword", "ERR-9001 maintenance")],
+        idIntent).ShouldEarlyStop, "Direct identifier hit must early-stop");
+
+    var mhIntent = QueryIntentClassifier.Classify("上周压测延期原因", null, ["上周", "压测", "延期", "原因"]);
+    Check(!WinSight.Infrastructure.Search.MultiHop.HopSufficiencyGate.Evaluate(
+        "上周压测延期原因",
+        [new SearchHit(1, "D:\\docs\\meeting.md", "doc", 1.0, "keyword", "上周压测延期 BUG-2026-8841")],
+        mhIntent).ShouldEarlyStop, "Multi-hop cue query must open Hop-2");
+
+    // 4. End-to-end MultiHopSearchCoordinator: doc -> doc (Type-1 + Type-2) and doc -> code federation.
+    var mhDir = Path.Combine(root, "multihop-coord");
+    Directory.CreateDirectory(mhDir);
+    var docDb = Path.Combine(mhDir, "index.sqlite");
+    var codeDb = Path.Combine(mhDir, "code.sqlite");
+    var aPath = Path.Combine(mhDir, "docs", "meeting.md");
+    var bPath = Path.Combine(mhDir, "docs", "stress.md");
+    var cPath = Path.Combine(mhDir, "docs", "pilot.md");
+    var dPath = Path.Combine(mhDir, "docs", "budget.md");
+    var archPath = Path.Combine(mhDir, "docs", "arch.md");
+    var codePath = Path.Combine(mhDir, "code", "Stage2BlendHelper.cs");
+
+    await using var docRepo = new SqliteIndexRepository(docDb);
+    await docRepo.InitializeAsync();
+    await docRepo.SetMetaAsync("profile_id", "mh-test");
+    await docRepo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+    await docRepo.UpsertFileAsync(SampleFile(aPath, "上周压测延期，详见故障单 BUG-2026-8841"));
+    await docRepo.UpsertFileAsync(SampleFile(bPath, "BUG-2026-8841 连接池死锁引发耗时飙升"));
+    await docRepo.UpsertFileAsync(SampleFile(cPath, "三季度华东试点选定 瑞金北院 开展联调"));
+    await docRepo.UpsertFileAsync(SampleFile(dPath, "瑞金北院 本年度投入总额 420 万元"));
+    await docRepo.UpsertFileAsync(SampleFile(archPath, "重排打分器实现逻辑位于 Stage2BlendHelper"));
+
+    await using var codeRepo = new SqliteIndexRepository(codeDb);
+    await codeRepo.InitializeAsync();
+    await codeRepo.SetMetaAsync("profile_id", "mh-test");
+    await codeRepo.SetMetaAsync(IndexRebuildCoordinator.LexiconSchemaKey, IndexRebuildCoordinator.LexiconSchema);
+    await codeRepo.UpsertFileAsync(new IndexedFile(0, codePath, "code", 100, 1, "done", null, null,
+        [new IndexSegment("lines", "none", 1, 5, "public class Stage2BlendHelper { public double Blend(double a, double b) => a * b; }")]));
+
+    var docSvc = new SearchService(docRepo, embeddings: null);
+    var codeSvc = new SearchService(codeRepo, embeddings: null);
+    var coordinator = new WinSight.Infrastructure.Search.MultiHop.MultiHopSearchCoordinator(docSvc, docRepo, codeSvc, codeRepo, reranker: null);
+
+    var symResp = await coordinator.SearchAsync(new MultiHopSearchRequest("上周压测延期", Limit: 10, Mode: SearchMode.Keyword));
+    Check(symResp.Hop2Triggered, "Type-1 query should trigger Hop-2");
+    Check(symResp.Timings is { Hop1Ms: >= 0, BridgeExtractMs: >= 0, Hop2Ms: >= 0, RerankMs: >= 0 }, "Stage timings must be populated");
+    var symHop2 = symResp.Hits.FirstOrDefault(h => h.Path == bPath);
+    Check(symHop2 is not null && symHop2.Provenance is { Hop: 2, BridgeTerm: "BUG-2026-8841" }, "Type-1 Hop-2 doc must be recalled with provenance");
+
+    var entResp = await coordinator.SearchAsync(new MultiHopSearchRequest("三季度华东试点预算", Limit: 10, Mode: SearchMode.Keyword));
+    Check(entResp.Hop2Triggered, "Type-2 rare-entity query should trigger Hop-2");
+    Check(entResp.Hits.Any(h => h.Path == dPath), $"Type-2 Hop-2 doc must be recalled (bridges={string.Join(",", entResp.BridgeQueries)})");
+
+    var codeResp = await coordinator.SearchAsync(new MultiHopSearchRequest("重排打分器实现逻辑", Limit: 10, Mode: SearchMode.Keyword, IncludeCodeFederation: true));
+    Check(codeResp.Hop2Triggered && codeResp.Hits.Any(h => h.Path == codePath), "Cross-index doc -> code Hop-2 must recall code file");
+});
+
 }
 return failed == 0 ? 0 : 1;
 

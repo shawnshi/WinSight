@@ -9390,6 +9390,104 @@ public sealed class SqliteIndexRepository : IIndexRepository, IUsnCheckpointRepo
         }
     }
 
+    internal Dictionary<string, int> EstimateTermDocumentFrequencies(IReadOnlyList<string> terms, int dfCap = 301)
+    {
+        var result = new Dictionary<string, int>(terms.Count, StringComparer.OrdinalIgnoreCase);
+        if (disposed || terms.Count == 0 || dfCap <= 0 || string.IsNullOrEmpty(DatabasePath) || !File.Exists(DatabasePath))
+            return result;
+
+        var pending = new List<string>(terms.Count);
+        using (var lexLease = TryPinLexBin(out var lex))
+        {
+            foreach (var raw in terms)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string term = raw.Trim();
+                if (result.ContainsKey(term)) continue;
+                if (lex is not null)
+                {
+                    string norm = SearchText.NormalizeLowerFast(term);
+                    int lexDf = Math.Max(
+                        lex.GetTermDf(LexBinIndex.ColGroupNameBody, norm),
+                        lex.GetTermDf(LexBinIndex.ColGroupSeg, norm));
+                    if (lexDf >= LexBinIndex.DefaultMinDf)
+                    {
+                        result[term] = Math.Max(lexDf, dfCap);
+                        continue;
+                    }
+                }
+                pending.Add(term);
+            }
+        }
+
+        if (pending.Count == 0)
+            return result;
+
+        try
+        {
+            using var db = Open(DatabasePath, SqliteOpenMode.ReadOnly, isAuxRead: true);
+            bool hasFtsSeg = HasTable(db, null, "fts_seg");
+            var sw = Stopwatch.StartNew();
+
+            using var ftsCmd = db.CreateCommand();
+            ftsCmd.CommandText = "SELECT COUNT(*) FROM (SELECT rowid FROM fts WHERE fts MATCH $tok LIMIT $cap)";
+            var tokParam = ftsCmd.CreateParameter();
+            tokParam.ParameterName = "$tok";
+            ftsCmd.Parameters.Add(tokParam);
+            ftsCmd.Parameters.AddWithValue("$cap", dfCap);
+
+            SqliteCommand? segCmd = null;
+            SqliteParameter? segTokParam = null;
+            if (hasFtsSeg)
+            {
+                segCmd = db.CreateCommand();
+                segCmd.CommandText = "SELECT COUNT(*) FROM (SELECT rowid FROM fts_seg WHERE fts_seg MATCH $tok LIMIT $cap)";
+                segTokParam = segCmd.CreateParameter();
+                segTokParam.ParameterName = "$tok";
+                segCmd.Parameters.Add(segTokParam);
+                segCmd.Parameters.AddWithValue("$cap", dfCap);
+            }
+
+            try
+            {
+                foreach (var term in pending)
+                {
+                    if (sw.ElapsedMilliseconds >= 15) break;
+                    string escaped = "\"" + term.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+                    int count = 0;
+                    try
+                    {
+                        tokParam.Value = escaped;
+                        count = Convert.ToInt32(ftsCmd.ExecuteScalar() ?? 0);
+                    }
+                    catch (SqliteException)
+                    {
+                        count = 0;
+                    }
+                    if (segCmd is not null && segTokParam is not null && count < dfCap && SearchText.ContainsCjk(term))
+                    {
+                        try
+                        {
+                            segTokParam.Value = escaped;
+                            int segCount = Convert.ToInt32(segCmd.ExecuteScalar() ?? 0);
+                            if (segCount > count) count = segCount;
+                        }
+                        catch (SqliteException) { }
+                    }
+                    result[term] = count;
+                }
+            }
+            finally
+            {
+                segCmd?.Dispose();
+            }
+        }
+        catch (SqliteException) { }
+        catch (IOException) { }
+
+        return result;
+    }
+
     internal LexBinIndex.MmapLease? TryPinLexBin(out LexBinIndex? index)
     {
         index = null;

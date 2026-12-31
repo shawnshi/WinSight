@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using WinSight.Core;
 
 namespace WinSight.Infrastructure.Runtime;
 
@@ -59,13 +60,28 @@ internal sealed record McpSearchEndpointDescriptor(
     string IndexDirectory,
     string StartedUtc);
 
+internal sealed record McpHostSecondaryAnchor(
+    string Kind,
+    int? Page = null,
+    int? EndPage = null,
+    string? Sheet = null,
+    string? Range = null,
+    int? StartLine = null,
+    int? EndLine = null,
+    double? StartSec = null,
+    double? EndSec = null,
+    string? Snippet = null);
+
 internal sealed record McpHostSearchRequest(
     int Version,
     string Token,
     string DatabasePath,
     string Query,
     string? Root,
-    int TopK);
+    int TopK,
+    string? Operation = null,
+    int? MaxBridgeQueries = null,
+    bool? IncludeCodeFederation = null);
 
 internal sealed record McpHostSearchHit(
     string Path,
@@ -76,7 +92,15 @@ internal sealed record McpHostSearchHit(
     int? Page,
     int? Paragraph,
     double? ModifiedTime,
-    long? FileSize);
+    long? FileSize,
+    string? AnchorKind = null,
+    string? Sheet = null,
+    string? Range = null,
+    IReadOnlyList<McpHostSecondaryAnchor>? SecondaryAnchors = null,
+    int? Hop = null,
+    string? BridgeTerm = null,
+    string? ViaPath = null,
+    string? ViaLocation = null);
 
 internal sealed record McpHostSearchResponse(
     bool Ok,
@@ -84,4 +108,8 @@ internal sealed record McpHostSearchResponse(
     IReadOnlyList<McpHostSearchHit>? Hits = null,
     string? Notice = null,
     string? ErrorCode = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    bool? Hop2Triggered = null,
+    IReadOnlyList<string>? BridgeQueries = null,
+    string? EarlyStopReason = null,
+    MultiHopStageTimings? Timings = null);

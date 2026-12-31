@@ -25,6 +25,29 @@ internal static class HostSearchClient
         string? root,
         int topK,
         CancellationToken cancellationToken)
+        => await TrySendRequestAsync(dataDirectory, databasePath, query, root, topK, operation: null, maxBridgeQueries: null, includeCodeFederation: null, cancellationToken).ConfigureAwait(false);
+
+    internal static async Task<HostHybridAttempt> TrySearchMultiHopAsync(
+        string? dataDirectory,
+        string databasePath,
+        string query,
+        string? root,
+        int topK,
+        int maxBridgeQueries,
+        bool includeCodeFederation,
+        CancellationToken cancellationToken)
+        => await TrySendRequestAsync(dataDirectory, databasePath, query, root, topK, operation: "multihop", maxBridgeQueries: maxBridgeQueries, includeCodeFederation: includeCodeFederation, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<HostHybridAttempt> TrySendRequestAsync(
+        string? dataDirectory,
+        string databasePath,
+        string query,
+        string? root,
+        int topK,
+        string? operation,
+        int? maxBridgeQueries,
+        bool? includeCodeFederation,
+        CancellationToken cancellationToken)
     {
         var descriptor = TryReadMatchingDescriptor(dataDirectory, databasePath);
         if (descriptor is null)
@@ -55,7 +78,10 @@ internal static class HostSearchClient
                 DatabasePath: databasePath,
                 Query: query,
                 Root: root,
-                TopK: topK);
+                TopK: topK,
+                Operation: operation,
+                MaxBridgeQueries: maxBridgeQueries,
+                IncludeCodeFederation: includeCodeFederation);
 
             var reqJson = JsonSerializer.Serialize(request, McpSearchIpc.JsonOptions);
             await McpSearchIpc.WriteFrameAsync(pipe, reqJson, ioCts.Token).ConfigureAwait(false);
