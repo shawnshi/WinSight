@@ -449,9 +449,11 @@ public async Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, C
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         var repository = (await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))[0];
-        return repository is SqliteIndexRepository sqlite
-            ? await sqlite.ReadFailureSummaryAsync(limit, cancellationToken).ConfigureAwait(false)
-            : Array.Empty<string>();
+        if (repository is not SqliteIndexRepository sqlite) return Array.Empty<string>();
+        var raw = await sqlite.ReadFailureSummaryAsync(limit * 4, cancellationToken).ConfigureAwait(false);
+        var docAuth = CreateAuthorizer(code: false);
+        var codeAuth = CreateAuthorizer(code: true);
+        return raw.Where(line => docAuth(line) || codeAuth(line) || !line.Contains(":\\", StringComparison.Ordinal)).Take(limit).ToArray();
     }
 
     public async Task<IReadOnlyList<FailedFileRecord>> GetFailedFilesAsync(int limit = 500, CancellationToken cancellationToken = default)
@@ -459,9 +461,11 @@ public async Task<IReadOnlyList<string>> GetFailureSummaryAsync(int limit = 5, C
         ObjectDisposedException.ThrowIf(stopping != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         var repository = (await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))[0];
-        return repository is SqliteIndexRepository sqlite
-            ? await sqlite.ReadFailedFilesAsync(limit, cancellationToken).ConfigureAwait(false)
-            : Array.Empty<FailedFileRecord>();
+        if (repository is not SqliteIndexRepository sqlite) return Array.Empty<FailedFileRecord>();
+        var raw = await sqlite.ReadFailedFilesAsync(limit, cancellationToken).ConfigureAwait(false);
+        var docAuth = CreateAuthorizer(code: false);
+        var codeAuth = CreateAuthorizer(code: true);
+        return raw.Where(r => docAuth(r.Path) || codeAuth(r.Path)).ToArray();
     }
 
 public async Task<IndexingQueueStatus> GetIndexingQueueStatusAsync(CancellationToken cancellationToken = default)
@@ -635,6 +639,8 @@ public async Task<EngineStatus> GetStatusAsync(CancellationToken cancellationTok
                     bool isCode = storeIndex == 1;
                     if (stores[storeIndex] is not SqliteIndexRepository sqliteRepo) continue;
                     var failedPaths = await sqliteRepo.GetFailedFilePathsAsync(token).ConfigureAwait(false);
+                    var auth = CreateAuthorizer(isCode);
+                    failedPaths = failedPaths.Where(auth).ToArray();
                     if (failedPaths.Count == 0) continue;
 
                     var roots = isCode ? codeRoots : docRoots;

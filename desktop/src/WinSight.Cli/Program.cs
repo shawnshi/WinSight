@@ -36,7 +36,7 @@ try
     {
         var key = args[i];
         if (!key.StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"Unexpected argument {key}.");
-        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" or "--strict" or "--extended" or "--synthetic" ? "true"
+        var value = key is "--code" or "--force" or "--sq4" or "--no-vacuum" or "--strict" or "--extended" or "--synthetic" or "--lexbin-only" ? "true"
             : ++i < args.Length ? args[i] : throw new ArgumentException($"Missing value for {key}.");
         if (!options.TryGetValue(key, out var values)) options[key] = values = [];
         values.Add(value);
@@ -47,7 +47,7 @@ try
         "search" => ["--data-dir", "--query", "--mode", "--root", "--kind", "--limit"],
         "index" => ["--data-dir", "--root", "--code", "--force"],
         "status" or "model-info" => ["--data-dir"],
-        "maintain" => ["--data-dir", "--sq4", "--no-vacuum", "--lexbin-out", "--lexbin-min-df"],
+        "maintain" => ["--data-dir", "--sq4", "--no-vacuum", "--lexbin-out", "--lexbin-min-df", "--lexbin-only"],
         "perf-gate" => ["--data-dir", "--app-dir", "--models", "--mode", "--iterations", "--preview-samples", "--out", "--queries-file", "--thresholds-file", "--strict", "--extended"],
         "eval-ranking" => ["--data-dir", "--app-dir", "--models", "--mode", "--out", "--compare", "--max-drop", "--queries-file"],
         "eval-quality" => ["--qrels", "--data-dir", "--synthetic", "--app-dir", "--models", "--mode", "--limit", "--out", "--compare", "--max-drop", "--min-contract-pass", "--min-ndcg", "--min-mrr"],
@@ -231,6 +231,18 @@ try
             response = new { ok = true, retried, status = await backend.GetStatusAsync(stop.Token) };
             break;
         case "maintain":
+            if (options.ContainsKey("--lexbin-only") && options.ContainsKey("--lexbin-out"))
+                throw new ArgumentException("--lexbin-only and --lexbin-out cannot be used together.");
+            if (options.ContainsKey("--lexbin-only"))
+            {
+                int lexMinDfOnly = LexBinIndex.DefaultMinDf;
+                if (One("--lexbin-min-df") is { } rawMinDfOnly && (!int.TryParse(rawMinDfOnly, out lexMinDfOnly) || lexMinDfOnly < 1))
+                    throw new ArgumentException("--lexbin-min-df must be a positive integer.");
+                var refreshed = await backend.RefreshLexBinSidecarsAsync(lexMinDfOnly, msg => Console.Error.WriteLine(msg), stop.Token);
+                bool allOk = refreshed.Count > 0 && refreshed.All(r => r.Built);
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = allOk, minDf = lexMinDfOnly, results = refreshed }, json));
+                return allOk ? 0 : 1;
+            }
             if (One("--lexbin-out") is { } rawLexOut)
             {
                 var lexOutPath = ValidateCliPath(rawLexOut, "--lexbin-out");

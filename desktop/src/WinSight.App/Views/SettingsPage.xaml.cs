@@ -48,49 +48,50 @@ public sealed partial class SettingsPage : Page
         Loaded += OnLoaded;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        isSyncingControls = true;
-        try
+    private async void OnLoaded(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            try { await ViewModel.InitializeAsync(); } catch { }
-
-            ThemeComboBox.SelectedIndex = ViewModel.Theme switch
+            isSyncingControls = true;
+            try
             {
-                "Light" => 1,
-                "Dark" => 2,
-                _ => 0
-            };
+                try { await ViewModel.InitializeAsync(); } catch { }
 
-            TrayClickComboBox.SelectedIndex = ViewModel.TrayClick == "window" ? 1 : 0;
-            CodeEditorComboBox.SelectedIndex = ViewModel.CodeEditor switch
-            {
-                "vscode" => 1,
-                "cursor" => 2,
-                "windsurf" => 3,
-                "notepad++" => 4,
-                "sublime" => 5,
-                _ => 0
-            };
-            AcceleratorComboBox.SelectedIndex = ViewModel.Accelerator switch
-            {
-                "discrete-gpu" => 1,
-                "npu" => 2,
-                "gpu" => 3,
-                "cpu" => 4,
-                _ => 0
-            };
+                ThemeComboBox.SelectedIndex = ViewModel.Theme switch
+                {
+                    "Light" => 1,
+                    "Dark" => 2,
+                    _ => 0
+                };
 
-            if (StartTimePicker is not null)
-                StartTimePicker.Time = TimeSpan.FromMinutes(ViewModel.IndexHoursStart);
-            if (EndTimePicker is not null)
-                EndTimePicker.Time = TimeSpan.FromMinutes(ViewModel.IndexHoursEnd);
-        }
-        finally
-        {
-            isSyncingControls = false;
-        }
-    }
+                TrayClickComboBox.SelectedIndex = ViewModel.TrayClick == "window" ? 1 : 0;
+                CodeEditorComboBox.SelectedIndex = ViewModel.CodeEditor switch
+                {
+                    "vscode" => 1,
+                    "cursor" => 2,
+                    "windsurf" => 3,
+                    "notepad++" => 4,
+                    "sublime" => 5,
+                    _ => 0
+                };
+                AcceleratorComboBox.SelectedIndex = ViewModel.Accelerator switch
+                {
+                    "discrete-gpu" => 1,
+                    "npu" => 2,
+                    "gpu" => 3,
+                    "cpu" => 4,
+                    _ => 0
+                };
+
+                if (StartTimePicker is not null)
+                    StartTimePicker.Time = TimeSpan.FromMinutes(ViewModel.IndexHoursStart);
+                if (EndTimePicker is not null)
+                    EndTimePicker.Time = TimeSpan.FromMinutes(ViewModel.IndexHoursEnd);
+            }
+            finally
+            {
+                isSyncingControls = false;
+            }
+        }, "SettingsPage.OnLoaded");
 
     private async void OnAutoSaveToggled(object sender, RoutedEventArgs e)
     {
@@ -172,47 +173,49 @@ public sealed partial class SettingsPage : Page
 
     private void OnOpenMcpConsoleClick(object sender, RoutedEventArgs e) => navigateToMcp?.Invoke();
 
-    private async void OnCheckForUpdatesClick(object sender, RoutedEventArgs e)
-    {
-        try
+    private async void OnCheckForUpdatesClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            UpdateStatus.Text = "正在检查更新…";
-            UpdateLink.Visibility = Visibility.Collapsed;
-            var result = await UpdateChecker.CheckAsync(ViewModel.UpdateFeedUrl, ViewModel.AppVersion);
-            UpdateStatus.Text = result.Message;
-            if (result.UpdateAvailable && result.DownloadUrl is not null && Uri.TryCreate(result.DownloadUrl, UriKind.Absolute, out var link))
+            try
             {
-                UpdateLink.NavigateUri = link;
-                UpdateLink.Visibility = Visibility.Visible;
+                UpdateStatus.Text = "正在检查更新…";
+                UpdateLink.Visibility = Visibility.Collapsed;
+                var result = await UpdateChecker.CheckAsync(ViewModel.UpdateFeedUrl, ViewModel.AppVersion);
+                UpdateStatus.Text = result.Message;
+                if (result.UpdateAvailable && result.DownloadUrl is not null && Uri.TryCreate(result.DownloadUrl, UriKind.Absolute, out var link))
+                {
+                    UpdateLink.NavigateUri = link;
+                    UpdateLink.Visibility = Visibility.Visible;
+                }
             }
-        }
-        catch (Exception error) when (error is OperationCanceledException or InvalidOperationException or UriFormatException)
-        {
-            AppLog.Warn("update check failed", error);
-            UpdateStatus.Text = "检查更新失败：" + error.Message;
-        }
-    }
+            catch (Exception error) when (error is OperationCanceledException or InvalidOperationException or UriFormatException)
+            {
+                AppLog.Warn("update check failed", error);
+                UpdateStatus.Text = "检查更新失败：" + error.Message;
+            }
+        }, "SettingsPage.OnCheckForUpdatesClick", msg => UpdateStatus.Text = "检查更新失败：" + msg);
 
-    private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e)
-    {
-        if (dataDirectory is null) { DiagnosticsStatus.Text = "数据目录不可用。"; return; }
-        try
+    private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            DiagnosticsStatus.Text = "正在收集脱敏诊断日志…";
-            var resourceJson = await ViewModel.GetResourceDiagnosticsJsonAsync();
-            Dictionary<string, string>? extra = string.IsNullOrWhiteSpace(resourceJson)
-                ? null
-                : new Dictionary<string, string>(StringComparer.Ordinal) { ["resource-diagnostics.json"] = resourceJson };
-            var path = await Task.Run(() => DiagnosticsBundle.Create(dataDirectory, extra: extra));
-            DiagnosticsStatus.Text = "已保存至 " + path + "（仅包含日志、配置与脱敏路径，不含文档原文与索引内容）。";
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            AppLog.Error("diagnostics export failed", error);
-            DiagnosticsStatus.Text = "导出失败：" + error.Message;
-        }
-    }
+            if (dataDirectory is null) { DiagnosticsStatus.Text = "数据目录不可用。"; return; }
+            try
+            {
+                DiagnosticsStatus.Text = "正在收集脱敏诊断日志…";
+                var resourceJson = await ViewModel.GetResourceDiagnosticsJsonAsync();
+                Dictionary<string, string>? extra = string.IsNullOrWhiteSpace(resourceJson)
+                    ? null
+                    : new Dictionary<string, string>(StringComparer.Ordinal) { ["resource-diagnostics.json"] = resourceJson };
+                var path = await Task.Run(() => DiagnosticsBundle.Create(dataDirectory, extra: extra));
+                DiagnosticsStatus.Text = "已保存至 " + path + "（仅包含日志、配置与脱敏路径，不含文档原文与索引内容）。";
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                AppLog.Error("diagnostics export failed", error);
+                DiagnosticsStatus.Text = "导出失败：" + error.Message;
+            }
+        }, "SettingsPage.OnExportDiagnosticsClick", msg => DiagnosticsStatus.Text = "导出失败：" + msg);
 
     private void OnHotkeyConflict(string message)
     {

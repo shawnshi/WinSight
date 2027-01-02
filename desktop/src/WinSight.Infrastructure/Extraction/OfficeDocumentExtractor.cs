@@ -20,7 +20,7 @@ internal static partial class OfficeDocumentExtractor
     private const long MaxXmlPartBytes = 320L << 20;
     private const long MaxMediaExpandedBytes = 512L << 20;
     private const long MaxPackageXmlNodes = 30_000_000;
-    private const long ZipBombCheckBytes = 64L << 20;
+    private const long ZipBombCheckBytes = 2L << 20;
 
     private sealed class OfficeNodeLimitReachedException : Exception;
 
@@ -2202,6 +2202,10 @@ internal static partial class OfficeDocumentExtractor
         ReadOnlySpan<byte> lfhSig = [0x50, 0x4B, 0x03, 0x04];
         var recoveredParts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         long totalRecoveredBytes = 0;
+        long totalDecompressedAttemptBytes = 0;
+        const long MaxTotalDecompressedAttemptBytes = 64L << 20;
+        const int MaxRecoveryAttempts = 256;
+        int recoveryAttempts = 0;
         int headersVisited = 0;
         int searchPos = 0;
 
@@ -2262,8 +2266,15 @@ internal static partial class OfficeDocumentExtractor
             }
             if (compressedSliceLen <= 0) continue;
 
+            if (++recoveryAttempts > MaxRecoveryAttempts)
+                break;
             byte[]? xmlBytes = TryDecompressXmlEntry(raw, dataStart, compressedSliceLen, method, MaxRecoveredPartBytes, token);
-            if (xmlBytes is null || xmlBytes.Length == 0 || !IsWellFormedRecoverableXml(xmlBytes))
+            if (xmlBytes is null || xmlBytes.Length == 0)
+                continue;
+            totalDecompressedAttemptBytes += xmlBytes.Length;
+            if (totalDecompressedAttemptBytes > MaxTotalDecompressedAttemptBytes)
+                break;
+            if (!IsWellFormedRecoverableXml(xmlBytes, token))
                 continue;
             if (totalRecoveredBytes + xmlBytes.Length > MaxTotalRecoveredBytes)
                 break;
@@ -2367,7 +2378,7 @@ internal static partial class OfficeDocumentExtractor
         }
     }
 
-    private static bool IsWellFormedRecoverableXml(byte[] xmlBytes)
+    private static bool IsWellFormedRecoverableXml(byte[] xmlBytes, CancellationToken token)
     {
         try
         {
@@ -2381,12 +2392,20 @@ internal static partial class OfficeDocumentExtractor
                 CheckCharacters = false
             });
             int elems = 0;
+            int nodes = 0;
+            const int MaxRecoverableNodes = 500_000;
             while (reader.Read())
             {
+                if ((++nodes & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (nodes > MaxRecoverableNodes) return false;
                 if (reader.Depth > 128) return false;
                 if (reader.NodeType == XmlNodeType.Element) elems++;
             }
             return elems > 0;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is XmlException or InvalidDataException or DecoderFallbackException)
         {
@@ -2432,9 +2451,10 @@ internal static partial class OfficeDocumentExtractor
                 {
                     string rid = $"rId{i + 1}";
                     uint sldId = (uint)(256 + i);
-                    string target = slideKeys[i].Key.StartsWith("ppt/", StringComparison.OrdinalIgnoreCase)
-                        ? slideKeys[i].Key[4..]
-                        : "/" + slideKeys[i].Key;
+                    string target = System.Security.SecurityElement.Escape(
+                        slideKeys[i].Key.StartsWith("ppt/", StringComparison.OrdinalIgnoreCase)
+                            ? slideKeys[i].Key[4..]
+                            : "/" + slideKeys[i].Key) ?? string.Empty;
                     presSb.Append($"""<p:sldId id="{sldId}" r:id="{rid}"/>""");
                     relsSb.Append($"""<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="{target}"/>""");
                 }
@@ -2471,9 +2491,10 @@ internal static partial class OfficeDocumentExtractor
                 for (int i = 0; i < sheetKeys.Count; i++)
                 {
                     string rid = $"rId{i + 1}";
-                    string target = sheetKeys[i].Key.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)
-                        ? sheetKeys[i].Key[3..]
-                        : "/" + sheetKeys[i].Key;
+                    string target = System.Security.SecurityElement.Escape(
+                        sheetKeys[i].Key.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)
+                            ? sheetKeys[i].Key[3..]
+                            : "/" + sheetKeys[i].Key) ?? string.Empty;
                     wbSb.Append($"""<sheet name="Sheet{i + 1}" sheetId="{i + 1}" r:id="{rid}"/>""");
                     relsSb.Append($"""<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>""");
                 }

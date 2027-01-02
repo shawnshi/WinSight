@@ -314,6 +314,10 @@ internal sealed unsafe class CompactVectorIndex
             basePtr + vectorsOffset + (long)index * (StoredDimension >> 1);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal byte* GetSq4Group32VectorPtr(int index) =>
+            basePtr + vectorsOffset + (long)index * Sq4Group32ByteStride(StoredDimension);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal byte* GetVectorPtr(int index) =>
             basePtr + vectorsOffset + (long)index * StoredDimension;
 
@@ -1964,7 +1968,8 @@ internal sealed unsafe class CompactVectorIndex
         out long validEndOffset,
         out string? tailFingerprint,
         out int totalOps,
-        List<DeltaBatch>? collectBatches = null)
+        List<DeltaBatch>? collectBatches = null,
+        Action<DeltaBatch>? onBatch = null)
     {
         validEndOffset = DeltaHeaderBytes;
         tailFingerprint = baseFingerprint;
@@ -1985,6 +1990,7 @@ internal sealed unsafe class CompactVectorIndex
             ulong expectedHash = ComputeDeltaBaseHash(profileId, baseFingerprint);
             if (BinaryPrimitives.ReadUInt64LittleEndian(hdr[16..]) != expectedHash) return false;
 
+            bool materialize = collectBatches is not null || onBatch is not null;
             Span<byte> frameHdr = stackalloc byte[12];
             while (fs.Position + 12 <= len)
             {
@@ -2001,13 +2007,16 @@ internal sealed unsafe class CompactVectorIndex
                 {
                     if (!TryReadExactly(fs, payload.AsSpan(0, payloadLen))) break;
                     if (ComputeCrc32(payload.AsSpan(0, payloadLen)) != expectedCrc) break;
-                    if (!TryDecodeDeltaPayload(payload.AsSpan(0, payloadLen), collectBatches is not null, out var decoded, out string? targetFp, out int ops))
+                    if (!TryDecodeDeltaPayload(payload.AsSpan(0, payloadLen), materialize, out var decoded, out string? targetFp, out int ops))
                         break;
                     tailFingerprint = targetFp;
                     totalOps += ops;
                     validEndOffset = frameStart + 12L + payloadLen;
-                    if (collectBatches is not null && decoded is not null)
-                        collectBatches.Add(decoded);
+                    if (decoded is not null)
+                    {
+                        if (onBatch is not null) onBatch(decoded);
+                        else collectBatches?.Add(decoded);
+                    }
                 }
                 finally
                 {
@@ -2218,6 +2227,18 @@ internal sealed unsafe class CompactVectorIndex
         }
     }
 
+    internal const long DeltaCompactionThresholdBytes = 64L * 1024 * 1024;
+
+    internal static bool IsDeltaCompactionRecommended(string vecBinPath)
+    {
+        try
+        {
+            var deltaPath = vecBinPath + ".delta";
+            return File.Exists(deltaPath) && new FileInfo(deltaPath).Length >= DeltaCompactionThresholdBytes;
+        }
+        catch { return false; }
+    }
+
     internal static bool TryLoadVecBinWithDelta(
         string path,
         Dictionary<long, IndexedFile> files,
@@ -2239,10 +2260,10 @@ internal sealed unsafe class CompactVectorIndex
         if (!TryInspectVecBinHeader(path, out var baseHdr)) return false;
         if (!string.Equals(baseHdr.ProfileId, expectedProfileId, StringComparison.Ordinal)) return false;
 
-        var batches = new List<DeltaBatch>();
-        if (!TryReadDeltaFile(deltaPath, expectedProfileId, baseHdr.Fingerprint, out _, out var tailFp, out int totalOps, batches))
+        // Lightweight metadata-only validation pass avoids buffering all delta batches in RAM (2x peak).
+        if (!TryReadDeltaFile(deltaPath, expectedProfileId, baseHdr.Fingerprint, out _, out var tailFp, out int preflightOps))
             return false;
-        if (batches.Count == 0 || !string.Equals(tailFp, expectedFingerprint, StringComparison.Ordinal))
+        if (preflightOps <= 0 || !string.Equals(tailFp, expectedFingerprint, StringComparison.Ordinal))
             return false;
 
         if (!TryLoadVecBin(path, files, baseHdr.Fingerprint, expectedProfileId, out var baseIdx) || baseIdx is null)
@@ -2250,15 +2271,26 @@ internal sealed unsafe class CompactVectorIndex
 
         try
         {
-            foreach (var batch in batches)
-            {
-                foreach (var delFid in batch.DeletedFileIds)
-                    baseIdx.MarkFileRemoved(delFid);
-                foreach (var rec in batch.Records)
+            if (!TryReadDeltaFile(
+                deltaPath,
+                expectedProfileId,
+                baseHdr.Fingerprint,
+                out _,
+                out var replayTailFp,
+                out int totalOps,
+                onBatch: batch =>
                 {
-                    byte chId = baseIdx.InternChannel(rec.Channel);
-                    baseIdx.Add(rec.SegmentId, rec.FileId, rec.UnitHash, chId, rec.Quantized, rec.Scale);
-                }
+                    foreach (var delFid in batch.DeletedFileIds)
+                        baseIdx.MarkFileRemoved(delFid);
+                    foreach (var rec in batch.Records)
+                    {
+                        byte chId = baseIdx.InternChannel(rec.Channel);
+                        baseIdx.Add(rec.SegmentId, rec.FileId, rec.UnitHash, chId, rec.Quantized, rec.Scale);
+                    }
+                }) || !string.Equals(replayTailFp, expectedFingerprint, StringComparison.Ordinal))
+            {
+                baseIdx.ReleaseMmap();
+                return false;
             }
             deltaOpsReplayed = totalOps;
             index = baseIdx;

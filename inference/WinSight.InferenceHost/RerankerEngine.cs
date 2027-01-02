@@ -17,7 +17,7 @@ internal sealed class RerankerEngine : IDisposable
     private const int CrossEncoderBatchSize = 8;
     private const uint MicrosoftBasicRenderVendorId = 0x1414;
     private static readonly TimeSpan IdleEvictionThreshold = TimeSpan.FromMinutes(10);
-    private static readonly int[] ListwiseSeqLenBuckets = { 160, 224, 320, 384, 512, 640 };
+    private static readonly int[] ListwiseSeqLenBuckets = { 256, 512, 640 };
 
     private const int MinRemainingDeadlineMs = 120;
     private readonly object gate = new();
@@ -534,12 +534,6 @@ internal sealed class RerankerEngine : IDisposable
                     return Array.Empty<double>();
                 }
 
-                if (IsDeadlineNear(deadlineTickMs))
-                {
-                    droppedDeadline = true;
-                    return Array.Empty<double>();
-                }
-
                 using var results = session!.Run(inputs, new[] { resolvedOutputName });
                 var outTensor = results[0].AsTensor<float>();
                 var dims = outTensor.Dimensions;
@@ -742,7 +736,12 @@ internal sealed class RerankerEngine : IDisposable
             session = null;
             Volatile.Write(ref sessionLoadedFlag, 0);
             Volatile.Write(ref activeProviderName, null);
-            JobObjectInterop.TryTrimWorkingSet();
+            if (OperatingSystem.IsWindows())
+            {
+                using var self = System.Diagnostics.Process.GetCurrentProcess();
+                if (self.WorkingSet64 > 512L * 1024 * 1024)
+                    JobObjectInterop.TryTrimWorkingSet();
+            }
             return 1;
         }
         finally
@@ -831,6 +830,54 @@ internal sealed class RerankerEngine : IDisposable
                 ? configuredOutputName
                 : session.OutputMetadata.Keys.FirstOrDefault() ?? configuredOutputName;
             Volatile.Write(ref sessionLoadedFlag, 1);
+
+            if (string.Equals(activeProviderName, "DirectML", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(architecture, "jina_reranker_v3_listwise", StringComparison.OrdinalIgnoreCase)
+                && hasAnchorIndices)
+            {
+                WarmupListwiseDirectMlLocked();
+            }
+        }
+    }
+
+    private void WarmupListwiseDirectMlLocked()
+    {
+        if (session is null || !hasAnchorIndices) return;
+        const int seqLen = 512;
+        const int dummyAnchors = 13; // 12 passages + 1 query anchor
+        var idsBuf = ArrayPool<long>.Shared.Rent(seqLen);
+        var maskBuf = ArrayPool<long>.Shared.Rent(seqLen);
+        var posBuf = ArrayPool<long>.Shared.Rent(seqLen);
+        var anchors = new long[dummyAnchors];
+        try
+        {
+            Array.Fill(idsBuf, padTokenId, 0, seqLen);
+            Array.Fill(maskBuf, 1L, 0, seqLen);
+            for (int t = 0; t < seqLen; t++)
+                posBuf[t] = t;
+            for (int i = 0; i < dummyAnchors; i++)
+                anchors[i] = Math.Min(seqLen - 1, (i + 1) * 32);
+
+            var inputs = new List<NamedOnnxValue>(4)
+            {
+                NamedOnnxValue.CreateFromTensor(inputIdsName, new DenseTensor<long>(idsBuf.AsMemory(0, seqLen), new[] { 1, seqLen })),
+                NamedOnnxValue.CreateFromTensor(attentionMaskName, new DenseTensor<long>(maskBuf.AsMemory(0, seqLen), new[] { 1, seqLen })),
+            };
+            if (hasPositionIds)
+                inputs.Add(NamedOnnxValue.CreateFromTensor(positionIdsName, new DenseTensor<long>(posBuf.AsMemory(0, seqLen), new[] { 1, seqLen })));
+            inputs.Add(NamedOnnxValue.CreateFromTensor(anchorIndicesName, new DenseTensor<long>(anchors.AsMemory(), new[] { anchors.Length })));
+
+            using var _ = session.Run(inputs, new[] { resolvedOutputName });
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException)
+        {
+            // Non-fatal pre-warm: first live call can still execute normally.
+        }
+        finally
+        {
+            ArrayPool<long>.Shared.Return(idsBuf);
+            ArrayPool<long>.Shared.Return(maskBuf);
+            ArrayPool<long>.Shared.Return(posBuf);
         }
     }
 

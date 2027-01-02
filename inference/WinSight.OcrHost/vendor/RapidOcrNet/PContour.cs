@@ -522,56 +522,56 @@ namespace RapidOcrNet
         /// <returns>A simplified copy.</returns>
         public static ReadOnlySpan<SKPoint> ApproxPolyDP(ReadOnlySpan<SKPoint> polyline, float epsilon)
         {
-            // https://en.wikipedia.org/wiki/Ramer–Douglas–Peucker_algorithm
-            // David Douglas & Thomas Peucker, 
-            // "Algorithms for the reduction of the number of points required to 
-            // represent a digitized line or its caricature", 
-            // The Canadian Cartographer 10(2), 112–122 (1973)
-
-            if (polyline.Length <= 2)
-            {
+            // Iterative Ramer-Douglas-Peucker to prevent StackOverflowException on dense noisy contours.
+            int len = polyline.Length;
+            if (len <= 2)
                 return polyline;
-            }
 
-            var first = polyline[0];
-            var last = polyline[polyline.Length - 1];
+            bool[] keep = new bool[len];
+            keep[0] = true;
+            keep[len - 1] = true;
 
-            float dmax = 0;
-            int argmax = -1;
-            for (int i = 1; i < polyline.Length - 1; i++)
+            var stack = new Stack<(int Start, int End)>();
+            stack.Push((0, len - 1));
+
+            while (stack.Count > 0)
             {
-                float d = PointDistanceToSegment(polyline[i], first, last);
-                if (d > dmax)
+                var (start, end) = stack.Pop();
+                if (end - start <= 1)
+                    continue;
+
+                var first = polyline[start];
+                var last = polyline[end];
+                float dmax = 0;
+                int argmax = -1;
+                for (int i = start + 1; i < end; i++)
                 {
-                    dmax = d;
-                    argmax = i;
+                    float d = PointDistanceToSegment(polyline[i], first, last);
+                    if (d > dmax)
+                    {
+                        dmax = d;
+                        argmax = i;
+                    }
+                }
+
+                if (dmax > epsilon && argmax > start && argmax < end)
+                {
+                    keep[argmax] = true;
+                    stack.Push((argmax, end));
+                    stack.Push((start, argmax));
                 }
             }
 
+            int count = 0;
+            for (int i = 0; i < len; i++)
+                if (keep[i]) count++;
+
+            var result = new SKPoint[count];
             int p = 0;
-            Span<SKPoint> ret = new SKPoint[polyline.Length];
+            for (int i = 0; i < len; i++)
+                if (keep[i]) result[p++] = polyline[i];
 
-            if (dmax > epsilon)
-            {
-                ReadOnlySpan<SKPoint> L = ApproxPolyDP(polyline.Slice(0, argmax + 1), epsilon);
-                foreach (var l in L.Slice(0, L.Length - 1))
-                {
-                    ret[p++] = l;
-                }
-
-                ReadOnlySpan<SKPoint> R = ApproxPolyDP(polyline.Slice(argmax), epsilon);
-                foreach (var r in R)
-                {
-                    ret[p++] = r;
-                }
-            }
-            else
-            {
-                ret[p++] = first;
-                ret[p++] = last;
-            }
-
-            return ret.Slice(0, p);
+            return result;
         }
     }
 }

@@ -192,14 +192,23 @@ public sealed class QuickSearchViewModel : ObservableObject
         {
             var (prevQuery, prevKind) = navBackStack.Pop();
             bool changed = !string.Equals(query, prevQuery, StringComparison.Ordinal)
-                || !string.Equals(selectedKind, prevKind, StringComparison.OrdinalIgnoreCase);
+                || !string.Equals(selectedKind, prevKind, StringComparison.OrdinalIgnoreCase)
+                || inlineOperatorKind is not null;
             query = prevQuery;
             selectedKind = prevKind;
+            inlineOperatorKind = null;
             OnPropertyChanged(nameof(Query));
             OnPropertyChanged(nameof(SelectedKind));
             OnPropertyChanged(nameof(EffectiveSelectedKind));
             OnPropertyChanged(nameof(CanGoBack));
             if (changed) TriggerSearch();
+            return;
+        }
+        if (inlineOperatorKind is not null)
+        {
+            inlineOperatorKind = null;
+            OnPropertyChanged(nameof(EffectiveSelectedKind));
+            TriggerSearch();
             return;
         }
         if (selectedKind is not null)

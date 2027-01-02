@@ -678,6 +678,21 @@ internal sealed partial class Suite
             Check(sharedRepo.Files.Count == 4 && sharedRepo.Files.Values.All(f => f.State == "done" && f.Segments.Count == 2 && f.Segments.All(s => s.Vector is { Length: 768 })),
                 "All 4 files must persist complete 768-dim vectors after cache hydration.");
         });
+        await Test("AUDIT-REGRESSIONS-INDEXING-MAX-SEGMENTS-PARTIAL-TRUNCATION", async () =>
+        {
+            var docDir = Folder("audit-trunc-docs");
+            var big = Put(docDir, "huge.txt", "content");
+            var overSegments = Enumerable.Range(1, ContentExtractor.MaxSegments + 25)
+                .Select(i => new IndexSegment("page", "none", i, i, $"seg {i}"))
+                .ToArray();
+            var extractor = new StubExtractor((_, _) => new(overSegments, "done"));
+            var repo = new FakeRepository();
+            var idx = new IndexingService(repo, extractor);
+            await idx.IndexAsync(new([docDir]));
+            var stored = repo.Files.Values.Single();
+            Check(stored.State == "partial" && stored.Segments.Count == ContentExtractor.MaxSegments,
+                $"Expected >{ContentExtractor.MaxSegments} segments to downgrade gracefully to partial({ContentExtractor.MaxSegments}), got {stored.State}({stored.Segments.Count}).");
+        });
         await RunInvariantRegressionCasesAsync();
         if (Environment.GetEnvironmentVariable("WINSIGHT_KEEP_TEST_ARTIFACTS") == "1")
         {

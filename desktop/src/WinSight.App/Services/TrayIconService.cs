@@ -129,20 +129,15 @@ public sealed class TrayIconService : IDisposable
 
     private void TryAddIconOnStartup()
     {
-        var result = TrayIconRegistration.TryAddWithBackoff(
-            TryShellAddIcon,
-            TryShellDeleteIcon,
-            Marshal.GetLastWin32Error,
-            Thread.Sleep);
-
-        if (result.Succeeded)
+        if (TryShellAddIcon())
         {
             IsIconAdded = true;
             return;
         }
 
+        int win32Err = Marshal.GetLastWin32Error();
         IsIconAdded = false;
-        AppLog.Warn($"Tray icon registration failed after {result.Attempts} attempt(s) (win32={result.LastWin32Error}); continuing without tray icon and scheduling background retry.");
+        AppLog.Warn($"Tray icon initial registration failed (win32={win32Err}); continuing without blocking UI thread and scheduling background retry.");
         ScheduleDeferredRetry();
     }
 
@@ -241,25 +236,18 @@ public sealed class TrayIconService : IDisposable
         if (disposed || iconHandle == IntPtr.Zero) return false;
         if (IsIconAdded) return true;
 
-        var result = TrayIconRegistration.TryAddWithBackoff(
-            TryShellAddIcon,
-            TryShellDeleteIcon,
-            Marshal.GetLastWin32Error,
-            Thread.Sleep);
-
-        if (result.Succeeded)
+        if (TryShellAddIcon())
         {
             IsIconAdded = true;
             if (fromDeferredRetry)
-            {
-                AppLog.Info($"Tray icon registered on deferred retry (attempts={result.Attempts}).");
-            }
+                AppLog.Info("Tray icon registered on deferred retry.");
             return true;
         }
 
+        int win32Err = Marshal.GetLastWin32Error();
         if (!fromDeferredRetry)
         {
-            AppLog.Warn($"Tray icon could not be restored after taskbar recreation (attempts={result.Attempts}, win32={result.LastWin32Error}).");
+            AppLog.Warn($"Tray icon could not be restored after taskbar recreation (win32={win32Err}); scheduling background retry.");
             ScheduleDeferredRetry();
         }
         return false;

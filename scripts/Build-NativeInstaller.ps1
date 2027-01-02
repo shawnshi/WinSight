@@ -244,13 +244,14 @@ foreach ($v in $Vendor) {
             foreach ($copy in $c.Copies) {
                 $destDir = Resolve-DestDir $copy.Rel $ModelsDestination
                 $isHostExe = $copy.Extension -eq '.exe'
+                $isManagedDll = $copy.Extension -eq '.dll' -and (-not $copy.Rel.Contains('\') -or $copy.Rel.StartsWith('runtime\', [StringComparison]::OrdinalIgnoreCase))
                 $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
                 $flags = 'ignoreversion'
-                if ($isBridgeBinary) { $flags += ' restartreplace' }
+                if ($isBridgeBinary -or $isManagedDll) { $flags += ' restartreplace' }
                 if ($c.Stream -ne $currentStream) { $flags += ' solidbreak'; $currentStream = $c.Stream }
                 $line = "Source: `"$source`"; DestDir: `"$destDir`"; DestName: `"$(Split-Path $copy.Rel -Leaf)`""
                 if ($checks[$copy.Owner]) { $line += "; Check: $($checks[$copy.Owner])" }
-                if ($isHostExe -or $isBridgeBinary) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
+                if ($isHostExe -or $isBridgeBinary -or $isManagedDll) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
                 $lines.Add("$line; Flags: $flags")
             }
         }
@@ -271,11 +272,12 @@ foreach ($v in $Vendor) {
             foreach ($copy in $c.Copies) {
                 $destDir = Resolve-DestDir $copy.Rel $ModelsDestination
                 $isHostExe = $copy.Extension -eq '.exe'
+                $isManagedDll = $copy.Extension -eq '.dll' -and (-not $copy.Rel.Contains('\') -or $copy.Rel.StartsWith('runtime\', [StringComparison]::OrdinalIgnoreCase))
                 $isBridgeBinary = $copy.Rel.StartsWith('bridge\', [StringComparison]::OrdinalIgnoreCase) -and ($copy.Extension -in @('.exe', '.dll'))
                 $flags = 'ignoreversion'
-                if ($isBridgeBinary) { $flags += ' restartreplace' }
+                if ($isBridgeBinary -or $isManagedDll) { $flags += ' restartreplace' }
                 $line = "Source: `"$source`"; DestDir: `"$destDir`"; DestName: `"$(Split-Path $copy.Rel -Leaf)`""
-                if ($isHostExe -or $isBridgeBinary) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
+                if ($isHostExe -or $isBridgeBinary -or $isManagedDll) { $line += '; BeforeInstall: PrepareTargetFileForReplace' }
                 $lines.Add("$line; Flags: $flags")
             }
         }

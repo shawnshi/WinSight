@@ -71,23 +71,9 @@ internal static partial class NativeMediaCommand
         ref IntPtr jobHandle,
         out int ownedPid)
     {
-        if (string.Equals(procName, "POWERPNT", StringComparison.OrdinalIgnoreCase) && HasRunningProcess(procName))
-        {
-            var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
-            ownedPid = 0;
-            return (Activator.CreateInstance(type)!, false);
-        }
-
-        try
-        {
-            return CreateOwnedOfficeApp(progId, procName, docsCollectionProp, missingMessage, ref jobHandle, out ownedPid);
-        }
-        catch (InvalidOperationException)
-        {
-            var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
-            ownedPid = 0;
-            return (Activator.CreateInstance(type)!, false);
-        }
+        // Zero live-session attachment policy: never attach to an existing user Office process
+        // (avoids macro execution under default user security, modal dialogs, and accidental termination).
+        return CreateOwnedOfficeApp(progId, procName, docsCollectionProp, missingMessage, ref jobHandle, out ownedPid);
     }
 
     internal static (object Instance, bool Owned) CreateOwnedOfficeApp(
@@ -100,6 +86,8 @@ internal static partial class NativeMediaCommand
     {
         if (string.Equals(procName, "POWERPNT", StringComparison.OrdinalIgnoreCase) && HasRunningProcess(procName))
             throw new InvalidOperationException("PowerPoint is already running; refusing COM attachment to an existing user session.");
+        if (string.Equals(procName, "WINWORD", StringComparison.OrdinalIgnoreCase) && HasRunningProcess(procName))
+            throw new InvalidOperationException("Word is already running; refusing COM attachment to an existing user session.");
 
         var type = Type.GetTypeFromProgID(progId) ?? throw new NotSupportedException(missingMessage);
         var beforePids = SnapshotProcessIds(procName);

@@ -194,6 +194,7 @@ internal static class PreviewServer
 
     internal static int Run()
     {
+        ProtocolStdout.Isolate();
         using var ctx = new LazyPreviewContext();
         var rasterGate = new SemaphoreSlim(4, 4);
         var stdoutLock = new object();
@@ -207,16 +208,38 @@ internal static class PreviewServer
             var json = JsonSerializer.Serialize(value);
             lock (stdoutLock)
             {
-                Console.WriteLine(json);
-                Console.Out.Flush();
+                ProtocolStdout.WriteLine(json);
             }
         }
 
         Emit(new { ready = true, protocol = 1 });
 
-        string? line;
-        while ((line = Console.ReadLine()) is not null)
+        using var stdin = Console.OpenStandardInput();
+        var readChunk = new byte[16384];
+        int chunkPos = 0, chunkAvail = 0;
+        using var lineBuffer = new MemoryStream(4096);
+        var strictUtf8 = new UTF8Encoding(false, true);
+        const int MaxPreviewRequestBytes = 1024 * 1024;
+        while (true)
         {
+            var (hasLine, oversized) = ReadBoundedLine(stdin, readChunk, ref chunkPos, ref chunkAvail, lineBuffer, MaxPreviewRequestBytes);
+            if (!hasLine) break;
+            if (oversized)
+            {
+                Emit(new { id = (object?)null, ok = false, error = "InvalidDataException: Preview request exceeds 1 MiB." });
+                continue;
+            }
+            int len = checked((int)lineBuffer.Length);
+            var buf = lineBuffer.GetBuffer();
+            if (len > 0 && buf[len - 1] == (byte)'\r') len--;
+            if (len == 0) continue;
+            string line;
+            try { line = strictUtf8.GetString(buf, 0, len); }
+            catch (DecoderFallbackException ex)
+            {
+                Emit(new { id = (object?)null, ok = false, error = $"{ex.GetType().Name}: Invalid UTF-8 preview request." });
+                continue;
+            }
             if (string.IsNullOrWhiteSpace(line)) continue;
             JsonElement idClone = default;
             bool hasId = false;
@@ -314,6 +337,39 @@ internal static class PreviewServer
         try { Task.WaitAll([.. inflight.Values], TimeSpan.FromSeconds(2)); } catch { }
         ctx.ShutdownOfficeIfCreated();
         return 0;
+    }
+
+    private static (bool HasLine, bool Oversized) ReadBoundedLine(Stream input, byte[] chunk, ref int pos, ref int avail, MemoryStream buffer, int maxBytes)
+    {
+        buffer.SetLength(0);
+        if (buffer.Capacity > 65536) buffer.Capacity = 4096;
+        bool oversized = false;
+        while (true)
+        {
+            if (pos == avail)
+            {
+                avail = input.Read(chunk, 0, chunk.Length);
+                pos = 0;
+                if (avail == 0)
+                    return (buffer.Length > 0 || oversized, oversized);
+            }
+            var span = chunk.AsSpan(pos, avail - pos);
+            int nl = span.IndexOf((byte)10);
+            int copyCount = nl >= 0 ? nl : span.Length;
+            if (!oversized && copyCount > 0)
+            {
+                if (buffer.Length + copyCount <= maxBytes)
+                    buffer.Write(chunk, pos, copyCount);
+                else
+                    oversized = true;
+            }
+            if (nl >= 0)
+            {
+                pos += nl + 1;
+                return (true, oversized);
+            }
+            pos = avail;
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -564,10 +620,38 @@ internal static class PreviewServer
 
         internal WarmOfficeStaWorker()
         {
+            CleanupOrphanWarmCacheDirs();
             staThread = new Thread(RunLoop) { IsBackground = true };
             staThread.SetApartmentState(ApartmentState.STA);
             staThread.Start();
             idleTimer = new Timer(_ => CheckIdle(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        }
+
+        private static void CleanupOrphanWarmCacheDirs()
+        {
+            try
+            {
+                string tempRoot = Path.GetTempPath();
+                foreach (var dir in Directory.EnumerateDirectories(tempRoot, "ws-office-warm-*"))
+                {
+                    string name = Path.GetFileName(dir);
+                    if (!name.StartsWith("ws-office-warm-", StringComparison.OrdinalIgnoreCase)) continue;
+                    string pidPart = name["ws-office-warm-".Length..];
+                    if (!int.TryParse(pidPart, out int pid) || pid <= 0 || pid == Environment.ProcessId) continue;
+                    bool alive = false;
+                    try
+                    {
+                        using var p = Process.GetProcessById(pid);
+                        alive = !p.HasExited;
+                    }
+                    catch { alive = false; }
+                    if (!alive)
+                    {
+                        try { Directory.Delete(dir, recursive: true); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private void CheckIdle()
@@ -690,12 +774,47 @@ internal static class PreviewServer
             var ext = Path.GetExtension(path);
             if (ext.Equals(".docm", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".pptm", StringComparison.OrdinalIgnoreCase))
+                || ext.Equals(".pptm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".dotm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".xltm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".potm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".xlsb", StringComparison.OrdinalIgnoreCase))
                 return true;
+            if (ext.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase))
+            {
+                // Fail-closed scan for OLE2 VBA storage directory markers (UTF-16LE).
+                try
+                {
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (fs.Length > 64L * 1024 * 1024) return true;
+                    var buf = new byte[Math.Min(fs.Length, 4 * 1024 * 1024)];
+                    int offset = 0;
+                    ReadOnlySpan<byte> vbaProject = System.Text.Encoding.Unicode.GetBytes("_VBA_PROJECT_CUR");
+                    ReadOnlySpan<byte> macros = System.Text.Encoding.Unicode.GetBytes("Macros");
+                    int read;
+                    while ((read = fs.Read(buf, offset, buf.Length - offset)) > 0)
+                    {
+                        var span = buf.AsSpan(0, offset + read);
+                        if (span.IndexOf(vbaProject) >= 0 || span.IndexOf(macros) >= 0)
+                            return true;
+                        int carry = Math.Min(64, span.Length);
+                        span[^carry..].CopyTo(buf);
+                        offset = carry;
+                        if (span.Length < buf.Length) break;
+                    }
+                    return false;
+                }
+                catch
+                {
+                    return true;
+                }
+            }
             if (!ext.Equals(".docx", StringComparison.OrdinalIgnoreCase)
                 && !ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
                 && !ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase))
-                return false;
+                return true;
             try
             {
                 using var archive = ZipFile.OpenRead(path);
@@ -708,7 +827,7 @@ internal static class PreviewServer
             }
             catch
             {
-                return false;
+                return true;
             }
         }
 
@@ -1241,6 +1360,21 @@ internal static class PreviewServer
             if (pptApp is not null) return pptApp;
             (pptApp, ownsPpt) = NativeMediaCommand.AcquireInteractiveOfficeApp(
                 "PowerPoint.Application", "POWERPNT", "Presentations", "Microsoft PowerPoint is not installed.", ref pptJobHandle, out pptPid);
+            if (ownsPpt)
+            {
+                var refs = new List<object>();
+                try
+                {
+                    var app = new NativeMediaCommand.OfficeObject(pptApp, refs);
+                    try { app.Set("DisplayAlerts", 1); } catch { } // ppAlertsNone
+                    try { app.Set("AutomationSecurity", 3); } catch { } // msoAutomationSecurityForceDisable
+                }
+                finally
+                {
+                    for (int n = refs.Count - 1; n >= 0; n--)
+                        if (Marshal.IsComObject(refs[n])) Marshal.FinalReleaseComObject(refs[n]);
+                }
+            }
             return pptApp;
         }
 

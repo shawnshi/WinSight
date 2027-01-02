@@ -297,7 +297,7 @@ public sealed class TextRecognizer : IDisposable
     {
         var sw = ValueStopwatch.StartNew();
         float scale = CrnnDstHeight / (float)partImage.Height;
-        int dstWidth = (int)(partImage.Width * scale);
+        int dstWidth = Math.Max(1, (int)(partImage.Width * scale));
 
         Tensor<float> inputTensors;
         using (SKBitmap srcResize = partImage.Resize(new SKSizeI(dstWidth, CrnnDstHeight), OcrUtils.NetworkSampling))

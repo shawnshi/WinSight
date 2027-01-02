@@ -30,6 +30,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
     private const int MaxFileIdCacheEntries = 100_000;
 
     private readonly ConcurrentDictionary<string, (string Path, DateTimeOffset Time, string? FileId)> pendingDeletes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> pendingDeletesByFileId = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> dirtyRoots = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> recentMoves = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> pathToFileId = new(StringComparer.OrdinalIgnoreCase);
@@ -179,6 +180,8 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 var fileId = FileIdentityResolver.GetFileId(normPath)
                     ?? (pathToFileId.TryRemove(normPath, out var cachedId) ? cachedId : null);
                 pendingDeletes[normPath] = (normPath, now, fileId);
+                if (fileId is not null)
+                    pendingDeletesByFileId[fileId] = normPath;
                 translated.Add(new IndexTask(normPath, ev.Root, ev.Code, "Delete", null, "Stabilizing", 0, now + TimeSpan.FromSeconds(2), now));
                 continue;
             }
@@ -247,21 +250,23 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             {
                 currentFileId = RememberFileId(normPath);
                 var targetId = currentFileId ?? FileIdentityResolver.GetFileId(normPath);
-                if (targetId != null)
+                if (targetId != null && pendingDeletesByFileId.TryRemove(targetId, out var deletedPath))
                 {
+                    if (pendingDeletes.TryRemove(deletedPath, out var entry) && (now - entry.Time).TotalSeconds <= 2.0)
+                    {
+                        pairedTombstone = entry.Path;
+                        kind = "Move";
+                    }
+                }
+                else if (targetId != null)
+                {
+                    // Prune any expired delete entries when no FileId match was found.
                     foreach (var pair in pendingDeletes)
                     {
                         if ((now - pair.Value.Time).TotalSeconds > 2.0)
                         {
-                            pendingDeletes.TryRemove(pair);
-                            continue;
-                        }
-                        if (string.Equals(pair.Value.FileId, targetId, StringComparison.Ordinal))
-                        {
-                            pairedTombstone = pair.Key;
-                            kind = "Move";
-                            pendingDeletes.TryRemove(pair);
-                            break;
+                            if (pendingDeletes.TryRemove(pair) && pair.Value.FileId is { } fid)
+                                pendingDeletesByFileId.TryRemove(new KeyValuePair<string, string>(fid, pair.Key));
                         }
                     }
                 }
@@ -345,15 +350,20 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         {
             foreach (var pair in pendingDeletes)
             {
-                if ((now - pair.Value.Time).TotalSeconds > 5.0)
-                    pendingDeletes.TryRemove(pair);
+                if ((now - pair.Value.Time).TotalSeconds > 5.0
+                    && pendingDeletes.TryRemove(pair)
+                    && pair.Value.FileId is { } fid)
+                {
+                    pendingDeletesByFileId.TryRemove(new KeyValuePair<string, string>(fid, pair.Key));
+                }
             }
             if (pendingDeletes.Count > MaxTransientEntries)
             {
                 int excess = pendingDeletes.Count - 512;
                 foreach (var pair in pendingDeletes.ToArray().OrderBy(p => p.Value.Time).Take(excess))
                 {
-                    pendingDeletes.TryRemove(pair);
+                    if (pendingDeletes.TryRemove(pair) && pair.Value.FileId is { } fid)
+                        pendingDeletesByFileId.TryRemove(new KeyValuePair<string, string>(fid, pair.Key));
                 }
             }
         }
@@ -474,8 +484,9 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             if (!File.Exists(task.Path))
             {
                 var readyDue = DateTimeOffset.UtcNow;
-                pendingStateUpdates.Add((task, "Ready", task.Attempts, readyDue, null));
-                ready.Add(task with { State = "Ready", DueUtc = readyDue, Reason = null });
+                int nextAttempts = string.Equals(task.Reason, "locked", StringComparison.Ordinal) ? 0 : task.Attempts;
+                pendingStateUpdates.Add((task, "Ready", nextAttempts, readyDue, null));
+                ready.Add(task with { State = "Ready", Attempts = nextAttempts, DueUtc = readyDue, Reason = null });
                 continue;
             }
 
@@ -500,8 +511,9 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             catch (FileNotFoundException) when (task.Kind == "Delete")
             {
                 var readyDue = DateTimeOffset.UtcNow;
-                pendingStateUpdates.Add((task, "Ready", task.Attempts, readyDue, null));
-                ready.Add(task with { State = "Ready", DueUtc = readyDue, Reason = null });
+                int nextAttempts = string.Equals(task.Reason, "locked", StringComparison.Ordinal) ? 0 : task.Attempts;
+                pendingStateUpdates.Add((task, "Ready", nextAttempts, readyDue, null));
+                ready.Add(task with { State = "Ready", Attempts = nextAttempts, DueUtc = readyDue, Reason = null });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -552,8 +564,9 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                 {
                 }
                 var readyDue = DateTimeOffset.UtcNow;
-                pendingStateUpdates.Add((task, "Ready", 0, readyDue, null));
-                ready.Add(task with { State = "Ready", Attempts = 0, DueUtc = readyDue, Reason = null });
+                int nextAttempts = string.Equals(task.Reason, "locked", StringComparison.Ordinal) ? 0 : task.Attempts;
+                pendingStateUpdates.Add((task, "Ready", nextAttempts, readyDue, null));
+                ready.Add(task with { State = "Ready", Attempts = nextAttempts, DueUtc = readyDue, Reason = null });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1143,6 +1156,11 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
                         UsnState = "usn_unavailable(unprivileged-unresolved-frn)";
                         return false;
                     }
+                    if ((record.Reason & (UsnJournalReader.USN_REASON_FILE_DELETE | UsnJournalReader.USN_REASON_RENAME_OLD_NAME | UsnJournalReader.USN_REASON_RENAME_NEW_NAME)) != 0)
+                    {
+                        UsnState = "usn_unavailable(unresolved-delete-or-rename)";
+                        return false;
+                    }
                     continue;
                 }
 
@@ -1411,10 +1429,24 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             }
 
             var work = group.Where(t => t.Kind != "Delete").ToArray();
-            for (var offset = 0; offset < work.Length; offset += batchSize)
+            for (var offset = 0; offset < work.Length;)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var chunk = work.Skip(offset).Take(batchSize).ToArray();
+                // Isolate any previously-retried/crashed task into a single-item batch so a poison-pill file
+                // cannot drag 127 innocent neighbors into the dead-letter limit.
+                int effectiveBatch = work[offset].Attempts > 0 ? 1 : batchSize;
+                var chunkList = new List<IndexTask>(effectiveBatch);
+                chunkList.Add(work[offset]);
+                if (effectiveBatch > 1)
+                {
+                    for (int k = 1; k < effectiveBatch && offset + k < work.Length; k++)
+                    {
+                        if (work[offset + k].Attempts > 0) break;
+                        chunkList.Add(work[offset + k]);
+                    }
+                }
+                var chunk = chunkList.ToArray();
+                offset += chunk.Length;
                 var runningDue = DateTimeOffset.UtcNow;
                 await repository.UpdateTasksStateIfUnchangedAsync(chunk, "Running", runningDue, cancellationToken).ConfigureAwait(false);
                 var chunkRunning = chunk.Select(t => t with { State = "Running", DueUtc = runningDue }).ToArray();
@@ -1630,79 +1662,6 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         }
     }
 
-    private static string? FindGitExecutable()
-    {
-        foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator))
-        {
-            var path = folder.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(path)) continue;
-            var candidate = Path.Combine(path, "git.exe");
-            if (File.Exists(candidate)) return candidate;
-        }
-        return null;
-    }
-
-    private static async Task<HashSet<string>?> LoadGitKeptPathsAsync(string repoRoot, CancellationToken cancellationToken)
-    {
-        var gitExe = FindGitExecutable();
-        if (gitExe is null) return null;
-        var psi = new System.Diagnostics.ProcessStartInfo(gitExe)
-        {
-            WorkingDirectory = repoRoot,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        foreach (var arg in new[] { "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "-c", "core.untrackedCache=false", "-c", "protocol.allow=never", "-C", repoRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard" })
-            psi.ArgumentList.Add(arg);
-        var systemRoot = Environment.GetEnvironmentVariable("SystemRoot");
-        psi.Environment.Clear();
-        if (systemRoot is not null) psi.Environment["SystemRoot"] = systemRoot;
-        psi.Environment["PATH"] = Path.GetDirectoryName(gitExe)!;
-        using var process = System.Diagnostics.Process.Start(psi);
-        if (process is null) return null;
-        process.StandardInput.Close();
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-        try
-        {
-            using var ms = new MemoryStream();
-            var stderrTask = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeoutCts.Token);
-            var buf = new byte[16384];
-            int read;
-            while ((read = await process.StandardOutput.BaseStream.ReadAsync(buf, timeoutCts.Token).ConfigureAwait(false)) > 0)
-            {
-                if (ms.Length + read > 32 * 1024 * 1024) throw new IOException("Git ls-files output exceeds 32 MiB.");
-                ms.Write(buf, 0, read);
-            }
-            await Task.WhenAll(process.WaitForExitAsync(timeoutCts.Token), stderrTask).ConfigureAwait(false);
-            if (process.ExitCode != 0) return null;
-            var bytes = ms.ToArray();
-            if (bytes.Length != 0 && bytes[^1] != 0) return null;
-            var text = new UTF8Encoding(false, true).GetString(bytes);
-            var kept = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int count = 0;
-            foreach (var rel in text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (++count > 250000 || rel.Length > 32768 || Path.IsPathRooted(rel) || rel.Split('/').Any(p => p is "." or ".."))
-                    return null;
-                var full = FilePolicy.Normalize(Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
-                if (FilePolicy.Inside(full, repoRoot))
-                    kept.Add(full);
-            }
-            return kept;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-            return null;
-        }
-    }
-
     private static async Task<HashSet<string>?> ResolveGitKeptAsync(
         string? directory,
         string rootBoundary,
@@ -1716,6 +1675,7 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
         var visited = new List<string>();
         HashSet<string>? resolved = null;
         int depth = 0;
+        var gitLoader = new GitKeptFiles();
         while (!string.IsNullOrEmpty(current) && ++depth <= 256)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1725,7 +1685,15 @@ public sealed class IncrementalIndexQueue : IAsyncDisposable
             if (TryGetGitMarker(current, out var metadataDirectory))
             {
                 if (metadataDirectory || string.Equals(current, rootBoundary, StringComparison.OrdinalIgnoreCase) || FilePolicy.Under(rootBoundary, current))
-                    resolved = await LoadGitKeptPathsAsync(current, cancellationToken).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        var repo = await gitLoader.LoadAsync(current, cancellationToken).ConfigureAwait(false);
+                        resolved = repo.Kept;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                    catch { resolved = null; }
+                }
                 break;
             }
             var parent = Path.GetDirectoryName(current);

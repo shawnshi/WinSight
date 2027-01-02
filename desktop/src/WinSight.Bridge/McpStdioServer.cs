@@ -227,7 +227,10 @@ public sealed class McpStdioServer
 
             try
             {
-                await HandleRequestAsync(idValue, method, paramsProp, emit, reqCts.Token).ConfigureAwait(false);
+                using (AllowedFileRegistry.BeginSessionScope(sessionScope))
+                {
+                    await HandleRequestAsync(idValue, method, paramsProp, emit, reqCts.Token).ConfigureAwait(false);
+                }
             }
             finally
             {

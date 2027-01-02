@@ -247,11 +247,21 @@ internal static class OcrUtils
 
         // Step 2: increase_min_side
         int minV = Math.Min(dstW, dstH);
-        if (minSideLen > 0 && minV < minSideLen)
+        if (minSideLen > 0 && minV > 0 && minV < minSideLen)
         {
             float ratio = minSideLen / (float)minV;
-            dstW = (int)(dstW * ratio);
-            dstH = (int)(dstH * ratio);
+            dstW = Math.Max(1, (int)(dstW * ratio));
+            dstH = Math.Max(1, (int)(dstH * ratio));
+        }
+
+        // Secondary long-side cap prevents extreme aspect-ratio strips (e.g. 2600x8) from exploding to 12000x32 -> OOM.
+        int hardLongCap = Math.Max(maxSideLen > 0 ? maxSideLen : 2048, 2048);
+        int afterMaxV = Math.Max(dstW, dstH);
+        if (afterMaxV > hardLongCap)
+        {
+            float clampRatio = hardLongCap / (float)afterMaxV;
+            dstW = Math.Max(1, (int)(dstW * clampRatio));
+            dstH = Math.Max(1, (int)(dstH * clampRatio));
         }
 
         // Round to nearest /32 to satisfy the detector's stride.
@@ -304,7 +314,19 @@ internal static class OcrUtils
         }
 
         var info = src.Info;
-        info.Height = h + 2 * padH;
+        const long MaxLetterboxPixels = 8_000_000L;
+        int paddedHeight = h + 2 * padH;
+        if (w <= 0 || (long)w * paddedHeight > MaxLetterboxPixels)
+        {
+            int maxAllowedH = w > 0 ? Math.Max(h, (int)(MaxLetterboxPixels / w)) : h;
+            if (maxAllowedH <= h)
+                return src;
+            padH = (maxAllowedH - h) / 2;
+            if (padH <= 0)
+                return src;
+            paddedHeight = h + 2 * padH;
+        }
+        info.Height = paddedHeight;
 
         var padded = new SKBitmap(info);
         using (var canvas = new SKCanvas(padded))

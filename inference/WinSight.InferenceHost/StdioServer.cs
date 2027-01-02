@@ -117,6 +117,7 @@ internal static class StdioServer
 
     internal static int Run(string modelRoot, string manifestPath, bool textOnly, string device = "auto")
     {
+        ProtocolStdout.Isolate();
         var clock = Stopwatch.StartNew();
         EmbeddingEngine engine;
         RerankerEngine reranker;
@@ -132,7 +133,7 @@ internal static class StdioServer
             return 1;
         }
         ShmRing? shm = null;
-        var bulkChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var bulkChannel = Channel.CreateBounded<(JsonDocument Doc, object? Id, string Op)>(new BoundedChannelOptions(8) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         var interactiveChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, string Op)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         var rerankChannel = Channel.CreateUnbounded<(JsonDocument Doc, object? Id, long Seq, long ReceivedTick)>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         long latestRerankSeq = 0;
@@ -156,7 +157,7 @@ internal static class StdioServer
                         }
                         int evicted = engine.TrimIdle(TimeSpan.FromSeconds(10), preserveInteractiveText: true);
                         evicted += reranker.TrimIdle(TimeSpan.FromSeconds(rerankerIdleSeconds));
-                        Emit(new { id = work.Id, ok = true, evicted });
+                        Emit(new { id = work.Id, ok = true, evicted, reranker_loaded = reranker.IsLoaded });
                     }
                     else
                     {
@@ -1007,8 +1008,7 @@ internal static class StdioServer
         var line = JsonSerializer.Serialize(value);
         lock (EmitLock)
         {
-            Console.WriteLine(line);
-            Console.Out.Flush();
+            ProtocolStdout.WriteLine(line);
         }
     }
 }

@@ -195,6 +195,20 @@ try
         var concurrentReply = await concurrentTask.WaitAsync(TimeSpan.FromSeconds(5));
         Check("concurrent pipe client receives valid search reply despite silent connection",
             concurrentReply is not null && Parses(concurrentReply), concurrentReply ?? "null");
+        using var otherSession = Connect(pipeName);
+        Frame(otherSession, token);
+        _ = Read(otherSession);
+        var hitPath = Path.Combine(docs, corpus[0].Name);
+        Frame(otherSession, JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 4, method = "tools/call", @params = new { name = "read_file_context", arguments = new { path = hitPath, startLine = 1, lineCount = 5 } } }));
+        var crossReply = Read(otherSession);
+        string? crossCode = null;
+        if (crossReply is not null && Parses(crossReply))
+        {
+            using var crossDoc = JsonDocument.Parse(crossReply);
+            crossCode = Code(crossDoc.RootElement);
+        }
+        Check("AUDIT-S0-1 pipe session isolation blocks cross-session read_file_context",
+            crossCode == "excluded_file", crossReply ?? "null");
     }
 }
 finally
@@ -247,7 +261,14 @@ try
         httpsLocalOrigin.Headers.Add("Authorization", "Bearer " + token);
         httpsLocalOrigin.Headers.Add("Origin", "https://127.0.0.1");
         using var reply = await http.SendAsync(httpsLocalOrigin);
-        Check("INV-B12 http accepts https://127.0.0.1 origin", (int)reply.StatusCode == 200, ((int)reply.StatusCode).ToString());
+        Check("INV-B12 http refuses mismatched scheme/port loopback origin", (int)reply.StatusCode == 403, ((int)reply.StatusCode).ToString());
+    }
+    using (var exactLocalOrigin = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
+    {
+        exactLocalOrigin.Headers.Add("Authorization", "Bearer " + token);
+        exactLocalOrigin.Headers.Add("Origin", $"http://127.0.0.1:{httpPort}");
+        using var reply = await http.SendAsync(exactLocalOrigin);
+        Check("INV-B12 http accepts exact http://127.0.0.1:{port} origin", (int)reply.StatusCode == 200, ((int)reply.StatusCode).ToString());
     }
     using (var authorized = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(searchBody, Encoding.UTF8, "application/json") })
     {

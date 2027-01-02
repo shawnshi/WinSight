@@ -128,19 +128,20 @@ public sealed partial class FoldersPage : Page
     private async void OnRemoveFolderClick(object sender, RoutedEventArgs e)
     {
         if ((sender as Button)?.Tag is not string path) return;
-        var dialog = new ContentDialog
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            Title = "确认移除此索引目录？",
-            Content = $"移除后 WinSight 将停止检索“{path}”中的文件；磁盘上的原始目录与文件不会被删除或改动。",
-            PrimaryButtonText = "确认移除",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-        {
-            await UiErrorGuard.RunSafeAsync(() => ViewModel.RemoveFolderAsync(path), "FoldersPage.OnRemoveFolderClick", msg => ViewModel.StatusMessage = $"移除目录失败：{msg}");
-        }
+            var dialog = new ContentDialog
+            {
+                Title = "确认移除此索引目录？",
+                Content = $"移除后 WinSight 将停止检索“{path}”中的文件；磁盘上的原始目录与文件不会被删除或改动。",
+                PrimaryButtonText = "确认移除",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.RemoveFolderAsync(path);
+        }, "FoldersPage.OnRemoveFolderClick", msg => ViewModel.StatusMessage = $"移除目录失败：{msg}");
     }
 
     private async void OnAddSkippedClick(object sender, RoutedEventArgs e) =>

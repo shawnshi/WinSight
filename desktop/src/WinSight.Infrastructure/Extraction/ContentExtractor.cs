@@ -358,7 +358,14 @@ public sealed partial class ContentExtractor : IContentExtractor
             {
                 var page = pdf.GetPage(i);
                 if (page.NumberOfImages > 0) rasterPages.Add(i);
-                text = string.Join(" ", page.GetWords().Select(w => w.Text)).Trim();
+                var sb = new System.Text.StringBuilder();
+                foreach (var word in page.GetWords())
+                {
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(word.Text);
+                    if (sb.Length >= 65536) break;
+                }
+                text = sb.ToString().Trim();
             }
             catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
             {

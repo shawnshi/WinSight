@@ -402,8 +402,13 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             foreach (var normPath in normalizedPaths)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var root = roots.FirstOrDefault(r => FilePolicy.Inside(normPath, r) || string.Equals(normPath, r, StringComparison.OrdinalIgnoreCase))
-                    ?? Path.GetDirectoryName(normPath) ?? normPath;
+                var root = roots.FirstOrDefault(r => FilePolicy.Inside(normPath, r) || string.Equals(normPath, r, StringComparison.OrdinalIgnoreCase));
+                if (root is null)
+                {
+                    failed++;
+                    progress?.Report(new("skipped", normPath, completed, failed, partial, "Outside authorized roots."));
+                    continue;
+                }
 
                 if (!File.Exists(normPath))
                 {
@@ -606,20 +611,49 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
     {
         if (result.State is not ("done" or "partial" or "skipped" or "failed"))
             throw new InvalidDataException("Extractor returned an invalid terminal state.");
-        if (result.Segments.Count > ContentExtractor.MaxSegments
-            || result.Segments.Sum(s => (long)(s.Excerpt?.Length ?? 0)) > ContentExtractor.MaxCharacters
-            || result.Segments.Any(s => s.Excerpt?.Length > 65536))
+        if (result.Segments.Any(s => s.Excerpt?.Length > 65536))
             throw new InvalidDataException("Extractor exceeded segment/text limits.");
-        if (result.Segments.Any(s => s.Excerpt?.Contains("PRIVATE KEY-----", StringComparison.Ordinal) == true))
+
+        var rawState = result.State;
+        var rawDetail = result.Detail;
+        IReadOnlyList<IndexSegment> boundedSegments = result.Segments;
+        bool truncatedSegments = false;
+        if (boundedSegments.Count > ContentExtractor.MaxSegments)
+        {
+            boundedSegments = boundedSegments.Take(ContentExtractor.MaxSegments).ToArray();
+            truncatedSegments = true;
+        }
+        long totalChars = 0;
+        var charKeepCount = boundedSegments.Count;
+        for (int i = 0; i < boundedSegments.Count; i++)
+        {
+            long len = boundedSegments[i].Excerpt?.Length ?? 0;
+            if (totalChars + len > ContentExtractor.MaxCharacters)
+            {
+                charKeepCount = i;
+                truncatedSegments = true;
+                break;
+            }
+            totalChars += len;
+        }
+        if (charKeepCount < boundedSegments.Count)
+            boundedSegments = boundedSegments.Take(charKeepCount).ToArray();
+        if (truncatedSegments)
+        {
+            if (rawState == "done") rawState = "partial";
+            rawDetail = Join(rawDetail, $"Truncated to {boundedSegments.Count} segments / {ContentExtractor.MaxCharacters} chars.");
+        }
+
+        if (boundedSegments.Any(s => s.Excerpt?.Contains("PRIVATE KEY-----", StringComparison.Ordinal) == true))
             return (new([], "skipped", "Content holds private-key material."), [], "skipped", null, null, [], false, false, false, 0);
 
-        var segments = result.Segments.Select(s => s with { Vector = null }).ToArray();
-        if (!code && FilePolicy.Extension(file.Path) == "pptx" && result.State == "skipped" && result.Info is not null)
+        var segments = boundedSegments.Select(s => s with { Vector = null }).ToArray();
+        if (!code && FilePolicy.Extension(file.Path) == "pptx" && rawState == "skipped" && result.Info is not null)
         {
             // PresentationPages flag handled cleanly by callers when presentationPages is non-null.
         }
-        if (result.State is "failed" or "skipped")
-            return (result with { Segments = [] }, [], result.State, result.Detail, result.Info, [], false, false, false, 0);
+        if (rawState is "failed" or "skipped")
+            return (result with { Segments = [], State = rawState, Detail = rawDetail }, [], rawState, rawDetail, result.Info, [], false, false, false, 0);
 
         var textJobs = new List<(int Index, EmbeddingInput Input)>();
         var nonTextJobs = new List<(int Index, EmbeddingInput Input)>();
@@ -690,7 +724,7 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             jobs.AddRange(textJobs);
             jobs.AddRange(nonTextJobs);
         }
-        return (null, segments, result.State, result.Detail, result.Info, jobs, unavailable, truncatedForBackfill, deferredAllText, reusedCount);
+        return (null, segments, rawState, rawDetail, result.Info, jobs, unavailable, truncatedForBackfill, deferredAllText, reusedCount);
     }
 
     private async Task<IReadOnlyDictionary<string, Dictionary<(string Kind, string Modality, string Prompt), float[]>>?> LoadPriorSegmentVectorsByPathAsync(
@@ -1667,12 +1701,18 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
                 throw new InvalidDataException("Native sampler returned invalid source metadata.");
             var omitted = file.Kind == "video" && !includeImage || (file.Kind == "audio" || metadata.HasAudio) && !includeAudio;
             var count = 0;
+            var hitSegmentCap = false;
             await foreach (var sample in session.ReadAsync(includeImage, includeAudio, token))
             {
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    if (++count > ContentExtractor.MaxSegments) throw new InvalidDataException("Native sampler exceeded segment limit.");
+                    if (count >= ContentExtractor.MaxSegments)
+                    {
+                        hitSegmentCap = true;
+                        break;
+                    }
+                    count++;
                     var segment = sample.Segment;
                     if ((segment.Kind, segment.Modality, sample.Input.Operation) is not (("frame", "image", "image") or ("audio", "audio", "audio"))
                         || segment.Location is not double start || segment.LocationEnd is not double end
@@ -1701,8 +1741,10 @@ public sealed class IndexingService(IIndexRepository repository, IContentExtract
             if (errors.Count != 0)
                 return new(segments, segments.Count == 0 ? "failed" : "partial",
                     Join(session.Detail, $"{errors.Count} embedding errors: {string.Join("; ", errors.Distinct().Take(3))}"));
-            if (omitted || !session.CoverageComplete)
-                return new(segments, "partial", Join(session.Detail, "Native media coverage incomplete: omitted modality or sampling limit."));
+            if (omitted || hitSegmentCap || !session.CoverageComplete)
+                return new(segments, "partial", Join(session.Detail, hitSegmentCap
+                    ? $"Native media coverage truncated at {ContentExtractor.MaxSegments} segments."
+                    : "Native media coverage incomplete: omitted modality or sampling limit."));
             var nativeInfo = JsonSerializer.Serialize(new
             {
                 native_media_revision = NativeMediaSamplingService.Revision,

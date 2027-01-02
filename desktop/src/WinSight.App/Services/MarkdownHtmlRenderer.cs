@@ -267,6 +267,7 @@ public static partial class MarkdownHtmlRenderer
         html = RefreshMetaRegex().Replace(html, string.Empty);
         html = InlineEventAttrRegex().Replace(html, string.Empty);
         html = UnsafeSchemeAttrRegex().Replace(html, " href=\"#blocked\"");
+        html = SrcdocAttrRegex().Replace(html, " data-srcdoc-blocked=\"true\"");
 
         const string cspMeta = "<meta charset=\"utf-8\"/><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; script-src 'none';\"/>";
         string baseStyle = darkTheme
@@ -624,8 +625,11 @@ public static partial class MarkdownHtmlRenderer
     [GeneratedRegex(@"\s+on[a-z]+\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
     private static partial Regex InlineEventAttrRegex();
 
-    [GeneratedRegex(@"\s+(?:href|src|action|formaction)\s*=\s*(?:""\s*(?:javascript|vbscript|data\s*:\s*text/html):[^""]*""|'\s*(?:javascript|vbscript|data\s*:\s*text/html):[^']*'|[^\s>]*?(?:javascript|vbscript):[^\s>]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
+    [GeneratedRegex(@"\s+(?:href|xlink:href|src|action|formaction)\s*=\s*(?:""\s*(?:javascript|vbscript|data\s*:\s*text/html):[^""]*""|'\s*(?:javascript|vbscript|data\s*:\s*text/html):[^']*'|[^\s>]*?(?:javascript|vbscript):[^\s>]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
     private static partial Regex UnsafeSchemeAttrRegex();
+
+    [GeneratedRegex(@"\s+srcdoc\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 500)]
+    private static partial Regex SrcdocAttrRegex();
 
     [GeneratedRegex(@"<\s*head\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 250)]
     private static partial Regex HeadOpenRegex();

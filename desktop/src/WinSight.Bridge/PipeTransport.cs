@@ -17,7 +17,7 @@ internal sealed class PipeTransport
     private const int MaxConcurrentConnections = 4;
     private static readonly TimeSpan AuthHandshakeTimeout = TimeSpan.FromSeconds(5);
 
-    internal static async Task<int> RunAsync(string pipeName, string token, Func<string, string, Task<string?>> dispatch, CancellationToken cancellationToken)
+    internal static async Task<int> RunAsync(string pipeName, string token, Func<string, string, Task<string?>> dispatch, CancellationToken cancellationToken, Action<string>? onClientClosed = null)
     {
         var connectionGate = new SemaphoreSlim(MaxConcurrentConnections, MaxConcurrentConnections);
         var activeClients = new ConcurrentDictionary<long, Task>();
@@ -62,7 +62,7 @@ internal sealed class PipeTransport
             Log("pipe client connected");
             long id = Interlocked.Increment(ref clientSeq);
             string sessionScope = $"pipe:{id}";
-            var clientTask = Task.Run(() => HandleClientAsync(server, connectionGate, token, line => dispatch(line, sessionScope), cancellationToken), CancellationToken.None);
+            var clientTask = Task.Run(() => HandleClientAsync(server, connectionGate, token, line => dispatch(line, sessionScope), cancellationToken, () => onClientClosed?.Invoke(sessionScope)), CancellationToken.None);
             activeClients[id] = clientTask;
             _ = clientTask.ContinueWith(_ => activeClients.TryRemove(id, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
@@ -75,7 +75,8 @@ internal sealed class PipeTransport
         SemaphoreSlim connectionGate,
         string token,
         Func<string, Task<string?>> dispatch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onClosed = null)
     {
         try
         {
@@ -146,6 +147,7 @@ internal sealed class PipeTransport
         }
         finally
         {
+            try { onClosed?.Invoke(); } catch { }
             connectionGate.Release();
         }
     }
@@ -176,11 +178,16 @@ internal sealed class PipeTransport
     private static async Task WriteFrameAsync(Stream stream, string payload, CancellationToken cancellationToken)
     {
         var body = Encoding.UTF8.GetBytes(payload);
-        if (body.Length > MaxFrame) throw new InvalidDataException("reply exceeds the frame limit");
+        if (body.Length > MaxFrame)
+        {
+            body = Encoding.UTF8.GetBytes(ErrorEnvelope("payload_too_large", $"Reply ({body.Length} bytes) exceeds the {MaxFrame}-byte frame limit."));
+        }
         var header = BitConverter.GetBytes(body.Length);
-        await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-        await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        writeCts.CancelAfter(TimeSpan.FromSeconds(15));
+        await stream.WriteAsync(header, writeCts.Token).ConfigureAwait(false);
+        await stream.WriteAsync(body, writeCts.Token).ConfigureAwait(false);
+        await stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
     }
 
     private static string ErrorEnvelope(string code, string message) =>

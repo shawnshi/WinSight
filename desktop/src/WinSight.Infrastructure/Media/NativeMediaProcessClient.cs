@@ -18,9 +18,36 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
     private readonly SemaphoreSlim warmGate;
     private sealed class WarmWaiterEntry
     {
+        private const int StateActive = 0;
+        private const int StateDeferred = 1;
+        private const int StateCompletedByReader = 2;
+
         internal readonly TaskCompletionSource<string> Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int state;
         private MediaTaskFiles? deferredCleanup;
-        internal void DeferCleanup(MediaTaskFiles files) => Interlocked.Exchange(ref deferredCleanup, files);
+
+        internal bool TryDeferCleanup(MediaTaskFiles files)
+        {
+            if (Interlocked.CompareExchange(ref state, StateDeferred, StateActive) == StateActive)
+            {
+                Volatile.Write(ref deferredCleanup, files);
+                return true;
+            }
+            return false;
+        }
+
+        internal bool TryCompleteByReader(out MediaTaskFiles? deferred)
+        {
+            int prior = Interlocked.Exchange(ref state, StateCompletedByReader);
+            if (prior == StateDeferred)
+            {
+                deferred = Interlocked.Exchange(ref deferredCleanup, null);
+                return false;
+            }
+            deferred = null;
+            return true;
+        }
+
         internal MediaTaskFiles? TakeDeferredCleanup() => Interlocked.Exchange(ref deferredCleanup, null);
     }
 
@@ -469,8 +496,9 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
             else
             {
                 // Shared worker remains alive processing this canceled request: defer TaskDirectory cleanup until reply/teardown.
-                entry.DeferCleanup(files);
-                releaseFileOwnership();
+                // Atomic state handoff ensures if the reader already claimed this waiter, caller cleans up immediately.
+                if (entry.TryDeferCleanup(files))
+                    releaseFileOwnership();
             }
             throw;
         }
@@ -557,10 +585,12 @@ public sealed class NativeMediaProcessClient : IAsyncDisposable
 
                 if (warmWaiters.TryRemove(replyId, out var waiter))
                 {
-                    var deferred = waiter.TakeDeferredCleanup();
-                    if (deferred is not null)
+                    if (!waiter.TryCompleteByReader(out var deferred))
                     {
-                        try { deferred.Cleanup(); } catch { }
+                        if (deferred is not null)
+                        {
+                            try { deferred.Cleanup(); } catch { }
+                        }
                     }
                     else
                     {

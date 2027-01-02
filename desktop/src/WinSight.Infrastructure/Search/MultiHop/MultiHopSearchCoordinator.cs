@@ -166,15 +166,16 @@ public sealed class MultiHopSearchCoordinator
         using var hop2Cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         hop2Cts.CancelAfter(DefaultHop2TimeoutMs);
 
+        using var hop2Gate = new SemaphoreSlim(2, 2);
         var probeTasks = new List<Task<(BridgeSignal Signal, IReadOnlyList<SearchHit> Hits)>>(selectedSignals.Count * 2);
         foreach (var sig in selectedSignals)
         {
-            probeTasks.Add(RunProbeSafeAsync(primarySearch, sig, SearchMode.Keyword, request.Kind, request.Root, limit: 15, isCode: false, hop2Cts.Token));
+            probeTasks.Add(RunProbeThrottledAsync(hop2Gate, primarySearch, sig, SearchMode.Keyword, request.Kind, request.Root, limit: 15, isCode: false, hop2Cts.Token, cancellationToken));
 
             if (request.IncludeCodeFederation && codeSearch is not null && request.Kind is null
                 && sig.Kind is "identifier" or "code_symbol" or "filename" or "entity")
             {
-                probeTasks.Add(RunProbeSafeAsync(codeSearch, sig, SearchMode.Keyword, kind: "code", request.Root, limit: 10, isCode: true, hop2Cts.Token));
+                probeTasks.Add(RunProbeThrottledAsync(hop2Gate, codeSearch, sig, SearchMode.Keyword, kind: "code", request.Root, limit: 10, isCode: true, hop2Cts.Token, cancellationToken));
             }
         }
 
@@ -298,6 +299,40 @@ public sealed class MultiHopSearchCoordinator
         return result;
     }
 
+    private static async Task<(BridgeSignal Signal, IReadOnlyList<SearchHit> Hits)> RunProbeThrottledAsync(
+        SemaphoreSlim gate,
+        SearchService service,
+        BridgeSignal sig,
+        SearchMode mode,
+        string? kind,
+        string? root,
+        int limit,
+        bool isCode,
+        CancellationToken hop2Ct,
+        CancellationToken callerCt)
+    {
+        try
+        {
+            await gate.WaitAsync(hop2Ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return (sig, []);
+        }
+        try
+        {
+            return await RunProbeSafeAsync(service, sig, mode, kind, root, limit, isCode, hop2Ct, callerCt).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     private static async Task<(BridgeSignal Signal, IReadOnlyList<SearchHit> Hits)> RunProbeSafeAsync(
         SearchService service,
         BridgeSignal sig,
@@ -306,7 +341,8 @@ public sealed class MultiHopSearchCoordinator
         string? root,
         int limit,
         bool isCode,
-        CancellationToken ct)
+        CancellationToken ct,
+        CancellationToken callerCt)
     {
         try
         {
@@ -317,6 +353,10 @@ public sealed class MultiHopSearchCoordinator
                 new SearchRequest(probeQuery, Limit: limit, Mode: mode, Kind: kind, Root: root, SkipReranker: true),
                 ct).ConfigureAwait(false);
             return (sig, res.Hits);
+        }
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested)
+        {
+            throw;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

@@ -519,6 +519,24 @@ internal sealed class PathSearchIndex
         int[]? candidates = lowerTerms.Length > 0 ? IntersectTerms(lowerTerms, in dirPostings) : null;
         var matched = new List<(string Dir, int Tier, int Length, double Mtime)>();
 
+        Dictionary<string, double>? scopedDirMaxMtime = null;
+        if (!isFullScope && scopedFiles.Count < files.Length)
+        {
+            scopedDirMaxMtime = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sf in scopedFiles.Values)
+            {
+                string? curDir = Path.GetDirectoryName(sf.Path);
+                while (!string.IsNullOrEmpty(curDir))
+                {
+                    if (!scopedDirMaxMtime.TryGetValue(curDir, out double prevMtime) || sf.ModifiedTime > prevMtime)
+                        scopedDirMaxMtime[curDir] = sf.ModifiedTime;
+                    string? parent = Path.GetDirectoryName(curDir);
+                    if (string.Equals(parent, curDir, StringComparison.OrdinalIgnoreCase)) break;
+                    curDir = parent;
+                }
+            }
+        }
+
         bool DirInScope(in DirEntry d, out double mtime)
         {
             mtime = d.MaxMtime;
@@ -530,32 +548,14 @@ internal sealed class PathSearchIndex
                     return false;
             }
             if (authorize is not null && !authorize(d.Dir)) return false;
-            if (!isFullScope && scopedFiles.Count < files.Length)
+            if (scopedDirMaxMtime is not null)
             {
-                // Verify at least one scoped file sits in or below this directory and compute exact max mtime.
-                double bestMtime = double.MinValue;
-                bool any = false;
-                var dirSlash = Path.EndsInDirectorySeparator(d.Dir) ? d.Dir : d.Dir + Path.DirectorySeparatorChar;
-                var dirAlt = d.Dir.EndsWith(Path.AltDirectorySeparatorChar) ? d.Dir : d.Dir + Path.AltDirectorySeparatorChar;
-                for (int i = 0; i < d.DirectFileCount; i++)
+                string key = d.Dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!scopedDirMaxMtime.TryGetValue(key, out double bestMtime))
                 {
-                    var fe = files[dirDirectFileIndices[d.DirectFileStart + i]];
-                    if (scopedFiles.ContainsKey(fe.File.Id))
-                    {
-                        any = true;
-                        if (fe.File.ModifiedTime > bestMtime) bestMtime = fe.File.ModifiedTime;
-                    }
+                    if (!scopedDirMaxMtime.TryGetValue(d.Dir, out bestMtime))
+                        return false;
                 }
-                foreach (var sf in scopedFiles.Values)
-                {
-                    if (sf.Path.StartsWith(dirSlash, StringComparison.OrdinalIgnoreCase)
-                        || sf.Path.StartsWith(dirAlt, StringComparison.OrdinalIgnoreCase))
-                    {
-                        any = true;
-                        if (sf.ModifiedTime > bestMtime) bestMtime = sf.ModifiedTime;
-                    }
-                }
-                if (!any) return false;
                 mtime = bestMtime;
             }
             return true;
@@ -989,6 +989,7 @@ internal sealed class PathSearchIndex
                 WriteInt32Array(bw, dirPostings.Postings);
                 bw.Write(PathBinEndMagic);
                 bw.Flush();
+                fs.Flush(flushToDisk: true);
             }
             File.Move(tmp, path, overwrite: true);
             return true;
@@ -1031,7 +1032,11 @@ internal sealed class PathSearchIndex
 
             if (fileCount < 0 || dirCount < 0 || dirDirectTotal < 0 || fnKeyCount < 0 || fnPostingsTotal < 0 || dirKeyCount < 0 || dirPostingsTotal < 0)
                 return false;
-            long minArrayBytes = (long)dirDirectTotal * sizeof(int)
+            if (fileCount > 5_000_000 || dirCount > 2_000_000)
+                return false;
+            long minArrayBytes = (long)fileCount * 36L
+                + (long)dirCount * 24L
+                + (long)dirDirectTotal * sizeof(int)
                 + (long)fnKeyCount * sizeof(ulong) + (long)(fnKeyCount + 1) * sizeof(int) + (long)fnPostingsTotal * sizeof(int)
                 + (long)dirKeyCount * sizeof(ulong) + (long)(dirKeyCount + 1) * sizeof(int) + (long)dirPostingsTotal * sizeof(int);
             if (minArrayBytes > fileLen) return false;

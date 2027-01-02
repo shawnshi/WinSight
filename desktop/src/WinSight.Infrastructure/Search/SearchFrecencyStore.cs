@@ -257,11 +257,11 @@ public sealed class SearchFrecencyStore : ISearchFrecencyStore, IDisposable
 
     private void SaveLocked()
     {
-        if (path is null) return;
+        if (disposed || path is null) return;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var temp = path + ".tmp";
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(entries));
             File.Move(temp, path, overwrite: true);
         }

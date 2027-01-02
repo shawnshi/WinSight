@@ -28,10 +28,10 @@
   #define SetupBaseName "WinSight-" + AppVersion + "-x64-setup"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.5.15"
+  #define AppVersion "1.6.1"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.5.15.0"
+  #define NumericVersion "1.6.1.0"
 #endif
 #ifndef OutputDir
   #define OutputDir "."
@@ -387,6 +387,9 @@ begin
   TaskKillPath := ExpandConstant('{sys}\taskkill.exe');
   if FileExists(TaskKillPath) then
   begin
+    { Allow winsight-mcp.exe a brief graceful exit window before forced termination }
+    Exec(TaskKillPath, '/IM winsight-mcp.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(350);
     Exec(TaskKillPath,
       '/F /T /IM winsight-mcp.exe /IM winsight-native.exe /IM WinSight.InferenceHost.exe /IM WinSight.OcrHost.exe /IM WinSight.WinMlHost.exe /IM WinSight.FoundryHost.exe /IM WinSight.App.exe',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -461,6 +464,10 @@ begin
         end;
       end;
     end;
+    { Clean up any *.old backup files left by PrepareTargetFileForReplace }
+    DeleteFile(AppDir + '\*.old');
+    DelTree(AppDir + '\runtime\*.old', False, True, False);
+    DelTree(AppDir + '\bridge\*.old', False, True, False);
     { Cleanly remove from PATH }
     RemoveFromPath();
   end;

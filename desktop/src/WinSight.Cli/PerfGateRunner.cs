@@ -44,6 +44,7 @@ internal sealed record PerfGateThresholds(
     double PeakWorkingSetMiB = 1400.0,
     double PeakPrivateMemoryMiB = 1000.0,
     double InferencePeakWorkingSetMiB = 2600.0,
+    double InferencePeakPrivateMiB = 3000.0,
     double AvgCpuMsPerQuery = 350.0);
 
 internal sealed record LatencyBucketStats(
@@ -196,7 +197,8 @@ internal static class PerfGateRunner
             if (ws > peakWsMiB) peakWsMiB = ws;
             if (priv > peakPrivMiB) peakPrivMiB = priv;
 
-            foreach (var p in Process.GetProcessesByName("WinSight.InferenceHost"))
+            foreach (var hostName in new[] { "WinSight.InferenceHost", "WinSight.OcrHost", "WinSight.WinMlHost", "WinSight.FoundryHost" })
+            foreach (var p in Process.GetProcessesByName(hostName))
             {
                 try
                 {
@@ -311,20 +313,41 @@ internal static class PerfGateRunner
             semanticAvailable = hyWarmResp.SemanticAvailable;
             CollectCandidates(hyWarmResp.Hits);
 
-            if (hyWarmResp.Hits.Count >= 2)
+            if (backend.SupportsRerank)
             {
                 var rrWarmClock = Stopwatch.StartNew();
-                SearchResponse? refined;
-                if (options.Extended)
+                SearchResponse? refined = null;
+                var warmupCandidates = new List<string>(queries.MultiTerm.Length + queries.LongSentence.Length + queries.SingleTerm.Length);
+                warmupCandidates.AddRange(queries.MultiTerm);
+                warmupCandidates.AddRange(queries.LongSentence);
+                warmupCandidates.AddRange(queries.SingleTerm);
+
+                for (int wi = 0; wi < warmupCandidates.Count && refined is null; wi++)
                 {
-                    using (SearchDiagnosticsContext.BeginScope(out coldRrTrace))
+                    string wq = warmupCandidates[wi];
+                    SearchResponse wHits = wi == 0
+                        ? hyWarmResp
+                        : await backend.SearchAsync(
+                            new SearchRequest(wq, Limit: 50, Mode: SearchMode.Hybrid, SkipReranker: true), ct).ConfigureAwait(false);
+                    if (wHits.Hits.Count < 2)
+                        continue;
+
+                    rrWarmClock.Restart();
+                    if (options.Extended && coldRrTrace is null)
+                    {
+                        using (SearchDiagnosticsContext.BeginScope(out var candidateTrace))
+                        {
+                            refined = await backend.RefineHitsWithRerankerAsync(
+                                wq, wHits.Hits, filters: null, code: false, cancellationToken: ct, allowColdLoad: true).ConfigureAwait(false);
+                            if (refined is not null)
+                                coldRrTrace = candidateTrace;
+                        }
+                    }
+                    else
+                    {
                         refined = await backend.RefineHitsWithRerankerAsync(
-                            queries.MultiTerm[0], hyWarmResp.Hits, filters: null, code: false, cancellationToken: ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    refined = await backend.RefineHitsWithRerankerAsync(
-                        queries.MultiTerm[0], hyWarmResp.Hits, filters: null, code: false, cancellationToken: ct).ConfigureAwait(false);
+                            wq, wHits.Hits, filters: null, code: false, cancellationToken: ct, allowColdLoad: true).ConfigureAwait(false);
+                    }
                 }
                 rrWarmClock.Stop();
                 if (refined is not null)
@@ -454,6 +477,8 @@ internal static class PerfGateRunner
         // 4. Evaluate thresholds
         var violations = EvaluateThresholds(
             latencyStats, previewSummary, resources, thresholds, hasLexBin, runHybrid, options.PreviewSamples);
+        if (runHybrid && backend.SupportsRerank && !latencyStats.Any(s => s.Phase == "rerank_p3" && s.Runs > 0))
+            Console.Error.WriteLine("[perf-gate] WARNING: SupportsRerank is true in hybrid mode, but rerank_p3 executed 0 runs.");
 
         var report = new PerfGateReport(
             GeneratedAtUtc: DateTimeOffset.UtcNow,
@@ -545,6 +570,9 @@ internal static class PerfGateRunner
 
         var tempCacheDir = Path.Combine(Path.GetTempPath(), "winsight-perfgate-thumbs-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempCacheDir);
+        var thumbSlabPath = Path.Combine(tempCacheDir, "thumbs.slab");
+        Microsoft.Win32.SafeHandles.SafeFileHandle? slabReadHandle = null;
+        long slabWriteOffset = 0;
 
         var samples = new List<ThumbnailPreviewSampleStats>(picked.Count);
         var thumbCold = new List<double>();
@@ -610,10 +638,23 @@ internal static class PerfGateRunner
                     if (thumbBytes is { Length: > 0 })
                     {
                         thumbExtracted++;
-                        var cachePath = Path.Combine(tempCacheDir, $"sample_{idx}.bin");
-                        await File.WriteAllBytesAsync(cachePath, thumbBytes, ct).ConfigureAwait(false);
+                        long entryOffset = slabWriteOffset;
+                        using (var wfs = new FileStream(thumbSlabPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 32768))
+                        {
+                            wfs.Position = entryOffset;
+                            await wfs.WriteAsync(thumbBytes, ct).ConfigureAwait(false);
+                            slabWriteOffset = entryOffset + thumbBytes.Length;
+                        }
+                        slabReadHandle ??= File.OpenHandle(thumbSlabPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+                        var warmBuf = new byte[thumbBytes.Length];
                         var swWarm = Stopwatch.StartNew();
-                        _ = await File.ReadAllBytesAsync(cachePath, ct).ConfigureAwait(false);
+                        int totalRead = 0;
+                        while (totalRead < warmBuf.Length)
+                        {
+                            int n = RandomAccess.Read(slabReadHandle, warmBuf.AsSpan(totalRead, warmBuf.Length - totalRead), entryOffset + totalRead);
+                            if (n == 0) break;
+                            totalRead += n;
+                        }
                         swWarm.Stop();
                         tWarm = Math.Round(swWarm.Elapsed.TotalMilliseconds, 2);
                         thumbWarm.Add(tWarm.Value);
@@ -677,6 +718,7 @@ internal static class PerfGateRunner
         }
         finally
         {
+            try { slabReadHandle?.Dispose(); } catch { }
             try { if (Directory.Exists(tempCacheDir)) Directory.Delete(tempCacheDir, recursive: true); } catch { }
         }
 
@@ -810,6 +852,8 @@ internal static class PerfGateRunner
             violations.Add($"process peak PrivateMemory {res.PeakPrivateMemoryMiB:F1} MiB > {t.PeakPrivateMemoryMiB:F1} MiB");
         if (res.InferencePeakWorkingSetMiB > t.InferencePeakWorkingSetMiB)
             violations.Add($"inference peak WorkingSet {res.InferencePeakWorkingSetMiB:F1} MiB > {t.InferencePeakWorkingSetMiB:F1} MiB");
+        if (res.InferencePeakPrivateMiB > t.InferencePeakPrivateMiB)
+            violations.Add($"inference peak PrivateMemory {res.InferencePeakPrivateMiB:F1} MiB > {t.InferencePeakPrivateMiB:F1} MiB");
         if (res.AvgCpuMsPerQuery > t.AvgCpuMsPerQuery)
             violations.Add($"avg CPU {res.AvgCpuMsPerQuery:F1} ms/query > {t.AvgCpuMsPerQuery:F1} ms/query");
 
@@ -901,7 +945,7 @@ internal static class PerfGateRunner
         Console.Error.WriteLine($"  thumbnail    samples={tp.SampledFiles} extracted={tp.ThumbnailsExtracted} coldP95={FormatOpt(tp.ThumbnailColdP95Ms)}ms warmP95={FormatOpt(tp.ThumbnailWarmP95Ms)}ms");
         Console.Error.WriteLine($"  preview      succeeded={tp.PreviewsSucceeded} fastColdP95={FormatOpt(tp.PreviewColdFastP95Ms)}ms officeColdP95={FormatOpt(tp.PreviewColdOfficeP95Ms)}ms warmP95={FormatOpt(tp.PreviewWarmP95Ms)}ms");
         var r = report.Resources;
-        Console.Error.WriteLine($"  resources    peakWS={r.PeakWorkingSetMiB:F1}MiB peakPriv={r.PeakPrivateMemoryMiB:F1}MiB cpu/query={r.AvgCpuMsPerQuery:F1}ms infPeakWS={r.InferencePeakWorkingSetMiB:F1}MiB");
+        Console.Error.WriteLine($"  resources    peakWS={r.PeakWorkingSetMiB:F1}MiB peakPriv={r.PeakPrivateMemoryMiB:F1}MiB cpu/query={r.AvgCpuMsPerQuery:F1}ms infPeakWS={r.InferencePeakWorkingSetMiB:F1}MiB infPeakPriv={r.InferencePeakPrivateMiB:F1}MiB");
         Console.Error.WriteLine(report.Passed
             ? "[perf-gate] PASSED all budgets."
             : "[perf-gate] FAILED: " + string.Join("; ", report.Violations));

@@ -11,10 +11,12 @@ public sealed class InferenceHostReranker : ISearchReranker
     private const int MaxCandidateTextChars = 280;
     private const int RerankRequestTimeoutMs = 750;
     private readonly IHostRerankClient client;
+    private readonly bool allowColdLoad;
 
-    public InferenceHostReranker(IHostRerankClient client)
+    public InferenceHostReranker(IHostRerankClient client, bool allowColdLoad = false)
     {
         this.client = client ?? throw new ArgumentNullException(nameof(client));
+        this.allowColdLoad = allowColdLoad;
     }
 
     internal object CacheKey => client;
@@ -30,7 +32,8 @@ public sealed class InferenceHostReranker : ISearchReranker
         for (int i = 0; i < candidates.Count; i++)
             formatted[i] = FormatCandidateText(query, candidates[i]);
 
-        return await client.RerankAsync(query, formatted, allowColdLoad: false, timeoutMs: RerankRequestTimeoutMs, cancellationToken).ConfigureAwait(false);
+        int timeoutMs = allowColdLoad ? Math.Max(RerankRequestTimeoutMs, 15_000) : RerankRequestTimeoutMs;
+        return await client.RerankAsync(query, formatted, allowColdLoad: allowColdLoad, timeoutMs: timeoutMs, cancellationToken).ConfigureAwait(false);
     }
 
     internal static string FormatCandidateText(RerankCandidate candidate)

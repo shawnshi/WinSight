@@ -4334,7 +4334,7 @@ await Test("WAVE3-SIMD-SQ4-GROUP32-LEXBIN-METABIN", async () =>
     }
     using (var db = Open(metaDbPath))
     {
-        Check(SegmentMetaMmap.BuildFromDatabase(db, null, metaBinPath, CancellationToken.None), "SegmentMetaMmap build failed.");
+        Check(SegmentMetaMmap.BuildFromDatabase(db, null, metaBinPath, 0L, 0UL, CancellationToken.None), "SegmentMetaMmap build failed.");
         long segId = Convert.ToInt64(Scalar(db, "SELECT id FROM segments WHERE kind='page' LIMIT 1"));
         Check(SegmentMetaMmap.TryOpen(metaBinPath, out var metaIdx) && metaIdx is not null, "SegmentMetaMmap open failed.");
         using (var openMeta = metaIdx!)
@@ -4701,6 +4701,72 @@ await Test("MULTIHOP-BRIDGE-EXTRACTOR-AND-COORDINATOR", async () =>
 
     var codeResp = await coordinator.SearchAsync(new MultiHopSearchRequest("重排打分器实现逻辑", Limit: 10, Mode: SearchMode.Keyword, IncludeCodeFederation: true));
     Check(codeResp.Hop2Triggered && codeResp.Hits.Any(h => h.Path == codePath), "Cross-index doc -> code Hop-2 must recall code file");
+});
+
+await Test("AUDIT-REGRESSIONS-STORAGE-CODEC-METAMMAP-AND-GROUPER", async () =>
+{
+    // 1. StorageTextCodec: corrupt WSBR magic throws InvalidDataException (no silent UTF-8 fallback) + bomb ratio guard.
+    var corrupt = new byte[] { 0x57, 0x53, 0x42, 0x52, 0x20, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0xFD };
+    bool threwCorrupt = false;
+    try { _ = StorageTextCodec.Decode(corrupt); } catch (InvalidDataException) { threwCorrupt = true; }
+    Check(threwCorrupt, "Corrupt WSBR payload must throw InvalidDataException instead of returning raw bytes.");
+
+    var bomb = new byte[12];
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bomb.AsSpan(0, 4), 0x52425357u);
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bomb.AsSpan(4, 4), 10 * 1024 * 1024);
+    bool threwBomb = false;
+    try { _ = StorageTextCodec.Decode(bomb); } catch (InvalidDataException) { threwBomb = true; }
+    Check(threwBomb, "WSBR bomb ratio header must throw InvalidDataException.");
+
+    // 2. SegmentMetaMmap v2: generation hash + epoch stored and TryAddRef/Release safe disposal.
+    string mmDb = Path.Combine(root, "audit-meta-v2.sqlite");
+    string mmBin = mmDb + ".metabin";
+    await using (var r = new SqliteIndexRepository(mmDb))
+    {
+        await r.InitializeAsync();
+        await r.UpsertFileAsync(new IndexedFile(0, @"C:\audit\m.pdf", "doc", 10, 1, "done", null, null,
+            [new IndexSegment("page", "none", 1, 2, "meta v2 test", null)]));
+    }
+    using (var db = Open(mmDb))
+    {
+        Check(SegmentMetaMmap.BuildFromDatabase(db, null, mmBin, 7L, 0x123456789ABCDEF0UL, CancellationToken.None), "SegmentMetaMmap v2 build failed.");
+    }
+    Check(SegmentMetaMmap.TryOpen(mmBin, out var mm) && mm is not null, "SegmentMetaMmap v2 open failed.");
+    Check(mm!.LexEpoch == 7L && mm.GenerationHash == 0x123456789ABCDEF0UL, $"SegmentMetaMmap v2 header mismatch: epoch={mm.LexEpoch}, gen={mm.GenerationHash:X}");
+    Check(mm.TryAddRef(), "TryAddRef must succeed on live mmap.");
+    mm.Dispose();
+    mm.Release();
+
+    // 3. DocumentVersionGrouper: 5% different sizes must NOT fold; exact same size non-code cloud copies DO fold.
+    var diffSize = new[]
+    {
+        (Id: 10L, Path: @"D:\OneDrive\90-99 归档\方案.pdf", Size: 200_000L, Score: 0.92, Mtime: 100.0),
+        (Id: 11L, Path: @"D:\OneDrive\11. 活跃交付\方案.pdf", Size: 208_000L, Score: 0.90, Mtime: 200.0)
+    };
+    var diffFolded = DocumentVersionGrouper.ApplyCrossDirectoryDuplicateFolding(
+        diffSize, x => x.Id, x => x.Path, x => x.Size, x => x.Score, x => x.Mtime, disableFolding: false);
+    Check(diffFolded.Count == 2 && diffFolded[0].Id == 10L && diffFolded[1].Id == 11L,
+        $"Expected distinct-size unhashed PDFs NOT to fold, got [{string.Join(",", diffFolded.Select(x => x.Id))}].");
+
+    var sameSize = new[]
+    {
+        (Id: 20L, Path: @"D:\OneDrive\90-99 归档\方案.pdf", Size: 200_000L, Score: 0.92, Mtime: 100.0),
+        (Id: 21L, Path: @"D:\OneDrive\11. 活跃交付\方案.pdf", Size: 200_000L, Score: 0.90, Mtime: 200.0)
+    };
+    var sameFolded = DocumentVersionGrouper.ApplyCrossDirectoryDuplicateFolding(
+        sameSize, x => x.Id, x => x.Path, x => x.Size, x => x.Score, x => x.Mtime, disableFolding: false);
+    Check(sameFolded.Count == 2 && sameFolded[0].Id == 21L && sameFolded[1].Id == 20L,
+        $"Expected exact-size unhashed PDFs to fold active copy first, got [{string.Join(",", sameFolded.Select(x => x.Id))}].");
+
+    // 4. PathSearchIndex.QueryFolders: scoped max-mtime matches only scoped files.
+    var fA = new IndexedFile(101, @"D:\scope\projA\doc1.txt", "doc", 10, 50.0, "done", null, null, [new("chunk", "none", null, null, "a")]);
+    var fB = new IndexedFile(102, @"D:\scope\projA\doc2.txt", "doc", 10, 999.0, "done", null, null, [new("chunk", "none", null, null, "b")]);
+    var psi = PathSearchIndex.Build(new Dictionary<long, IndexedFile> { [101] = fA, [102] = fB });
+    var scopedOnlyA = new Dictionary<long, IndexedFile> { [101] = fA };
+    var qPlan = new DocumentSearchQuery("projA", null);
+    var qDirs = psi.QueryFolders(scopedOnlyA, isFullScope: false, ["projA"], "proja", qPlan, null, null, CancellationToken.None);
+    Check(qDirs.Count >= 1 && Math.Abs(qDirs[0].Mtime - 50.0) < 0.001,
+        $"QueryFolders scoped mtime must match only scoped file (50.0), got {(qDirs.Count > 0 ? qDirs[0].Mtime.ToString() : "none")}.");
 });
 
 }

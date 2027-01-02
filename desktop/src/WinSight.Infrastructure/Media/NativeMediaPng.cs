@@ -11,12 +11,15 @@ namespace WinSight.Infrastructure.Media;
 internal static class NativeMediaPng
 {
     internal static void Validate(FileStream stream, int width, int height, int maxEdge, CancellationToken cancellationToken) =>
-        ValidateCore(stream, width, height, maxEdge, 1024, cancellationToken);
+        _ = ValidateCore(stream, width, height, maxEdge, 1024, cancellationToken, computeAverageHash: false);
 
     internal static void ValidateDocumentPage(FileStream stream, int width, int height, int maxEdge, CancellationToken cancellationToken) =>
-        ValidateCore(stream, width, height, maxEdge, 2600, cancellationToken);
+        _ = ValidateCore(stream, width, height, maxEdge, 2600, cancellationToken, computeAverageHash: false);
 
-    private static void ValidateCore(FileStream stream, int width, int height, int maxEdge, int allowedEdge, CancellationToken cancellationToken)
+    internal static ulong ValidateAndAverageHash(FileStream stream, int width, int height, int maxEdge, CancellationToken cancellationToken) =>
+        ValidateCore(stream, width, height, maxEdge, 1024, cancellationToken, computeAverageHash: true);
+
+    private static ulong ValidateCore(FileStream stream, int width, int height, int maxEdge, int allowedEdge, CancellationToken cancellationToken, bool computeAverageHash)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (maxEdge < 64 || maxEdge > allowedEdge || width < 1 || height < 1 || width > maxEdge || height > maxEdge ||
@@ -120,7 +123,7 @@ internal static class NativeMediaPng
                 byte[] zlibBytes = compressed is not null ? compressed.GetBuffer() : png;
                 int zlibOffset = compressed is not null ? 0 : singleIdatOffset;
                 int zlibLength = compressed is not null ? checked((int)compressed.Length) : singleIdatLength;
-                ValidateScanlines(zlibBytes, zlibOffset, zlibLength, width, height, channels, interlace, cancellationToken);
+                return ValidateScanlines(zlibBytes, zlibOffset, zlibLength, width, height, channels, interlace, cancellationToken, computeAverageHash);
             }
             finally
             {
@@ -249,8 +252,8 @@ internal static class NativeMediaPng
         }
     }
 
-    private static void ValidateScanlines(byte[] compressed, int startOffset, int length, int width, int height, int channels, int interlace,
-        CancellationToken cancellationToken)
+    private static ulong ValidateScanlines(byte[] compressed, int startOffset, int length, int width, int height, int channels, int interlace,
+        CancellationToken cancellationToken, bool computeAverageHash)
     {
         if (length < 6 || (compressed[startOffset] & 15) != 8 || (compressed[startOffset] >> 4) > 7 ||
             ((compressed[startOffset] << 8) | compressed[startOffset + 1]) % 31 != 0 || (compressed[startOffset + 1] & 32) != 0)
@@ -258,6 +261,7 @@ internal static class NativeMediaPng
         using var input = new ExactZlibInput(compressed, startOffset, length, cancellationToken);
         using var zlib = new ZLibStream(input, CompressionMode.Decompress, leaveOpen: true);
         byte[] outBuf = ArrayPool<byte>.Shared.Rent(65536);
+        byte[]? pixels = computeAverageHash ? new byte[checked(width * height * channels)] : null;
         try
         {
             int bufPos = 0, bufLen = 0;
@@ -283,6 +287,8 @@ internal static class NativeMediaPng
                 var h = interlace == 0 ? height : (height - y[pass] + dy[pass] - 1) / dy[pass];
                 if (w <= 0 || h <= 0) continue;
                 int rowPayload = checked(w * channels);
+                byte[]? prevRow = pixels is not null ? new byte[rowPayload] : null;
+                byte[]? curRow = pixels is not null ? new byte[rowPayload] : null;
                 for (var line = 0; line < h; line++)
                 {
                     if ((line & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
@@ -292,13 +298,27 @@ internal static class NativeMediaPng
                     if (filter > 4)
                         throw new InvalidDataException("Invalid N1 PNG scanline filter or truncated image data.");
                     int remaining = rowPayload;
+                    int dstPos = 0;
                     while (remaining > 0)
                     {
                         if (bufPos >= bufLen && !Refill())
                             throw new InvalidDataException("Truncated N1 PNG scanline.");
                         int take = Math.Min(remaining, bufLen - bufPos);
+                        if (curRow is not null)
+                        {
+                            Buffer.BlockCopy(outBuf, bufPos, curRow, dstPos, take);
+                            dstPos += take;
+                        }
                         bufPos += take;
                         remaining -= take;
+                    }
+                    if (pixels is not null && curRow is not null && prevRow is not null)
+                    {
+                        NativeMediaFrameHash.Unfilter(curRow, prevRow, channels, filter);
+                        int yOff = y[pass] + line * dy[pass];
+                        for (var px = 0; px < w; px++)
+                            curRow.AsSpan(px * channels, channels).CopyTo(pixels.AsSpan((yOff * width + x[pass] + px * dx[pass]) * channels, channels));
+                        (prevRow, curRow) = (curRow, prevRow);
                     }
                 }
             }
@@ -309,6 +329,7 @@ internal static class NativeMediaPng
             if (zlib.ReadByte() != -1 || input.BytesRead != length ||
                 BinaryPrimitives.ReadUInt32BigEndian(compressed.AsSpan(startOffset + length - 4, 4)) != (b << 16 | a))
                 throw new InvalidDataException("N1 PNG image data has an invalid checksum, extent or zlib termination.");
+            return pixels is not null ? NativeMediaSamplingPolicy.AverageHash(pixels, width, height, channels) : 0UL;
         }
         finally
         {

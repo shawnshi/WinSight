@@ -603,6 +603,55 @@ try {
     if ($bridgeExit -ne 2 -or $bridgeText -notmatch '\[winsight-mcp\]') {
         throw "Shared runtime smoke test failed for winsight-mcp.exe (exit $bridgeExit); see logs/smoke.bridge.log."
     }
+    # End-to-end stdio smoke check on slimmed winsight-mcp.exe against an isolated temp DB + settings.json
+    $bridgeE2eLog = Join-Path $logs 'smoke.bridge-stdio.log'
+    $bridgeTempRoot = Join-Path $stage ('smoke-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $bridgeTempDir = Join-Path $bridgeTempRoot 'data'
+    $bridgeIndexDir = Join-Path $bridgeTempDir 'index'
+    $bridgeDocsDir = Join-Path $bridgeTempRoot 'docs'
+    New-Item -ItemType Directory -Path $bridgeIndexDir, $bridgeDocsDir -Force | Out-Null
+    try {
+        Set-Content -LiteralPath (Join-Path $bridgeDocsDir 'smoke.txt') -Value 'winsight slimmed bridge smoke doc' -Encoding utf8
+        $smokeDb = Join-Path $bridgeIndexDir 'index.sqlite'
+        $smokeSettings = @{
+            folders = @($bridgeDocsDir)
+            codeFolders = @()
+            indexDirectory = $bridgeIndexDir
+            enableMcpServer = $true
+        } | ConvertTo-Json -Depth 4
+        Set-Content -LiteralPath (Join-Path $bridgeTempDir 'settings.json') -Value $smokeSettings -Encoding utf8
+        & (Join-Path $appRoot 'winsight-native.exe') index --data-dir $bridgeTempDir --root $bridgeDocsDir *> (Join-Path $logs 'smoke.bridge-index.log')
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $smokeDb -PathType Leaf)) {
+            throw "Slimmed winsight-native.exe index setup failed for bridge E2E smoke (exit $LASTEXITCODE); see logs/smoke.bridge-index.log."
+        }
+        $rpcRequests = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_index_status","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_authorized_roots","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_files","arguments":{"query":"smoke","topK":3}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_multihop","arguments":{"query":"smoke","topK":3}}}'
+        ) -join "`n"
+        $rpcStderr = Join-Path $logs 'smoke.bridge-stdio.err.log'
+        $rpcStdout = $rpcRequests | & (Join-Path $appRoot 'bridge/winsight-mcp.exe') --data-dir $bridgeTempDir --index $smokeDb 2> $rpcStderr
+        $rpcStdout | Set-Content -LiteralPath $bridgeE2eLog -Encoding utf8
+        $errText = if (Test-Path -LiteralPath $rpcStderr) { Get-Content -LiteralPath $rpcStderr -Raw } else { '' }
+        if ($LASTEXITCODE -ne 0 -or $errText -match 'FileNotFoundException|FileLoadException|Could not load file or assembly') {
+            throw "Slimmed winsight-mcp.exe stdio E2E smoke failed (exit $LASTEXITCODE); see logs/smoke.bridge-stdio.err.log."
+        }
+        $outText = ($rpcStdout -join "`n")
+        foreach ($expectedId in 1,2,3,4,5,6) {
+            if ($outText -notmatch ('"id"\s*:\s*' + $expectedId + '\b')) {
+                throw "Slimmed winsight-mcp.exe stdio E2E smoke missing response for id=$expectedId; see logs/smoke.bridge-stdio.log."
+            }
+        }
+        if ($outText -match '"isError"\s*:\s*true') {
+            throw "Slimmed winsight-mcp.exe stdio E2E smoke returned tool error; see logs/smoke.bridge-stdio.log."
+        }
+    } finally {
+        Remove-Item -LiteralPath $bridgeTempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
     & cmd.exe /c "`"$(Join-Path $appRoot 'bin/winsight-native.cmd')`" --help" *> (Join-Path $logs 'smoke.cli-shim.log')
     if ($LASTEXITCODE -ne 0) { throw "CLI bin shim smoke test failed for bin/winsight-native.cmd (exit $LASTEXITCODE); see logs/smoke.cli-shim.log." }
     & (Join-Path $appRoot 'inference/WinSight.InferenceHost.exe') environment *> (Join-Path $logs 'smoke.inference.log')

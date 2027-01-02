@@ -201,7 +201,7 @@ internal sealed class PreviewServerClient : IAsyncDisposable
                 {
                     await WriteLineAndFlushAsync(session.Stdin, line, deadline.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
                 {
                     writePoisoned = true;
                     session.MarkClosing();
@@ -444,7 +444,12 @@ internal sealed class PreviewServerClient : IAsyncDisposable
                         tcs.TrySetException(new IOException(err ?? "Preview worker error"));
                     }
                 }
-                catch { }
+                catch (JsonException ex)
+                {
+                    session.MarkClosing();
+                    FailPending(session, $"Preview worker sent non-JSON output: {ex.Message}");
+                    break;
+                }
             }
         }
         catch { }
@@ -467,6 +472,33 @@ internal sealed class PreviewServerClient : IAsyncDisposable
         session.MarkClosing();
         FailPending(session, reason);
         if (!session.TryBeginTeardown()) return;
+
+        // Send graceful quit first so PreviewServer shuts down owned Office apps and deletes %TEMP%\ws-office-warm-<pid>.
+        if (!HasExitedSafe(session.Process))
+        {
+            try
+            {
+                using var quitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                if (await session.WriteGate.WaitAsync(TimeSpan.FromMilliseconds(200), quitCts.Token).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        await WriteLineAndFlushAsync(session.Stdin, "{\"id\":0,\"op\":\"quit\"}", quitCts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        session.WriteGate.Release();
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                using var exitCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await session.Process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
 
         try
         {

@@ -274,6 +274,11 @@ public sealed class ReadOnlyIndexReader : IDisposable
             using var cmd = connection.CreateCommand();
             cmd.CommandText = "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=0;";
             cmd.ExecuteNonQuery();
+            using var verCmd = connection.CreateCommand();
+            verCmd.CommandText = "PRAGMA user_version;";
+            long userVersion = Convert.ToInt64(verCmd.ExecuteScalar() ?? 0L);
+            if (userVersion is not (5 or 6))
+                throw new McpException(McpErrors.IndexIncompatible, $"Unsupported index schema version {userVersion}; expected 5 or 6.");
             return connection;
         }
         catch (SqliteException ex)
@@ -1514,15 +1519,24 @@ public sealed class ReadOnlyIndexReader : IDisposable
                     }
                     else
                     {
+                        int cteLimit = isOrFallback
+                            ? Math.Max(60, topK * 8)
+                            : Math.Max(2000, topK * 100);
                         sql.Append($@"
-                            SELECT s.id, s.file, bm25({table}) AS score, s.kind AS seg_kind, s.modality,
+                            WITH top_matches AS (
+                                SELECT rowid AS seg_id, bm25({table}) AS score
+                                FROM {table}
+                                WHERE {table} MATCH $ftsPattern
+                                ORDER BY bm25({table})
+                                LIMIT {cteLimit}
+                            )
+                            SELECT s.id, s.file, m.score, s.kind AS seg_kind, s.modality,
                                    s.loc, s.loc_end, s.excerpt, f.path, f.kind AS file_kind, f.mtime, f.size
-                            FROM {table}
-                            JOIN segments s ON s.id = {table}.rowid
+                            FROM top_matches m
+                            JOIN segments s ON s.id = m.seg_id
                             JOIN files f ON f.id = s.file
-                            WHERE {table} MATCH $ftsPattern
-                              AND (f.path LIKE $rootPattern ESCAPE '^' OR f.path LIKE $rootPatternAlt ESCAPE '^')
-                            ORDER BY bm25({table}) LIMIT $scanLimit");
+                            WHERE (f.path LIKE $rootPattern ESCAPE '^' OR f.path LIKE $rootPatternAlt ESCAPE '^')
+                            ORDER BY m.score LIMIT $scanLimit");
                     }
 
                     var rows = new List<LexicalRow>();
@@ -2233,6 +2247,7 @@ public sealed class ReadOnlyIndexReader : IDisposable
             using var rdr = cmd.ExecuteReader();
 
             var sb = new StringBuilder();
+            int existingBytes = 0;
             int segCount = 0;
             bool truncated = false;
             int effEndPage = endPage ?? page ?? 0;
@@ -2291,18 +2306,22 @@ public sealed class ReadOnlyIndexReader : IDisposable
                 };
 
                 string block = header + excerpt.Trim() + "\n\n";
-                int existingBytes = Encoding.UTF8.GetByteCount(sb.ToString());
                 int blockBytes = Encoding.UTF8.GetByteCount(block);
                 if (existingBytes + blockBytes > maxBytes)
                 {
                     int remaining = maxBytes - existingBytes;
                     if (remaining > 0)
-                        sb.Append(TruncateUtf8Safe(block, remaining));
+                    {
+                        string piece = TruncateUtf8Safe(block, remaining);
+                        sb.Append(piece);
+                        existingBytes += Encoding.UTF8.GetByteCount(piece);
+                    }
                     truncated = true;
                     segCount++;
                     break;
                 }
                 sb.Append(block);
+                existingBytes += blockBytes;
                 segCount++;
             }
 
@@ -2342,41 +2361,52 @@ public sealed class ReadOnlyIndexReader : IDisposable
             string? fedCodePath = TryGetFederatedCodePath();
             bool primaryIsCode = string.Equals(Path.GetFileName(databasePath), "code.sqlite", StringComparison.OrdinalIgnoreCase);
 
-            int CountFilesUnder(string dbPath, string root, bool isCode)
+            Dictionary<string, int> CountFilesByRoots(string dbPath, IReadOnlyList<string> roots, bool isCode)
             {
-                if (!File.Exists(dbPath)) return 0;
+                var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in roots) counts[r] = 0;
+                if (roots.Count == 0 || !File.Exists(dbPath)) return counts;
                 try
                 {
-                    string canonRoot = PathAuthorization.Canonical(root);
+                    var canonRoots = roots.Select(r => (Raw: r, Canon: PathAuthorization.Canonical(r))).ToArray();
                     using var scope = OpenReadOnlyConnectionScope(ct, dbPath);
                     using var cmd = scope.Connection.CreateCommand();
                     cmd.CommandText = "SELECT path FROM files";
                     using var rdr = cmd.ExecuteReader();
-                    int c = 0;
                     while (rdr.Read())
                     {
                         ct.ThrowIfCancellationRequested();
                         string p = rdr.IsDBNull(0) ? "" : rdr.GetString(0);
                         if (!IsPathAuthorized(p, policySettings, isCodeOverride: isCode)) continue;
-                        try
+                        string canonFile;
+                        try { canonFile = PathAuthorization.Canonical(p); }
+                        catch { continue; }
+                        for (int i = 0; i < canonRoots.Length; i++)
                         {
-                            if (PathAuthorization.Within(PathAuthorization.Canonical(p), canonRoot))
-                                c++;
+                            try
+                            {
+                                if (PathAuthorization.Within(canonFile, canonRoots[i].Canon))
+                                    counts[canonRoots[i].Raw]++;
+                            }
+                            catch { }
                         }
-                        catch { }
                     }
-                    return c;
                 }
-                catch { return 0; }
+                catch { }
+                return counts;
             }
 
             if (policySettings is not null)
             {
-                foreach (var r in policySettings.Folders.Distinct(StringComparer.OrdinalIgnoreCase))
-                    docRoots.Add(new AuthorizedRootInfo(r, "docs", primaryIsCode ? 0 : CountFilesUnder(databasePath, r, isCode: false)));
+                var docRootList = policySettings.Folders.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var docCounts = primaryIsCode ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) : CountFilesByRoots(databasePath, docRootList, isCode: false);
+                foreach (var r in docRootList)
+                    docRoots.Add(new AuthorizedRootInfo(r, "docs", docCounts.GetValueOrDefault(r)));
                 string codeDb = primaryIsCode ? databasePath : (fedCodePath ?? string.Empty);
-                foreach (var r in policySettings.CodeFolders.Distinct(StringComparer.OrdinalIgnoreCase))
-                    codeRoots.Add(new AuthorizedRootInfo(r, "code", codeDb.Length > 0 ? CountFilesUnder(codeDb, r, isCode: true) : 0));
+                var codeRootList = policySettings.CodeFolders.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var codeCounts = codeDb.Length > 0 ? CountFilesByRoots(codeDb, codeRootList, isCode: true) : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in codeRootList)
+                    codeRoots.Add(new AuthorizedRootInfo(r, "code", codeCounts.GetValueOrDefault(r)));
 
                 var skipped = policySettings.Skipped.Concat(policySettings.CodeSkipped).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 return new AuthorizedRootsResult(

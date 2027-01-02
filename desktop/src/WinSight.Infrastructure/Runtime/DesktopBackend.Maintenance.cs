@@ -351,7 +351,7 @@ private MaintenanceJobStore JobStore => new(dataDirectory);
         var payload = JsonSerializer.Serialize(new { grantId, createdUtc = DateTime.UtcNow.ToString("o"), scope = "index_directory" });
         Directory.CreateDirectory(dataDirectory);
         var path = Path.Combine(dataDirectory, "maintenance-grant.json");
-        await MaintenanceJobStore.WriteProtectedFileAsync(path, payload, overwrite: true, cancellationToken).ConfigureAwait(false);
+        await MaintenanceJobStore.WriteProtectedFileAsync(path, payload, overwrite: true, cancellationToken, failClosedOnAclError: true).ConfigureAwait(false);
         return grantId;
     }
 
@@ -380,12 +380,13 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 outcomes.Add(job.Id + ": refused (no matching maintenance grant)");
                 continue;
             }
-            if (!IsAuthorizedResult(job.Root, false))
+            if (!IsAuthorizedResult(job.Root, false) && !IsAuthorizedResult(job.Root, true))
             {
                 await JobStore.CompleteAsync(job, false, "refused: the path is outside the authorized folders", cancellationToken).ConfigureAwait(false);
                 outcomes.Add(job.Id + ": refused (outside authorized folders)");
                 continue;
             }
+            bool isCodeJob = !IsAuthorizedResult(job.Root, false) && IsAuthorizedResult(job.Root, true);
             // Accepted means it really runs: the request goes through the same manual indexing path the UI uses.
             try
             {
@@ -397,9 +398,9 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                     outcomes.Add(job.Id + ": needs_rebuild");
                     continue;
                 }
-                var before = await CountIndexedFilesAsync(job.Root, cancellationToken).ConfigureAwait(false);
-                await IndexCoreAsync(new IndexRequest([job.Root]), null, allowRebuild: false, cancellationToken).ConfigureAwait(false);
-                var after = await CountIndexedFilesAsync(job.Root, cancellationToken).ConfigureAwait(false);
+                var before = await CountIndexedFilesAsync(job.Root, cancellationToken, code: isCodeJob).ConfigureAwait(false);
+                await IndexCoreAsync(new IndexRequest([job.Root], Code: isCodeJob), null, allowRebuild: false, cancellationToken).ConfigureAwait(false);
+                var after = await CountIndexedFilesAsync(job.Root, cancellationToken, code: isCodeJob).ConfigureAwait(false);
                 var added = after - before;
                 var detail = "accepted: " + after + " file(s) indexed under the request, " + added + " new";
                 await JobStore.CompleteAsync(job, true, detail, cancellationToken).ConfigureAwait(false);
@@ -829,20 +830,20 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
         int totalProcessed = 0;
 
         var backfillRunCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
-        lock (backfillCancelSync)
-        {
-            if (backfillPreemptions > 0)
-                backfillRunCts.Cancel();
-            activeBackfillCts = backfillRunCts;
-        }
         try
         {
-            backfillRunCts.Token.ThrowIfCancellationRequested();
             await indexing.RunConcurrentAsync(async token =>
             {
                 if (Volatile.Read(ref migrationRunning) != 0)
                     throw new InvalidOperationException("Stop or wait for index migration before running vector backfill.");
                 await backfillGate.WaitAsync(token).ConfigureAwait(false);
+                lock (backfillCancelSync)
+                {
+                    if (backfillPreemptions > 0)
+                        backfillRunCts.Cancel();
+                    activeBackfillCts = backfillRunCts;
+                }
+                backfillRunCts.Token.ThrowIfCancellationRequested();
                 try
                 {
                     var runToken = token;
@@ -1332,6 +1333,68 @@ public Task RevokeMaintenanceAsync(CancellationToken cancellationToken = default
                 }
             }
             return reports;
+        }
+        finally { reconfiguration.Release(); }
+    }
+
+    internal sealed record LexBinSidecarRefreshResult(
+        string DatabasePath,
+        bool Built,
+        long LexBinBytes,
+        long MetaBinBytes,
+        int MetaVersion,
+        long LexEpoch,
+        double ElapsedMs);
+
+    internal async Task<IReadOnlyList<LexBinSidecarRefreshResult>> RefreshLexBinSidecarsAsync(
+        int minDf = LexBinIndex.DefaultMinDf,
+        Action<string>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        await reconfiguration.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(stopping != 0, this);
+            if (Volatile.Read(ref migrationRunning) != 0)
+                throw new InvalidOperationException("Stop or wait for index migration before maintaining databases.");
+            using var runLock = AcquireRunLock()
+                ?? throw new IOException("Another WinSight process is currently indexing this data directory.");
+            var repos = await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false);
+            var results = new List<LexBinSidecarRefreshResult>(repos.Count);
+            foreach (var repo in repos)
+            {
+                if (repo is not SqliteIndexRepository sqliteRepo) continue;
+                await sqliteRepo.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                var st = await sqliteRepo.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+                if (st.Files == 0) continue;
+                onProgress?.Invoke($"Refreshing .lexbin + .metabin (minDf={minDf}): {sqliteRepo.DatabasePath} ({st.Files:N0} files)...");
+                var sw = Stopwatch.StartNew();
+                bool built = await sqliteRepo.RefreshLexBinAsync(minDf: minDf, cancellationToken: cancellationToken).ConfigureAwait(false);
+                sw.Stop();
+                string lexPath = sqliteRepo.DatabasePath + ".lexbin";
+                string metaPath = sqliteRepo.DatabasePath + ".metabin";
+                long lexBytes = File.Exists(lexPath) ? new FileInfo(lexPath).Length : 0L;
+                long metaBytes = File.Exists(metaPath) ? new FileInfo(metaPath).Length : 0L;
+                int metaVersion = 0;
+                long metaEpoch = 0;
+                if (SegmentMetaMmap.TryOpen(metaPath, out var openedMeta) && openedMeta is not null)
+                {
+                    using (openedMeta)
+                    {
+                        metaVersion = openedMeta.FormatVersion;
+                        metaEpoch = openedMeta.LexEpoch;
+                    }
+                }
+                results.Add(new LexBinSidecarRefreshResult(
+                    sqliteRepo.DatabasePath,
+                    built,
+                    lexBytes,
+                    metaBytes,
+                    metaVersion,
+                    metaEpoch,
+                    Math.Round(sw.Elapsed.TotalMilliseconds, 1)));
+            }
+            return results;
         }
         finally { reconfiguration.Release(); }
     }

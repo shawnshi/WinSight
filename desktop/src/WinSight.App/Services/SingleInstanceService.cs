@@ -64,7 +64,7 @@ public sealed class SingleInstanceService : IDisposable
         string dataDir,
         bool isToggle,
         out SingleInstanceService? service,
-        string? shutdownEventName = GlobalShutdownEventName)
+        string? shutdownEventName = null)
     {
         var hash = ComputeDataDirHash(dataDir);
         var mutexName = $"WinSight_NativePreview_{hash}";
@@ -73,9 +73,19 @@ public sealed class SingleInstanceService : IDisposable
 
         var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
         var toggleEvt = new EventWaitHandle(false, EventResetMode.AutoReset, toggleEventName);
-        var effectiveShutdownName = string.IsNullOrWhiteSpace(shutdownEventName)
-            ? $"WinSight_NativePreview_{hash}_Shutdown"
-            : shutdownEventName;
+        string effectiveShutdownName;
+        if (!string.IsNullOrWhiteSpace(shutdownEventName))
+        {
+            effectiveShutdownName = shutdownEventName;
+        }
+        else
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var defaultDataDir = WinSight.Core.WinSightPaths.ResolveDefaultDataDirectory(localAppData);
+            effectiveShutdownName = string.Equals(ComputeDataDirHash(dataDir), ComputeDataDirHash(defaultDataDir), StringComparison.Ordinal)
+                ? GlobalShutdownEventName
+                : $"WinSight_NativePreview_{hash}_Shutdown";
+        }
         var shutdownEvt = new EventWaitHandle(false, EventResetMode.AutoReset, effectiveShutdownName);
 
         // Do not swallow exceptions during mutex creation; true failures must not disguise as a secondary instance.

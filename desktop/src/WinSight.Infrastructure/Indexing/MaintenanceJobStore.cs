@@ -44,19 +44,19 @@ public sealed class MaintenanceJobStore
         return request;
     }
 
-    internal static async Task WriteProtectedFileAsync(string targetPath, string content, bool overwrite, CancellationToken cancellationToken = default)
+    internal static async Task WriteProtectedFileAsync(string targetPath, string content, bool overwrite, CancellationToken cancellationToken = default, bool failClosedOnAclError = false)
     {
         var dir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(dir))
         {
             Directory.CreateDirectory(dir);
-            RestrictToCurrentUser(dir, isDirectory: true);
+            RestrictToCurrentUser(dir, isDirectory: true, failClosed: failClosedOnAclError);
         }
         var temporary = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             using (File.Create(temporary)) { }
-            RestrictToCurrentUser(temporary, isDirectory: false);
+            RestrictToCurrentUser(temporary, isDirectory: false, failClosed: failClosedOnAclError);
             var bytes = new UTF8Encoding(false).GetBytes(content);
             await using (var stream = new FileStream(temporary, FileMode.Truncate, FileAccess.Write, FileShare.None, 4096, useAsync: true))
             {
@@ -64,7 +64,15 @@ public sealed class MaintenanceJobStore
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
             File.Move(temporary, targetPath, overwrite: overwrite);
-            RestrictToCurrentUser(targetPath, isDirectory: false);
+            RestrictToCurrentUser(targetPath, isDirectory: false, failClosed: failClosedOnAclError);
+        }
+        catch
+        {
+            if (failClosedOnAclError)
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            }
+            throw;
         }
         finally
         {
@@ -74,7 +82,7 @@ public sealed class MaintenanceJobStore
 
     internal static Action<string, Exception>? OnWarning { get; set; }
 
-    internal static void RestrictToCurrentUser(string path, bool isDirectory)
+    internal static void RestrictToCurrentUser(string path, bool isDirectory, bool failClosed = false)
     {
         if (!OperatingSystem.IsWindows()) return;
         try { RestrictToCurrentUserWindows(path, isDirectory); }
@@ -83,6 +91,7 @@ public sealed class MaintenanceJobStore
             var message = $"Failed to enforce user-only ACL on '{path}'";
             System.Diagnostics.Trace.TraceWarning($"{message}: {ex.Message}");
             OnWarning?.Invoke(message, ex);
+            if (failClosed) throw;
         }
     }
 

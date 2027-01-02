@@ -39,11 +39,14 @@ internal sealed class HttpTransport
                 }
                 if (!concurrency.Wait(0))
                 {
-                    try { await WriteErrorAsync(context.Response, 503, "busy", "Server is busy; too many concurrent requests.").ConfigureAwait(false); } catch { }
+                    _ = Task.Run(async () =>
+                    {
+                        try { await WriteErrorAsync(context.Response, 503, "busy", "Server is busy; too many concurrent requests.").WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
+                    });
                     continue;
                 }
                 long reqId = Interlocked.Increment(ref requestSeq);
-                var task = Task.Run(() => HandleAsync(context, token, dispatch, concurrency, cancellationToken), CancellationToken.None);
+                var task = Task.Run(() => HandleAsync(context, port, token, dispatch, concurrency, cancellationToken), CancellationToken.None);
                 activeHandlers[reqId] = task;
                 _ = task.ContinueWith(_ => activeHandlers.TryRemove(reqId, out var _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
@@ -57,7 +60,7 @@ internal sealed class HttpTransport
         return 0;
     }
 
-    private static async Task HandleAsync(HttpListenerContext context, string token, Func<string, Task<string?>> dispatch, SemaphoreSlim concurrency, CancellationToken cancellationToken)
+    private static async Task HandleAsync(HttpListenerContext context, int port, string token, Func<string, Task<string?>> dispatch, SemaphoreSlim concurrency, CancellationToken cancellationToken)
     {
         try
         {
@@ -69,7 +72,7 @@ internal sealed class HttpTransport
                 await RejectAsync(405, "validation_error", "Only POST is allowed.").ConfigureAwait(false);
                 return;
             }
-            if (!OriginAllowed(request.Headers["Origin"]))
+            if (!OriginAllowed(request.Headers["Origin"], port))
             {
                 await RejectAsync(403, "unauthorized", "Origin is not permitted.").ConfigureAwait(false);
                 return;
@@ -157,12 +160,10 @@ internal sealed class HttpTransport
             }
         }));
 
-    private static bool OriginAllowed(string? origin)
+    private static bool OriginAllowed(string? origin, int port)
     {
         if (string.IsNullOrEmpty(origin)) return true;   // non-browser client; the bearer token still applies
-        return Uri.TryCreate(origin, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            && uri.IsLoopback;
+        return string.Equals(origin, $"http://127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool FixedEquals(string left, string right)

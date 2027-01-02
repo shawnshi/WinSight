@@ -6,15 +6,17 @@ using Microsoft.Data.Sqlite;
 namespace WinSight.Infrastructure.Storage;
 
 /// <summary>
-/// Compact zero-copy memory-mapped sidecar (<c>.metabin</c>, magic <c>WSMB</c>) storing sorted
+/// Compact zero-copy memory-mapped sidecar (<c>.metabin</c>, magic <c>WSMB</c> v2) storing sorted
 /// fixed-width segment metadata tuples so lexical candidate scoring avoids <c>json_each($segIds)</c>
 /// round-trips into SQLite. Text excerpts are still hydrated from SQLite only for final displayed hits.
+/// Uses reference-counted leases (<see cref="MmapLease"/>) so concurrent readers never hit UAF on disposal.
 /// </summary>
 internal sealed unsafe class SegmentMetaMmap : IDisposable
 {
     private const uint Magic = 0x424D5357; // "WSMB"
-    private const int CurrentVersion = 1;
-    private const int HeaderBytes = 32;
+    internal const int CurrentVersion = 2;
+    private const int LegacyV1HeaderBytes = 32;
+    private const int HeaderBytes = 48;
     private const int EntryBytes = 25;
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -36,25 +38,65 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
         }
     }
 
+    internal readonly struct MmapLease : IDisposable
+    {
+        private readonly SegmentMetaMmap? owner;
+        internal MmapLease(SegmentMetaMmap? owner) => this.owner = owner;
+        public void Dispose() => owner?.Release();
+    }
+
     private static readonly string[] KnownKinds =
         ["", "name", "chunk", "page", "cells", "lines", "ocr", "frame", "audio", "notes", "slide"];
 
+    private readonly object sync = new();
     private readonly MemoryMappedFile mmf;
     private readonly MemoryMappedViewAccessor accessor;
     private readonly byte* basePtr;
+    private readonly int dataOffset;
     private readonly int count;
+    private int refCount = 1;
+    private bool pointerAcquired;
     private bool released;
 
+    internal int FormatVersion { get; }
     internal long MaxSegId { get; }
+    internal long LexEpoch { get; }
+    internal ulong GenerationHash { get; }
     internal int Count => count;
 
-    private SegmentMetaMmap(MemoryMappedFile mmf, MemoryMappedViewAccessor accessor, byte* basePtr, int count, long maxSegId)
+    private SegmentMetaMmap(
+        MemoryMappedFile mmf,
+        MemoryMappedViewAccessor accessor,
+        byte* basePtr,
+        int formatVersion,
+        int dataOffset,
+        int count,
+        long maxSegId,
+        long lexEpoch,
+        ulong generationHash)
     {
         this.mmf = mmf;
         this.accessor = accessor;
         this.basePtr = basePtr;
+        FormatVersion = formatVersion;
+        this.dataOffset = dataOffset;
+        this.pointerAcquired = true;
         this.count = count;
         MaxSegId = maxSegId;
+        LexEpoch = lexEpoch;
+        GenerationHash = generationHash;
+    }
+
+    internal static ulong HashGenerationId(string? generationId)
+    {
+        if (string.IsNullOrEmpty(generationId)) return 0;
+        ulong hash = 14695981039346656037UL;
+        for (int i = 0; i < generationId.Length; i++)
+        {
+            hash ^= generationId[i];
+            hash *= 1099511628211UL;
+        }
+        return hash;
     }
 
     internal static byte EncodeKind(string kind)
@@ -68,15 +110,50 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
     internal static string DecodeKind(byte code) =>
         code < KnownKinds.Length ? KnownKinds[code] : "chunk";
 
+    internal bool TryAddRef()
+    {
+        lock (sync)
+        {
+            if (released || refCount <= 0) return false;
+            refCount++;
+            return true;
+        }
+    }
+
+    internal void Release()
+    {
+        bool disposeNow = false;
+        lock (sync)
+        {
+            if (released || refCount <= 0) return;
+            refCount--;
+            if (refCount == 0)
+            {
+                released = true;
+                disposeNow = true;
+            }
+        }
+        if (disposeNow)
+        {
+            if (pointerAcquired)
+            {
+                pointerAcquired = false;
+                try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+            }
+            accessor.Dispose();
+            mmf.Dispose();
+        }
+    }
+
     internal bool TryLookup(long segId, out long fileId, out string kind, out double? loc, out double? locEnd)
     {
-        if (released || count == 0)
+        if (Volatile.Read(ref released) || count == 0)
         {
             fileId = 0; kind = string.Empty; loc = null; locEnd = null;
             return false;
         }
 
-        byte* entriesPtr = basePtr + HeaderBytes;
+        byte* entriesPtr = basePtr + dataOffset;
         int lo = 0, hi = count - 1;
         while (lo <= hi)
         {
@@ -101,11 +178,18 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
         return false;
     }
 
-    internal static bool BuildFromDatabase(SqliteConnection db, SqliteTransaction? tx, string targetPath, CancellationToken ct)
+    internal static bool BuildFromDatabase(
+        SqliteConnection db,
+        SqliteTransaction? tx,
+        string stageTargetPath,
+        long lexEpoch,
+        ulong generationHash,
+        CancellationToken ct,
+        Action<string, Exception?>? onWarning = null)
     {
-        string dir = Path.GetDirectoryName(Path.GetFullPath(targetPath))!;
+        string dir = Path.GetDirectoryName(Path.GetFullPath(stageTargetPath))!;
         Directory.CreateDirectory(dir);
-        string tmp = Path.Combine(dir, $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
+        string tmp = Path.Combine(dir, $".{Path.GetFileName(stageTargetPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
             int count = 0;
@@ -144,15 +228,23 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
                 Unsafe.WriteUnaligned(ref hdr[4], CurrentVersion);
                 Unsafe.WriteUnaligned(ref hdr[8], count);
                 Unsafe.WriteUnaligned(ref hdr[16], maxSegId);
+                Unsafe.WriteUnaligned(ref hdr[24], lexEpoch);
+                Unsafe.WriteUnaligned(ref hdr[32], generationHash);
                 fs.Write(hdr);
-                fs.Flush(flushToDisk: false);
+                fs.Flush(flushToDisk: true);
             }
-            File.Move(tmp, targetPath, overwrite: true);
+            File.Move(tmp, stageTargetPath, overwrite: true);
             return true;
         }
-        catch
+        catch (OperationCanceledException)
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            onWarning?.Invoke($"SegmentMetaMmap build failed for '{stageTargetPath}': {ex.Message}", ex);
             return false;
         }
     }
@@ -162,31 +254,60 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
         index = null;
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return false;
+        FileStream? fs = null;
         MemoryMappedFile? mmf = null;
         MemoryMappedViewAccessor? accessor = null;
         byte* ptr = null;
         bool acquired = false;
         try
         {
-            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             long len = fs.Length;
-            if (len < HeaderBytes) { fs.Dispose(); return false; }
-            mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+            if (len < LegacyV1HeaderBytes) return false;
+            var ownedFs = fs;
+            fs = null;
+            mmf = MemoryMappedFile.CreateFromFile(ownedFs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
             accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
             accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
             acquired = true;
             uint magic = Unsafe.ReadUnaligned<uint>(ptr);
             int ver = Unsafe.ReadUnaligned<int>(ptr + 4);
             int count = Unsafe.ReadUnaligned<int>(ptr + 8);
-            long maxSegId = Unsafe.ReadUnaligned<long>(ptr + 16);
-            if (magic != Magic || ver != CurrentVersion || count < 0 || HeaderBytes + (long)count * EntryBytes > len)
+            int headerLen;
+            long maxSegId;
+            long lexEpoch;
+            ulong generationHash;
+            if (magic == Magic && ver == CurrentVersion && len >= HeaderBytes)
+            {
+                headerLen = HeaderBytes;
+                maxSegId = Unsafe.ReadUnaligned<long>(ptr + 16);
+                lexEpoch = Unsafe.ReadUnaligned<long>(ptr + 24);
+                generationHash = Unsafe.ReadUnaligned<ulong>(ptr + 32);
+            }
+            else if (magic == Magic && ver == 1 && len >= LegacyV1HeaderBytes)
+            {
+                headerLen = LegacyV1HeaderBytes;
+                maxSegId = Unsafe.ReadUnaligned<long>(ptr + 16);
+                lexEpoch = 0;
+                generationHash = 0;
+            }
+            else
             {
                 accessor.SafeMemoryMappedViewHandle.ReleasePointer();
+                acquired = false;
                 accessor.Dispose();
                 mmf.Dispose();
                 return false;
             }
-            index = new SegmentMetaMmap(mmf, accessor, ptr, count, maxSegId);
+            if (count < 0 || headerLen + (long)count * EntryBytes > len)
+            {
+                accessor.SafeMemoryMappedViewHandle.ReleasePointer();
+                acquired = false;
+                accessor.Dispose();
+                mmf.Dispose();
+                return false;
+            }
+            index = new SegmentMetaMmap(mmf, accessor, ptr, ver, headerLen, count, maxSegId, lexEpoch, generationHash);
             return true;
         }
         catch
@@ -195,16 +316,10 @@ internal sealed unsafe class SegmentMetaMmap : IDisposable
                 try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
             accessor?.Dispose();
             mmf?.Dispose();
+            fs?.Dispose();
             return false;
         }
     }
 
-    public void Dispose()
-    {
-        if (released) return;
-        released = true;
-        try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
-        accessor.Dispose();
-        mmf.Dispose();
-    }
+    public void Dispose() => Release();
 }

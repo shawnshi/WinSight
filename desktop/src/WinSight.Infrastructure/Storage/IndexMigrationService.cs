@@ -138,9 +138,10 @@ public sealed class IndexMigrationService
 
     private static void TryDelete(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
-        try { if (File.Exists(path + ".vecbin")) File.Delete(path + ".vecbin"); } catch (IOException) { }
-        try { if (File.Exists(path + ".vecbin.delta")) File.Delete(path + ".vecbin.delta"); } catch (IOException) { }
+        foreach (var suffix in new[] { "", ".vecbin", ".vecbin.delta", ".lexbin", ".metabin", ".pathbin" })
+        {
+            try { if (File.Exists(path + suffix)) File.Delete(path + suffix); } catch (IOException) { }
+        }
     }
 
     private static bool PathEquals(string left, string right) =>

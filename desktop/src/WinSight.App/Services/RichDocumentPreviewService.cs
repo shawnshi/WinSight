@@ -94,6 +94,8 @@ public sealed class SandboxedWebPreviewHost
     private int activeShowCount;
     private bool initialized;
     private bool unavailable;
+    private int consecutiveInitFailures;
+    private const int MaxConsecutiveInitFailures = 3;
     private DateTime lastUsedUtc = DateTime.MinValue;
 
     internal static event Action<SandboxedWebPreviewHost>? NavigationCompletedForDiagnostics;
@@ -226,7 +228,15 @@ public sealed class SandboxedWebPreviewHost
                             Interlocked.Exchange(ref pendingNavigationTcs, null)?.TrySetResult(true);
                         NavigationCompletedForDiagnostics?.Invoke(this);
                     };
+                    initTarget.CoreWebView2.ProcessFailed += (_, args) =>
+                    {
+                        AppLog.Warn($"Sandboxed WebView2 process failed ({args.ProcessFailedKind}); resetting preview host for recovery.");
+                        initialized = false;
+                        Interlocked.Exchange(ref pendingNavigationTcs, null)?.TrySetCanceled();
+                        try { Dispose(hostBorder); } catch { }
+                    };
                     initialized = true;
+                    consecutiveInitFailures = 0;
                 }
                 finally
                 {
@@ -301,8 +311,10 @@ public sealed class SandboxedWebPreviewHost
         }
         catch (Exception ex)
         {
-            AppLog.Warn("Sandboxed WebView2 preview unavailable; falling back to text excerpt.", ex);
-            unavailable = true;
+            int failures = Interlocked.Increment(ref consecutiveInitFailures);
+            AppLog.Warn($"Sandboxed WebView2 preview error ({failures}/{MaxConsecutiveInitFailures}); falling back to text excerpt.", ex);
+            if (failures >= MaxConsecutiveInitFailures)
+                unavailable = true;
             RestoreCollapsedIfCurrent();
             Dispose(hostBorder);
             return false;

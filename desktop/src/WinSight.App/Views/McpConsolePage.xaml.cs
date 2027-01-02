@@ -36,35 +36,37 @@ public sealed partial class McpConsolePage : Page
     private async void OnDrainClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.DrainAsync(), "McpConsolePage.OnDrainClick");
 
-    private async void OnGrantMaintenanceClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new ContentDialog
+    private async void OnGrantMaintenanceClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            Title = "确认开启写入授权？",
-            Content = "开启后，外部智能体可请求对您已授权的目录执行索引更新；仍无法访问未授权目录或修改磁盘源文件。",
-            PrimaryButtonText = "确认开启",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await UiErrorGuard.RunSafeAsync(() => ViewModel.GrantMaintenanceAsync(), "McpConsolePage.OnGrantMaintenanceClick");
-    }
+            var dialog = new ContentDialog
+            {
+                Title = "确认开启写入授权？",
+                Content = "开启后，外部智能体可请求对您已授权的目录执行索引更新；仍无法访问未授权目录或修改磁盘源文件。",
+                PrimaryButtonText = "确认开启",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.GrantMaintenanceAsync();
+        }, "McpConsolePage.OnGrantMaintenanceClick");
 
-    private async void OnRevokeMaintenanceClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new ContentDialog
+    private async void OnRevokeMaintenanceClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            Title = "确认吊销写入授权？",
-            Content = "吊销后，外部智能体将无法请求更新索引目录；本地已有索引与磁盘文件均不会受到影响。",
-            PrimaryButtonText = "确认吊销",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await UiErrorGuard.RunSafeAsync(() => ViewModel.RevokeMaintenanceAsync(), "McpConsolePage.OnRevokeMaintenanceClick");
-    }
+            var dialog = new ContentDialog
+            {
+                Title = "确认吊销写入授权？",
+                Content = "吊销后，外部智能体将无法请求更新索引目录；本地已有索引与磁盘文件均不会受到影响。",
+                PrimaryButtonText = "确认吊销",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.RevokeMaintenanceAsync();
+        }, "McpConsolePage.OnRevokeMaintenanceClick");
 
     private async void OnCopyConfigClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.CopyConfigAsync(), "McpConsolePage.OnCopyConfigClick");

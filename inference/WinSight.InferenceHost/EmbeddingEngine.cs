@@ -454,8 +454,9 @@ internal sealed class EmbeddingEngine : IDisposable
 
         bool npuPrimary = models.IsRyzenAI && providers.IsRyzenNpuTextActive;
         bool hasNpuB4S128 = models.IsRyzenAI && providers.HasRyzenNpuTextBatched128;
+        bool hasNpuQuietB4S128 = models.IsRyzenAI && providers.HasRyzenNpuTextQuietBatched128;
         bool hasNpuS256 = models.IsRyzenAI && providers.HasRyzenNpuTextS256;
-        bool npuOnlyQuiet = preferNpuQuiet && !npuPrimary && models.IsRyzenAI && (hasNpuB4S128 || hasNpuS256);
+        bool npuOnlyQuiet = preferNpuQuiet && !npuPrimary && models.IsRyzenAI && (hasNpuQuietB4S128 || hasNpuS256);
         bool npuCoProcess = !npuPrimary && !npuOnlyQuiet && models.IsRyzenAI && (hasNpuB4S128 || providers.HasRyzenNpuTextCoProcessor) && providers.HasDirectMlDynamicTextSlot && count >= 16;
 
         if (npuPrimary || npuOnlyQuiet || npuCoProcess)

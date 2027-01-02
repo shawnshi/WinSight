@@ -197,6 +197,8 @@ public partial class App : Application
 
         Environment.ExitCode = exitCode;
         mainWindow?.ViewModel.StopOperations();
+        try { mainWindow?.AppWindow.Hide(); } catch { }
+        try { quickSearchWindow?.AppWindow.Hide(); } catch { }
 
         singleInstanceService?.Dispose();
         singleInstanceService = null;

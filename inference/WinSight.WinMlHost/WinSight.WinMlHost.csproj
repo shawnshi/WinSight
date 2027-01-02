@@ -28,6 +28,7 @@
     <Compile Include="$(HostSource)/EpQualificationChild.cs" Link="Shared/EpQualificationChild.cs" />
     <Compile Include="$(HostSource)/ModelManifest.cs" Link="Shared/ModelManifest.cs" />
     <Compile Include="$(HostSource)/NativeTokenizer.cs" Link="Shared/NativeTokenizer.cs" />
+    <Compile Include="$(HostSource)/ProtocolStdout.cs" Link="Shared/ProtocolStdout.cs" />
     <Compile Include="$(HostSource)/StdioServer.cs" Link="Shared/StdioServer.cs" />
     <Compile Include="$(HostSource)/MediaPreprocessor.cs" Link="Shared/MediaPreprocessor.cs" />
     <Compile Include="$(HostSource)/MediaBicubic.cs" Link="Shared/MediaBicubic.cs" />

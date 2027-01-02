@@ -135,7 +135,8 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                 if (session is null) return 0;
                 var reqId = Interlocked.Increment(ref nextId);
                 using var reply = await ExchangeAsync(new { id = reqId, op = "trim" }, reqId, token);
-                Volatile.Write(ref rerankerWarm, 0);
+                bool loaded = reply.RootElement.TryGetProperty("reranker_loaded", out var rl) && rl.ValueKind == JsonValueKind.True;
+                Volatile.Write(ref rerankerWarm, loaded ? 1 : 0);
                 return 0;
             }, cancellationToken, start: false, interactive: false, recordActivity: false).ConfigureAwait(false);
         }
@@ -982,10 +983,12 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         if (Interlocked.Exchange(ref disposed, 1) != 0) { await disposedCompletion.Task; return; }
         try { idleWatchdogTimer.Dispose(); } catch { }
         lifetime.Cancel();
+        bool rerankLocked = false;
         await gate.WaitAsync();
         await interactiveGate.WaitAsync();
         try
         {
+            rerankLocked = await rerankGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             if (session is not null)
             {
                 using var quit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
@@ -1005,6 +1008,7 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         finally
         {
             Reset();
+            if (rerankLocked) rerankGate.Release();
             interactiveGate.Release();
             gate.Release();
             disposedCompletion.TrySetResult();
@@ -1030,9 +1034,31 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
         private MemoryMappedFile? shmFile;
         private MemoryMappedViewAccessor? shmView;
         private bool dualLaneEnabled;
+        private readonly object stderrTailLock = new();
+        private readonly byte[] stderrTailBuf = new byte[16 * 1024];
+        private int stderrTailPos;
+        private int stderrTailCount;
         private Exception? readLoopFault;
         private int disposed;
         private Task? readLoop;
+
+        internal string RecentStderrTail
+        {
+            get
+            {
+                lock (stderrTailLock)
+                {
+                    if (stderrTailCount == 0) return string.Empty;
+                    var ordered = new byte[stderrTailCount];
+                    int start = (stderrTailPos - stderrTailCount + stderrTailBuf.Length) % stderrTailBuf.Length;
+                    int firstLen = Math.Min(stderrTailCount, stderrTailBuf.Length - start);
+                    Buffer.BlockCopy(stderrTailBuf, start, ordered, 0, firstLen);
+                    if (firstLen < stderrTailCount)
+                        Buffer.BlockCopy(stderrTailBuf, 0, ordered, firstLen, stderrTailCount - firstLen);
+                    return Encoding.UTF8.GetString(ordered).Trim();
+                }
+            }
+        }
 
         private Session(Process process, string accelerator)
         {
@@ -1216,7 +1242,11 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
             finally
             {
                 Volatile.Write(ref dualLaneEnabled, false);
-                var fault = Volatile.Read(ref readLoopFault) ?? new EndOfStreamException("Inference host dual-lane read loop exited.");
+                var tail = RecentStderrTail;
+                var faultMsg = string.IsNullOrEmpty(tail)
+                    ? "Inference host dual-lane read loop exited."
+                    : $"Inference host dual-lane read loop exited. stderr: {tail}";
+                var fault = Volatile.Read(ref readLoopFault) ?? new EndOfStreamException(faultMsg);
                 Volatile.Write(ref readLoopFault, fault);
                 try { readCts.Cancel(); } catch (ObjectDisposedException) { }
                 FailAllInflight(fault);
@@ -1293,17 +1323,32 @@ public sealed class InferenceHostClient : IHostEmbeddingService, IHostRerankClie
                 foreach (var item in value.EnumerateArray()) CheckDuplicates(item);
         }
 
-        private static async Task DrainAsync(Stream stream)
+        private async Task DrainAsync(Stream stream)
         {
-            var buffer = new byte[8192];
-            try { while (await stream.ReadAsync(buffer) != 0) { } }
+            var buffer = new byte[4096];
+            try
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer)) != 0)
+                {
+                    lock (stderrTailLock)
+                    {
+                        for (int i = 0; i < read; i++)
+                        {
+                            stderrTailBuf[stderrTailPos] = buffer[i];
+                            stderrTailPos = (stderrTailPos + 1) % stderrTailBuf.Length;
+                            if (stderrTailCount < stderrTailBuf.Length) stderrTailCount++;
+                        }
+                    }
+                }
+            }
             catch (Exception error) when (error is IOException or ObjectDisposedException) { }
         }
 
         private void Kill()
         {
             try { if (!Process.HasExited) Process.Kill(entireProcessTree: true); }
-            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or System.ComponentModel.Win32Exception) { }
             if (OperatingSystem.IsWindows()) job?.Dispose();
         }
 

@@ -14,7 +14,7 @@ internal static class StorageTextCodec
 {
     private const uint WireMagic = 0x52425357; // "WSBR" little-endian
     private const int HeaderBytes = 8;
-    private const int MaxDecodedUtf8Bytes = 64 * 1024 * 1024;
+    private const int MaxDecodedUtf8Bytes = 16 * 1024 * 1024;
     internal const int MinCompressUtf8Bytes = 192;
 
     internal static object EncodeForSqlite(string? text)
@@ -62,19 +62,20 @@ internal static class StorageTextCodec
             {
                 int uncompressedLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4, 4));
                 if (uncompressedLen == 0) return string.Empty;
-                if (uncompressedLen > 0 && uncompressedLen <= MaxDecodedUtf8Bytes)
+                long maxAllowedForPayload = Math.Max(65536L, (long)bytes.Length * 1024L);
+                if (uncompressedLen <= 0 || uncompressedLen > MaxDecodedUtf8Bytes || uncompressedLen > maxAllowedForPayload)
+                    throw new InvalidDataException($"Corrupt WSBR payload: uncompressed length {uncompressedLen} exceeds bounds for {bytes.Length} compressed bytes.");
+                byte[] outBuf = ArrayPool<byte>.Shared.Rent(uncompressedLen);
+                try
                 {
-                    byte[] outBuf = ArrayPool<byte>.Shared.Rent(uncompressedLen);
-                    try
-                    {
-                        if (BrotliDecoder.TryDecompress(bytes.AsSpan(HeaderBytes), outBuf.AsSpan(0, uncompressedLen), out int written) && written == uncompressedLen)
-                            return Encoding.UTF8.GetString(outBuf, 0, written);
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(outBuf);
-                    }
+                    if (BrotliDecoder.TryDecompress(bytes.AsSpan(HeaderBytes), outBuf.AsSpan(0, uncompressedLen), out int written) && written == uncompressedLen)
+                        return Encoding.UTF8.GetString(outBuf, 0, written);
                 }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(outBuf);
+                }
+                throw new InvalidDataException("Corrupt WSBR payload: Brotli decompression failed.");
             }
             return Encoding.UTF8.GetString(bytes);
         }

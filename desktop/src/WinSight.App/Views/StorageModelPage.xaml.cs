@@ -68,20 +68,21 @@ public sealed partial class StorageModelPage : Page
 
     private void OnStopBackfillClick(object sender, RoutedEventArgs e) => ViewModel.StopBackfill();
 
-    private async void OnClearCacheClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new ContentDialog
+    private async void OnClearCacheClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            Title = "确认清理页面预览缓存？",
-            Content = "清理后可释放本地缓存空间，不会修改或删除您的任何原始文件；下次预览文档时将自动按需重新生成。",
-            PrimaryButtonText = "确认清理",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await UiErrorGuard.RunSafeAsync(() => ViewModel.ClearPreviewCacheAsync(), "StorageModelPage.OnClearCacheClick");
-    }
+            var dialog = new ContentDialog
+            {
+                Title = "确认清理页面预览缓存？",
+                Content = "清理后可释放本地缓存空间，不会修改或删除您的任何原始文件；下次预览文档时将自动按需重新生成。",
+                PrimaryButtonText = "确认清理",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.ClearPreviewCacheAsync();
+        }, "StorageModelPage.OnClearCacheClick");
 
     private async void OnCompactDbClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.CompactDatabaseAsync(), "StorageModelPage.OnCompactDbClick");
@@ -90,20 +91,23 @@ public sealed partial class StorageModelPage : Page
     {
         if (pickerActive || windowHandle == IntPtr.Zero) return;
         pickerActive = true;
-        try
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            var picker = new FolderPicker(Microsoft.UI.Win32Interop.GetWindowIdFromWindow(windowHandle))
+            try
             {
-                SuggestedStartLocation = PickerLocationId.ComputerFolder
-            };
-            var folder = await picker.PickSingleFolderAsync();
-            if (folder != null && IsLoaded)
-                ViewModel.MigrationTarget = folder.Path;
-        }
-        finally
-        {
-            pickerActive = false;
-        }
+                var picker = new FolderPicker(Microsoft.UI.Win32Interop.GetWindowIdFromWindow(windowHandle))
+                {
+                    SuggestedStartLocation = PickerLocationId.ComputerFolder
+                };
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder != null && IsLoaded)
+                    ViewModel.MigrationTarget = folder.Path;
+            }
+            finally
+            {
+                pickerActive = false;
+            }
+        }, "StorageModelPage.OnBrowseMigrationTargetClick");
     }
 
     private async void OnInspectMigrationClick(object sender, RoutedEventArgs e) =>
@@ -115,20 +119,21 @@ public sealed partial class StorageModelPage : Page
     private async void OnRefreshRebuildClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.RefreshRebuildStateAsync(), "StorageModelPage.OnRefreshRebuildClick");
 
-    private async void OnStartRebuildClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new ContentDialog
+    private async void OnStartRebuildClick(object sender, RoutedEventArgs e) =>
+        await UiErrorGuard.RunSafeAsync(async () =>
         {
-            Title = "确认重建全量索引？",
-            Content = "重建期间将重新解析已授权目录中的全部内容并刷新向量索引，可能需要数分钟；您磁盘上的原始文件不会被改动。",
-            PrimaryButtonText = "开始重建",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await UiErrorGuard.RunSafeAsync(() => ViewModel.StartRebuildAsync(), "StorageModelPage.OnStartRebuildClick");
-    }
+            var dialog = new ContentDialog
+            {
+                Title = "确认重建全量索引？",
+                Content = "重建期间将重新解析已授权目录中的全部内容并刷新向量索引，可能需要数分钟；您磁盘上的原始文件不会被改动。",
+                PrimaryButtonText = "开始重建",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.StartRebuildAsync();
+        }, "StorageModelPage.OnStartRebuildClick");
 
     private async void OnProbeNpuClick(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(() => ViewModel.ProbeNpuAsync(), "StorageModelPage.OnProbeNpuClick");

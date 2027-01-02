@@ -381,43 +381,38 @@ public sealed class TextDetector : IDisposable
 
     private static double GetScore(SKPoint[] contours, SKBitmap fMapMat)
     {
-        short xmin = 9999;
-        short xmax = 0;
-        short ymin = 9999;
-        short ymax = 0;
+        if (contours.Length == 0 || fMapMat.Width <= 0 || fMapMat.Height <= 0)
+            return 0;
+
+        int xmin = int.MaxValue;
+        int xmax = int.MinValue;
+        int ymin = int.MaxValue;
+        int ymax = int.MinValue;
 
         try
         {
             foreach (SKPoint point in contours)
             {
-                if (point.X < xmin)
-                {
-                    xmin = (short)point.X;
-                }
-
-                if (point.X > xmax)
-                {
-                    xmax = (short)point.X;
-                }
-
-                if (point.Y < ymin)
-                {
-                    ymin = (short)point.Y;
-                }
-
-                if (point.Y > ymax)
-                {
-                    ymax = (short)point.Y;
-                }
+                int px = (int)point.X;
+                int py = (int)point.Y;
+                if (px < xmin) xmin = px;
+                if (px > xmax) xmax = px;
+                if (py < ymin) ymin = py;
+                if (py > ymax) ymax = py;
             }
+
+            int left = Math.Clamp(xmin - 1, 0, fMapMat.Width - 1);
+            int top = Math.Clamp(ymin - 1, 0, fMapMat.Height - 1);
+            int right = Math.Clamp(xmax, left + 1, fMapMat.Width);
+            int bottom = Math.Clamp(ymax, top + 1, fMapMat.Height);
 
             // The cropped destBitmap shares the underlying pixel buffer with the source, so changes
             // to either will affect both unless you copy it.
             var roiBitmap = new SKBitmap();
-            if (!fMapMat.ExtractSubset(roiBitmap, new SKRectI(xmin - 1, ymin - 1, xmax, ymax)))
+            if (!fMapMat.ExtractSubset(roiBitmap, new SKRectI(left, top, right, bottom)))
             {
                 roiBitmap.Dispose();
-                throw new InvalidOperationException($"Could not extract subset for rect ({xmin - 1},{ymin - 1},{xmax},{ymax}) from {fMapMat.Width}x{fMapMat.Height} pred map.");
+                throw new InvalidOperationException($"Could not extract subset for rect ({left},{top},{right},{bottom}) from {fMapMat.Width}x{fMapMat.Height} pred map.");
             }
 
             using (roiBitmap)

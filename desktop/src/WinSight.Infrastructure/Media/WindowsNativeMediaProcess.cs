@@ -290,8 +290,8 @@ internal sealed class WindowsNativeMediaProcess : IDisposable
     {
         if(DetachedForUser)throw new InvalidOperationException("An Office process handed to the user cannot be terminated by this owner.");
         using var stopReaders = new CancellationTokenSource();
-        var output = ReadPipeAsync(stdout, maxBytes, stopReaders.Token);
-        var error = ReadPipeAsync(stderr, maxBytes, stopReaders.Token);
+        var output = ReadPipeAsync(stdout, maxBytes, stopReaders.Token, discardOlderOnOverflow: false);
+        var error = ReadPipeAsync(stderr, 16 * 1024, stopReaders.Token, discardOlderOnOverflow: true);
         Exception? failure = null;
         uint exitCode = 0;
         bool naturalExitObserved=false, successfulOfficeExit=false;
@@ -368,13 +368,15 @@ internal sealed class WindowsNativeMediaProcess : IDisposable
         Settled = true;
     }
 
-    private static async Task<string> ReadPipeAsync(SafeFileHandle pipe, int maxBytes, CancellationToken token)
+    private static async Task<string> ReadPipeAsync(SafeFileHandle pipe, int maxBytes, CancellationToken token, bool discardOlderOnOverflow)
     {
-        var encoding = new UTF8Encoding(false, true);
+        var encoding = discardOlderOnOverflow ? new UTF8Encoding(false, false) : new UTF8Encoding(false, true);
         var decoder = encoding.GetDecoder();
-        var bytes = new byte[Math.Min(4096, maxBytes)];
+        var bytes = new byte[Math.Min(4096, Math.Max(1, maxBytes))];
         var chars = new char[encoding.GetMaxCharCount(bytes.Length)];
         using var collected = new MemoryStream();
+        byte[]? ring = discardOlderOnOverflow ? new byte[Math.Max(1, maxBytes)] : null;
+        int ringPos = 0, ringCount = 0;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -386,9 +388,32 @@ internal sealed class WindowsNativeMediaProcess : IDisposable
             if (available == 0) { await Task.Delay(10, token).ConfigureAwait(false); continue; }
             MediaLauncher.Check(MediaLauncher.ReadFile(pipe, bytes, (uint)Math.Min(bytes.Length, available), out var read, IntPtr.Zero), "Read media output pipe");
             if (read == 0) break;
-            if (collected.Length + read > maxBytes) throw new InvalidDataException("Media output exceeds MaxOutputBytes.");
-            decoder.GetChars(bytes, 0, (int)read, chars, 0, false);
-            collected.Write(bytes, 0, (int)read);
+            if (ring is not null)
+            {
+                for (int i = 0; i < (int)read; i++)
+                {
+                    ring[ringPos] = bytes[i];
+                    ringPos = (ringPos + 1) % ring.Length;
+                    if (ringCount < ring.Length) ringCount++;
+                }
+            }
+            else
+            {
+                if (collected.Length + read > maxBytes) throw new InvalidDataException("Media output exceeds MaxOutputBytes.");
+                decoder.GetChars(bytes, 0, (int)read, chars, 0, false);
+                collected.Write(bytes, 0, (int)read);
+            }
+        }
+        if (ring is not null)
+        {
+            if (ringCount == 0) return string.Empty;
+            var ordered = new byte[ringCount];
+            int start = (ringPos - ringCount + ring.Length) % ring.Length;
+            int firstLen = Math.Min(ringCount, ring.Length - start);
+            Buffer.BlockCopy(ring, start, ordered, 0, firstLen);
+            if (firstLen < ringCount)
+                Buffer.BlockCopy(ring, 0, ordered, firstLen, ringCount - firstLen);
+            return encoding.GetString(ordered);
         }
         decoder.GetChars([], 0, 0, chars, 0, true);
         return encoding.GetString(collected.GetBuffer(), 0, checked((int)collected.Length));

@@ -305,7 +305,15 @@ public static partial class DocumentVersionGrouper
             hasher.GetHashAndReset(hash);
             string fp = Convert.ToHexStringLower(hash[..8]);
             if (FastFingerprintCache.Count >= MaxFastFingerprintCacheEntries)
-                FastFingerprintCache.Clear();
+            {
+                int removeCount = FastFingerprintCache.Count / 2;
+                int removed = 0;
+                foreach (var key in FastFingerprintCache.Keys)
+                {
+                    if (FastFingerprintCache.TryRemove(key, out _) && ++removed >= removeCount)
+                        break;
+                }
+            }
             FastFingerprintCache[cacheKey] = fp;
             return fp;
         }
@@ -419,14 +427,13 @@ public static partial class DocumentVersionGrouper
                 {
                     gKey = $"{kv.Key}|h:{fp}";
                 }
-                else if (requireContentFingerprint)
+                else if (!requireContentFingerprint && sizes[idx] > 0)
                 {
-                    gKey = $"{kv.Key}|distinct:{getFileId(orderedCandidates[idx])}";
+                    gKey = $"{kv.Key}|nofile-exact:{sizes[idx]}";
                 }
                 else
                 {
-                    long bucket = sizes[idx] / Math.Max(1L, sizes[idx] / 20 + 1);
-                    gKey = $"{kv.Key}|nofile:{bucket}";
+                    gKey = $"{kv.Key}|distinct:{getFileId(orderedCandidates[idx])}";
                 }
                 if (!subGroups.TryGetValue(gKey, out var sg))
                     subGroups[gKey] = sg = [];
@@ -442,7 +449,7 @@ public static partial class DocumentVersionGrouper
                 foreach (int idx in candidateSub)
                 {
                     long sz = sizes[idx];
-                    if (fastHashes[idx] is not null || Math.Abs(sz - leaderSize) <= Math.Max(sz, leaderSize) * 0.05)
+                    if (fastHashes[idx] is not null || sz == leaderSize)
                         indices.Add(idx);
                 }
                 if (indices.Count < 2) continue;

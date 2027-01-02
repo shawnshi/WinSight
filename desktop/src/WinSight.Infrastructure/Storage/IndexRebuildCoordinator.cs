@@ -20,6 +20,8 @@ public static class IndexRebuildCoordinator
     public const string LexiconSchema = "3";
     public const string DictionaryKey = "dictionary_fingerprint";
     private const string SwitchJournalFile = "rebuild-switch.json";
+    private static readonly string[] ManagedSidecarSuffixes = ["", "-wal", "-shm", ".vecbin", ".vecbin.delta", ".lexbin", ".metabin", ".pathbin"];
+    private static readonly string[] EphemeralSidecarSuffixes = ["-wal", "-shm", ".vecbin", ".vecbin.delta", ".lexbin", ".metabin", ".pathbin"];
     private sealed record SwitchJournal(string Generation, string StagingRoot, string PreviousDirectory, string[] DbNames);
 
     /// <summary>True when the live database was built with a different lexicon or model identity.</summary>
@@ -136,7 +138,7 @@ public static class IndexRebuildCoordinator
                 {
                     var liveBase = Path.Combine(indexDirectory, dbName);
                     var stageBase = Path.Combine(journal.StagingRoot, dbName);
-                    foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
+                    foreach (var suffix in ManagedSidecarSuffixes)
                     {
                         var liveFile = liveBase + suffix;
                         var stageFile = stageBase + suffix;
@@ -152,25 +154,32 @@ public static class IndexRebuildCoordinator
         }
 
         SqliteConnection.ClearAllPools();
+        bool allRestored = true;
         foreach (var dbName in journal.DbNames)
         {
             var prevMain = Path.Combine(journal.PreviousDirectory, dbName);
             if (!File.Exists(prevMain)) continue;
 
             var liveBase = Path.Combine(indexDirectory, dbName);
-            foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+            foreach (var suffix in ManagedSidecarSuffixes)
             {
                 var liveFile = liveBase + suffix;
-                if (File.Exists(liveFile)) File.Delete(liveFile);
+                if (File.Exists(liveFile))
+                {
+                    try { File.Delete(liveFile); } catch { allRestored = false; }
+                }
             }
-            foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin" })
+            foreach (var suffix in ManagedSidecarSuffixes)
             {
                 var prevFile = Path.Combine(journal.PreviousDirectory, dbName + suffix);
                 if (File.Exists(prevFile))
-                    File.Move(prevFile, liveBase + suffix, overwrite: true);
+                {
+                    try { File.Move(prevFile, liveBase + suffix, overwrite: true); } catch { allRestored = false; }
+                }
             }
         }
-        try { File.Delete(journalPath); } catch { }
+        if (allRestored)
+            try { File.Delete(journalPath); } catch { }
     }
 
     /// <summary>
@@ -231,7 +240,12 @@ public static class IndexRebuildCoordinator
                 if (Directory.Exists(previous)) Directory.Delete(previous, true);
                 var journalPath = Path.Combine(indexDirectory, SwitchJournalFile);
                 var journalTmpPath = journalPath + ".tmp";
-                File.WriteAllText(journalTmpPath, JsonSerializer.Serialize(new SwitchJournal(generation, stagingRoot, previous, prevDbNames.ToArray())));
+                var journalBytes = JsonSerializer.SerializeToUtf8Bytes(new SwitchJournal(generation, stagingRoot, previous, prevDbNames.ToArray()));
+                using (var jfs = new FileStream(journalTmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    jfs.Write(journalBytes);
+                    jfs.Flush(flushToDisk: true);
+                }
                 File.Move(journalTmpPath, journalPath, overwrite: true);
 
                 var movedToPrevious = new List<(string DbName, string Suffix)>();
@@ -242,7 +256,7 @@ public static class IndexRebuildCoordinator
                     foreach (var dbName in prevDbNames)
                     {
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
+                        foreach (var suffix in ManagedSidecarSuffixes)
                         {
                             var source = liveBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -256,7 +270,7 @@ public static class IndexRebuildCoordinator
                     {
                         var stageBase = Path.Combine(stagingRoot, dbName);
                         var liveBase = Path.Combine(indexDirectory, dbName);
-                        foreach (var suffix in new[] { "", "-wal", "-shm", ".vecbin", ".vecbin.delta" })
+                        foreach (var suffix in ManagedSidecarSuffixes)
                         {
                             var source = stageBase + suffix;
                             if (!File.Exists(source)) continue;
@@ -288,20 +302,25 @@ public static class IndexRebuildCoordinator
                     }
                     foreach (var dbName in affectedDbs)
                     {
-                        foreach (var suffix in new[] { "-wal", "-shm", ".vecbin", ".vecbin.delta" })
+                        foreach (var suffix in EphemeralSidecarSuffixes)
                         {
                             var leftover = Path.Combine(indexDirectory, dbName + suffix);
                             try { if (File.Exists(leftover)) File.Delete(leftover); } catch { }
                         }
                     }
+                    bool rollbackComplete = true;
                     foreach (var (dbName, suffix) in movedToPrevious)
                     {
                         var prevFile = Path.Combine(previous, dbName + suffix);
                         var liveFile = Path.Combine(indexDirectory, dbName + suffix);
                         if (File.Exists(prevFile))
-                            File.Move(prevFile, liveFile, overwrite: true);
+                        {
+                            try { File.Move(prevFile, liveFile, overwrite: true); }
+                            catch { rollbackComplete = false; }
+                        }
                     }
-                    try { if (File.Exists(journalPath)) File.Delete(journalPath); } catch { }
+                    if (rollbackComplete)
+                        try { if (File.Exists(journalPath)) File.Delete(journalPath); } catch { }
                     return Task.FromResult(new RebuildOutcome(false, generation, null, "switch failed: " + error.Message));
                 }
                 if (switched)

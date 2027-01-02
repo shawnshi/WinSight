@@ -40,6 +40,7 @@ public sealed partial class SearchPage : Page
     private bool heroHasWeb;
     private bool heroHasText;
     private readonly SandboxedWebPreviewHost heroWebPreview = new();
+    private readonly ImeCompositionTracker imeTracker = new();
     private bool previewZenMode;
 
     /// <summary>Hosts that drive the page headlessly (tests) turn the one-time tip off.</summary>
@@ -49,7 +50,7 @@ public sealed partial class SearchPage : Page
     {
         var stateDirectory = dataDirectory ?? CommandLineParser.DefaultDataDirectory;
         layout = layoutStore ?? new SearchLayoutStore(SearchLayoutStore.FileIn(stateDirectory));
-        ViewModel = new QuickSearchViewModel(backend, history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDirectory)));
+        ViewModel = new QuickSearchViewModel(backend, history: SearchHistoryStore.ForDirectory(stateDirectory));
         InitializeComponent();
         SourcePreview.AttachSharedWebPreviewHost(heroWebPreview);
         ViewModel.SetThemeAnchor(this);
@@ -1181,6 +1182,7 @@ public sealed partial class SearchPage : Page
     private async void OnPageLoaded(object sender, RoutedEventArgs e) =>
         await UiErrorGuard.RunSafeAsync(async () =>
         {
+            imeTracker.Attach(InnerSearchTextBox());
             UpdateColumns();
             if (!FirstRunTipEnabled || layout.TipSeen) return;
             await Task.Delay(900);
@@ -1273,7 +1275,7 @@ public sealed partial class SearchPage : Page
     private async void OnPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         // Guard active Chinese/CJK IME composition so shortcuts never steal candidate selection or confirm.
-        if (e.OriginalKey == ImeCompositionTracker.ProcessKey || e.Key == ImeCompositionTracker.ProcessKey) return;
+        if (imeTracker.IsComposing || e.OriginalKey == ImeCompositionTracker.ProcessKey || e.Key == ImeCompositionTracker.ProcessKey) return;
 
         bool ctrl = IsKeyDown(VirtualKey.Control);
         bool shift = IsKeyDown(VirtualKey.Shift);
@@ -1297,8 +1299,8 @@ public sealed partial class SearchPage : Page
             CopyCitation(ViewModel.SelectedItem);
             return;
         }
-        // Keep bare Tab for standard WCAG 2.1.2 keyboard focus traversal; accept suggestions with Alt+Tab.
-        if (e.Key == VirtualKey.Tab && alt && !ctrl && !shift && !previewSessionOpen)
+        // Keep bare Tab for standard WCAG 2.1.2 keyboard focus traversal; accept suggestions with Ctrl+Space.
+        if (e.Key == VirtualKey.Space && ctrl && !alt && !shift && !previewSessionOpen)
         {
             var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
             if (suggestions.Count > 0)

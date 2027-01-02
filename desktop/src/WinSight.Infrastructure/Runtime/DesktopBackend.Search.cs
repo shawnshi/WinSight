@@ -148,12 +148,15 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         }
     }
 
+    public bool SupportsRerank => GetEmbeddings() is InferenceHostClient { SupportsRerank: true };
+
     public async Task<SearchResponse?> RefineHitsWithRerankerAsync(
         string query,
         IReadOnlyList<SearchHit> hits,
         IReadOnlyList<SearchField>? filters = null,
         bool code = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool allowColdLoad = false)
     {
         if (string.IsNullOrWhiteSpace(query) || hits is null || hits.Count < 2)
             return null;
@@ -189,7 +192,7 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
                     requestedExtraBytes: CrossHostMemoryAdmission.RerankerResidentBytes);
                 shouldTrimIdleHosts = admission.TrimRecommended;
             }
-            reranker = new InferenceHostReranker(hostClient);
+            reranker = new InferenceHostReranker(hostClient, allowColdLoad: allowColdLoad);
             readerLease = EnterReader();
         }
         catch
@@ -222,23 +225,66 @@ public async Task<SearchResponse> SearchAsync(SearchRequest request, Cancellatio
         frecencyStore.RecordInteraction(path, query, weight);
     }
 
+    private readonly object prefetchSync = new();
+    private CancellationTokenSource? activePrefetchCts;
+
+    private void CancelActivePrefetch()
+    {
+        CancellationTokenSource? prev;
+        lock (prefetchSync)
+        {
+            prev = activePrefetchCts;
+            activePrefetchCts = null;
+        }
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+        }
+    }
+
     public void PrefetchQueryEmbedding(string query, bool code = false)
     {
         if (disposed || stopping != 0 || string.IsNullOrWhiteSpace(query)) return;
         var trimmed = query.Trim();
         if (trimmed.Length == 0) return;
+
+        CancellationTokenSource myCts;
+        CancellationTokenSource? prevCts;
+        lock (prefetchSync)
+        {
+            if (disposed || stopping != 0) return;
+            prevCts = activePrefetchCts;
+            myCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeStop.Token);
+            activePrefetchCts = myCts;
+        }
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+        }
+
         string prompt = (code ? "task: code retrieval | query: " : "task: search result | query: ") + trimmed;
+        var token = myCts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                if (disposed || stopping != 0) return;
+                await Task.Delay(60, token).ConfigureAwait(false);
+                if (disposed || stopping != 0 || token.IsCancellationRequested) return;
                 var embeddings = GetEmbeddings();
-                _ = await embeddings.EmbedInteractiveAsync([new("text", prompt)], lifetimeStop.Token).ConfigureAwait(false);
+                _ = await embeddings.EmbedInteractiveAsync([new("text", prompt)], token).ConfigureAwait(false);
             }
             catch
             {
-                // Best-effort speculative prefetch; foreground search handles diagnostics or fallback.
+                // Best-effort cancellable speculative prefetch; foreground search handles diagnostics or fallback.
+            }
+            finally
+            {
+                lock (prefetchSync)
+                {
+                    if (ReferenceEquals(activePrefetchCts, myCts))
+                        activePrefetchCts = null;
+                }
+                myCts.Dispose();
             }
         });
     }
@@ -326,9 +372,9 @@ private async Task<IReadOnlyList<IIndexRepository>> GetRepositoriesAsync(Cancell
     }
 
 /// <summary>Counts indexed rows for one subtree so a completion message can state a real number.</summary>
-    private async Task<int> CountIndexedFilesAsync(string root, CancellationToken cancellationToken)
+    private async Task<int> CountIndexedFilesAsync(string root, CancellationToken cancellationToken, bool code = false)
     {
-        var repository = (await GetRepositoriesAsync(cancellationToken).ConfigureAwait(false))[0];
+        var repository = await GetRepositoryAsync(code, cancellationToken).ConfigureAwait(false);
         return await repository.CountFilesUnderAsync(root, cancellationToken).ConfigureAwait(false);
     }
 

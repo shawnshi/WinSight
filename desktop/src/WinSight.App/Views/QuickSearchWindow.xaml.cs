@@ -44,7 +44,7 @@ public sealed partial class QuickSearchWindow : Window
         ViewModel = new QuickSearchViewModel(
             backend,
             dataDir,
-            history: new SearchHistoryStore(SearchHistoryStore.FileIn(stateDir)));
+            history: SearchHistoryStore.ForDirectory(stateDir));
         InitializeComponent();
         imeTracker.Attach(SearchBox);
         ViewModel.SetThemeAnchor(RootGrid);
@@ -313,8 +313,8 @@ public sealed partial class QuickSearchWindow : Window
         }
 
         // Preserve bare Tab for standard WCAG 2.1.2 keyboard focus traversal;
-        // accept suggestions/scope folder with Alt+Tab instead.
-        if (e.Key == VirtualKey.Tab && alt && !ctrl && !shift)
+        // accept suggestions/scope folder with Ctrl+Space instead.
+        if (e.Key == VirtualKey.Space && ctrl && !alt && !shift)
         {
             var suggestions = QueryTokenHelper.GetSuggestions(ViewModel.Query, ViewModel.TopLevelFolders);
             if (suggestions.Count > 0)

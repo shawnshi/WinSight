@@ -153,7 +153,7 @@ public static class Program
                 Console.Error.WriteLine("[winsight-mcp] Bridge is running (named pipe transport).");
                 try
                 {
-                    return await PipeTransport.RunAsync(pipeName, token, (line, session) => server.DispatchAsync(line, cts.Token, session), cts.Token).ConfigureAwait(false);
+                    return await PipeTransport.RunAsync(pipeName, token, (line, session) => server.DispatchAsync(line, cts.Token, session), cts.Token, onClientClosed: registry.RemoveSession).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -171,7 +171,7 @@ public static class Program
                 Console.Error.WriteLine("[winsight-mcp] Bridge is running (loopback HTTP transport).");
                 try
                 {
-                    return await HttpTransport.RunAsync(httpPort, token, line => server.DispatchAsync(line, cts.Token, "http:" + Guid.NewGuid().ToString("N")), cts.Token).ConfigureAwait(false);
+                    return await HttpTransport.RunAsync(httpPort, token, line => server.DispatchAsync(line, cts.Token, "http"), cts.Token).ConfigureAwait(false);
                 }
                 finally
                 {

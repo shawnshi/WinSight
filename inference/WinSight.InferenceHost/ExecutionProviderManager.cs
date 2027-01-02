@@ -81,6 +81,7 @@ internal sealed class ExecutionProviderManager : IDisposable
     private bool ryzenNpuTextActive;
     private bool ryzenNpuTextCoProcessorConfigured;
     private bool ryzenNpuTextBatched128Configured;
+    private bool ryzenNpuTextBatched128QuietStandby;
     private bool ryzenNpuVisionConfigured;
     private bool ryzenNpuAudioConfigured;
     private long epoch;
@@ -93,12 +94,14 @@ internal sealed class ExecutionProviderManager : IDisposable
     internal bool HasRyzenNpuTextBatched128 => ryzenNpuTextBatched128Configured
         && slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var slot)
         && (slot.Active is not null || slot.Initializer is not null);
+    internal bool HasRyzenNpuTextQuietBatched128 => ryzenNpuTextBatched128QuietStandby
+        && slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var slot)
+        && (slot.Active is not null || slot.Initializer is not null);
     internal bool HasRyzenNpuTextS256 => (ryzenNpuTextActive || ryzenNpuTextCoProcessorConfigured)
         && slots.TryGetValue("model_text_s256_npu_a16w8.onnx", out var slot)
         && (slot.Active is not null || slot.Initializer is not null);
     internal bool IsRyzenNpuQuietBackfillReady => models.IsRyzenAI
-        && ((slots.TryGetValue("model_text_b4_s128_npu_a16w8.onnx", out var b4) && (b4.Active is not null || b4.Initializer is not null))
-            || HasRyzenNpuTextS256);
+        && (HasRyzenNpuTextQuietBatched128 || HasRyzenNpuTextS256);
     internal bool IsRyzenNpuVisionConfigured => ryzenNpuVisionConfigured;
     internal bool IsRyzenNpuAudioConfigured => ryzenNpuAudioConfigured;
     internal bool HasDirectMlDynamicTextSlot =>
@@ -325,11 +328,11 @@ internal sealed class ExecutionProviderManager : IDisposable
         bool hasTextNpu = vitisDevice != null
             && allowS256Slot
             && slots.ContainsKey("model_text_s256_npu_a16w8.onnx")
-            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_s256_x2") || allowOnlineCompile);
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_s256_x2", models.Graph("model_text_s256_npu_a16w8.onnx")) || allowOnlineCompile);
         bool hasTextNpuB4S128 = vitisDevice != null
             && allowB4Slot
             && slots.ContainsKey("model_text_b4_s128_npu_a16w8.onnx")
-            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_b4_s128_x2") || allowOnlineCompile);
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_text_b4_s128_x2", models.Graph("model_text_b4_s128_npu_a16w8.onnx")) || allowOnlineCompile);
         // On --device auto, keep b4_s128 in lazy standby for npu_quiet backfill without eagerly spawning s256 co-proc (+2.17 GB RAM) unless explicitly opted in.
         bool allowAutoNpuTextCoProc = autoCoProcEnabled && (hasTextNpu || hasTextNpuB4S128);
         bool allowAutoNpuQuietStandby = allowNpu && hasTextNpuB4S128;
@@ -337,14 +340,15 @@ internal sealed class ExecutionProviderManager : IDisposable
             && slots.ContainsKey("vision_pre_140.onnx")
             && slots.ContainsKey("vision_trunk_140_npu_a16w8.onnx")
             && slots.ContainsKey("vision_post_140.onnx")
-            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_vis_trunk_140_x2") || allowOnlineCompile);
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_vis_trunk_140_x2", models.Graph("vision_trunk_140_npu_a16w8.onnx")) || allowOnlineCompile);
         bool hasAudioNpu = vitisDevice != null
             && slots.ContainsKey("audio_encoder_10s_npu_a16w8.onnx")
-            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_audio_10s_x2") || allowOnlineCompile);
+            && (HasPrecompiledX2Cache(models.VaipCacheDir, "eg2_audio_10s_x2", models.Graph("audio_encoder_10s_npu_a16w8.onnx")) || allowOnlineCompile);
 
         ryzenNpuTextActive = false;
         ryzenNpuTextCoProcessorConfigured = false;
         ryzenNpuTextBatched128Configured = false;
+        ryzenNpuTextBatched128QuietStandby = false;
         ryzenNpuVisionConfigured = false;
         ryzenNpuAudioConfigured = false;
 
@@ -360,7 +364,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                     Func<InferenceSession> npuTextFactory = () =>
                     {
                         using var npuOpts = ModelProbe.AcceleratorOptions();
-                        var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
+                        var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2", models.Graph("model_text_s256_npu_a16w8.onnx"));
                         npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                         return new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
                     };
@@ -384,7 +388,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 npuTextSlot.ReInitFactory = npuTextSlot.Initializer = () =>
                 {
                     using var npuOpts = ModelProbe.AcceleratorOptions();
-                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2");
+                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_s256_x2", models.Graph("model_text_s256_npu_a16w8.onnx"));
                     npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                     return new InferenceSession(models.Graph("model_text_s256_npu_a16w8.onnx"), npuOpts);
                 };
@@ -400,12 +404,13 @@ internal sealed class ExecutionProviderManager : IDisposable
             npuBatched128Slot.ReInitFactory = npuBatched128Slot.Initializer = () =>
             {
                 using var npuOpts = ModelProbe.AcceleratorOptions();
-                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_b4_s128_x2");
+                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_text_b4_s128_x2", models.Graph("model_text_b4_s128_npu_a16w8.onnx"));
                 npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                 return new InferenceSession(models.Graph("model_text_b4_s128_npu_a16w8.onnx"), npuOpts);
             };
             states["model_text_b4_s128_npu_a16w8.onnx"] = "eligible " + npuBatched128Slot.ActiveName + " [Lazy XDNA 2 X2 A16W8 B4x128 Work-Stealing]";
-            ryzenNpuTextBatched128Configured = true;
+            ryzenNpuTextBatched128QuietStandby = allowAutoNpuQuietStandby || preferNpu || (allowNpu && allowAutoNpuTextCoProc);
+            ryzenNpuTextBatched128Configured = preferNpu || (allowNpu && allowAutoNpuTextCoProc);
         }
 
         if (!preferNpu && !allowAutoNpuTextCoProc && hasTextNpuB4S128)
@@ -618,7 +623,7 @@ internal sealed class ExecutionProviderManager : IDisposable
                 trunkSlot.ReInitFactory = trunkSlot.Initializer = () =>
                 {
                     using var npuOpts = ModelProbe.AcceleratorOptions();
-                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_vis_trunk_140_x2");
+                    var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_vis_trunk_140_x2", models.Graph("vision_trunk_140_npu_a16w8.onnx"));
                     npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                     return new InferenceSession(models.Graph("vision_trunk_140_npu_a16w8.onnx"), npuOpts);
                 };
@@ -683,7 +688,7 @@ internal sealed class ExecutionProviderManager : IDisposable
             npuAudioSlot.ReInitFactory = npuAudioSlot.Initializer = () =>
             {
                 using var npuOpts = ModelProbe.AcceleratorOptions();
-                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_audio_10s_x2");
+                var epOpts = ResolveVitisX2Options(models.VaipCacheDir, "eg2_audio_10s_x2", models.Graph("audio_encoder_10s_npu_a16w8.onnx"));
                 npuOpts.AppendExecutionProvider(ort, new[] { vitisDevice }, epOpts);
                 return new InferenceSession(models.Graph("audio_encoder_10s_npu_a16w8.onnx"), npuOpts);
             };
@@ -734,15 +739,70 @@ internal sealed class ExecutionProviderManager : IDisposable
         }
     }
 
-    private static bool HasPrecompiledX2Cache(string cacheDir, string cacheKey)
+    private static bool HasPrecompiledX2Cache(string cacheDir, string cacheKey, string? modelPath = null)
     {
         if (string.IsNullOrWhiteSpace(cacheDir)) return false;
         var keyDir = Path.Combine(cacheDir, cacheKey);
-        return File.Exists(Path.Combine(keyDir, "compiled.AMD_AIE2P_4x8_CMC_Overlay.xmodel"))
-            && File.Exists(Path.Combine(keyDir, "context.json"));
+        var xmodelPath = Path.Combine(keyDir, "compiled.AMD_AIE2P_4x8_CMC_Overlay.xmodel");
+        var contextPath = Path.Combine(keyDir, "context.json");
+        try
+        {
+            var xmodelInfo = new FileInfo(xmodelPath);
+            var contextInfo = new FileInfo(contextPath);
+            if (!xmodelInfo.Exists || xmodelInfo.Length <= 0 || !contextInfo.Exists || contextInfo.Length <= 0)
+                return false;
+            using (var stream = File.OpenRead(contextPath))
+            using (JsonDocument.Parse(stream))
+            {
+            }
+            var stampPath = Path.Combine(keyDir, "cache-stamp.json");
+            if (File.Exists(stampPath) && !string.IsNullOrWhiteSpace(modelPath) && File.Exists(modelPath))
+            {
+                var modelInfo = new FileInfo(modelPath);
+                var expectedOrt = typeof(InferenceSession).Assembly.GetName().Version?.ToString() ?? string.Empty;
+                using var stampStream = File.OpenRead(stampPath);
+                using var stampDoc = JsonDocument.Parse(stampStream);
+                var root = stampDoc.RootElement;
+                if (root.TryGetProperty("modelSize", out var sizeProp) && sizeProp.TryGetInt64(out var stampSize) && stampSize != modelInfo.Length)
+                    return false;
+                if (root.TryGetProperty("modelWriteUtcTicks", out var ticksProp) && ticksProp.TryGetInt64(out var stampTicks) && stampTicks != modelInfo.LastWriteTimeUtc.Ticks)
+                    return false;
+                if (root.TryGetProperty("ortVersion", out var ortProp) && ortProp.ValueKind == JsonValueKind.String
+                    && !string.Equals(ortProp.GetString(), expectedOrt, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
     }
 
-    private static Dictionary<string, string> ResolveVitisX2Options(string cacheDir, string cacheKey)
+    private static void WriteX2CacheStamp(string dstKeyDir, string modelPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
+            var modelInfo = new FileInfo(modelPath);
+            var ortVersion = typeof(InferenceSession).Assembly.GetName().Version?.ToString() ?? string.Empty;
+            var stampPath = Path.Combine(dstKeyDir, "cache-stamp.json");
+            var tmpPath = stampPath + ".tmp";
+            var json = JsonSerializer.Serialize(new
+            {
+                modelSize = modelInfo.Length,
+                modelWriteUtcTicks = modelInfo.LastWriteTimeUtc.Ticks,
+                ortVersion
+            });
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, stampPath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private static Dictionary<string, string> ResolveVitisX2Options(string cacheDir, string cacheKey, string? modelPath = null)
     {
         string resolvedCacheDir = cacheDir;
         if (cacheDir.Contains(' ') || !IsDirectoryWritable(cacheDir))
@@ -759,12 +819,14 @@ internal sealed class ExecutionProviderManager : IDisposable
                 if (Directory.Exists(srcKeyDir))
                 {
                     Directory.CreateDirectory(dstKeyDir);
-                    foreach (var requiredName in new[] { "compiled.AMD_AIE2P_4x8_CMC_Overlay.xmodel", "context.json" })
+                    foreach (var requiredName in new[] { "compiled.AMD_AIE2P_4x8_CMC_Overlay.xmodel", "context.json", "cache-stamp.json" })
                     {
                         var srcFile = Path.Combine(srcKeyDir, requiredName);
                         if (File.Exists(srcFile))
                             CopyIfChanged(srcFile, Path.Combine(dstKeyDir, requiredName));
                     }
+                    if (!string.IsNullOrWhiteSpace(modelPath))
+                        WriteX2CacheStamp(dstKeyDir, modelPath);
                     try
                     {
                         foreach (var staleTmp in Directory.EnumerateFiles(dstKeyDir, "*.tmp", SearchOption.TopDirectoryOnly))
@@ -2142,7 +2204,9 @@ internal sealed class ExecutionProviderManager : IDisposable
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: false, compacting: true);
             if (OperatingSystem.IsWindows())
             {
-                JobObjectInterop.TryTrimWorkingSet();
+                using var self = Process.GetCurrentProcess();
+                if (self.WorkingSet64 > 512L * 1024 * 1024)
+                    JobObjectInterop.TryTrimWorkingSet();
             }
         }
         return evicted;

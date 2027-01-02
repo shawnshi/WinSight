@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Text.Json;
 using WinSight.Core.Diagnostics;
@@ -23,7 +24,15 @@ public sealed class SearchHistoryStore
         Load();
     }
 
+    private static readonly ConcurrentDictionary<string, SearchHistoryStore> SharedByFile = new(StringComparer.OrdinalIgnoreCase);
+
     public static string FileIn(string dataDirectory) => Path.Combine(dataDirectory, "search-history.json");
+
+    public static SearchHistoryStore ForDirectory(string dataDirectory, int capacity = 20)
+    {
+        var filePath = Path.GetFullPath(FileIn(dataDirectory));
+        return SharedByFile.GetOrAdd(filePath, p => new SearchHistoryStore(p, capacity));
+    }
 
     public bool Add(string? query)
     {

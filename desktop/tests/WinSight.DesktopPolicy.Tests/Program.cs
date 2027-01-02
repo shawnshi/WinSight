@@ -540,6 +540,30 @@ await Test("DPI200-CLAMP-AND-A11Y-XAML-CONTRACT", () =>
         "QuickSearchWindow.xaml must declare LiveSetting=\"Polite\".");
     return Task.CompletedTask;
 });
+await Test("AUDIT-REGRESSIONS-SECURITY-AND-INSTANCE-ISOLATION", () =>
+{
+    var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    var renderer = File.ReadAllText(Path.Combine(root, "src", "WinSight.App", "Services", "MarkdownHtmlRenderer.cs"));
+    Check(renderer.Contains("xlink:href", StringComparison.Ordinal) && renderer.Contains("SrcdocAttrRegex", StringComparison.Ordinal),
+        "MarkdownHtmlRenderer must sanitize xlink:href unsafe schemes and strip srcdoc.");
+
+    var customDir = Path.Combine(Path.GetTempPath(), "ws-inst-iso-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(customDir);
+    try
+    {
+        Check(SingleInstanceService.TryAcquire(customDir, isToggle: false, out var inst) && inst is not null, "Custom dataDir TryAcquire failed.");
+        using (inst!)
+        {
+            Check(!SingleInstanceService.TrySignalShutdown(SingleInstanceService.GlobalShutdownEventName),
+                "Custom dataDir instance must not register the global default shutdown event.");
+        }
+    }
+    finally
+    {
+        try { Directory.Delete(customDir, recursive: true); } catch { }
+    }
+    return Task.CompletedTask;
+});
 Console.WriteLine($"RESULT passed={passed} failed={failed}; controlled registrar; no system hotkey registration performed");
 return failed == 0 ? 0 : 1;
 

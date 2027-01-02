@@ -1,5 +1,7 @@
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 
 namespace WinSight.App.Services;
 
@@ -9,7 +11,7 @@ namespace WinSight.App.Services;
 /// <c>CreateFile</c> opens and foreground <c>GetFiles()</c> pruning stalls.
 /// Transparently reads legacy <c>&lt;hex&gt;.bin</c> entries when present.
 /// </summary>
-internal sealed class ThumbnailDiskCache
+internal sealed class ThumbnailDiskCache : IDisposable
 {
     internal const int DefaultMaxBytes = 256 * 1024;
     internal const int DefaultMaxEntries = 2000;
@@ -21,7 +23,8 @@ internal sealed class ThumbnailDiskCache
 
     internal static readonly ThumbnailDiskCache Default = new(DefaultDirectory);
 
-    private const uint SlabMagic = 0x424C5354; // "TSLB"
+    private const uint SlabMagic = 0x324C5354; // "TSL2" (v2: 8-byte key hash prefix per entry)
+    private const int KeyTagBytes = 8;
     private readonly record struct SlabSlot(long Offset, int Length, long LastWriteTicks);
 
     private readonly string directory;
@@ -33,9 +36,17 @@ internal sealed class ThumbnailDiskCache
     private readonly int pruneInterval;
     private readonly object sync = new();
     private readonly Dictionary<string, SlabSlot> index = new(StringComparer.Ordinal);
+    private readonly Channel<bool> pruneChannel = Channel.CreateBounded<bool>(new BoundedChannelOptions(256)
+    {
+        SingleReader = true,
+        FullMode = BoundedChannelFullMode.DropOldest
+    });
+    private int pruneWorkerStarted;
     private bool indexLoaded;
     private int writeCount;
     private int pruning;
+    private SafeFileHandle? readSlabHandle;
+    private bool disposed;
 
     internal ThumbnailDiskCache(
         string directory,
@@ -70,6 +81,9 @@ internal sealed class ThumbnailDiskCache
         return Convert.ToHexStringLower(hash[..16]);
     }
 
+    private static byte[] ComputeKeyTag(string hashKey) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(hashKey))[..KeyTagBytes];
+
     private void EnsureIndexLoadedLocked()
     {
         if (indexLoaded) return;
@@ -78,6 +92,13 @@ internal sealed class ThumbnailDiskCache
         {
             if (!File.Exists(indexPath) || !File.Exists(slabPath)) return;
             long slabLen = new FileInfo(slabPath).Length;
+            if (slabLen < 4) return;
+            using (var hdrFs = new FileStream(slabPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Span<byte> magic = stackalloc byte[4];
+                if (hdrFs.Read(magic) != 4 || BitConverter.ToUInt32(magic) != SlabMagic)
+                    return;
+            }
             using var sr = new StreamReader(indexPath, Encoding.UTF8);
             string? line;
             while ((line = sr.ReadLine()) is not null)
@@ -87,7 +108,7 @@ internal sealed class ThumbnailDiskCache
                 if (long.TryParse(parts[1], out long off)
                     && int.TryParse(parts[2], out int len)
                     && long.TryParse(parts[3], out long ticks)
-                    && off >= 4 && len > 0 && len <= maxBytes && off + len <= slabLen)
+                    && off >= 4 && len > 0 && len <= maxBytes && off + KeyTagBytes + len <= slabLen)
                 {
                     index[parts[0]] = new SlabSlot(off, len, ticks);
                 }
@@ -115,25 +136,13 @@ internal sealed class ThumbnailDiskCache
                 if (found)
                     index[hashKey] = slot with { LastWriteTicks = DateTime.UtcNow.Ticks };
             }
-            if (found && slot.Length > 0 && slot.Length <= maxBytes && File.Exists(slabPath))
+            if (found && slot.Length > 0 && slot.Length <= maxBytes)
             {
-                using var fs = new FileStream(slabPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 32768, FileOptions.RandomAccess);
-                if (slot.Offset + slot.Length <= fs.Length)
+                byte[]? buf = TryReadSlabPayload(hashKey, slot);
+                if (buf is not null)
                 {
-                    fs.Position = slot.Offset;
-                    var buf = new byte[slot.Length];
-                    int read = 0;
-                    while (read < buf.Length)
-                    {
-                        int n = fs.Read(buf, read, buf.Length - read);
-                        if (n == 0) break;
-                        read += n;
-                    }
-                    if (read == buf.Length)
-                    {
-                        bytes = buf;
-                        return true;
-                    }
+                    bytes = buf;
+                    return true;
                 }
             }
 
@@ -174,16 +183,29 @@ internal sealed class ThumbnailDiskCache
             {
                 EnsureIndexLoadedLocked();
                 Directory.CreateDirectory(directory);
-                using (var fs = new FileStream(slabPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 32768))
+                using (var fs = new FileStream(slabPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 32768))
                 {
-                    if (fs.Length < 4)
+                    bool resetSlab = fs.Length < 4;
+                    if (!resetSlab)
                     {
+                        fs.Position = 0;
+                        Span<byte> existingMagic = stackalloc byte[4];
+                        if (fs.Read(existingMagic) != 4 || BitConverter.ToUInt32(existingMagic) != SlabMagic)
+                            resetSlab = true;
+                    }
+                    if (resetSlab)
+                    {
+                        CloseReadSlabHandleLocked();
+                        fs.SetLength(0);
                         Span<byte> magic = stackalloc byte[4];
                         BitConverter.TryWriteBytes(magic, SlabMagic);
                         fs.Write(magic);
+                        index.Clear();
+                        try { if (File.Exists(indexPath)) File.Delete(indexPath); } catch { }
                     }
                     long offset = fs.Length;
                     fs.Position = offset;
+                    fs.Write(ComputeKeyTag(hashKey));
                     fs.Write(bytes, 0, bytes.Length);
                     long now = DateTime.UtcNow.Ticks;
                     index[hashKey] = new SlabSlot(offset, bytes.Length, now);
@@ -197,7 +219,22 @@ internal sealed class ThumbnailDiskCache
         }
 
         if (Interlocked.Increment(ref writeCount) % pruneInterval == 0)
-            _ = Task.Run(PruneIfNeeded);
+        {
+            EnsurePruneWorkerStarted();
+            pruneChannel.Writer.TryWrite(true);
+        }
+    }
+
+    private void EnsurePruneWorkerStarted()
+    {
+        if (Interlocked.CompareExchange(ref pruneWorkerStarted, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            await foreach (var _ in pruneChannel.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try { PruneIfNeeded(); } catch { }
+            }
+        });
     }
 
     private void AppendIndexLineLocked(string hashKey, long offset, int length, long ticks)
@@ -246,10 +283,11 @@ internal sealed class ThumbnailDiskCache
                             var copyBuf = new byte[Math.Min(maxBytes, 65536)];
                             foreach (var (k, slot) in keep)
                             {
-                                if (slot.Offset + slot.Length > src.Length) continue;
+                                int entryTotal = KeyTagBytes + slot.Length;
+                                if (slot.Offset + entryTotal > src.Length) continue;
                                 src.Position = slot.Offset;
                                 long newOff = dst.Position;
-                                int remaining = slot.Length;
+                                int remaining = entryTotal;
                                 while (remaining > 0)
                                 {
                                     int n = src.Read(copyBuf, 0, Math.Min(remaining, copyBuf.Length));
@@ -264,6 +302,7 @@ internal sealed class ThumbnailDiskCache
                                 }
                             }
                         }
+                        CloseReadSlabHandleLocked();
                         File.Move(tmpSlab, slabPath, overwrite: true);
                         File.Move(tmpIdx, indexPath, overwrite: true);
                         index.Clear();
@@ -301,5 +340,78 @@ internal sealed class ThumbnailDiskCache
         {
             Volatile.Write(ref pruning, 0);
         }
+    }
+
+    private byte[]? TryReadSlabPayload(string hashKey, SlabSlot slot)
+    {
+        int totalLen = KeyTagBytes + slot.Length;
+        byte[]? combined = null;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            SafeFileHandle? handle;
+            lock (sync)
+            {
+                if (disposed) return null;
+                if (readSlabHandle is null || readSlabHandle.IsInvalid || readSlabHandle.IsClosed)
+                {
+                    if (!File.Exists(slabPath)) return null;
+                    try
+                    {
+                        readSlabHandle = File.OpenHandle(slabPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        return null;
+                    }
+                }
+                handle = readSlabHandle;
+            }
+
+            try
+            {
+                long fileLen = RandomAccess.GetLength(handle);
+                if (slot.Offset + totalLen > fileLen)
+                    return null;
+                combined ??= new byte[totalLen];
+                int read = 0;
+                while (read < totalLen)
+                {
+                    int n = RandomAccess.Read(handle, combined.AsSpan(read, totalLen - read), slot.Offset + read);
+                    if (n == 0) break;
+                    read += n;
+                }
+                if (read != totalLen)
+                    return null;
+                if (!combined.AsSpan(0, KeyTagBytes).SequenceEqual(ComputeKeyTag(hashKey)))
+                    return null;
+                return combined.AsSpan(KeyTagBytes, slot.Length).ToArray();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                lock (sync)
+                {
+                    if (ReferenceEquals(readSlabHandle, handle))
+                        CloseReadSlabHandleLocked();
+                }
+            }
+        }
+        return null;
+    }
+
+    private void CloseReadSlabHandleLocked()
+    {
+        try { readSlabHandle?.Dispose(); } catch { }
+        readSlabHandle = null;
+    }
+
+    public void Dispose()
+    {
+        lock (sync)
+        {
+            if (disposed) return;
+            disposed = true;
+            CloseReadSlabHandleLocked();
+        }
+        pruneChannel.Writer.TryComplete();
     }
 }

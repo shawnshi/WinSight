@@ -75,12 +75,24 @@ public static class DiagnosticsBundle
         try
         {
             var node = JsonNode.Parse(raw);
-            if (node is JsonObject obj && obj["updateFeedUrl"] is JsonValue val && val.TryGetValue<string>(out var urlStr)
-                && Uri.TryCreate(urlStr, UriKind.Absolute, out var uri))
+            if (node is JsonObject obj)
             {
-                var builder = new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
-                obj["updateFeedUrl"] = builder.Uri.ToString();
-                return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                string? matchedKey = null;
+                foreach (var kv in obj)
+                {
+                    if (string.Equals(kv.Key, "updateFeedUrl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedKey = kv.Key;
+                        break;
+                    }
+                }
+                if (matchedKey is not null && obj[matchedKey] is JsonValue val && val.TryGetValue<string>(out var urlStr)
+                    && Uri.TryCreate(urlStr, UriKind.Absolute, out var uri))
+                {
+                    var builder = new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
+                    obj[matchedKey] = builder.Uri.ToString();
+                    return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                }
             }
         }
         catch (JsonException) { }
@@ -127,7 +139,11 @@ public static class DiagnosticsBundle
             foreach (var form in candidates)
                 text = text.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
         }
-        foreach (var (value, token) in new[] { (userName, "<user>"), (machineName, "<machine>") })
+        var userDomain = OperatingSystem.IsWindows() ? Environment.UserDomainName : null;
+        if (!string.IsNullOrEmpty(userDomain)
+            && string.Equals(userDomain, machineName, StringComparison.OrdinalIgnoreCase))
+            userDomain = null;
+        foreach (var (value, token) in new[] { (userName, "<user>"), (userDomain, "<domain>"), (machineName, "<machine>") })
         {
             if (string.IsNullOrEmpty(value)) continue;
             var variants = new List<string> { value };
@@ -152,6 +168,8 @@ public static class DiagnosticsBundle
                 }
             }
         }
+        // Redact UNC share prefixes (\\server\share) without disturbing escaped JSON paths.
+        text = Regex.Replace(text, @"(?<!\\)\\\\[A-Za-z0-9._-]+\\[^\\/\s""',;:]+", @"\\<server>\<share>", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
         return text;
     }
 

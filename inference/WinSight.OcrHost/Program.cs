@@ -23,12 +23,20 @@ internal static class Program
         try
         {
             if (args is ["--ocr-stdio"])
+            {
+                IsolateProtocolStdout();
                 return RunStdioServer(ref phase, threadOverride: null);
+            }
             if (args is ["--ocr-stdio", "--threads", var threadArg] && int.TryParse(threadArg, out int cliThreads) && cliThreads > 0)
+            {
+                IsolateProtocolStdout();
                 return RunStdioServer(ref phase, threadOverride: cliThreads);
+            }
 
             if (args.Length != 2 || args[0] != "inspect-ocr")
                 throw new InvalidDataException("Expected inspect-ocr ABSOLUTE_REQUEST_JSON or --ocr-stdio.");
+
+            IsolateProtocolStdout();
 
             using var bitmap = DecodeRequestAndBitmap(args[1], ref phase);
             phase = "models";
@@ -42,7 +50,7 @@ internal static class Program
             using var engine = new RapidOcr();
             engine.InitModels(models.ModelSet, detOptions, clsOptions, recOptions);
             byte[] output = DetectAndSerialize(bitmap, engine, models.Profile, recParallel: recParallel);
-            using var stdout = Console.OpenStandardOutput();
+            var stdout = IsolateProtocolStdout();
             stdout.Write(output);
             stdout.Flush();
             return 0;
@@ -74,26 +82,77 @@ internal static class Program
         return 1600;
     }
 
-    private static int ResolveRecParallelism(int? workerOverride)
+    private static int stdoutIsolated;
+    private static Stream? isolatedStdoutStream;
+
+    private static Stream IsolateProtocolStdout()
+    {
+        if (isolatedStdoutStream is not null) return isolatedStdoutStream;
+        if (OperatingSystem.IsWindows() && Interlocked.Exchange(ref stdoutIsolated, 1) == 0)
+        {
+            try
+            {
+                nint origOut = GetStdHandle(-11);
+                nint origErr = GetStdHandle(-12);
+                if (origOut != IntPtr.Zero && origOut != new nint(-1))
+                {
+                    nint proc = GetCurrentProcess();
+                    if (DuplicateHandle(proc, origOut, proc, out nint dupOut, 0, false, 0x00000002)
+                        && dupOut != IntPtr.Zero && dupOut != new nint(-1))
+                    {
+                        var handle = new SafeFileHandle(dupOut, ownsHandle: true);
+                        isolatedStdoutStream = new FileStream(handle, FileAccess.Write, 4096, isAsync: false);
+                        if (origErr != IntPtr.Zero && origErr != new nint(-1))
+                            SetStdHandle(-11, origErr);
+                        try
+                        {
+                            int dupCheck = _dup(1);
+                            if (dupCheck >= 0) { _close(dupCheck); _dup2(2, 1); }
+                        }
+                        catch { }
+                        try { Console.SetOut(Console.Error); } catch { }
+                        return isolatedStdoutStream;
+                    }
+                }
+            }
+            catch { }
+        }
+        isolatedStdoutStream = Console.OpenStandardOutput();
+        return isolatedStdoutStream;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern nint GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetStdHandle(int nStdHandle, nint hHandle);
+    [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool DuplicateHandle(nint hSourceProcessHandle, nint hSourceHandle, nint hTargetProcessHandle, out nint lpTargetHandle, uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint dwOptions);
+    [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl)] private static extern int _dup(int fd);
+    [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl)] private static extern int _dup2(int fd1, int fd2);
+    [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl)] private static extern int _close(int fd);
+
+    private static int ResolveRecParallelism(int? workerOverride, int detThreads = 4)
     {
         var envValue = Environment.GetEnvironmentVariable("WINSIGHT_OCR_REC_PAR");
         if (int.TryParse(envValue, out int parsed) && parsed > 0)
             return Math.Clamp(parsed, 1, 8);
+        int cpuBudget = Math.Max(1, Environment.ProcessorCount - Math.Max(1, detThreads));
         if (workerOverride.HasValue)
-            return Math.Clamp(workerOverride.Value, 1, 8);
-        return Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+            return Math.Clamp(workerOverride.Value, 1, Math.Min(8, cpuBudget));
+        return Math.Clamp(Math.Min(Environment.ProcessorCount / 2, cpuBudget), 1, 8);
     }
 
     private static SessionOptions CreateStageSessionOptions(int intraThreads)
     {
-        // Enable bounded CPU memory arena to eliminate per-crop malloc/free churn across 96 text boxes per page;
-        // RSS is bounded by CrossHostMemoryAdmission + worker recycle watermark.
+        // Enable CPU memory arena only when explicitly opted in or physical RAM >= 8 GiB to bound RSS on constrained devices.
+        var arenaEnv = Environment.GetEnvironmentVariable("WINSIGHT_OCR_ARENA");
+        bool enableArena = arenaEnv is not null
+            ? !string.Equals(arenaEnv, "0", StringComparison.Ordinal)
+            : GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 8L * 1024 * 1024 * 1024;
         var options = RapidOcr.GetDefaultSessionOptions(Math.Clamp(intraThreads, 1, 8));
         options.InterOpNumThreads = 1;
         options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
         options.AppendExecutionProvider_CPU(0);
         options.EnableMemoryPattern = false;
-        options.EnableCpuMemArena = true;
+        options.EnableCpuMemArena = enableArena;
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
         return options;
     }
@@ -106,7 +165,7 @@ internal static class Program
         int detThreads = threadOverride.HasValue
             ? Math.Clamp(threadOverride.Value, 1, 4)
             : Math.Clamp(ResolveOcrThreadCount(models.CpuThreads), 1, 4);
-        int recParallel = ResolveRecParallelism(threadOverride);
+        int recParallel = ResolveRecParallelism(threadOverride, detThreads);
         using var detOptions = CreateStageSessionOptions(detThreads);
         using var clsOptions = CreateStageSessionOptions(1);
         using var recOptions = CreateStageSessionOptions(1);
@@ -114,7 +173,7 @@ internal static class Program
         engine.InitModels(models.ModelSet, detOptions, clsOptions, recOptions);
 
         using var stdin = Console.OpenStandardInput();
-        using var stdout = Console.OpenStandardOutput();
+        var stdout = IsolateProtocolStdout();
         WriteStdoutLine(stdout, "{\"ready\":true,\"protocol\":2}"u8);
 
         var strictUtf8 = new UTF8Encoding(false, true);
@@ -341,6 +400,10 @@ internal static class Program
         }
         if (width is <= 0 or > 2600 || height is <= 0 or > 2600 || (long)width * height > 6_760_000)
             throw new InvalidDataException("Invalid shared-memory image dimensions.");
+        int minSide = Math.Min(width, height);
+        int maxSide = Math.Max(width, height);
+        if (minSide < 8 || maxSide / (double)minSide > 30.0)
+            throw new InvalidDataException("Extreme aspect-ratio image skipped for OCR safety.");
         int minRowBytes = checked(width * 4);
         if (stride < minRowBytes || stride > minRowBytes + 4096)
             throw new InvalidDataException("Invalid shared-memory stride.");
@@ -435,6 +498,19 @@ internal static class Program
     private static RapidOcrNet.OcrResult RunEngineWithGates(SKBitmap bitmap, RapidOcr engine, bool uprightHint, int recParallel, out double preGateMs)
     {
         long tGate = Stopwatch.GetTimestamp();
+        int imgMinSide = Math.Min(bitmap.Width, bitmap.Height);
+        int imgMaxSide = Math.Max(bitmap.Width, bitmap.Height);
+        if (imgMinSide < 8 || (imgMaxSide / (double)imgMinSide) > 30.0)
+        {
+            preGateMs = (Stopwatch.GetTimestamp() - tGate) * 1000.0 / Stopwatch.Frequency;
+            return new RapidOcrNet.OcrResult
+            {
+                TextBlocks = [],
+                DbNetTime = 0,
+                DetectTime = 0,
+                StrRes = string.Empty
+            };
+        }
         bool enableBlankGate = !string.Equals(Environment.GetEnvironmentVariable("WINSIGHT_OCR_BLANK_GATE"), "0", StringComparison.Ordinal);
         if (enableBlankGate && IsClearlyBlankOrUniform(bitmap))
         {

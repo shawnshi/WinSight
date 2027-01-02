@@ -72,7 +72,7 @@ internal sealed class McpSearchHost : IAsyncDisposable
             StartedUtc: DateTimeOffset.UtcNow.ToString("O"));
 
         var json = JsonSerializer.Serialize(descriptor, McpSearchIpc.JsonOptions);
-        await MaintenanceJobStore.WriteProtectedFileAsync(EndpointPath, json, overwrite: true, cancellationToken).ConfigureAwait(false);
+        await MaintenanceJobStore.WriteProtectedFileAsync(EndpointPath, json, overwrite: true, cancellationToken, failClosedOnAclError: true).ConfigureAwait(false);
 
         acceptLoop = Task.Run(() => AcceptLoopAsync(pipeName, stopCts.Token), CancellationToken.None);
     }
@@ -422,9 +422,41 @@ internal sealed class McpSearchHost : IAsyncDisposable
             using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             writeCts.CancelAfter(RequestTimeout);
             var json = JsonSerializer.Serialize(response, McpSearchIpc.JsonOptions);
-            await McpSearchIpc.WriteFrameAsync(server, json, writeCts.Token).ConfigureAwait(false);
+            try
+            {
+                await McpSearchIpc.WriteFrameAsync(server, json, writeCts.Token).ConfigureAwait(false);
+            }
+            catch (InvalidDataException) when (response.Hits is { Count: > 0 })
+            {
+                // Progressively trim secondary anchors, then excerpts, then tail hits to stay inside the 256 KiB IPC frame limit.
+                var trimmed = response.Hits.Select(h => h with { SecondaryAnchors = null }).ToList();
+                var candidate = response with { Hits = trimmed };
+                json = JsonSerializer.Serialize(candidate, McpSearchIpc.JsonOptions);
+                try
+                {
+                    await McpSearchIpc.WriteFrameAsync(server, json, writeCts.Token).ConfigureAwait(false);
+                }
+                catch (InvalidDataException)
+                {
+                    for (int i = 0; i < trimmed.Count; i++)
+                    {
+                        var ex = trimmed[i].Excerpt;
+                        if (ex is { Length: > 240 })
+                            trimmed[i] = trimmed[i] with { Excerpt = ex[..240] };
+                    }
+                    candidate = response with { Hits = trimmed };
+                    json = JsonSerializer.Serialize(candidate, McpSearchIpc.JsonOptions);
+                    while (trimmed.Count > 1 && Encoding.UTF8.GetByteCount(json) > 250 * 1024)
+                    {
+                        trimmed.RemoveAt(trimmed.Count - 1);
+                        candidate = response with { Hits = trimmed };
+                        json = JsonSerializer.Serialize(candidate, McpSearchIpc.JsonOptions);
+                    }
+                    await McpSearchIpc.WriteFrameAsync(server, json, writeCts.Token).ConfigureAwait(false);
+                }
+            }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or ObjectDisposedException)
         {
         }
     }

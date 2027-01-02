@@ -465,7 +465,7 @@ internal static class QualityEvalRunner
             }
 
             await using var reader = await DesktopBackend.CreateAsync(new DesktopOptions(dataDir, EnableBackgroundIndexing: false, ReadOnly: true), ct).ConfigureAwait(false);
-            return await EvaluateRetrievalOnBackendAsync(reader, entries, options.Mode, options.Limit, "synthetic", catNdcg, catMrr, catRecall, catPrec5, ct).ConfigureAwait(false);
+            return await EvaluateRetrievalOnBackendAsync(reader, entries, options.Mode, options.Limit, "synthetic-smoke", catNdcg, catMrr, catRecall, catPrec5, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -640,6 +640,6 @@ internal static class QualityEvalRunner
             if (relMap.TryGetValue(retrieved[i], out int rel) && rel > 0)
                 hit++;
         }
-        return (double)hit / Math.Min(k, relMap.Count);
+        return (double)hit / k;
     }
 }

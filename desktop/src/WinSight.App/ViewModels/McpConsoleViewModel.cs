@@ -252,10 +252,13 @@ public sealed class McpConsoleViewModel : ObservableObject
                 recent = status.Recent.Count == 0 ? new[] { "尚无外部智能体提交过目录更新请求。" } : status.Recent;
                 notes = new[]
                 {
-                    "search_files — 跨文档、表格、代码与图片的混合关键词检索",
-                    "read_file_context — 带页码与行号边界的安全原文读取",
-                    "get_index_status — 查看本地知识库规模、向量覆盖率与运行状态",
-                    "index_directory — 仅在已授权目录范围内请求增量或全量更新"
+                    "search_files — [只读] 跨文档、表格、代码与图片的混合/词法检索（支持批量 queries[] 与 bridgeHints）",
+                    "search_multihop — [只读] 受控两跳跨文档深度检索（含早停与跨文档溯源）",
+                    "read_file_context — [只读] 带页码与行号边界的安全原文读取",
+                    "read_document_anchor — [只读] 精准读取 PDF/PPT 页、Excel 区域、音视频时段或代码行锚点",
+                    "list_authorized_roots — [只读] 列出当前已授权文档与代码根目录及双库挂载状态",
+                    "get_index_status — [只读] 查看本地知识库规模、向量覆盖率与运行状态",
+                    "index_directory — [维护请求·开关授权] 仅在已授权目录范围内请求桌面端执行增量或全量更新"
                 };
             }
         }

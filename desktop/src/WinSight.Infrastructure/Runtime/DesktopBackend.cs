@@ -242,46 +242,53 @@ public async Task SaveSettingsAsync(AppSettings updated, CancellationToken cance
             if ((docScopeChanged || codeScopeChanged) && !readOnlyRepositories)
             {
                 using var runLock = AcquireRunLock();
-                if (docScopeChanged)
+                if (runLock is not null)
                 {
-                    var docDbPath = Path.Combine(IndexDirectory, "index.sqlite");
-                    if (File.Exists(docDbPath))
+                    if (docScopeChanged)
                     {
-                        try
+                        var docDbPath = Path.Combine(IndexDirectory, "index.sqlite");
+                        if (File.Exists(docDbPath))
                         {
-                            await using var docRepo = new SqliteIndexRepository(docDbPath);
-                            await docRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-                            if (skipTypesChanged && updatedSkipExtensions.Count > 0)
+                            try
                             {
-                                var purged = await docRepo.PurgeExcludedExtensionsAsync(updatedSkipExtensions, CancellationToken.None).ConfigureAwait(false);
-                                if (purged > 0) AppLog.Info($"Purged {purged} excluded document file(s) after SkipTypes change.");
+                                await using var docRepo = new SqliteIndexRepository(docDbPath);
+                                await docRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+                                if (skipTypesChanged && updatedSkipExtensions.Count > 0)
+                                {
+                                    var purged = await docRepo.PurgeExcludedExtensionsAsync(updatedSkipExtensions, CancellationToken.None).ConfigureAwait(false);
+                                    if (purged > 0) AppLog.Info($"Purged {purged} excluded document file(s) after SkipTypes change.");
+                                }
+                                await docRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                                await docRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
                             }
-                            await docRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
-                            await docRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                            {
+                                AppLog.Warn("Failed to purge excluded document files or clear USN checkpoints after scope update.", ex);
+                            }
                         }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                    }
+                    if (codeScopeChanged)
+                    {
+                        var codeDbPath = Path.Combine(IndexDirectory, "code.sqlite");
+                        if (File.Exists(codeDbPath))
                         {
-                            AppLog.Warn("Failed to purge excluded document files or clear USN checkpoints after scope update.", ex);
+                            try
+                            {
+                                await using var codeRepo = new SqliteIndexRepository(codeDbPath);
+                                await codeRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+                                await codeRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
+                                await codeRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+                            {
+                                AppLog.Warn("Failed to clear code USN checkpoints after scope update.", ex);
+                            }
                         }
                     }
                 }
-                if (codeScopeChanged)
+                else
                 {
-                    var codeDbPath = Path.Combine(IndexDirectory, "code.sqlite");
-                    if (File.Exists(codeDbPath))
-                    {
-                        try
-                        {
-                            await using var codeRepo = new SqliteIndexRepository(codeDbPath);
-                            await codeRepo.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-                            await codeRepo.ClearUsnCheckpointsAsync(CancellationToken.None).ConfigureAwait(false);
-                            await codeRepo.SetMetaAsync("usn_scope_fingerprint", string.Empty, CancellationToken.None).ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
-                        {
-                            AppLog.Warn("Failed to clear code USN checkpoints after scope update.", ex);
-                        }
-                    }
+                    AppLog.Warn("Skipped scope purge/USN clear because another process holds the indexing run lock.");
                 }
             }
             AppLog.Info("settings saved");
@@ -594,7 +601,9 @@ private async Task StartWatchingAsync()
         var hardware = runtimeHostSignals.GetHardwareProfile();
         var npu = runtimeHostSignals.GetNpuDriverDiagnostic();
         var tier = ResourceBudgetController.ClassifyTier(hardware.TotalPhysicalBytes, hardware.LogicalProcessorCount);
-        var admission = CrossHostMemoryAdmission.Evaluate(memory, hardware, CaptureResidentHostState());
+        var resident = CaptureResidentHostState();
+        ulong mmapBudget = (ulong)CrossHostMemoryAdmission.ComputeRecommendedSqliteReaderMmapBytes(hardware.TotalPhysicalBytes, memory.AvailablePhysicalBytes);
+        var admission = CrossHostMemoryAdmission.Evaluate(memory, hardware, resident, mmapBudgetBytes: mmapBudget, webView2Active: resident.PreviewServerActive);
         return new SystemResourceDiagnostics(tier.ToString(), npu, admission, settings.AllowBatteryNpuQuietBackfill);
     }
 
@@ -899,6 +908,7 @@ private async Task StopWatchingAsync()
 public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref stopping, 1) != 0) return;
+        CancelActivePrefetch();
         var failures = new List<Exception>();
         var stopped = indexing.StopAsync();
         var cancelled = lifetimeStop.CancelAsync();

@@ -100,7 +100,7 @@
             <!-- #2 Card: Exposed MCP Tools & Security Boundaries -->
             <Border Style="{StaticResource WsCardStyle}">
                 <StackPanel Spacing="10">
-                    <TextBlock Text="开放的只读能力与安全边界" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+                    <TextBlock Text="开放的能力与安全边界（6 个只读 + 1 个受开关授权维护请求）" Style="{ThemeResource SubtitleTextBlockStyle}"/>
                     <ItemsControl ItemsSource="{x:Bind ViewModel.Notes, Mode=OneWay}"
                                   AutomationProperties.AutomationId="McpConsoleNotes">
                         <ItemsControl.ItemTemplate>

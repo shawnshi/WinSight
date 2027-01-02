@@ -42,7 +42,7 @@ internal static class WarmImageServer
         var tasksLock = new object();
         var stdoutLock = new object();
         using var stdin = Console.OpenStandardInput();
-        using var stdout = Console.OpenStandardOutput();
+        var stdout = ProtocolStdout.Isolate();
         var strictUtf8 = new UTF8Encoding(false, true);
         var readChunk = new byte[16384];
         int chunkPos = 0, chunkAvail = 0;

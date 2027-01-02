@@ -97,7 +97,7 @@ internal sealed class MediaTaskFiles
 
     internal void PinPresentationFile(string filename)
     {
-        if (!(presentation || officePreview) || filename is not ("input.pptx" or "raw.png" or "page.png" or "bootstrap.docx" or "bootstrap.xlsx" or "handoff.json" or "slice.pdf" or "input.docx" or "input.doc" or "input.dot" or "input.xlsx" or "input.xls" or "input.xlt") && !Enumerable.Range(1,32).Any(n => filename == $"slide-{n:0000}.png"))
+        if (!(presentation || officePreview) || filename is not ("input.pptx" or "raw.png" or "page.png" or "bootstrap.docx" or "bootstrap.xlsx" or "handoff.json" or "slice.pdf" or "input.docx" or "input.docm" or "input.doc" or "input.dot" or "input.dotm" or "input.rtf" or "input.xlsx" or "input.xlsm" or "input.xls" or "input.xlsb" or "input.xlt" or "input.xltm") && !Enumerable.Range(1,32).Any(n => filename == $"slide-{n:0000}.png"))
             throw new InvalidDataException("Not an owned presentation artifact.");
         if (presentationFiles.Any(p => string.Equals(Path.GetFileName(p.Path), filename, StringComparison.Ordinal))) return;
         if (output is null) { output = SafeFile.Open(OutputDirectory, directory:true); outputIdentity = output.Identity; }
@@ -180,7 +180,7 @@ internal sealed class MediaTaskFiles
                     // Only these fixed owned leaves can be adopted after confirmed worker settlement.
                     IEnumerable<string> knownNames = presentation
                         ? Enumerable.Range(1, 32).Select(n => $"slide-{n:0000}.png").Prepend("input.pptx").Prepend("raw.png").Prepend("page.png").Prepend("bootstrap.docx").Prepend("bootstrap.xlsx").Prepend("handoff.json")
-                        : ["slice.pdf", "input.docx", "input.doc", "input.dot", "input.xlsx", "input.xls", "input.xlt"];
+                        : ["slice.pdf", "input.docx", "input.docm", "input.doc", "input.dot", "input.dotm", "input.rtf", "input.xlsx", "input.xlsm", "input.xls", "input.xlsb", "input.xlt", "input.xltm"];
                     foreach (var name in knownNames)
                         if (Exists(Path.Combine(OutputDirectory,name))) PinPresentationFile(name);
                     while (presentationFiles.Count != 0)
